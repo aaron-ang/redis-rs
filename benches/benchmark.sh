@@ -20,9 +20,12 @@ source "${SCRIPT_DIR}/common.sh"
 
 trap stop_server INT TERM EXIT
 
-require cargo redis-cli memtier_benchmark
+require redis-cli memtier_benchmark
 wants() { [[ " ${TARGETS} " == *" $1 "* ]]; }
 
+if wants rs; then
+    require cargo
+fi
 if wants redis; then
     require redis-server
 fi
