@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use super::reply::Reply;
-use super::request::{split_requests, Request};
+use super::request::{Request, RequestParser};
 use super::resp::encode_into;
 
 /// Initial and minimum free space for a read buffer.
@@ -20,6 +20,7 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 pub struct Connection {
     pub(super) stream: TcpStream,
     buffer: BytesMut,
+    parser: RequestParser,
 }
 
 impl Connection {
@@ -27,6 +28,7 @@ impl Connection {
         Connection {
             stream,
             buffer: BytesMut::with_capacity(READ_BUFFER_SIZE),
+            parser: RequestParser::default(),
         }
     }
 
@@ -52,7 +54,7 @@ impl Connection {
         // Drop the previous batch first so its buffer memory can be reused.
         out.clear();
         loop {
-            split_requests(&mut self.buffer, out)?;
+            self.parser.split(&mut self.buffer, out)?;
             if !out.is_empty() {
                 return Ok(());
             }
