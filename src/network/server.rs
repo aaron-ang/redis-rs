@@ -1,4 +1,7 @@
-use std::{cell::Cell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc, time::SystemTime};
+use std::{
+    borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc,
+    time::SystemTime,
+};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
@@ -226,10 +229,24 @@ impl Server {
             return self.process_transaction(command, request).await;
         }
 
+        // What to send to replicas and the AOF: the request as received, by default.
+        let mut propagate = command
+            .is_write()
+            .then(|| Cow::Borrowed(&request.raw()[..]));
         let response = match command {
             Command::Acl => self.handle_acl(args)?.into(),
             Command::Auth => self.handle_auth(args)?.into(),
-            Command::BLPop => self.handle_blpop(args).await?.into(),
+            Command::BLPop => {
+                let popped = self.handle_blpop(args).await?;
+                // As in Redis, replicas see the pop that happened, or nothing.
+                propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
+                match popped {
+                    Some((key, value)) => {
+                        Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
+                    }
+                    None => Value::NullArray.into(),
+                }
+            }
             Command::Cmd => Value::Array(vec![]).into(),
             Command::Config => self.handle_config(args)?.into(),
             Command::DbSize => self.handle_db_size().into(),
@@ -276,12 +293,12 @@ impl Server {
             Command::ZScore => self.handle_zscore(args)?.into(),
         };
 
-        if command.is_write() {
+        if let Some(raw) = propagate {
             if self.config.role == ReplicaType::Leader {
-                self.config.replication.publish(request.raw());
+                self.config.replication.publish(&raw);
             }
             if let Some(aof) = &self.config.aof {
-                aof.append(request.raw())?;
+                aof.append(&raw)?;
             }
         }
         Ok(response)
@@ -891,6 +908,11 @@ pub fn extract_command(request: &Request) -> Result<Command> {
     ))
 }
 
+/// `LPOP key`, RESP-encoded.
+fn lpop_frame(key: &str) -> Vec<u8> {
+    format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
+}
+
 // ECHO message
 fn handle_echo(args: &[Bytes]) -> Result<Value> {
     args.exact_len(1)?;
@@ -1008,20 +1030,15 @@ pub(crate) trait StoreCommands {
     }
 
     // BLPOP key [key ...] timeout
-    async fn handle_blpop(&self, args: &[Bytes]) -> Result<Value> {
+    /// Returns the key and element popped, or `None` on timeout.
+    async fn handle_blpop(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
         args.min_len(2)?;
         let timeout = args.bulk(args.len() - 1)?.parse::<f64>()?;
         let keys = args[..args.len() - 1]
             .iter()
             .map(arg_str)
             .collect::<Result<Vec<_>>>()?;
-        let elements = self.store().blpop(&keys, timeout).await?;
-
-        if let Some((key, value)) = elements {
-            Ok(Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]))
-        } else {
-            Ok(Value::NullArray)
-        }
+        self.store().blpop(&keys, timeout).await
     }
 
     // ZADD key score member [score member ...]
@@ -1085,7 +1102,7 @@ pub(crate) trait StoreCommands {
     }
 
     /// Apply a write command from the AOF or the leader, without replying.
-    async fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
+    fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
         match command {
             Command::Set => {
                 self.handle_set(args)?;
@@ -1103,7 +1120,14 @@ pub(crate) trait StoreCommands {
                 self.handle_lpop(args)?;
             }
             Command::BLPop => {
-                self.handle_blpop(args).await?;
+                // Older files and leaders sent BLPOP itself. Replaying must
+                // not block: pop from the first non-empty list, if any.
+                args.min_len(2)?;
+                for key in &args[..args.len() - 1] {
+                    if !self.store().lpop(arg_str(key)?, 1)?.is_empty() {
+                        break;
+                    }
+                }
             }
             Command::XAdd => {
                 self.handle_xadd(args)?;

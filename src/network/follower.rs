@@ -67,7 +67,7 @@ impl Follower {
             }
             // Writes to other databases are dropped, like their RDB data.
             command if command.is_write() && self.db == 0 => {
-                self.dispatch_write(command, request.args()).await
+                self.dispatch_write(command, request.args())
             }
             // Reads and PINGs from the leader change nothing on a replica.
             _ => Ok(()),
