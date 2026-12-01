@@ -67,87 +67,144 @@ struct Frame {
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
 }
 
+/// Progress through a frame that has not fully arrived, so the next read
+/// resumes where parsing stopped instead of starting the frame again (as
+/// Redis does with `multibulklen` and `bulklen`). Offsets are relative to
+/// the frame start, which is always the front of the buffer.
+#[derive(Default)]
+struct Partial {
+    /// Declared argument count, once the array header has been parsed.
+    count: Option<usize>,
+    /// Offset just past the last complete argument.
+    pos: usize,
+    /// Arguments parsed so far.
+    parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
+    /// Buffer length needed before parsing can progress.
+    need: usize,
+}
+
+/// Splits requests off a connection's read buffer, remembering how far it
+/// got through an incomplete frame.
+#[derive(Default)]
+pub struct RequestParser {
+    partial: Partial,
+}
+
 /// Most frames expected in one read; larger pipelines spill to the heap.
 const INLINE_FRAMES: usize = 16;
 
-/// Move every complete request at the front of `buf` into `out`. Empty
-/// arrays are skipped, as Redis does; a partial frame stays in `buf`.
-///
-/// All complete frames are split off as one shared chunk, and each request's
-/// arguments are slices of it: nothing is copied.
-///
-/// # Errors
-/// Returns `ParseError` if the first frame is malformed. A malformed frame
-/// after complete ones is reported on the next call, so the commands before
-/// it still run.
-pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
-    let mut frames = SmallVec::<[Frame; INLINE_FRAMES]>::new();
-    let mut consumed = 0;
-    let mut has_request = false;
-    loop {
-        match parse_frame(&buf[consumed..]) {
-            Ok(Some(frame)) => {
-                consumed += frame.len;
-                has_request |= !frame.parts.is_empty();
-                frames.push(frame);
+impl RequestParser {
+    /// Move every complete request at the front of `buf` into `out`. Empty
+    /// arrays are skipped, as Redis does; a partial frame stays in `buf`.
+    ///
+    /// All complete frames are split off as one shared chunk, and each
+    /// request's arguments are slices of it: nothing is copied.
+    ///
+    /// # Errors
+    /// Returns `ParseError` if the first frame is malformed. A malformed
+    /// frame after complete ones is reported on the next call, so the
+    /// commands before it still run.
+    pub fn split(&mut self, buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
+        let mut frames = SmallVec::<[Frame; INLINE_FRAMES]>::new();
+        let mut consumed = 0;
+        let mut has_request = false;
+        loop {
+            match parse_frame(&buf[consumed..], &mut self.partial) {
+                Ok(Some(frame)) => {
+                    consumed += frame.len;
+                    has_request |= !frame.parts.is_empty();
+                    frames.push(frame);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    self.partial = Partial::default();
+                    // Report the error now unless there are requests to run
+                    // first; otherwise the caller would wait for input that
+                    // cannot help.
+                    if !has_request {
+                        return Err(e);
+                    }
+                    break;
+                }
             }
-            // Report the error now unless there are requests to run first;
-            // otherwise the caller would wait for input that cannot help.
-            Err(e) if !has_request => return Err(e),
-            Ok(None) | Err(_) => break,
         }
-    }
 
-    let chunk = buf.split_to(consumed).freeze();
-    let mut start = 0;
-    for frame in frames {
-        let end = start + frame.len;
-        if !frame.parts.is_empty() {
-            out.push(Request {
-                raw: chunk.slice(start..end),
-                parts: frame
-                    .parts
-                    .iter()
-                    .map(|&(from, to)| chunk.slice(start + from..start + to))
-                    .collect(),
-            });
+        let chunk = buf.split_to(consumed).freeze();
+        let mut start = 0;
+        for frame in frames {
+            let end = start + frame.len;
+            if !frame.parts.is_empty() {
+                out.push(Request {
+                    raw: chunk.slice(start..end),
+                    parts: frame
+                        .parts
+                        .iter()
+                        .map(|&(from, to)| chunk.slice(start + from..start + to))
+                        .collect(),
+                });
+            }
+            start = end;
         }
-        start = end;
+        Ok(())
     }
-    Ok(())
 }
 
-/// Parse the layout of the request frame at the front of `buf`.
-/// Returns `Ok(None)` if the frame is not complete yet.
-fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, ParseError> {
-    let Some((count, mut pos)) = parse_header(buf, 0, b'*')? else {
+/// Split every complete request off a buffer that holds no earlier partial
+/// frame, such as a whole file. See [`RequestParser::split`].
+///
+/// # Errors
+/// Returns `ParseError` if the first frame is malformed.
+pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
+    RequestParser::default().split(buf, out)
+}
+
+/// Continue parsing the request frame at the front of `buf` from `p`.
+/// Returns `Ok(None)` if the frame is not complete yet, with `p` updated.
+fn parse_frame(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError> {
+    if buf.len() < p.need {
         return Ok(None);
-    };
-    let Some(count) = count else {
-        // Null array: nothing to run.
-        return Ok(Some(Frame {
-            len: pos,
-            parts: SmallVec::new(),
-        }));
+    }
+    let count = if let Some(count) = p.count {
+        count
+    } else {
+        let Some((count, pos)) = parse_header(buf, 0, b'*')? else {
+            return Ok(None);
+        };
+        let Some(count) = count else {
+            // Null array: nothing to run.
+            return Ok(Some(Frame {
+                len: pos,
+                parts: SmallVec::new(),
+            }));
+        };
+        p.count = Some(count);
+        p.pos = pos;
+        p.parts.reserve(count.min((buf.len() - pos) / MIN_BULK_LEN));
+        count
     };
 
-    let mut parts = SmallVec::with_capacity(count.min((buf.len() - pos) / MIN_BULK_LEN));
-    for _ in 0..count {
-        let Some((len, data)) = parse_header(buf, pos, b'$')? else {
+    while p.parts.len() < count {
+        let Some((len, data)) = parse_header(buf, p.pos, b'$')? else {
             return Ok(None);
         };
         let len = len.ok_or(ParseError("null bulk string in request"))?;
         let end = data + len;
         if buf.len() < end + 2 {
+            p.need = end + 2;
             return Ok(None);
         }
         if &buf[end..end + 2] != b"\r\n" {
             return Err(ParseError("invalid bulk string terminator"));
         }
-        parts.push((data, end));
-        pos = end + 2;
+        p.parts.push((data, end));
+        p.pos = end + 2;
     }
-    Ok(Some(Frame { len: pos, parts }))
+    let frame = Frame {
+        len: p.pos,
+        parts: std::mem::take(&mut p.parts),
+    };
+    *p = Partial::default();
+    Ok(Some(frame))
 }
 
 /// Parse a `<prefix><len>\r\n` header at `buf[start]`. Returns the length
@@ -278,6 +335,37 @@ mod tests {
         let (result, out, _) = split(b"*100000000\r\n$4\r\nPING\r\n");
         result.unwrap();
         assert_eq!(out, Vec::new());
+    }
+
+    #[test]
+    fn resumes_a_frame_split_across_reads() {
+        let input = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n*1\r\n$4\r\nPING\r\n";
+        let mut parser = RequestParser::default();
+        let mut buf = BytesMut::new();
+        let mut out = Vec::new();
+        // Feed one byte at a time, as a slow client would.
+        for &byte in input {
+            buf.extend_from_slice(&[byte]);
+            parser.split(&mut buf, &mut out).unwrap();
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].args()[1].as_ref(), b"hello");
+        assert_eq!(out[1].name(), b"PING");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn waits_for_a_large_bulk_without_reparsing() {
+        let mut parser = RequestParser::default();
+        let mut buf = BytesMut::from(&b"*2\r\n$4\r\nECHO\r\n$100\r\n"[..]);
+        let mut out = Vec::new();
+        parser.split(&mut buf, &mut out).unwrap();
+        assert_eq!(parser.partial.parts.len(), 1);
+        assert_eq!(parser.partial.need, buf.len() + 100 + 2);
+        buf.extend_from_slice(&[b'x'; 100]);
+        buf.extend_from_slice(b"\r\n");
+        parser.split(&mut buf, &mut out).unwrap();
+        assert_eq!(out[0].args()[0].len(), 100);
     }
 
     #[test]
