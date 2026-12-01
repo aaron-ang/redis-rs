@@ -1,7 +1,7 @@
 use std::{
     borrow::ToOwned,
     collections::{HashMap, VecDeque},
-    fs,
+    fs, io,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,8 +22,9 @@ use tokio::{
 };
 
 use crate::geo::{decode, get_distance};
-use crate::types::{Instance, RedisError, StringRecord, XReadBlockType};
+use crate::types::{RedisError, StringRecord, XReadBlockType};
 
+use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamRecord, StreamValue};
 
@@ -36,7 +37,7 @@ pub enum RecordType {
 
 pub struct RedisData {
     pub(super) record: RecordType,
-    expiry: Option<SystemTime>,
+    pub(super) expiry: Option<SystemTime>,
 }
 
 impl RedisData {
@@ -84,9 +85,8 @@ impl Store {
         if let (Some(dir), Some(filename)) = (dir, dbfilename) {
             let path = dir.join(filename);
             if path.exists() {
-                let file = fs::File::open(&path)?;
-                let instance = Instance::new(file)?;
-                return Ok(instance.get_db(0));
+                let file = io::BufReader::new(fs::File::open(&path)?);
+                return Ok(Self::new_with_entries(rdb::load(file)?).to_shared());
             }
         }
         Ok(Self::default().to_shared())
