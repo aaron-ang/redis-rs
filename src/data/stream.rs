@@ -29,6 +29,21 @@ impl StreamRecord {
         }
     }
 
+    /// A stream restored from a snapshot. `last_entry_id` may be past the
+    /// newest entry if entries were deleted, so new IDs keep increasing.
+    pub(super) fn from_entries(
+        id: &str,
+        entries: BTreeMap<StreamEntryId, HashMap<String, String>>,
+        last_entry_id: StreamEntryId,
+    ) -> Self {
+        Self {
+            stream_id: id.to_string(),
+            value: StreamValue(entries),
+            last_entry_id,
+            listeners: HashMap::new(),
+        }
+    }
+
     pub fn last_entry_id(&self) -> StreamEntryId {
         self.last_entry_id
     }
@@ -145,8 +160,17 @@ pub struct StreamEntryId {
 }
 
 impl StreamEntryId {
-    fn new(ts_ms: u128, seq_no: u64) -> Self {
+    pub(super) fn new(ts_ms: u128, seq_no: u64) -> Self {
         Self { ts_ms, seq_no }
+    }
+
+    /// This ID moved forward by a stream listpack's delta encoding, or
+    /// `None` if the sequence number overflows.
+    pub(super) fn offset(self, ms: u64, seq: u64) -> Option<Self> {
+        Some(Self::new(
+            self.ts_ms + u128::from(ms),
+            self.seq_no.checked_add(seq)?,
+        ))
     }
 
     pub fn parse_start_range(s: &str) -> Result<Self> {

@@ -1,0 +1,409 @@
+//! Loading RDB snapshots written by Redis.
+//!
+//! The format is a header, then a sequence of opcodes and keys until an EOF
+//! opcode. See `rdb.h` and `rdb.c` in the Redis source for the reference.
+//! Only database 0 is kept, as redis-rs has no `SELECT`. Data the store
+//! cannot hold, such as hashes or consumer groups, fails the load even in
+//! other databases, rather than being dropped without notice.
+
+mod encoding;
+mod packed;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Read;
+use std::time::{Duration, UNIX_EPOCH};
+
+use anyhow::{bail, ensure, Context, Result};
+use byteorder::{LittleEndian, ReadBytesExt};
+
+use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64, read_utf8};
+use self::packed::{listpack, ziplist, Element};
+use super::sorted_set::SortedSetRecord;
+use super::stream::{StreamEntryId, StreamRecord};
+use super::{RecordType, RedisData};
+
+const MAGIC: &[u8] = b"REDIS";
+
+// Opcodes.
+const KEY_NOEVICT: u8 = 241;
+const HASH_TEMPLATE: u8 = 242;
+const KEY_META: u8 = 243;
+const SLOT_INFO: u8 = 244;
+const FUNCTION2: u8 = 245;
+const FUNCTION_PRE_GA: u8 = 246;
+const MODULE_AUX: u8 = 247;
+const IDLE: u8 = 248;
+const FREQ: u8 = 249;
+const AUX: u8 = 250;
+const RESIZEDB: u8 = 251;
+const EXPIRETIME_MS: u8 = 252;
+const EXPIRETIME: u8 = 253;
+const SELECTDB: u8 = 254;
+const EOF: u8 = 255;
+
+// Value types the store can hold.
+const TYPE_STRING: u8 = 0;
+const TYPE_LIST: u8 = 1;
+const TYPE_ZSET: u8 = 3;
+const TYPE_ZSET_2: u8 = 5;
+const TYPE_LIST_ZIPLIST: u8 = 10;
+const TYPE_ZSET_ZIPLIST: u8 = 12;
+const TYPE_LIST_QUICKLIST: u8 = 14;
+const TYPE_STREAM_LISTPACKS: u8 = 15;
+const TYPE_ZSET_LISTPACK: u8 = 17;
+const TYPE_LIST_QUICKLIST_2: u8 = 18;
+const TYPE_STREAM_LISTPACKS_2: u8 = 19;
+const TYPE_STREAM_LISTPACKS_3: u8 = 21;
+const TYPE_STREAM_LISTPACKS_4: u8 = 26;
+const TYPE_STREAM_LISTPACKS_5: u8 = 27;
+
+/// Quicklist 2 node containers.
+const QUICKLIST_NODE_PLAIN: usize = 1;
+const QUICKLIST_NODE_PACKED: usize = 2;
+
+/// Stream entry flags.
+const STREAM_ITEM_DELETED: i64 = 1 << 0;
+const STREAM_ITEM_SAMEFIELDS: i64 = 1 << 1;
+
+/// Read an RDB snapshot and return the keys of database 0.
+pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, RedisData>> {
+    let mut header = [0; 9];
+    r.read_exact(&mut header)?;
+    ensure!(
+        header.starts_with(MAGIC) && header[MAGIC.len()..].iter().all(u8::is_ascii_digit),
+        "Not an RDB file: {}",
+        String::from_utf8_lossy(&header)
+    );
+
+    let mut entries = HashMap::new();
+    let mut db = 0;
+    let mut expiry = None;
+    loop {
+        match r.read_u8()? {
+            // The checksum that follows is not verified.
+            EOF => return Ok(entries),
+            SELECTDB => db = read_len(&mut r)?,
+            RESIZEDB => {
+                read_len(&mut r)?;
+                read_len(&mut r)?;
+            }
+            AUX => {
+                read_bytes(&mut r)?;
+                read_bytes(&mut r)?;
+            }
+            SLOT_INFO => {
+                for _ in 0..3 {
+                    read_len(&mut r)?;
+                }
+            }
+            EXPIRETIME_MS => {
+                expiry = Some(UNIX_EPOCH + Duration::from_millis(r.read_u64::<LittleEndian>()?));
+            }
+            EXPIRETIME => {
+                let secs = r.read_u32::<LittleEndian>()?;
+                expiry = Some(UNIX_EPOCH + Duration::from_secs(secs.into()));
+            }
+            // Eviction hints, which apply to the next key.
+            IDLE => drop(read_len(&mut r)?),
+            FREQ => drop(r.read_u8()?),
+            KEY_NOEVICT => {}
+            FUNCTION2 | FUNCTION_PRE_GA => {
+                bail!("RDB holds functions, which redis-rs does not support")
+            }
+            MODULE_AUX | KEY_META => {
+                bail!("RDB holds module data, which redis-rs does not support")
+            }
+            HASH_TEMPLATE => bail!("RDB holds hashes, which redis-rs does not support"),
+            value_type => {
+                let key = read_utf8(&mut r)?;
+                let record = read_value(&mut r, value_type, &key)
+                    .with_context(|| format!("Failed to load RDB key {key:?}"))?;
+                let expiry = expiry.take();
+                if db == 0 {
+                    entries.insert(key, RedisData::new(record, expiry));
+                }
+            }
+        }
+    }
+}
+
+fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<RecordType> {
+    Ok(match value_type {
+        TYPE_STRING => RecordType::String(read_string(r)?),
+        TYPE_LIST => RecordType::List(
+            (0..read_len(r)?)
+                .map(|_| read_utf8(r))
+                .collect::<Result<_>>()?,
+        ),
+        TYPE_LIST_ZIPLIST => RecordType::List(utf8_all(ziplist(&read_bytes(r)?)?)?),
+        TYPE_LIST_QUICKLIST => {
+            let mut list = VecDeque::new();
+            for _ in 0..read_len(r)? {
+                list.extend(utf8_all(ziplist(&read_bytes(r)?)?)?);
+            }
+            RecordType::List(list)
+        }
+        TYPE_LIST_QUICKLIST_2 => {
+            let mut list = VecDeque::new();
+            for _ in 0..read_len(r)? {
+                match read_len(r)? {
+                    QUICKLIST_NODE_PLAIN => list.push_back(read_utf8(r)?),
+                    QUICKLIST_NODE_PACKED => list.extend(utf8_all(listpack(&read_bytes(r)?)?)?),
+                    other => bail!("Invalid quicklist node container: {other}"),
+                }
+            }
+            RecordType::List(list)
+        }
+        TYPE_ZSET | TYPE_ZSET_2 => {
+            let mut set = SortedSetRecord::new();
+            for _ in 0..read_len(r)? {
+                let member = read_utf8(r)?;
+                let score = if value_type == TYPE_ZSET {
+                    read_text_double(r)?
+                } else {
+                    r.read_f64::<LittleEndian>()?
+                };
+                set.add(&member, score);
+            }
+            RecordType::SortedSet(set)
+        }
+        TYPE_ZSET_ZIPLIST => RecordType::SortedSet(sorted_set(ziplist(&read_bytes(r)?)?)?),
+        TYPE_ZSET_LISTPACK => RecordType::SortedSet(sorted_set(listpack(&read_bytes(r)?)?)?),
+        TYPE_STREAM_LISTPACKS
+        | TYPE_STREAM_LISTPACKS_2
+        | TYPE_STREAM_LISTPACKS_3
+        | TYPE_STREAM_LISTPACKS_4
+        | TYPE_STREAM_LISTPACKS_5 => RecordType::Stream(read_stream(r, value_type, key)?),
+        2 | 11 | 20 | 34 | 35 => bail!("sets are not supported"),
+        4 | 9 | 13 | 16 | 22..=25 | 29..=32 => bail!("hashes are not supported"),
+        other => bail!("RDB value type {other} is not supported"),
+    })
+}
+
+fn utf8_all(elements: Vec<Element>) -> Result<VecDeque<String>> {
+    elements.into_iter().map(Element::into_utf8).collect()
+}
+
+/// A packed sorted set: member and score, alternating.
+fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
+    ensure!(
+        elements.len().is_multiple_of(2),
+        "Sorted set has a member without a score"
+    );
+    let mut set = SortedSetRecord::new();
+    let mut elements = elements.into_iter();
+    while let (Some(member), Some(score)) = (elements.next(), elements.next()) {
+        let score = score.to_f64()?;
+        set.add(&member.into_utf8()?, score);
+    }
+    Ok(set)
+}
+
+fn read_stream<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<StreamRecord> {
+    let mut entries = BTreeMap::new();
+    for _ in 0..read_len(r)? {
+        let master = read_bytes(r)?;
+        ensure!(master.len() == 16, "Stream node key is not a stream ID");
+        let master = StreamEntryId::new(
+            u64::from_be_bytes(master[..8].try_into()?).into(),
+            u64::from_be_bytes(master[8..].try_into()?),
+        );
+        read_stream_node(master, listpack(&read_bytes(r)?)?, &mut entries)?;
+    }
+
+    let _length = read_u64(r)?;
+    let last_id = read_stream_id(r)?;
+    if value_type >= TYPE_STREAM_LISTPACKS_2 {
+        let _first_id = read_stream_id(r)?;
+        let _max_deleted_id = read_stream_id(r)?;
+        let _entries_added = read_u64(r)?;
+    }
+    ensure!(
+        read_len(r)? == 0,
+        "stream consumer groups are not supported"
+    );
+    if value_type >= TYPE_STREAM_LISTPACKS_4 {
+        skip_idempotency_records(r)?;
+    }
+    Ok(StreamRecord::from_entries(key, entries, last_id))
+}
+
+fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {
+    let ms = read_u64(r)?;
+    let seq = read_u64(r)?;
+    Ok(StreamEntryId::new(ms.into(), seq))
+}
+
+/// One stream listpack. It starts with a master entry,
+/// `<count><deleted><num-fields><field>*<0>`, followed by `count + deleted`
+/// entries of `<flags><ms-delta><seq-delta>[<num-fields>]<field/value>*<lp-count>`.
+/// Entries flagged `SAMEFIELDS` omit the field names and their count.
+fn read_stream_node(
+    master: StreamEntryId,
+    elements: Vec<Element>,
+    out: &mut BTreeMap<StreamEntryId, HashMap<String, String>>,
+) -> Result<()> {
+    let mut elements = elements.into_iter();
+    let mut next = || elements.next().context("Truncated stream listpack");
+
+    let live = next()?.to_int()?;
+    let deleted = next()?.to_int()?;
+    let master_fields = (0..next()?.to_int()?)
+        .map(|_| next()?.into_utf8())
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        next()?.to_int()? == 0,
+        "Stream master entry is not terminated"
+    );
+
+    for _ in 0..live + deleted {
+        let flags = next()?.to_int()?;
+        let ms_delta = u64::try_from(next()?.to_int()?)?;
+        let seq_delta = u64::try_from(next()?.to_int()?)?;
+        let fields = if flags & STREAM_ITEM_SAMEFIELDS == 0 {
+            let mut fields = HashMap::new();
+            for _ in 0..next()?.to_int()? {
+                fields.insert(next()?.into_utf8()?, next()?.into_utf8()?);
+            }
+            fields
+        } else {
+            let mut fields = HashMap::with_capacity(master_fields.len());
+            for field in &master_fields {
+                fields.insert(field.clone(), next()?.into_utf8()?);
+            }
+            fields
+        };
+        let _lp_count = next()?;
+        if flags & STREAM_ITEM_DELETED == 0 {
+            let id = master
+                .offset(ms_delta, seq_delta)
+                .context("Stream entry ID overflows")?;
+            out.insert(id, fields);
+        }
+    }
+    ensure!(next().is_err(), "Trailing elements in stream listpack");
+    Ok(())
+}
+
+/// Idempotent-producer (IDMP) records only deduplicate `XADD`s with
+/// an IID, which redis-rs does not implement, so they are read and dropped.
+fn skip_idempotency_records<R: Read>(r: &mut R) -> Result<()> {
+    let _duration = read_u64(r)?;
+    let _max_entries = read_u64(r)?;
+    for _ in 0..read_len(r)? {
+        read_bytes(r)?; // Producer ID.
+        for _ in 0..read_len(r)? {
+            read_bytes(r)?; // IID.
+            read_stream_id(r)?;
+        }
+    }
+    let _iids_added = read_u64(r)?;
+    let _iids_duplicates = read_u64(r)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::StringRecord;
+
+    #[test]
+    fn missing_database_section_is_empty() {
+        // What Redis writes after saving an empty dataset: header, EOF, checksum.
+        let rdb = [&b"REDIS0011"[..], &[EOF], &[0; 8]].concat();
+        assert!(load(&rdb[..]).unwrap().is_empty());
+    }
+
+    /// Written by redis-server 8.12; see `tests/fixtures/make-all-types-rdb.sh`.
+    const ALL_TYPES: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/redis-8.12-all-types.rdb"
+    ));
+
+    fn list(entries: &HashMap<String, RedisData>, key: &str) -> Vec<String> {
+        let RecordType::List(list) = &entries[key].record else {
+            panic!("{key} is not a list");
+        };
+        list.iter().cloned().collect()
+    }
+
+    fn sorted_set<'a>(entries: &'a HashMap<String, RedisData>, key: &str) -> &'a SortedSetRecord {
+        let RecordType::SortedSet(set) = &entries[key].record else {
+            panic!("{key} is not a sorted set");
+        };
+        set
+    }
+
+    fn stream<'a>(entries: &'a HashMap<String, RedisData>, key: &str) -> &'a StreamRecord {
+        let RecordType::Stream(stream) = &entries[key].record else {
+            panic!("{key} is not a stream");
+        };
+        stream
+    }
+
+    #[test]
+    fn loads_every_supported_type_from_redis() {
+        let entries = load(ALL_TYPES).unwrap();
+        // Database 1's key is not loaded.
+        let mut keys: Vec<_> = entries.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let expected = [
+            "big", "bin", "int", "long", "plain", "s1", "s2", "s3", "small", "str", "ttlkey",
+            "zbig", "zsmall",
+        ];
+        assert_eq!(keys, expected);
+
+        let string = |key: &str| match &entries[key].record {
+            RecordType::String(s) => s.clone(),
+            _ => panic!("{key} is not a string"),
+        };
+        assert_eq!(string("str"), "hello".into());
+        assert_eq!(string("int"), StringRecord::Integer(-42));
+        assert_eq!(string("big"), "abc".repeat(300).as_str().into()); // LZF
+        assert_eq!(string("bin"), "café".into());
+        assert!(entries["ttlkey"].expiry.is_some());
+        assert!(entries["str"].expiry.is_none());
+
+        assert_eq!(list(&entries, "small"), ["a", "1", "-5", "b"]);
+        let long = list(&entries, "long"); // Many nodes, some LZF-compressed.
+        assert_eq!(long.len(), 40);
+        assert_eq!(long[39], format!("item-40-{}", "x".repeat(40)));
+        let plain = list(&entries, "plain"); // A plain (unpacked) node.
+        assert_eq!(plain, ["short", &"p".repeat(500), "tail"]);
+
+        let zsmall = sorted_set(&entries, "zsmall"); // Listpack.
+        assert_eq!(zsmall.range(0, -1), ["c", "a", "b"]);
+        assert_eq!(zsmall.score("a"), Some(1.5));
+        let zbig = sorted_set(&entries, "zbig"); // Skiplist, binary scores.
+        assert_eq!(zbig.len(), 203);
+        assert_eq!(zbig.score("top"), Some(f64::INFINITY));
+        assert_eq!(zbig.score("bottom"), Some(f64::NEG_INFINITY));
+        assert_eq!(zbig.score("frac"), Some(0.125));
+
+        // Several nodes, a deleted entry, and entries with their own fields.
+        let s2 = stream(&entries, "s2");
+        let all = s2.xrange(StreamEntryId::default(), StreamEntryId::MAX, false);
+        let ids: Vec<_> = all.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(ids.len(), 10);
+        assert!(!ids.contains(&"1700000000003-0".to_string()));
+        let (_, last) = all.iter().last().unwrap();
+        assert_eq!(last["other"], "field");
+        let (_, first) = all.iter().next().unwrap();
+        assert_eq!(
+            (first["name"].as_str(), first["count"].as_str()),
+            ("n1", "1")
+        );
+
+        // Every entry deleted: the last ID still holds, so new IDs grow.
+        let s3 = stream(&entries, "s3");
+        assert!(s3
+            .xrange(StreamEntryId::default(), StreamEntryId::MAX, false)
+            .is_empty());
+        assert_eq!(s3.last_entry_id(), StreamEntryId::new(5, 1));
+    }
+
+    #[test]
+    fn rejects_other_files() {
+        assert!(load(&b"NOTREDIS0\xff"[..]).is_err());
+    }
+}
