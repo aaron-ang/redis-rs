@@ -1,12 +1,4 @@
-use std::{
-    collections::HashMap,
-    str::FromStr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::SystemTime,
-};
+use std::{cell::Cell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc, time::SystemTime};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
@@ -14,7 +6,7 @@ use bytes::Bytes;
 use resp::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     time::{sleep, Duration, Instant},
 };
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
@@ -95,14 +87,33 @@ pub struct Server {
     mode: ClientMode,
     authenticated: bool,
     watched_keys: Vec<String>,
-    dirty: Arc<AtomicBool>,
+    dirty: Rc<Cell<bool>>,
     response_buf: Reply,
+}
+
+/// Accept connections until the listener fails, serving each on this
+/// thread. Must run inside a [`tokio::task::LocalSet`].
+///
+/// # Errors
+/// Returns an error if accepting a connection fails.
+pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
+    loop {
+        let (stream, addr) = listener.accept().await?;
+        println!("Accepted new connection from {addr}");
+        let config = config.clone();
+        tokio::task::spawn_local(async move {
+            if let Err(e) = Server::new(config, stream).handle_conn().await {
+                eprintln!("Error handling connection: {e:?}");
+            }
+        });
+    }
 }
 
 impl Server {
     pub fn new(config: Config, stream: TcpStream) -> Self {
         let authenticated = config
             .acl_users
+            .borrow()
             .get("default")
             .is_some_and(|user| user.flags.contains("nopass"));
         Server {
@@ -111,7 +122,7 @@ impl Server {
             mode: ClientMode::Normal,
             authenticated,
             watched_keys: Vec::new(),
-            dirty: Arc::new(AtomicBool::new(false)),
+            dirty: Rc::default(),
             response_buf: Reply::default(),
         }
     }
@@ -130,7 +141,7 @@ impl Server {
         for key in self.watched_keys.drain(..) {
             self.config.store.remove_watcher(&key, &self.dirty);
         }
-        self.dirty.store(false, Ordering::Release);
+        self.dirty.set(false);
     }
 
     /// # Errors
@@ -301,7 +312,7 @@ impl Server {
                 let ClientMode::Transaction { queued_commands } = &mut self.mode else {
                     bail!("Expected transaction mode")
                 };
-                let watch_violated = self.dirty.load(Ordering::Acquire);
+                let watch_violated = self.dirty.get();
                 let commands = std::mem::take(queued_commands);
                 self.mode = ClientMode::Normal;
                 self.clear_watches();
@@ -341,7 +352,7 @@ impl Server {
             "whoami" => Ok(Value::Bulk("default".into())),
             "getuser" => {
                 let username = args.bulk(1)?;
-                if let Some(user) = self.config.acl_users.get(username) {
+                if let Some(user) = self.config.acl_users.borrow().get(username) {
                     let flags: Vec<Value> =
                         user.flags.names().map(|s| Value::Bulk(s.into())).collect();
                     let passwords: Vec<Value> = user
@@ -361,9 +372,8 @@ impl Server {
             }
             "setuser" => {
                 let username = args.bulk(1)?.to_string();
-                let mut user = self
-                    .config
-                    .acl_users
+                let mut users = self.config.acl_users.borrow_mut();
+                let user = users
                     .get_mut(&username)
                     .ok_or_else(|| anyhow::anyhow!("ERR User '{username}' does not exist"))?;
                 for rule in args.iter().skip(2) {
@@ -389,7 +399,8 @@ impl Server {
         args.min_len(2)?;
         let username = args.bulk(0)?;
         let password = args.bulk(1)?;
-        let user = self.config.acl_users.get(username).ok_or_else(|| {
+        let users = self.config.acl_users.borrow();
+        let user = users.get(username).ok_or_else(|| {
             anyhow::anyhow!("WRONGPASS invalid username-password pair or user is disabled.")
         })?;
         let password_ok = if user.flags.contains("nopass") {
@@ -617,7 +628,7 @@ impl Server {
     // WATCH key [key ...]
     fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
         for key in args.bulks_from(0)? {
-            self.config.store.add_watcher(key, Arc::clone(&self.dirty));
+            self.config.store.add_watcher(key, Rc::clone(&self.dirty));
             self.watched_keys.push(key.to_string());
         }
         Ok(Value::String("OK".into()))

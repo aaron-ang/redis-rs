@@ -1,36 +1,8 @@
+mod common;
+
 use resp::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-use redis_rs::{AofOptions, Config, ReplicaType, Server, Store};
-
-async fn setup_test_server() -> (u16, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let port = addr.port();
-    let store = Store::from_path(&None, &None).unwrap();
-
-    let handle = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let config = Config::new(
-                port,
-                None,
-                None,
-                AofOptions::default(),
-                store.clone(),
-                ReplicaType::Leader,
-                None,
-            );
-            tokio::spawn(async move {
-                let _ = Server::new(config, stream).handle_conn().await;
-            });
-        }
-    });
-
-    // Give server time to start
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    (port, handle)
-}
+use tokio::net::TcpStream;
 
 fn build_command(parts: &[&str]) -> Value {
     Value::Array(parts.iter().map(|s| Value::Bulk(s.to_string())).collect())
@@ -91,7 +63,7 @@ async fn read_response(stream: &mut TcpStream) -> String {
 
 #[tokio::test]
 async fn test_basic_pipelining() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -112,7 +84,7 @@ async fn test_basic_pipelining() {
 
 #[tokio::test]
 async fn test_pipelined_get_responses() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -143,7 +115,7 @@ async fn test_pipelined_get_responses() {
 
 #[tokio::test]
 async fn test_pipelining_preserves_order() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -171,7 +143,7 @@ async fn test_pipelining_preserves_order() {
 
 #[tokio::test]
 async fn test_partial_command_buffering() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -201,7 +173,7 @@ async fn test_partial_command_buffering() {
 
 #[tokio::test]
 async fn test_mixed_commands_pipeline() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -227,7 +199,7 @@ async fn test_mixed_commands_pipeline() {
 
 #[tokio::test]
 async fn test_large_pipeline() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -250,7 +222,7 @@ async fn test_large_pipeline() {
 
 #[tokio::test]
 async fn test_error_in_pipeline() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -275,7 +247,7 @@ async fn test_error_in_pipeline() {
 
 #[tokio::test]
 async fn test_get_inside_transaction_is_queued() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -299,7 +271,7 @@ async fn test_get_inside_transaction_is_queued() {
 
 #[tokio::test]
 async fn test_protocol_error_after_valid_commands() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -325,7 +297,7 @@ async fn test_protocol_error_after_valid_commands() {
 
 #[tokio::test]
 async fn test_empty_array_is_ignored() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -338,7 +310,7 @@ async fn test_empty_array_is_ignored() {
 
 #[tokio::test]
 async fn test_unknown_command_quotes_plain_args() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -354,7 +326,7 @@ async fn test_unknown_command_quotes_plain_args() {
 
 #[tokio::test]
 async fn test_set_with_px_and_large_value() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -378,7 +350,7 @@ async fn test_set_with_px_and_large_value() {
 
 #[tokio::test]
 async fn test_subscribed_pipeline_keeps_reply_order() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -404,7 +376,7 @@ async fn test_subscribed_pipeline_keeps_reply_order() {
 
 #[tokio::test]
 async fn test_binary_and_shared_values_round_trip() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -436,7 +408,7 @@ async fn test_binary_and_shared_values_round_trip() {
 
 #[tokio::test]
 async fn test_subscribe_inside_multi_is_rejected() {
-    let (port, _handle) = setup_test_server().await;
+    let port = common::start_server();
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();

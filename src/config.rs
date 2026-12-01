@@ -1,7 +1,6 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use ahash::RandomState;
-use dashmap::DashMap;
 
 use crate::data::Store;
 use crate::network::{AofWriter, PubSub, ReplicaType, ReplicationHub};
@@ -75,11 +74,11 @@ pub struct Config {
     pub appendfsync: String,
     pub role: ReplicaType,
     pub replicaof: Option<String>,
-    pub store: Arc<Store>,
-    pub replication: Arc<ReplicationHub>,
-    pub pubsub: Arc<PubSub>,
-    pub acl_users: Arc<DashMap<String, AclUser, RandomState>>,
-    pub aof: Option<Arc<AofWriter>>,
+    pub store: Rc<Store>,
+    pub replication: Rc<ReplicationHub>,
+    pub pubsub: Rc<PubSub>,
+    pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
+    pub aof: Option<Rc<AofWriter>>,
 }
 
 impl Config {
@@ -89,11 +88,11 @@ impl Config {
         dir: Option<PathBuf>,
         dbfilename: Option<String>,
         aof: AofOptions,
-        store: Arc<Store>,
+        store: Rc<Store>,
         role: ReplicaType,
         replicaof: Option<String>,
     ) -> Self {
-        let acl_users = Arc::new(DashMap::with_hasher(RandomState::default()));
+        let mut acl_users = HashMap::default();
         acl_users.insert(
             "default".to_string(),
             AclUser {
@@ -119,9 +118,9 @@ impl Config {
             store,
             role,
             replicaof,
-            replication: Arc::new(ReplicationHub::default()),
-            pubsub: Arc::new(PubSub::default()),
-            acl_users,
+            replication: Rc::default(),
+            pubsub: Rc::default(),
+            acl_users: Rc::new(RefCell::new(acl_users)),
             aof: None,
         }
     }

@@ -1,8 +1,9 @@
 use std::{
+    cell::RefCell,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    rc::Rc,
 };
 
 use anyhow::{bail, Result};
@@ -14,7 +15,7 @@ use super::request::{split_requests, Request};
 use super::server::{extract_command, StoreCommands};
 
 pub struct AofWriter {
-    file: Mutex<File>,
+    file: RefCell<File>,
     fsync_always: bool,
 }
 
@@ -52,7 +53,7 @@ impl AofWriter {
 
         Ok((
             AofWriter {
-                file: Mutex::new(file),
+                file: RefCell::new(file),
                 fsync_always,
             },
             existing,
@@ -64,10 +65,7 @@ impl AofWriter {
     /// # Errors
     /// Returns an error if the write or fsync fails.
     pub fn append(&self, buf: &[u8]) -> Result<()> {
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| anyhow::anyhow!("AOF mutex poisoned"))?;
+        let mut file = self.file.borrow_mut();
         file.write_all(buf)?;
         if self.fsync_always {
             file.sync_data()?;
@@ -105,12 +103,12 @@ fn read_resp_commands(incr_path: &Path) -> Result<Vec<Request>> {
 /// Executes AOF commands against a `Store` at startup, reconstructing
 /// its state from previously persisted write commands.
 pub struct AofReplayer {
-    store: Arc<Store>,
+    store: Rc<Store>,
 }
 
 impl AofReplayer {
     #[must_use]
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(store: Rc<Store>) -> Self {
         Self { store }
     }
 

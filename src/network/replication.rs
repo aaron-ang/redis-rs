@@ -1,12 +1,9 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use ahash::RandomState;
 use anyhow::Result;
 use bytes::Bytes;
-use dashmap::DashMap;
 use strum::Display;
 use tokio::sync::mpsc;
 
@@ -24,37 +21,40 @@ pub enum ReplicaType {
 
 #[derive(Default)]
 pub struct ReplicationHub {
-    next_id: AtomicUsize,
-    senders: DashMap<usize, mpsc::Sender<Bytes>, RandomState>,
-    state: Arc<ReplicationState>,
+    next_id: Cell<usize>,
+    senders: RefCell<HashMap<usize, mpsc::Sender<Bytes>, RandomState>>,
+    num_ack: Cell<usize>,
+    num_commands: Cell<usize>,
 }
 
 impl ReplicationHub {
     /// Forward an already RESP-encoded write command to every replica.
     pub fn publish(&self, msg: &Bytes) {
         self.senders
+            .borrow_mut()
             .retain(|_, sender| sender.try_send(msg.clone()).is_ok());
     }
 
     pub fn has_replicas(&self) -> bool {
-        !self.senders.is_empty()
+        !self.senders.borrow().is_empty()
     }
 
     pub fn num_replicas(&self) -> usize {
-        self.senders.len()
+        self.senders.borrow().len()
     }
 
     pub fn get_num_ack(&self) -> usize {
-        self.state.get_num_ack()
+        self.num_ack.get()
     }
     pub fn get_num_commands(&self) -> usize {
-        self.state.get_num_commands()
+        self.num_commands.get()
     }
     pub fn incr_num_commands(&self) {
-        self.state.incr_num_commands();
+        self.num_commands.set(self.num_commands.get() + 1);
     }
     pub fn reset(&self) {
-        self.state.reset();
+        self.num_ack.set(0);
+        self.num_commands.set(0);
     }
 
     pub async fn run_replica(&self, conn: &mut Connection) -> Result<()> {
@@ -74,9 +74,8 @@ impl ReplicationHub {
                         eprintln!("Error reading ACK: {e}");
                         break;
                     }
-                    for _ in acks.drain(..) {
-                        self.state.incr_num_ack();
-                    }
+                    self.num_ack.set(self.num_ack.get() + acks.len());
+                    acks.clear();
                 }
             }
         }
@@ -85,42 +84,14 @@ impl ReplicationHub {
     }
 
     fn register(&self) -> (usize, mpsc::Receiver<Bytes>) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
         let (tx, rx) = mpsc::channel(BROADCAST_CHANNEL_SIZE);
-        self.senders.insert(id, tx);
+        self.senders.borrow_mut().insert(id, tx);
         (id, rx)
     }
 
     fn unregister(&self, id: usize) {
-        self.senders.remove(&id);
-    }
-}
-
-#[derive(Default)]
-struct ReplicationState {
-    num_ack: AtomicUsize,
-    num_commands: AtomicUsize,
-}
-
-impl ReplicationState {
-    fn get_num_ack(&self) -> usize {
-        self.num_ack.load(Ordering::Relaxed)
-    }
-
-    fn get_num_commands(&self) -> usize {
-        self.num_commands.load(Ordering::Relaxed)
-    }
-
-    fn incr_num_ack(&self) {
-        self.num_ack.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn incr_num_commands(&self) {
-        self.num_commands.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn reset(&self) {
-        self.num_ack.store(0, Ordering::Relaxed);
-        self.num_commands.store(0, Ordering::Relaxed);
+        self.senders.borrow_mut().remove(&id);
     }
 }

@@ -1,19 +1,16 @@
 use std::{
     borrow::ToOwned,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     fs, io,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    rc::Rc,
     time::SystemTime,
 };
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
 use compact_str::CompactString;
-use dashmap::DashMap;
 use futures::future::select_all;
 use glob::Pattern;
 use tokio::{
@@ -71,17 +68,21 @@ impl RedisData {
 /// compares them without chasing a pointer to a separate heap allocation.
 pub(super) type Key = CompactString;
 
+type Map<K, V> = HashMap<K, V, RandomState>;
+
+/// The keyspace. It is owned by one thread, so the maps need no locks; a
+/// borrow must never be held across an `.await`.
 #[derive(Default)]
 pub struct Store {
-    pub(super) entries: Arc<DashMap<Key, RedisData, RandomState>>,
-    list_waiters: Arc<DashMap<String, VecDeque<oneshot::Sender<()>>, RandomState>>,
-    watchers: DashMap<String, Vec<Arc<AtomicBool>>, RandomState>,
+    pub(super) entries: RefCell<Map<Key, RedisData>>,
+    list_waiters: RefCell<Map<String, VecDeque<oneshot::Sender<()>>>>,
+    watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
 }
 
 impl Store {
     /// # Errors
     /// Returns an error if the RDB file exists but cannot be read or parsed.
-    pub fn from_path(dir: &Option<PathBuf>, dbfilename: &Option<String>) -> Result<Arc<Self>> {
+    pub fn from_path(dir: &Option<PathBuf>, dbfilename: &Option<String>) -> Result<Rc<Self>> {
         if let (Some(dir), Some(filename)) = (dir, dbfilename) {
             let path = dir.join(filename);
             if path.exists() {
@@ -95,24 +96,24 @@ impl Store {
     #[must_use]
     pub fn new_with_entries(entries: HashMap<String, RedisData>) -> Self {
         Store {
-            entries: Arc::new(
+            entries: RefCell::new(
                 entries
                     .into_iter()
                     .map(|(key, data)| (Key::from(key), data))
                     .collect(),
             ),
-            list_waiters: Arc::new(DashMap::with_hasher(RandomState::default())),
-            watchers: DashMap::with_hasher(RandomState::default()),
+            ..Self::default()
         }
     }
 
     #[must_use]
-    pub fn to_shared(self) -> Arc<Self> {
-        Arc::new(self)
+    pub fn to_shared(self) -> Rc<Self> {
+        Rc::new(self)
     }
 
     fn notify_list_waiters(&self, key: &str) {
-        let Some(mut wait_queue) = self.list_waiters.get_mut(key) else {
+        let mut waiters = self.list_waiters.borrow_mut();
+        let Some(wait_queue) = waiters.get_mut(key) else {
             return;
         };
         // Notify the first waiter
@@ -123,52 +124,52 @@ impl Store {
         }
     }
 
-    pub fn add_watcher(&self, key: &str, flag: Arc<AtomicBool>) {
-        self.watchers.entry(key.to_string()).or_default().push(flag);
+    pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
+        self.watchers
+            .borrow_mut()
+            .entry(key.to_string())
+            .or_default()
+            .push(flag);
     }
 
-    pub fn remove_watcher(&self, key: &str, flag: &Arc<AtomicBool>) {
-        let drop_entry = {
-            let Some(mut list) = self.watchers.get_mut(key) else {
-                return;
-            };
-            list.retain(|f| !Arc::ptr_eq(f, flag));
-            list.is_empty()
+    pub fn remove_watcher(&self, key: &str, flag: &Rc<Cell<bool>>) {
+        let mut watchers = self.watchers.borrow_mut();
+        let Some(list) = watchers.get_mut(key) else {
+            return;
         };
-        if drop_entry {
-            self.watchers.remove_if(key, |_, list| list.is_empty());
+        list.retain(|f| !Rc::ptr_eq(f, flag));
+        if list.is_empty() {
+            watchers.remove(key);
         }
     }
 
     pub fn notify_watchers(&self, key: &str) {
-        let Some(list) = self.watchers.get(key) else {
-            return;
-        };
-        for flag in list.iter() {
-            flag.store(true, Ordering::Release);
+        if let Some(list) = self.watchers.borrow().get(key) {
+            for flag in list {
+                flag.set(true);
+            }
         }
     }
 
     #[must_use]
     pub fn db_size(&self) -> usize {
-        self.entries.len()
+        self.entries.borrow().len()
     }
 
     pub fn flushall(&self) {
-        self.entries.clear();
+        self.entries.borrow_mut().clear();
     }
 
-    /// Run `f` on the string value at `key` while holding the map guard, so the
+    /// Run `f` on the string value at `key` while the map is borrowed, so the
     /// caller can read it without cloning. `f` gets `None` for a missing,
-    /// expired, or non-string key. Keep `f` short: it blocks writers to the shard.
+    /// expired, or non-string key. `f` must not touch the store.
     pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&StringRecord>) -> R) -> R {
-        let Some(entry) = self.entries.get(key) else {
+        let mut entries = self.entries.borrow_mut();
+        let Some(entry) = entries.get(key) else {
             return f(None);
         };
         if entry.is_expired() {
-            drop(entry);
-            // Re-check under the write lock so a concurrent SET is not removed.
-            self.entries.remove_if(key, |_, data| data.is_expired());
+            entries.remove(key);
             return f(None);
         }
         match &entry.record {
@@ -179,7 +180,7 @@ impl Store {
 
     pub fn set(&self, key: &str, value: StringRecord, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
-        self.entries.insert(
+        self.entries.borrow_mut().insert(
             Key::from(key),
             RedisData::new(RecordType::String(value), expiry),
         );
@@ -228,15 +229,16 @@ impl Store {
             }
 
             // 2. Register a waiter for each key
-            let mut receivers = Vec::with_capacity(keys.len());
-            for key in keys {
-                let (tx, rx) = oneshot::channel();
-                self.list_waiters
-                    .entry(key.to_string())
-                    .or_default()
-                    .push_back(tx);
-                receivers.push(rx);
-            }
+            let receivers: Vec<_> = {
+                let mut waiters = self.list_waiters.borrow_mut();
+                keys.iter()
+                    .map(|key| {
+                        let (tx, rx) = oneshot::channel();
+                        waiters.entry(key.to_string()).or_default().push_back(tx);
+                        rx
+                    })
+                    .collect()
+            };
 
             // 3. Wait for a notification or timeout
             let wait_all = select_all(receivers);
@@ -290,7 +292,8 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(Vec::new());
         };
         let RecordType::List(list) = &entry.record else {
@@ -308,7 +311,8 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn llen(&self, key: &str) -> Result<i64> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(0);
         };
         let RecordType::List(list) = &entry.record else {
@@ -324,18 +328,16 @@ impl Store {
         let mut expired = Vec::new();
         let mut matched = Vec::new();
 
-        for entry in self.entries.iter() {
-            let (key, data) = entry.pair();
+        let mut entries = self.entries.borrow_mut();
+        for (key, data) in entries.iter() {
             if data.is_expired() {
                 expired.push(key.clone());
             } else if pattern.matches(key) {
                 matched.push(key.to_string());
             }
         }
-
         for key in expired {
-            // Re-check under the write lock so a concurrent SET is not removed.
-            self.entries.remove_if(&key, |_, data| data.is_expired());
+            entries.remove(&key);
         }
 
         Ok(matched)
@@ -343,7 +345,8 @@ impl Store {
 
     #[must_use]
     pub fn type_(&self, key: &str) -> String {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return "none".into();
         };
         let type_ = match &entry.record {
@@ -377,8 +380,8 @@ impl Store {
         let start = StreamEntryId::parse_start_range(start)?;
         let end = StreamEntryId::parse_end_range(end)?;
 
-        let entry = self
-            .entries
+        let entries = self.entries.borrow();
+        let entry = entries
             .get(key)
             .ok_or_else(|| anyhow::anyhow!(RedisError::KeyNotFound))?;
         let RecordType::Stream(stream) = &entry.record else {
@@ -397,22 +400,26 @@ impl Store {
         let mut res = HashMap::new();
         let (tx, mut rx) = mpsc::channel(streams.len());
 
-        for &(stream_key, start_id) in streams {
-            let Some(mut entry) = self.entries.get_mut(stream_key) else {
-                continue;
-            };
-            let RecordType::Stream(stream) = &mut entry.record else {
-                bail!(RedisError::WrongType);
-            };
-            if start_id == "$" {
-                stream.subscribe(stream.last_entry_id(), tx.clone());
-            } else {
-                let start = StreamEntryId::parse_start_range(start_id)?;
-                let range_entries = stream.xrange(start, StreamEntryId::MAX, true);
-                if range_entries.is_empty() {
-                    stream.subscribe(start, tx.clone());
+        // Scoped so the borrow ends before waiting.
+        {
+            let mut entries = self.entries.borrow_mut();
+            for &(stream_key, start_id) in streams {
+                let Some(entry) = entries.get_mut(stream_key) else {
+                    continue;
+                };
+                let RecordType::Stream(stream) = &mut entry.record else {
+                    bail!(RedisError::WrongType);
+                };
+                if start_id == "$" {
+                    stream.subscribe(stream.last_entry_id(), tx.clone());
                 } else {
-                    res.insert(stream_key.to_owned(), range_entries);
+                    let start = StreamEntryId::parse_start_range(start_id)?;
+                    let range_entries = stream.xrange(start, StreamEntryId::MAX, true);
+                    if range_entries.is_empty() {
+                        stream.subscribe(start, tx.clone());
+                    } else {
+                        res.insert(stream_key.to_owned(), range_entries);
+                    }
                 }
             }
         }
@@ -448,7 +455,8 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zcard(&self, key: &str) -> Result<i64> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(0);
         };
         let RecordType::SortedSet(sorted_set) = &entry.record else {
@@ -460,7 +468,8 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(Vec::new());
         };
         let RecordType::SortedSet(sorted_set) = &entry.record else {
@@ -472,7 +481,8 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrank(&self, key: &str, member: &str) -> Result<Option<i64>> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(None);
         };
         let RecordType::SortedSet(sorted_set) = &entry.record else {
@@ -493,7 +503,8 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zscore(&self, key: &str, member: &str) -> Result<Option<f64>> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(None);
         };
         let RecordType::SortedSet(sorted_set) = &entry.record else {
@@ -507,7 +518,8 @@ impl Store {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geodist(&self, key: &str, member1: &str, member2: &str) -> Result<Option<f64>> {
         let (score1, score2) = {
-            let Some(entry) = self.entries.get(key) else {
+            let entries = self.entries.borrow();
+            let Some(entry) = entries.get(key) else {
                 return Ok(None);
             };
             let RecordType::SortedSet(sorted_set) = &entry.record else {
@@ -530,7 +542,8 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(vec![None; members.len()]);
         };
         let RecordType::SortedSet(sorted_set) = &entry.record else {
@@ -558,7 +571,8 @@ impl Store {
         from_lat: f64,
         radius_m: f64,
     ) -> Result<Vec<String>> {
-        let Some(entry) = self.entries.get(key) else {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
             return Ok(Vec::new());
         };
         let RecordType::SortedSet(sorted_set) = &entry.record else {

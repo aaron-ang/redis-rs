@@ -6,4 +6,4 @@ mod types;
 
 pub use config::{AofOptions, Config};
 pub use data::Store;
-pub use network::{AofReplayer, AofWriter, Follower, PubSub, ReplicaType, Request, Server};
+pub use network::{serve, AofReplayer, AofWriter, Follower, PubSub, ReplicaType, Request, Server};
