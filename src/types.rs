@@ -340,11 +340,14 @@ impl Instance {
         Ok((key, RedisData::new(RecordType::String(value), expires_on)))
     }
 
-    pub fn get_db(&self, index: usize) -> Result<Arc<Store>> {
+    /// The database at `index`. Redis writes no section for an empty
+    /// database, so a missing one is empty, not an error.
+    #[must_use]
+    pub fn get_db(&self, index: usize) -> Arc<Store> {
         self.databases
             .get(&index)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Database not found"))
+            .unwrap_or_else(|| Store::default().to_shared())
     }
 }
 
@@ -494,6 +497,14 @@ mod tests {
             panic!("expected a string");
         };
         assert_eq!(&value[..], b"abcabcabcabc");
+    }
+
+    #[test]
+    fn missing_database_section_is_empty() {
+        // What Redis writes after saving an empty dataset: header, EOF, checksum.
+        let rdb = [&b"REDIS0011"[..], &[0xFF], &[0; 8]].concat();
+        let store = Instance::new(&rdb[..]).unwrap().get_db(0);
+        assert_eq!(store.keys("*").unwrap(), Vec::<String>::new());
     }
 
     #[test]
