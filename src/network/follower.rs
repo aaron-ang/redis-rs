@@ -1,28 +1,26 @@
-use std::{
-    io::{BufReader, ErrorKind},
-    sync::Arc,
-};
+use std::{io::BufReader, sync::Arc};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
 use resp::{Decoder, Value};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::{io::AsyncReadExt, net::TcpStream};
 
 use crate::data::Store;
 use crate::types::Command;
 
-use super::resp::{encode_into, resp_encoded_len};
-use super::server::{self, StoreCommands, BUFFER_SIZE, EMPTY_RDB_B64};
+use super::connection::Connection;
+use super::request::Request;
+use super::server::{self, StoreCommands, EMPTY_RDB_B64};
+
+/// Read size for handshake replies from the leader.
+const HANDSHAKE_BUF_SIZE: usize = 1024;
 
 const PSYNC_RESPONSE_LEN: usize = 56;
 
 pub struct Follower {
     port: u16,
     store: Arc<Store>,
-    leader_stream: TcpStream,
+    leader: Connection,
     offset: usize,
 }
 
@@ -31,82 +29,32 @@ impl Follower {
         Self {
             port,
             store,
-            leader_stream,
+            leader: Connection::new(leader_stream),
             offset: 0,
         }
     }
 
     /// # Errors
-    /// Returns an error if the connection to the leader fails.
+    /// Returns an error if the connection to the leader fails or closes.
     pub async fn handle_conn(&mut self) -> Result<()> {
-        let mut buf = vec![0; BUFFER_SIZE];
         self.connect_to_leader().await?;
+        let mut requests = Vec::new();
         loop {
-            let bytes_read = self.leader_stream.read(&mut buf).await?;
-            if bytes_read == 0 {
-                eprintln!("Leader closed connection");
-                break;
-            }
-            self.process_commands(&buf[..bytes_read]).await?;
-        }
-        Ok(())
-    }
-
-    async fn process_commands(&mut self, data: &[u8]) -> Result<()> {
-        let mut decoder = Decoder::new(BufReader::new(data));
-
-        loop {
-            match decoder.decode() {
-                Ok(value) => {
-                    let (command, args) = server::extract_command(&value)?;
-                    self.handle_command(command, args).await?;
-                    self.offset += resp_encoded_len(&value);
-                }
-                Err(e) => match e.kind() {
-                    ErrorKind::UnexpectedEof => break,
-                    _ => eprintln!("Error decoding command: {e:?}"),
-                },
+            self.leader.read_requests(&mut requests).await?;
+            for request in &requests {
+                self.process_request(request).await?;
             }
         }
-        Ok(())
     }
 
-    async fn handle_command(&mut self, command: Command, args: &[Value]) -> Result<()> {
-        match command {
-            Command::BLPop => {
-                self.handle_blpop(args).await?;
-            }
-            Command::Get => {
-                self.handle_get(args)?;
-            }
-            Command::Incr => {
-                self.handle_incr(args)?;
-            }
-            Command::Ping => {}
-            Command::LPop => {
-                self.handle_lpop(args)?;
-            }
-            Command::LPush => {
-                self.handle_lpush(args)?;
-            }
+    async fn process_request(&mut self, request: &Request) -> Result<()> {
+        match server::extract_command(request)? {
             Command::ReplConf => self.handle_replconf().await?,
-            Command::RPush => {
-                self.handle_rpush(args)?;
-            }
-            Command::Set => {
-                self.handle_set(args)?;
-            }
-            Command::XAdd => {
-                self.handle_xadd(args)?;
-            }
-            Command::ZAdd => {
-                self.handle_zadd(args)?;
-            }
-            Command::ZRem => {
-                self.handle_zrem(args)?;
-            }
-            _ => eprintln!("Unknown command: {command}"),
+            command if command.is_write() => self.dispatch_write(command, request.args()).await?,
+            // Reads and PINGs from the leader change nothing on a replica.
+            _ => {}
         }
+        self.offset += request.raw().len();
         Ok(())
     }
 
@@ -118,10 +66,7 @@ impl Follower {
     }
 
     async fn send_command(&mut self, value: Value) -> Result<()> {
-        let mut buf = Vec::with_capacity(resp_encoded_len(&value));
-        encode_into(&value, &mut buf);
-        self.leader_stream.write_all(&buf).await?;
-        Ok(())
+        self.leader.write_value(&value).await
     }
 
     async fn read_response(&mut self) -> Result<Value> {
@@ -129,9 +74,9 @@ impl Follower {
     }
 
     async fn read_response_with_len(&mut self, len: usize) -> Result<Value> {
-        let buf_size = if len > 0 { len } else { BUFFER_SIZE };
+        let buf_size = if len > 0 { len } else { HANDSHAKE_BUF_SIZE };
         let mut buf = vec![0; buf_size];
-        let bytes_read = self.leader_stream.read(&mut buf).await?;
+        let bytes_read = self.leader.stream.read(&mut buf).await?;
         Ok(Decoder::new(BufReader::new(&buf[..bytes_read])).decode()?)
     }
 
@@ -207,7 +152,7 @@ impl Follower {
         msg_bytes.append(&mut rdb.clone());
 
         let mut rdb_buf = vec![0; msg_bytes.len()];
-        self.leader_stream.read_exact(&mut rdb_buf).await?;
+        self.leader.stream.read_exact(&mut rdb_buf).await?;
 
         if rdb_buf != msg_bytes {
             bail!("RDB file verification failed");

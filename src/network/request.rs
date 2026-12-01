@@ -1,0 +1,279 @@
+//! Zero-copy client requests.
+//!
+//! A request is a RESP array of bulk strings. Its arguments are `Bytes`
+//! slices of the connection's read buffer: parsing allocates nothing per
+//! argument and copies no argument data. Handlers copy only what they store.
+
+use bytes::{Bytes, BytesMut};
+use smallvec::SmallVec;
+
+use super::resp::{find_crlf, parse_len, ParseError, MAX_HEADER_LEN};
+
+/// Requests with up to this many arguments (including the command name)
+/// keep their argument list inline, without a heap allocation.
+const INLINE_ARGS: usize = 4;
+/// Smallest encoded argument, `$0\r\n\r\n`. Bounds how many arguments the
+/// buffered bytes can hold, whatever count the client declares.
+const MIN_BULK_LEN: usize = b"$0\r\n\r\n".len();
+
+/// One parsed client command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// The complete RESP frame, as received. Forwarded as-is to the AOF and replicas.
+    raw: Bytes,
+    /// Command name followed by its arguments.
+    parts: SmallVec<[Bytes; INLINE_ARGS]>,
+}
+
+impl Request {
+    /// Command name, as sent by the client.
+    #[must_use]
+    pub fn name(&self) -> &[u8] {
+        &self.parts[0]
+    }
+
+    /// Arguments after the command name.
+    #[must_use]
+    pub fn args(&self) -> &[Bytes] {
+        &self.parts[1..]
+    }
+
+    /// The complete RESP-encoded frame.
+    #[must_use]
+    pub fn raw(&self) -> &Bytes {
+        &self.raw
+    }
+
+    /// Copy this request into its own allocation, so holding it (e.g. queued
+    /// in MULTI) does not keep the whole read buffer it came from alive.
+    ///
+    /// # Panics
+    /// Never: `raw` is a frame that already parsed.
+    #[must_use]
+    pub fn detach(&self) -> Self {
+        let mut requests = Vec::with_capacity(1);
+        split_requests(&mut BytesMut::from(&self.raw[..]), &mut requests)
+            .ok()
+            .and_then(|()| requests.pop())
+            .expect("a parsed frame parses again")
+    }
+}
+
+/// Byte layout of one frame, relative to its start.
+struct Frame {
+    /// Length of the whole frame.
+    len: usize,
+    /// `(start, end)` of each bulk string's data. Empty for `*0` / `*-1`.
+    parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
+}
+
+/// Most frames expected in one read; larger pipelines spill to the heap.
+const INLINE_FRAMES: usize = 16;
+
+/// Move every complete request at the front of `buf` into `out`. Empty
+/// arrays are skipped, as Redis does; a partial frame stays in `buf`.
+///
+/// All complete frames are split off as one shared chunk, and each request's
+/// arguments are slices of it: nothing is copied.
+///
+/// # Errors
+/// Returns `ParseError` if the first frame is malformed. A malformed frame
+/// after complete ones is reported on the next call, so the commands before
+/// it still run.
+pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
+    let mut frames = SmallVec::<[Frame; INLINE_FRAMES]>::new();
+    let mut consumed = 0;
+    loop {
+        match parse_frame(&buf[consumed..]) {
+            Ok(Some(frame)) => {
+                consumed += frame.len;
+                frames.push(frame);
+            }
+            Err(e) if frames.is_empty() => return Err(e),
+            // An error after complete frames waits for the next call.
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    let chunk = buf.split_to(consumed).freeze();
+    let mut start = 0;
+    for frame in frames {
+        let end = start + frame.len;
+        if !frame.parts.is_empty() {
+            out.push(Request {
+                raw: chunk.slice(start..end),
+                parts: frame
+                    .parts
+                    .iter()
+                    .map(|&(from, to)| chunk.slice(start + from..start + to))
+                    .collect(),
+            });
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+/// Parse the layout of the request frame at the front of `buf`.
+/// Returns `Ok(None)` if the frame is not complete yet.
+fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, ParseError> {
+    let Some((count, mut pos)) = parse_header(buf, 0, b'*')? else {
+        return Ok(None);
+    };
+    let Some(count) = count else {
+        // Null array: nothing to run.
+        return Ok(Some(Frame {
+            len: pos,
+            parts: SmallVec::new(),
+        }));
+    };
+
+    let mut parts = SmallVec::with_capacity(count.min((buf.len() - pos) / MIN_BULK_LEN));
+    for _ in 0..count {
+        let Some((len, data)) = parse_header(buf, pos, b'$')? else {
+            return Ok(None);
+        };
+        let len = len.ok_or(ParseError("null bulk string in request"))?;
+        let end = data + len;
+        if buf.len() < end + 2 {
+            return Ok(None);
+        }
+        if &buf[end..end + 2] != b"\r\n" {
+            return Err(ParseError("invalid bulk string terminator"));
+        }
+        parts.push((data, end));
+        pos = end + 2;
+    }
+    Ok(Some(Frame { len: pos, parts }))
+}
+
+/// Parse a `<prefix><len>\r\n` header at `buf[start]`. Returns the length
+/// (`None` for `-1`) and the offset just past the header.
+fn parse_header(
+    buf: &[u8],
+    start: usize,
+    prefix: u8,
+) -> Result<Option<(Option<usize>, usize)>, ParseError> {
+    let rest = &buf[start..];
+    match rest.first() {
+        None => return Ok(None),
+        Some(&b) if b == prefix => {}
+        Some(_) => {
+            return Err(ParseError(if prefix == b'*' {
+                "expected '*'"
+            } else {
+                "expected '$'"
+            }))
+        }
+    }
+    let Some(line_end) = find_crlf(&rest[1..]) else {
+        if rest.len() >= MAX_HEADER_LEN {
+            return Err(ParseError("too big header"));
+        }
+        return Ok(None);
+    };
+    let len = parse_len(&rest[1..=line_end])?;
+    Ok(Some((len, start + line_end + 3)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(input: &[u8]) -> (Result<(), ParseError>, Vec<Request>, BytesMut) {
+        let mut buf = BytesMut::from(input);
+        let mut out = Vec::new();
+        let result = split_requests(&mut buf, &mut out);
+        (result, out, buf)
+    }
+
+    #[test]
+    fn splits_pipelined_requests_and_keeps_partial_tail() {
+        let input = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET";
+        let (result, out, rest) = split(input);
+        result.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name(), b"GET");
+        assert_eq!(out[0].args(), [Bytes::from_static(b"a")]);
+        assert_eq!(out[0].raw().as_ref(), b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n");
+        assert_eq!(out[1].name(), b"PING");
+        assert_eq!(out[1].args(), Vec::<Bytes>::new());
+        assert_eq!(rest.as_ref(), b"*2\r\n$3\r\nGET");
+    }
+
+    #[test]
+    fn every_strict_prefix_is_incomplete() {
+        let input = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n";
+        for end in 0..input.len() {
+            let (result, out, rest) = split(&input[..end]);
+            result.unwrap();
+            assert_eq!(out, Vec::new(), "prefix {end}");
+            assert_eq!(rest.as_ref(), &input[..end]);
+        }
+        let (_, out, rest) = split(input);
+        assert_eq!(out.len(), 1);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn bulk_may_contain_crlf_and_binary() {
+        let (result, out, _) = split(b"*2\r\n$4\r\nECHO\r\n$4\r\n\r\n\xff\x00\r\n");
+        result.unwrap();
+        assert_eq!(out[0].args()[0].as_ref(), b"\r\n\xff\x00");
+    }
+
+    #[test]
+    fn skips_empty_and_null_arrays() {
+        let (result, out, rest) = split(b"*0\r\n*-1\r\n*1\r\n$4\r\nPING\r\n");
+        result.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name(), b"PING");
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn error_after_complete_frames_is_deferred() {
+        let mut buf = BytesMut::from(&b"*1\r\n$4\r\nPING\r\n+OK\r\n"[..]);
+        let mut out = Vec::new();
+        split_requests(&mut buf, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        out.clear();
+        assert!(split_requests(&mut buf, &mut out).is_err());
+        assert_eq!(out, Vec::new());
+    }
+
+    #[test]
+    fn detach_copies_and_keeps_layout() {
+        let (_, out, _) = split(b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n*1\r\n$4\r\nPING\r\n");
+        let detached = out[0].detach();
+        assert_eq!(detached, out[0]);
+        assert_ne!(detached.raw().as_ptr(), out[0].raw().as_ptr());
+    }
+
+    #[test]
+    fn rejects_malformed_requests() {
+        for input in [
+            &b"+PING\r\n"[..],
+            b"*1\r\n:1\r\n",
+            b"*1\r\n$-1\r\n",
+            b"*1\r\n$4\r\nPINGxx",
+            b"*x\r\n",
+        ] {
+            assert!(split(input).0.is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn huge_declared_count_waits_without_preallocating() {
+        let (result, out, _) = split(b"*100000000\r\n$4\r\nPING\r\n");
+        result.unwrap();
+        assert_eq!(out, Vec::new());
+    }
+
+    #[test]
+    fn oversized_header_without_crlf_is_rejected() {
+        let mut input = b"*".to_vec();
+        input.resize(MAX_HEADER_LEN, b'1');
+        assert!(split(&input).0.is_err());
+    }
+}

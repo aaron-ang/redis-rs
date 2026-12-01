@@ -11,9 +11,7 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use tokio::net::{TcpListener, TcpStream};
 
-use redis_rs::{
-    AofOptions, AofReplayer, AofWriter, Config, Follower, ReplicaType, Server, Store,
-};
+use redis_rs::{AofOptions, AofReplayer, AofWriter, Config, Follower, ReplicaType, Server, Store};
 
 const PORT: u16 = 6379;
 
@@ -67,7 +65,7 @@ async fn main() -> Result<()> {
         )?;
         if !existing.is_empty() {
             AofReplayer::new(config.store.clone())
-                .replay(existing)
+                .replay(&existing)
                 .await?;
         }
         config.aof = Some(Arc::new(writer));

@@ -146,7 +146,8 @@ pub enum RedisError {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum StringRecord {
-    String(Arc<str>),
+    /// Binary-safe value. Shared so replies can send it without copying.
+    String(Arc<[u8]>),
     Integer(i64),
 }
 
@@ -154,12 +155,13 @@ impl StringRecord {
     pub fn incr(&mut self) -> Result<i64> {
         match self {
             StringRecord::String(s) => {
-                let val = s
-                    .parse::<i64>()
-                    .map_err(|_| RedisError::InvalidInteger)?
+                let val = std::str::from_utf8(s)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or(RedisError::InvalidInteger)?
                     .checked_add(1)
                     .ok_or(RedisError::InvalidInteger)?;
-                *s = Arc::from(val.to_string());
+                *s = Arc::from(itoa::Buffer::new().format(val).as_bytes());
                 Ok(val)
             }
             StringRecord::Integer(i) => {
@@ -173,15 +175,21 @@ impl StringRecord {
 impl fmt::Display for StringRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StringRecord::String(s) => f.write_str(s),
+            StringRecord::String(s) => f.write_str(&String::from_utf8_lossy(s)),
             StringRecord::Integer(i) => write!(f, "{i}"),
         }
     }
 }
 
+impl From<&[u8]> for StringRecord {
+    fn from(value: &[u8]) -> Self {
+        StringRecord::String(Arc::from(value))
+    }
+}
+
 impl From<&str> for StringRecord {
     fn from(value: &str) -> Self {
-        StringRecord::String(Arc::from(value))
+        value.as_bytes().into()
     }
 }
 
@@ -370,7 +378,7 @@ fn read_string<T: Read>(buf: &mut T) -> Result<StringRecord> {
         LengthValue::Length(length) => {
             let mut bytes = vec![0u8; length];
             buf.read_exact(&mut bytes)?;
-            Ok(StringRecord::String(Arc::from(String::from_utf8(bytes)?)))
+            Ok(StringRecord::String(Arc::from(bytes)))
         }
         LengthValue::IntegerAsString8 => Ok(StringRecord::Integer(buf.read_u8()?.into())),
         LengthValue::IntegerAsString16 => Ok(StringRecord::Integer(
@@ -384,7 +392,7 @@ fn read_string<T: Read>(buf: &mut T) -> Result<StringRecord> {
             let _ulen = read_numeric_length(buf)?;
             let mut bytes = vec![0u8; clen];
             buf.read_exact(&mut bytes)?;
-            Ok(StringRecord::String(Arc::from(String::from_utf8(bytes)?)))
+            Ok(StringRecord::String(Arc::from(bytes)))
         }
     }
 }

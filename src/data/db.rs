@@ -12,6 +12,7 @@ use std::{
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
+use compact_str::CompactString;
 use dashmap::DashMap;
 use futures::future::select_all;
 use glob::Pattern;
@@ -65,9 +66,13 @@ impl RedisData {
     }
 }
 
+/// Store key. Keys up to 24 bytes live inline in the map bucket, so a lookup
+/// compares them without chasing a pointer to a separate heap allocation.
+pub(super) type Key = CompactString;
+
 #[derive(Default)]
 pub struct Store {
-    pub(super) entries: Arc<DashMap<String, RedisData, RandomState>>,
+    pub(super) entries: Arc<DashMap<Key, RedisData, RandomState>>,
     list_waiters: Arc<DashMap<String, VecDeque<oneshot::Sender<()>>, RandomState>>,
     watchers: DashMap<String, Vec<Arc<AtomicBool>>, RandomState>,
 }
@@ -90,7 +95,12 @@ impl Store {
     #[must_use]
     pub fn new_with_entries(entries: HashMap<String, RedisData>) -> Self {
         Store {
-            entries: Arc::new(entries.into_iter().collect()),
+            entries: Arc::new(
+                entries
+                    .into_iter()
+                    .map(|(key, data)| (Key::from(key), data))
+                    .collect(),
+            ),
             list_waiters: Arc::new(DashMap::with_hasher(RandomState::default())),
             watchers: DashMap::with_hasher(RandomState::default()),
         }
@@ -148,24 +158,31 @@ impl Store {
         self.entries.clear();
     }
 
-    #[must_use]
-    pub fn get(&self, key: &str) -> Option<StringRecord> {
-        let entry = self.entries.get(key)?;
+    /// Run `f` on the string value at `key` while holding the map guard, so the
+    /// caller can read it without cloning. `f` gets `None` for a missing,
+    /// expired, or non-string key. Keep `f` short: it blocks writers to the shard.
+    pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&StringRecord>) -> R) -> R {
+        let Some(entry) = self.entries.get(key) else {
+            return f(None);
+        };
         if entry.is_expired() {
             drop(entry);
-            self.entries.remove(key);
-            return None;
+            // Re-check under the write lock so a concurrent SET is not removed.
+            self.entries.remove_if(key, |_, data| data.is_expired());
+            return f(None);
         }
-        let RecordType::String(string_rec) = &entry.record else {
-            return None;
-        };
-        Some(string_rec.clone())
+        match &entry.record {
+            RecordType::String(rec) => f(Some(rec)),
+            _ => f(None),
+        }
     }
 
-    pub fn set(&self, key: String, value: StringRecord, expiry: Option<SystemTime>) {
-        self.notify_watchers(&key);
-        self.entries
-            .insert(key, RedisData::new(RecordType::String(value), expiry));
+    pub fn set(&self, key: &str, value: StringRecord, expiry: Option<SystemTime>) {
+        self.notify_watchers(key);
+        self.entries.insert(
+            Key::from(key),
+            RedisData::new(RecordType::String(value), expiry),
+        );
     }
 
     /// # Errors
@@ -310,14 +327,15 @@ impl Store {
         for entry in self.entries.iter() {
             let (key, data) = entry.pair();
             if data.is_expired() {
-                expired.push(key.to_owned());
+                expired.push(key.clone());
             } else if pattern.matches(key) {
-                matched.push(key.to_owned());
+                matched.push(key.to_string());
             }
         }
 
         for key in expired {
-            self.entries.remove(&key);
+            // Re-check under the write lock so a concurrent SET is not removed.
+            self.entries.remove_if(&key, |_, data| data.is_expired());
         }
 
         Ok(matched)

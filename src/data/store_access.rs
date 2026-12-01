@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 
 use crate::types::{RedisError, StringRecord};
 
-use super::db::{RecordType, RedisData, Store};
+use super::db::{Key, RecordType, RedisData, Store};
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
 
@@ -64,7 +64,7 @@ impl Store {
         let (result, changed) = {
             let mut entry = self
                 .entries
-                .entry(key.to_string())
+                .entry(Key::from(key))
                 .or_insert_with(T::default_entry);
             let target = T::from_record_mut(&mut entry.record)?;
             f(target)?
@@ -105,7 +105,7 @@ impl Store {
         let (result, changed) = {
             let mut entry = self
                 .entries
-                .entry(key.to_string())
+                .entry(Key::from(key))
                 .or_insert_with(|| RedisData::new_stream(key));
             if entry.is_expired() || !matches!(entry.record, RecordType::Stream(_)) {
                 *entry = RedisData::new_stream(key);

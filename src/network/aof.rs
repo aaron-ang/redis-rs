@@ -1,17 +1,17 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, ErrorKind, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use anyhow::{bail, Result};
-use resp::{Decoder, Value};
+use bytes::{Bytes, BytesMut};
 
 use crate::data::Store;
 
-use super::resp::{encode_into, resp_encoded_len};
-use super::server::StoreCommands;
+use super::request::{split_requests, Request};
+use super::server::{extract_command, StoreCommands};
 
 pub struct AofWriter {
     file: Mutex<File>,
@@ -29,7 +29,7 @@ impl AofWriter {
         appenddirname: &str,
         appendfilename: &str,
         fsync_always: bool,
-    ) -> Result<(Self, Vec<Value>)> {
+    ) -> Result<(Self, Vec<Request>)> {
         let aof_dir = dir.join(appenddirname);
         fs::create_dir_all(&aof_dir)?;
 
@@ -59,18 +59,16 @@ impl AofWriter {
         ))
     }
 
-    /// Encode a RESP `Value` and append it to the AOF file, fsyncing when configured.
+    /// Append an already RESP-encoded command, fsyncing when configured.
     ///
     /// # Errors
     /// Returns an error if the write or fsync fails.
-    pub fn append(&self, value: &Value) -> Result<()> {
-        let mut buf = Vec::with_capacity(resp_encoded_len(value));
-        encode_into(value, &mut buf);
+    pub fn append(&self, buf: &[u8]) -> Result<()> {
         let mut file = self
             .file
             .lock()
             .map_err(|_| anyhow::anyhow!("AOF mutex poisoned"))?;
-        file.write_all(&buf)?;
+        file.write_all(buf)?;
         if self.fsync_always {
             file.sync_data()?;
         }
@@ -90,23 +88,17 @@ fn read_active_incr(manifest_path: &PathBuf) -> Result<String> {
     bail!("no active incremental entry in manifest")
 }
 
-fn read_resp_commands(incr_path: &Path) -> Result<Vec<Value>> {
+/// Read every command in the incr file. A truncated final command (e.g. from
+/// a crash mid-write) is ignored, as Redis does with `aof-load-truncated yes`.
+fn read_resp_commands(incr_path: &Path) -> Result<Vec<Request>> {
     if !incr_path.exists() {
         return Ok(Vec::new());
     }
-    let bytes = fs::read(incr_path)?;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut decoder = Decoder::new(BufReader::new(bytes.as_slice()));
+    let mut buf = BytesMut::from(Bytes::from(fs::read(incr_path)?));
     let mut commands = Vec::new();
-    loop {
-        match decoder.decode() {
-            Ok(value) => commands.push(value),
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    split_requests(&mut buf, &mut commands)?;
+    // Any leftover bytes are a malformed frame (reported here) or a truncated one.
+    split_requests(&mut buf, &mut commands)?;
     Ok(commands)
 }
 
@@ -124,9 +116,10 @@ impl AofReplayer {
 
     /// # Errors
     /// Returns an error if any command cannot be dispatched.
-    pub async fn replay(&self, commands: Vec<Value>) -> Result<()> {
+    pub async fn replay(&self, commands: &[Request]) -> Result<()> {
         for cmd in commands {
-            self.dispatch_write(&cmd).await?;
+            self.dispatch_write(extract_command(cmd)?, cmd.args())
+                .await?;
         }
         Ok(())
     }

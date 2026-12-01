@@ -46,6 +46,19 @@ async fn send_raw(stream: &mut TcpStream, data: &str) {
     stream.write_all(data.as_bytes()).await.unwrap();
 }
 
+/// Read exactly `len` reply bytes, failing after 5s.
+async fn read_exact_reply(stream: &mut TcpStream, len: usize) -> Vec<u8> {
+    let mut reply = vec![0u8; len];
+    tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        stream.read_exact(&mut reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    reply
+}
+
 async fn read_response(stream: &mut TcpStream) -> String {
     // Wait a bit for responses to be written
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -258,4 +271,175 @@ async fn test_error_in_pipeline() {
     assert!(response.contains(":2\r\n"));
     // Second INCR succeeds -> 3
     assert!(response.contains(":3\r\n"));
+}
+
+#[tokio::test]
+async fn test_get_inside_transaction_is_queued() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let commands = vec![
+        build_command(&["SET", "foo", "bar"]),
+        build_command(&["MULTI"]),
+        build_command(&["GET", "foo"]),
+        build_command(&["GET", "missing"]),
+        build_command(&["EXEC"]),
+        build_command(&["get", "foo"]),
+    ];
+    send_pipeline(&mut stream, &commands).await;
+    let response = read_response(&mut stream).await;
+
+    assert_eq!(
+        response,
+        "+OK\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n$3\r\nbar\r\n$-1\r\n$3\r\nbar\r\n"
+    );
+}
+
+#[tokio::test]
+async fn test_protocol_error_after_valid_commands() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // A valid PING followed by bytes that are not RESP.
+    send_raw(&mut stream, "*1\r\n$4\r\nPING\r\n?garbage\r\n").await;
+    let response = read_response(&mut stream).await;
+
+    assert!(
+        response.starts_with("+PONG\r\n-ERR Protocol error"),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_empty_array_is_ignored() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    send_raw(&mut stream, "*0\r\n*1\r\n$4\r\nPING\r\n").await;
+    let response = read_response(&mut stream).await;
+
+    assert_eq!(response, "+PONG\r\n");
+}
+
+#[tokio::test]
+async fn test_unknown_command_quotes_plain_args() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    send_pipeline(&mut stream, &[build_command(&["FOO", "a", "b"])]).await;
+    let response = read_response(&mut stream).await;
+
+    assert_eq!(
+        response,
+        "-ERR unknown command 'FOO', with args beginning with: 'a' 'b'\r\n"
+    );
+}
+
+#[tokio::test]
+async fn test_set_with_px_and_large_value() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Larger than one read buffer, so the request arrives in several reads.
+    let value = "x".repeat(40_000);
+    send_pipeline(
+        &mut stream,
+        &[
+            build_command(&["SET", "big", &value, "PX", "60000"]),
+            build_command(&["GET", "big"]),
+        ],
+    )
+    .await;
+    let expected = format!("+OK\r\n$40000\r\n{value}\r\n");
+    assert_eq!(
+        read_exact_reply(&mut stream, expected.len()).await,
+        expected.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn test_subscribed_pipeline_keeps_reply_order() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    send_raw(&mut stream, "*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n").await;
+    let subscribed = "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n";
+    assert_eq!(
+        read_exact_reply(&mut stream, subscribed.len()).await,
+        subscribed.as_bytes()
+    );
+
+    send_raw(
+        &mut stream,
+        "*1\r\n$4\r\nPING\r\n*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\nb\r\n",
+    )
+    .await;
+    let expected = "*2\r\n$4\r\npong\r\n$0\r\n\r\n*3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n";
+    assert_eq!(
+        read_exact_reply(&mut stream, expected.len()).await,
+        expected.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn test_binary_and_shared_values_round_trip() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    // Non-UTF-8 value, then a value large enough to be sent by reference,
+    // interleaved with small replies so the vectored write must keep order.
+    let mut request = b"*3\r\n$3\r\nSET\r\n$3\r\nbin\r\n$3\r\n\xff\x00\xfe\r\n".to_vec();
+    request.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$3\r\nbin\r\n");
+    let big = "b".repeat(2000);
+    request.extend_from_slice(
+        format!("*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$2000\r\n{big}\r\n").as_bytes(),
+    );
+    request.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n*1\r\n$4\r\nPING\r\n");
+    request.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n");
+    stream.write_all(&request).await.unwrap();
+
+    let mut expected = b"+OK\r\n$3\r\n\xff\x00\xfe\r\n+OK\r\n".to_vec();
+    for reply in [
+        format!("$2000\r\n{big}\r\n+PONG\r\n"),
+        format!("$2000\r\n{big}\r\n"),
+    ] {
+        expected.extend_from_slice(reply.as_bytes());
+    }
+    assert_eq!(
+        read_exact_reply(&mut stream, expected.len()).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn test_subscribe_inside_multi_is_rejected() {
+    let (port, _handle) = setup_test_server().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    send_raw(
+        &mut stream,
+        "*1\r\n$5\r\nMULTI\r\n*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n*1\r\n$4\r\nEXEC\r\n",
+    )
+    .await;
+    let expected = "+OK\r\n-ERR Command not allowed inside a transaction\r\n*0\r\n";
+    assert_eq!(
+        read_exact_reply(&mut stream, expected.len()).await,
+        expected.as_bytes()
+    );
 }
