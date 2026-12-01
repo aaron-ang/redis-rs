@@ -1,34 +1,8 @@
+mod common;
+
 use resp::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-use redis_rs::{AofOptions, Config, ReplicaType, Server, Store};
-
-async fn setup_test_server() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let store = Store::from_path(&None, &None).unwrap();
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let config = Config::new(
-                port,
-                None,
-                None,
-                AofOptions::default(),
-                store.clone(),
-                ReplicaType::Leader,
-                None,
-            );
-            tokio::spawn(async move {
-                let _ = Server::new(config, stream).handle_conn().await;
-            });
-        }
-    });
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    port
-}
+use tokio::net::TcpStream;
 
 async fn connect(port: u16) -> TcpStream {
     TcpStream::connect(("127.0.0.1", port)).await.unwrap()
@@ -67,7 +41,7 @@ async fn read_all(stream: &mut TcpStream) -> String {
 
 #[tokio::test]
 async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
-    let port = setup_test_server().await;
+    let port = common::start_server();
     let mut a = connect(port).await;
     let mut b = connect(port).await;
 
@@ -104,7 +78,7 @@ async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
 
 #[tokio::test]
 async fn exec_commits_when_watched_key_is_unchanged() {
-    let port = setup_test_server().await;
+    let port = common::start_server();
     let mut a = connect(port).await;
 
     send(&mut a, &cmd(&["SET", "k", "1"])).await;
@@ -126,7 +100,7 @@ async fn exec_commits_when_watched_key_is_unchanged() {
 
 #[tokio::test]
 async fn exec_aborts_when_watched_key_is_modified_by_blpop() {
-    let port = setup_test_server().await;
+    let port = common::start_server();
     let mut a = connect(port).await;
     let mut b = connect(port).await;
 

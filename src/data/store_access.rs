@@ -62,8 +62,8 @@ impl Store {
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
         let (result, changed) = {
-            let mut entry = self
-                .entries
+            let mut entries = self.entries.borrow_mut();
+            let entry = entries
                 .entry(Key::from(key))
                 .or_insert_with(T::default_entry);
             let target = T::from_record_mut(&mut entry.record)?;
@@ -83,7 +83,8 @@ impl Store {
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
         let (result, changed) = {
-            let Some(mut entry) = self.entries.get_mut(key) else {
+            let mut entries = self.entries.borrow_mut();
+            let Some(entry) = entries.get_mut(key) else {
                 return Ok(R::default());
             };
             let target = T::from_record_mut(&mut entry.record)?;
@@ -103,8 +104,8 @@ impl Store {
         f: impl FnOnce(&mut StreamRecord) -> Result<(R, bool)>,
     ) -> Result<R> {
         let (result, changed) = {
-            let mut entry = self
-                .entries
+            let mut entries = self.entries.borrow_mut();
+            let entry = entries
                 .entry(Key::from(key))
                 .or_insert_with(|| RedisData::new_stream(key));
             if entry.is_expired() || !matches!(entry.record, RecordType::Stream(_)) {

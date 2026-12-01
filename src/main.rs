@@ -4,14 +4,17 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
-    sync::Arc,
+    rc::Rc,
 };
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::LocalSet,
+};
 
-use redis_rs::{AofOptions, AofReplayer, AofWriter, Config, Follower, ReplicaType, Server, Store};
+use redis_rs::{serve, AofOptions, AofReplayer, AofWriter, Config, Follower, ReplicaType, Store};
 
 const PORT: u16 = 6379;
 
@@ -51,8 +54,13 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
     }
 }
 
-#[tokio::main]
+/// Like Redis, one thread runs every command, so the keyspace needs no locks.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    LocalSet::new().run_until(run()).await
+}
+
+async fn run() -> Result<()> {
     let mut config = setup_config()?;
 
     if config.appendonly {
@@ -68,7 +76,7 @@ async fn main() -> Result<()> {
                 .replay(&existing)
                 .await?;
         }
-        config.aof = Some(Arc::new(writer));
+        config.aof = Some(Rc::new(writer));
     }
 
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
@@ -82,17 +90,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        let config = config.clone();
-        println!("Accepted new connection from {addr}");
-
-        tokio::spawn(async move {
-            if let Err(e) = Server::new(config, stream).handle_conn().await {
-                eprintln!("Error handling connection: {e:?}");
-            }
-        });
-    }
+    serve(listener, config).await
 }
 
 fn setup_config() -> Result<Config> {
@@ -131,7 +129,7 @@ async fn spawn_follower_connection(replicaof: &str, config: Config) -> Result<()
     let leader_stream = TcpStream::connect(format!("{host}:{leader_port}")).await?;
     let mut follower = Follower::new(config.port, config.store, leader_stream);
 
-    tokio::spawn(async move {
+    tokio::task::spawn_local(async move {
         if let Err(e) = follower.handle_conn().await {
             eprintln!("Error handling connection from leader: {e:?}");
         }

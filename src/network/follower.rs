@@ -1,4 +1,4 @@
-use std::{io::BufReader, sync::Arc};
+use std::{io::BufReader, rc::Rc};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
@@ -19,13 +19,13 @@ const PSYNC_RESPONSE_LEN: usize = 56;
 
 pub struct Follower {
     port: u16,
-    store: Arc<Store>,
+    store: Rc<Store>,
     leader: Connection,
     offset: usize,
 }
 
 impl Follower {
-    pub fn new(port: u16, store: Arc<Store>, leader_stream: TcpStream) -> Self {
+    pub fn new(port: u16, store: Rc<Store>, leader_stream: TcpStream) -> Self {
         Self {
             port,
             store,

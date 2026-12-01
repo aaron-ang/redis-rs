@@ -14,4 +14,4 @@ pub use follower::Follower;
 pub use pubsub::PubSub;
 pub use replication::{ReplicaType, ReplicationHub};
 pub use request::Request;
-pub use server::Server;
+pub use server::{serve, Server};
