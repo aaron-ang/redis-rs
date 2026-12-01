@@ -44,12 +44,21 @@ impl AofWriter {
         };
 
         let incr_path = aof_dir.join(&incr_name);
-        let existing = read_resp_commands(&incr_path)?;
+        let (existing, valid_len) = read_resp_commands(&incr_path)?;
 
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&incr_path)?;
+        let len = file.metadata()?.len();
+        if len > valid_len {
+            // Cut the torn command, so new commands do not follow its bytes.
+            eprintln!(
+                "Truncating {} from {len} to {valid_len} bytes: its last command is incomplete",
+                incr_path.display()
+            );
+            file.set_len(valid_len)?;
+        }
 
         Ok((
             AofWriter {
@@ -86,18 +95,19 @@ fn read_active_incr(manifest_path: &PathBuf) -> Result<String> {
     bail!("no active incremental entry in manifest")
 }
 
-/// Read every command in the incr file. A truncated final command (e.g. from
-/// a crash mid-write) is ignored, as Redis does with `aof-load-truncated yes`.
-fn read_resp_commands(incr_path: &Path) -> Result<Vec<Request>> {
+/// Read every command in the incr file, and the length of the bytes that
+/// hold them. A truncated final command (e.g. from a crash mid-write) is
+/// left out, as Redis does with `aof-load-truncated yes`.
+fn read_resp_commands(incr_path: &Path) -> Result<(Vec<Request>, u64)> {
     if !incr_path.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut buf = BytesMut::from(Bytes::from(fs::read(incr_path)?));
     let mut commands = Vec::new();
-    split_requests(&mut buf, &mut commands)?;
+    let mut valid = split_requests(&mut buf, &mut commands)?;
     // Any leftover bytes are a malformed frame (reported here) or a truncated one.
-    split_requests(&mut buf, &mut commands)?;
-    Ok(commands)
+    valid += split_requests(&mut buf, &mut commands)?;
+    Ok((commands, u64::try_from(valid)?))
 }
 
 /// Executes AOF commands against a `Store` at startup, reconstructing

@@ -68,10 +68,18 @@ fn setup_reads_binary_values_and_ignores_truncated_tail() {
     )
     .unwrap();
 
-    let (_writer, commands) =
+    let (writer, commands) =
         AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].args(), [&b"k"[..], b"\xff\x00"]);
+
+    // The torn tail is cut, so the next command starts a clean frame.
+    writer.append(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    drop(writer);
+    let (_writer, commands) =
+        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[1].name(), b"PING");
 }
 
 #[test]
