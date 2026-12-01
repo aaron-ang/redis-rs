@@ -139,3 +139,35 @@ async fn wait_times_out_with_the_replicas_that_caught_up() {
     request(&mut leader, &["SET", "k", "v"]).await;
     assert_eq!(request(&mut leader, &["WAIT", "2", "300"]).await, ":1\r\n");
 }
+
+async fn repl_offset(leader: &mut TcpStream) -> String {
+    let info = request(leader, &["INFO", "replication"]).await;
+    let line = info.lines().find(|l| l.starts_with("master_repl_offset:"));
+    line.expect("master_repl_offset in INFO").to_owned()
+}
+
+#[tokio::test]
+async fn blpop_propagates_only_the_pop() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+
+    let before = repl_offset(&mut leader).await;
+    assert_eq!(
+        request(&mut leader, &["BLPOP", "l", "0.05"]).await,
+        "*-1\r\n"
+    );
+    assert_eq!(
+        repl_offset(&mut leader).await,
+        before,
+        "timed-out BLPOP propagated"
+    );
+
+    request(&mut leader, &["RPUSH", "l", "a", "b"]).await;
+    let popped = request(&mut leader, &["BLPOP", "l", "1"]).await;
+    assert_eq!(popped, "*2\r\n$1\r\nl\r\n$1\r\na\r\n");
+    request(&mut leader, &["SET", "done", "1"]).await;
+    wait_for_key(&mut replica, "done").await;
+    assert_eq!(
+        request(&mut replica, &["LRANGE", "l", "0", "-1"]).await,
+        "*1\r\n$1\r\nb\r\n"
+    );
+}

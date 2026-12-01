@@ -72,9 +72,7 @@ async fn run() -> Result<()> {
             fsync_always,
         )?;
         if !existing.is_empty() {
-            AofReplayer::new(config.store.clone())
-                .replay(&existing)
-                .await?;
+            AofReplayer::new(config.store.clone()).replay(&existing)?;
         }
         config.aof = Some(Rc::new(writer));
     }

@@ -124,10 +124,9 @@ impl AofReplayer {
 
     /// # Errors
     /// Returns an error if any command cannot be dispatched.
-    pub async fn replay(&self, commands: &[Request]) -> Result<()> {
+    pub fn replay(&self, commands: &[Request]) -> Result<()> {
         for cmd in commands {
-            self.dispatch_write(extract_command(cmd)?, cmd.args())
-                .await?;
+            self.dispatch_write(extract_command(cmd)?, cmd.args())?;
         }
         Ok(())
     }
