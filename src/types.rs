@@ -384,16 +384,22 @@ fn read_string<T: Read>(buf: &mut T) -> Result<StringRecord> {
             buf.read_exact(&mut bytes)?;
             Ok(StringRecord::String(Arc::from(bytes)))
         }
-        LengthValue::IntegerAsString8 => Ok(StringRecord::Integer(buf.read_u8()?.into())),
+        LengthValue::IntegerAsString8 => Ok(StringRecord::Integer(buf.read_i8()?.into())),
         LengthValue::IntegerAsString16 => Ok(StringRecord::Integer(
-            buf.read_u16::<LittleEndian>()?.into(),
+            buf.read_i16::<LittleEndian>()?.into(),
         )),
         LengthValue::IntegerAsString32 => Ok(StringRecord::Integer(
-            buf.read_u32::<LittleEndian>()?.into(),
+            buf.read_i32::<LittleEndian>()?.into(),
         )),
-        // Storing the compressed bytes would silently return the wrong value.
         LengthValue::CompressedString => {
-            anyhow::bail!("LZF-compressed RDB strings are not supported")
+            let compressed_len = read_numeric_length(buf)?;
+            let len = read_numeric_length(buf)?;
+            let mut compressed = vec![0u8; compressed_len];
+            buf.read_exact(&mut compressed)?;
+            Ok(StringRecord::String(Arc::from(lzf_decompress(
+                &compressed,
+                len,
+            )?)))
         }
     }
 }
@@ -427,5 +433,92 @@ fn read_numeric_length<T: Read>(buf: &mut T) -> Result<usize> {
     match read_length(buf)? {
         LengthValue::Length(length) => Ok(length),
         _ => anyhow::bail!("Expected a numeric length, received special length"),
+    }
+}
+
+/// Decompress an LZF block, as written by Redis' `rdbcompression`, into
+/// exactly `len` bytes.
+///
+/// Each control byte starts either a literal run (`000LLLLL`: copy `L + 1`
+/// bytes) or a back-reference (`LLLOOOOO`, plus one length byte when
+/// `LLL == 7` and one offset byte: copy `L + 2` bytes from `O + 1` back).
+fn lzf_decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
+    const CORRUPT: &str = "Corrupt LZF-compressed RDB string";
+    let mut out = Vec::with_capacity(len);
+    let mut input = input.iter().copied();
+    let mut next = || input.next().ok_or_else(|| anyhow::anyhow!(CORRUPT));
+    while out.len() < len {
+        let ctrl = usize::from(next()?);
+        if ctrl < 1 << 5 {
+            for _ in 0..=ctrl {
+                out.push(next()?);
+            }
+            continue;
+        }
+        let mut run = ctrl >> 5;
+        if run == 7 {
+            run += usize::from(next()?);
+        }
+        let back = ((ctrl & 0x1f) << 8) + usize::from(next()?) + 1;
+        let start = out
+            .len()
+            .checked_sub(back)
+            .ok_or_else(|| anyhow::anyhow!(CORRUPT))?;
+        // Byte by byte: the source may overlap the bytes being written.
+        for i in start..start + run + 2 {
+            out.push(out[i]);
+        }
+    }
+    if out.len() != len || next().is_ok() {
+        anyhow::bail!(CORRUPT);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lzf_decompresses_literals_and_back_references() {
+        // "abcabcabcabc": literal "abc", then a 9-byte copy from 3 back.
+        let compressed = [2, b'a', b'b', b'c', (7 << 5), 0, 2];
+        assert_eq!(lzf_decompress(&compressed, 12).unwrap(), b"abcabcabcabc");
+    }
+
+    #[test]
+    fn lzf_reads_compressed_rdb_string() {
+        // Encoding 0b11_000011 (compressed), clen 7, len 12, then the block.
+        let rdb = [0xC3, 7, 12, 2, b'a', b'b', b'c', (7 << 5), 0, 2];
+        let StringRecord::String(value) = read_string(&mut &rdb[..]).unwrap() else {
+            panic!("expected a string");
+        };
+        assert_eq!(&value[..], b"abcabcabcabc");
+    }
+
+    #[test]
+    fn integer_encodings_are_signed() {
+        for (rdb, expected) in [
+            (&[0xC0, 0xD6][..], -42),
+            (&[0xC1, 0x18, 0xFC][..], -1000),
+            (&[0xC2, 0x60, 0x79, 0xFE, 0xFF][..], -100_000),
+        ] {
+            let StringRecord::Integer(i) = read_string(&mut &rdb[..]).unwrap() else {
+                panic!("expected an integer");
+            };
+            assert_eq!(i, expected);
+        }
+    }
+
+    #[test]
+    fn lzf_rejects_corrupt_input() {
+        for (input, len) in [
+            (&[2, b'a'][..], 3),             // truncated literal
+            (&[0, b'a', 0x20, 5][..], 3),    // reference before start
+            (&[0, b'a', 0, b'b'][..], 1),    // trailing bytes
+            (&[2, b'a', b'b', b'c'][..], 2), // overshoots len
+        ] {
+            assert!(lzf_decompress(input, len).is_err(), "{input:?}");
+        }
     }
 }
