@@ -141,9 +141,4 @@ impl Connection {
         self.stream.write_all(&buf).await?;
         Ok(())
     }
-
-    pub async fn flush(&mut self) -> Result<()> {
-        self.stream.flush().await?;
-        Ok(())
-    }
 }

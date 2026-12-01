@@ -44,6 +44,10 @@ struct Args {
 
     #[arg(long)]
     appendfsync: Option<String>,
+
+    /// Threads for socket I/O, counting the one that runs commands, as in Redis.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
+    io_threads: u16,
 }
 
 fn parse_yes_no(s: &str) -> Result<bool, String> {
@@ -61,7 +65,9 @@ async fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let mut config = setup_config()?;
+    let args = Args::parse();
+    let io_threads = usize::from(args.io_threads);
+    let mut config = setup_config(args)?;
 
     if config.appendonly {
         let fsync_always = config.appendfsync.eq_ignore_ascii_case("always");
@@ -88,11 +94,10 @@ async fn run() -> Result<()> {
         }
     }
 
-    serve(listener, config).await
+    serve(listener, config, io_threads).await
 }
 
-fn setup_config() -> Result<Config> {
-    let args = Args::parse();
+fn setup_config(args: Args) -> Result<Config> {
     let store = Store::from_path(&args.dir, &args.dbfilename)?;
     let role = determine_role(&args);
 
