@@ -76,6 +76,12 @@ impl Command {
                 | Command::ZRem
         )
     }
+
+    /// Whether the command can wait for other clients or replicas.
+    #[must_use]
+    pub fn may_block(self) -> bool {
+        matches!(self, Command::BLPop | Command::Wait | Command::XRead)
+    }
 }
 
 #[derive(Debug)]
