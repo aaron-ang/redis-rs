@@ -1,19 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 
-KEY_MAX="${KEY_MAX:-1699396}"
 TEST_TIME="${TEST_TIME:-30}"
 
-REDIS_PID=""
 FLAME_PID=""
 
+# Move into benches directory if not already there
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+# shellcheck source=common.sh
+source "${SCRIPT_DIR}/common.sh"
+
 cleanup() {
-    if [[ -n "${REDIS_PID}" ]] && kill -0 "${REDIS_PID}" 2>/dev/null; then
-        echo "Stopping Redis server (PID: $REDIS_PID)..."
-        kill "$REDIS_PID" 2>/dev/null || true
-        wait "$REDIS_PID" 2>/dev/null || true
-        REDIS_PID=""
-    fi
+    stop_server
     if [[ -n "${FLAME_PID}" ]] && kill -0 "${FLAME_PID}" 2>/dev/null; then
         echo "Waiting for flamegraph to complete (PID: $FLAME_PID)..."
         wait "$FLAME_PID" 2>/dev/null || true
@@ -23,55 +22,12 @@ cleanup() {
 
 trap cleanup INT TERM EXIT
 
-# Move into benches directory if not already there
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
-
-wait_for_server() {
-    echo "Waiting for server to be ready..."
-    for i in {1..30}; do
-        if redis-cli ping &>/dev/null; then
-            echo "Server is ready!"
-            return 0
-        fi
-        sleep 1
-    done
-    echo "Server failed to start within 30 seconds"
-    exit 1
-}
-
-flush_db() {
-    echo "Flushing database..."
-    redis-cli flushall
-}
-
-load_data() {
-    local prefix=$1
-    flush_db
-    echo "Loading data for ${prefix}..."
-    memtier_benchmark \
-        --ipv4 \
-        --hide-histogram \
-        --key-maximum="${KEY_MAX}" \
-        --ratio=1:0 \
-        --data-size=1024 \
-        --key-pattern=P:P \
-        -n allkeys
-
-    local dbsize
-    dbsize=$(redis-cli dbsize)
-    echo "Database size: ${dbsize}"
-    if [[ "${dbsize}" -lt "${KEY_MAX}" ]]; then
-        echo "Expected ${KEY_MAX} keys but only got ${dbsize}"
-        exit 1
-    fi
-}
+require cargo redis-cli redis-server memtier_benchmark flamegraph
 
 run_benchmark() {
     local prefix=$1
     echo "Running benchmark for $prefix..."
-    memtier_benchmark \
-        --ipv4 \
+    memtier \
         --key-maximum="${KEY_MAX}" \
         --ratio=0:1 \
         --data-size=1024 \
@@ -79,38 +35,36 @@ run_benchmark() {
         --test-time "${TEST_TIME}"
 }
 
+# Attach flamegraph to the running server. Linux samples with perf; macOS uses dtrace (needs sudo).
+start_flamegraph() {
+    local output=$1
+    local title=$2
+    local args=(-p "${REDIS_PID}" -o "${output}" --title "${title}" --deterministic)
+    if [[ "${OS}" == "Linux" ]]; then
+        # setsid keeps perf out of the terminal's process group so Ctrl-C reaches only this script.
+        setsid flamegraph "${args[@]}" -c "record -g --all-user" &
+    else
+        flamegraph "${args[@]}" &
+    fi
+    FLAME_PID=$!
+}
+
 echo "=== Generating Flamegraph for Rust Redis Implementation ==="
 export CARGO_PROFILE_RELEASE_DEBUG=true
 export RUSTFLAGS="-Cforce-frame-pointers=yes"
-cargo build --release --quiet
-cargo run --release &>/dev/null &
-REDIS_PID=$!
-wait_for_server
+build_rs
+start_server "${RS_BIN}" --port "${PORT}"
 
 load_data "redis-rs"
-setsid flamegraph -p $REDIS_PID \
-    -o ../assets/flamegraph-rs.svg \
-    --title "Redis Rust Implementation" \
-    --deterministic \
-    -c "record -g --all-user" \
-    &
-FLAME_PID=$!
+start_flamegraph ../assets/flamegraph-rs.svg "Redis Rust Implementation"
 run_benchmark "redis-rs"
 cleanup
 
 echo "=== Generating Flamegraph for Redis Server ==="
-redis-server --save "" &>/dev/null &
-REDIS_PID=$!
-wait_for_server
+start_server redis-server --port "${PORT}" --save "" --appendonly no
 
 load_data "baseline"
-setsid flamegraph -p $REDIS_PID \
-    -o ../assets/flamegraph-redis-server.svg \
-    --title "Redis Baseline" \
-    --deterministic \
-    -c "record -g --all-user" \
-    &
-FLAME_PID=$!
+start_flamegraph ../assets/flamegraph-redis-server.svg "Redis Baseline"
 run_benchmark "baseline"
 cleanup
 
