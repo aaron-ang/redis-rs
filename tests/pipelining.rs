@@ -424,3 +424,19 @@ async fn test_subscribe_inside_multi_is_rejected() {
         expected.as_bytes()
     );
 }
+
+#[tokio::test]
+async fn replies_before_a_blocking_command_are_not_held_back() {
+    let port = common::start_server(None);
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    send_pipeline(
+        &mut client,
+        &[
+            build_command(&["PING"]),
+            build_command(&["BLPOP", "empty", "10"]),
+        ],
+    )
+    .await;
+    // PONG arrives while BLPOP is still waiting, well before its timeout.
+    assert_eq!(read_exact_reply(&mut client, 7).await, b"+PONG\r\n");
+}

@@ -177,6 +177,11 @@ impl Server {
 
             let mut out = std::mem::take(&mut self.response_buf);
             for request in &requests {
+                if !out.is_empty() && extract_command(request).is_ok_and(Command::may_block) {
+                    // Earlier pipelined replies must not wait for this one.
+                    self.conn.write_reply(&out).await?;
+                    out.clear();
+                }
                 match self.execute(request).await {
                     Response::Replicate => {
                         // Earlier replies must reach the replica before the RDB transfer.
