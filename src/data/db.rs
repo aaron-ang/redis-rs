@@ -86,7 +86,7 @@ impl Store {
             if path.exists() {
                 let file = fs::File::open(&path)?;
                 let instance = Instance::new(file)?;
-                return instance.get_db(0);
+                return Ok(instance.get_db(0));
             }
         }
         Ok(Self::default().to_shared())
