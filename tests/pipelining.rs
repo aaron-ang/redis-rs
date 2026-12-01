@@ -306,8 +306,17 @@ async fn test_protocol_error_after_valid_commands() {
 
     // A valid PING followed by bytes that are not RESP.
     send_raw(&mut stream, "*1\r\n$4\r\nPING\r\n?garbage\r\n").await;
-    let response = read_response(&mut stream).await;
+    // The server closes the connection after the error, so read to EOF.
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        stream.read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
+    let response = String::from_utf8_lossy(&response);
     assert!(
         response.starts_with("+PONG\r\n-ERR Protocol error"),
         "{response:?}"

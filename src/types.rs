@@ -331,7 +331,11 @@ impl Instance {
             let _value_type = buf.read_u8()?;
         }
 
-        let key = read_string(buf)?.to_string();
+        // Keys are UTF-8 in the store; reject others rather than merging them lossily.
+        let key = match read_string(buf)? {
+            StringRecord::String(bytes) => std::str::from_utf8(&bytes)?.to_string(),
+            StringRecord::Integer(i) => i.to_string(),
+        };
         let value = read_string(buf)?;
         Ok((key, RedisData::new(RecordType::String(value), expires_on)))
     }
@@ -387,12 +391,9 @@ fn read_string<T: Read>(buf: &mut T) -> Result<StringRecord> {
         LengthValue::IntegerAsString32 => Ok(StringRecord::Integer(
             buf.read_u32::<LittleEndian>()?.into(),
         )),
+        // Storing the compressed bytes would silently return the wrong value.
         LengthValue::CompressedString => {
-            let clen = read_numeric_length(buf)?;
-            let _ulen = read_numeric_length(buf)?;
-            let mut bytes = vec![0u8; clen];
-            buf.read_exact(&mut bytes)?;
-            Ok(StringRecord::String(Arc::from(bytes)))
+            anyhow::bail!("LZF-compressed RDB strings are not supported")
         }
     }
 }

@@ -49,7 +49,8 @@ memtier() {
 }
 
 ensure_port_free() {
-    if rcli ping &>/dev/null; then
+    # A plain TCP connect: returns at once whether or not the listener speaks RESP.
+    if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
         echo "Port ${PORT} already has a server listening. Stop it or set PORT=<free port>."
         exit 1
     fi
@@ -123,7 +124,7 @@ build_rs() {
     cargo build --release --quiet --manifest-path "${BENCH_DIR}/../Cargo.toml"
 }
 
-RS_BIN="${BENCH_DIR}/../target/release/redis-rs"
+RS_BIN="${CARGO_TARGET_DIR:-${BENCH_DIR}/../target}/release/redis-rs"
 
 redis_version() {
     # Portable (no grep -P): BSD and GNU sed both support -E.

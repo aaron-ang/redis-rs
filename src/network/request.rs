@@ -83,14 +83,17 @@ const INLINE_FRAMES: usize = 16;
 pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
     let mut frames = SmallVec::<[Frame; INLINE_FRAMES]>::new();
     let mut consumed = 0;
+    let mut has_request = false;
     loop {
         match parse_frame(&buf[consumed..]) {
             Ok(Some(frame)) => {
                 consumed += frame.len;
+                has_request |= !frame.parts.is_empty();
                 frames.push(frame);
             }
-            Err(e) if frames.is_empty() => return Err(e),
-            // An error after complete frames waits for the next call.
+            // Report the error now unless there are requests to run first;
+            // otherwise the caller would wait for input that cannot help.
+            Err(e) if !has_request => return Err(e),
             Ok(None) | Err(_) => break,
         }
     }
@@ -248,6 +251,13 @@ mod tests {
         let detached = out[0].detach();
         assert_eq!(detached, out[0]);
         assert_ne!(detached.raw().as_ptr(), out[0].raw().as_ptr());
+    }
+
+    #[test]
+    fn error_after_only_empty_arrays_is_reported_now() {
+        let (result, out, _) = split(b"*0\r\n?garbage\r\n");
+        assert!(result.is_err());
+        assert_eq!(out, Vec::new());
     }
 
     #[test]
