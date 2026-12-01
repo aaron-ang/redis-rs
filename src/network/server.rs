@@ -312,12 +312,12 @@ impl Server {
     // GET key
     fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
         let key = args.bulk(0)?;
-        Ok(self.config.store.with_string(key, |rec| match rec {
+        self.config.store.with_string(key, |rec| match rec {
             // Shares the stored value: the guard is held only for a refcount increment.
             Some(StringRecord::String(s)) => Response::Bulk(Arc::clone(s)),
             Some(StringRecord::Integer(i)) => Value::Bulk(i.to_string()).into(),
             None => Value::Null.into(),
-        }))
+        })
     }
 
     async fn process_transaction(

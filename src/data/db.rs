@@ -180,18 +180,26 @@ impl Store {
     /// Run `f` on the string value at `key` while the map is borrowed, so the
     /// caller can read it without cloning. `f` gets `None` for a missing,
     /// expired, or non-string key. `f` must not touch the store.
-    pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&StringRecord>) -> R) -> R {
+    /// Run `f` on the string at `key`, or on `None` if the key is missing.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds another type.
+    pub fn with_string<R>(
+        &self,
+        key: &str,
+        f: impl FnOnce(Option<&StringRecord>) -> R,
+    ) -> Result<R> {
         let mut entries = self.entries.borrow_mut();
         let Some(entry) = entries.get(key) else {
-            return f(None);
+            return Ok(f(None));
         };
         if entry.is_expired() {
             entries.remove(key);
-            return f(None);
+            return Ok(f(None));
         }
         match &entry.record {
-            RecordType::String(rec) => f(Some(rec)),
-            _ => f(None),
+            RecordType::String(rec) => Ok(f(Some(rec))),
+            _ => bail!(RedisError::WrongType),
         }
     }
 
@@ -612,5 +620,22 @@ impl Store {
             .collect();
 
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_string_rejects_other_types() {
+        let store = Store::default();
+        store.rpush("list", &["a"]).unwrap();
+        let err = store.with_string("list", |_| ()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "WRONGTYPE Operation against a key holding the wrong kind of value"
+        );
+        assert!(store.with_string("missing", |rec| rec.is_none()).unwrap());
     }
 }
