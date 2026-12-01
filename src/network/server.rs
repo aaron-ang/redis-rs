@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    io::{BufReader, ErrorKind},
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,10 +10,10 @@ use std::{
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
-use resp::{Decoder, Value};
+use bytes::Bytes;
+use resp::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::{sleep, Duration, Instant},
 };
@@ -23,13 +22,15 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 use crate::config::Config;
 use crate::data::{Store, StreamValue};
 use crate::geo::{encode, is_valid_coordinate};
-use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
+use crate::types::{Command, QuotedArgs, RedisError, StringRecord, XReadBlockType};
 
-use super::args::{unpack_bulk_string, Args};
+use super::args::{arg_str, Args};
+use super::connection::Connection;
 use super::replication::ReplicaType;
-use super::resp::{encode_into, resp_encoded_len};
+use super::reply::Reply;
+use super::request::Request;
+use super::resp::ParseError;
 
-pub const BUFFER_SIZE: usize = 1024;
 pub const REPL_OFFSET: usize = 0;
 pub const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 pub const EMPTY_RDB_B64: &str = "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJpdHPAQPoFY3RpbWXCbQi8ZfoIdXNlZC1tZW3CsMQQAPoIYW9mLWJhc2XAAP/wbjv+wP9aog==";
@@ -37,103 +38,54 @@ pub const EMPTY_RDB_B64: &str = "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJ
 enum ClientMode {
     Normal,
     Transaction {
-        queued_commands: Vec<Value>,
+        queued_commands: Vec<Request>,
     },
     Subscribed {
         subscriptions: StreamMap<String, BroadcastStream<String>>,
     },
 }
 
-pub struct Connection {
-    stream: TcpStream,
-    buffer: Vec<u8>,
-    read_buf: Vec<u8>,
+/// A command's reply, encoded into the batch's `Reply` after the command
+/// (and its AOF/replication writes) succeed.
+enum Response {
+    Value(Value),
+    /// A stored value as a bulk string, sent by reference when large.
+    Bulk(Arc<[u8]>),
+    /// A pre-encoded reply, e.g. `+OK\r\n`.
+    Static(&'static [u8]),
+    /// Several top-level replies, e.g. one per channel for SUBSCRIBE.
+    Many(Vec<Value>),
+    /// One array of replies, for EXEC.
+    Array(Vec<Response>),
+    /// No reply: the connection becomes a replication stream (PSYNC).
+    Replicate,
 }
 
-impl Connection {
-    fn new(stream: TcpStream) -> Self {
-        Connection {
-            stream,
-            buffer: Vec::with_capacity(BUFFER_SIZE),
-            read_buf: vec![0; BUFFER_SIZE],
+impl From<Value> for Response {
+    fn from(value: Value) -> Self {
+        Response::Value(value)
+    }
+}
+
+impl Response {
+    fn encode(self, out: &mut Reply) {
+        match self {
+            Response::Value(value) => out.push_value(&value),
+            Response::Bulk(value) => out.push_bulk_shared(value),
+            Response::Static(bytes) => out.extend_from_slice(bytes),
+            Response::Many(values) => {
+                for value in &values {
+                    out.push_value(value);
+                }
+            }
+            Response::Array(replies) => {
+                out.push_array_header(replies.len());
+                for reply in replies {
+                    reply.encode(out);
+                }
+            }
+            Response::Replicate => unreachable!("PSYNC is handled before encoding"),
         }
-    }
-
-    pub async fn read_value(&mut self) -> Result<Value> {
-        loop {
-            if !self.buffer.is_empty() {
-                let mut decoder = Decoder::new(BufReader::new(self.buffer.as_slice()));
-                match decoder.decode() {
-                    Ok(value) => {
-                        let consumed = resp_encoded_len(&value);
-                        self.buffer.drain(..consumed);
-                        return Ok(value);
-                    }
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                        // Need more data, continue reading
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-
-            let bytes_read = self.stream.read(&mut self.read_buf).await?;
-            if bytes_read == 0 {
-                bail!("Connection closed")
-            }
-
-            self.buffer.extend_from_slice(&self.read_buf[..bytes_read]);
-        }
-    }
-
-    async fn read_values(&mut self) -> Result<Vec<Value>> {
-        let mut values = Vec::new();
-
-        loop {
-            if !self.buffer.is_empty() {
-                let mut decoder = Decoder::new(BufReader::new(self.buffer.as_slice()));
-                let mut total_consumed = 0;
-
-                while let Ok(value) = decoder.decode() {
-                    total_consumed += resp_encoded_len(&value);
-                    values.push(value);
-                }
-
-                if total_consumed > 0 {
-                    self.buffer.drain(..total_consumed);
-                }
-
-                if !values.is_empty() {
-                    return Ok(values);
-                }
-            }
-
-            let bytes_read = self.stream.read(&mut self.read_buf).await?;
-            if bytes_read == 0 {
-                if values.is_empty() {
-                    bail!("Connection closed")
-                }
-                return Ok(values);
-            }
-
-            self.buffer.extend_from_slice(&self.read_buf[..bytes_read]);
-        }
-    }
-
-    async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        self.stream.write_all(bytes).await?;
-        Ok(())
-    }
-
-    pub async fn write_value(&mut self, value: &Value) -> Result<()> {
-        let mut buf = Vec::with_capacity(resp_encoded_len(value));
-        encode_into(value, &mut buf);
-        self.stream.write_all(&buf).await?;
-        Ok(())
-    }
-
-    async fn flush(&mut self) -> Result<()> {
-        self.stream.flush().await?;
-        Ok(())
     }
 }
 
@@ -144,7 +96,7 @@ pub struct Server {
     authenticated: bool,
     watched_keys: Vec<String>,
     dirty: Arc<AtomicBool>,
-    response_buf: Vec<u8>,
+    response_buf: Reply,
 }
 
 impl Server {
@@ -160,7 +112,17 @@ impl Server {
             authenticated,
             watched_keys: Vec::new(),
             dirty: Arc::new(AtomicBool::new(false)),
-            response_buf: Vec::with_capacity(512),
+            response_buf: Reply::default(),
+        }
+    }
+
+    /// Log a read failure; for malformed RESP, tell the client before the
+    /// connection is closed, as Redis does.
+    async fn report_read_error(&mut self, e: &anyhow::Error) {
+        eprintln!("Error reading from stream: {e}");
+        if let Some(parse_error) = e.downcast_ref::<ParseError>() {
+            let reply = Value::Error(format!("ERR {parse_error}"));
+            let _ = self.conn.write_value(&reply).await;
         }
     }
 
@@ -174,9 +136,10 @@ impl Server {
     /// # Errors
     /// Returns an error if the TCP connection fails.
     pub async fn handle_conn(&mut self) -> Result<()> {
+        let mut requests = Vec::new();
         loop {
-            if let ClientMode::Subscribed { subscriptions } = &mut self.mode {
-                // Subscribed mode: select between incoming messages and client commands
+            let read = if let ClientMode::Subscribed { subscriptions } = &mut self.mode {
+                // Subscribed mode: also forward messages from subscribed channels.
                 tokio::select! {
                     Some((channel, msg)) = subscriptions.next() => {
                         if let Ok(msg) = msg {
@@ -187,60 +150,54 @@ impl Server {
                             ]);
                             self.conn.write_value(&response).await?;
                         }
+                        continue;
                     }
-                    read = self.conn.read_value() => {
-                        match read {
-                            Ok(value) => {
-                                match self.process(&value).await {
-                                    Ok(Some(response)) => self.conn.write_value(&response).await?,
-                                    Ok(None) => (),
-                                    Err(e) => {
-                                        eprintln!("Error processing command: {e}");
-                                        self.conn.write_value(&Value::Error(e.to_string())).await?;
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("Error reading from stream: {e}");
-                                break;
-                            }
-                        }
-                    }
+                    read = self.conn.read_requests(&mut requests) => read,
                 }
             } else {
-                // Normal / Transaction mode: batch read + process
-                let values = match self.conn.read_values().await {
-                    Ok(values) => values,
-                    Err(e) => {
-                        eprintln!("Error reading from stream: {e}");
-                        break;
-                    }
-                };
+                self.conn.read_requests(&mut requests).await
+            };
+            if let Err(e) = read {
+                self.report_read_error(&e).await;
+                break;
+            }
 
-                self.response_buf.clear();
-                for value in values {
-                    match self.process(&value).await {
-                        Ok(Some(response)) => encode_into(&response, &mut self.response_buf),
-                        Ok(None) => (),
-                        Err(e) => {
-                            eprintln!("Error processing command: {e}");
-                            encode_into(&Value::Error(e.to_string()), &mut self.response_buf);
-                        }
+            let mut out = std::mem::take(&mut self.response_buf);
+            for request in &requests {
+                match self.execute(request).await {
+                    Response::Replicate => {
+                        // Earlier replies must reach the replica before the RDB transfer.
+                        self.conn.write_reply(&out).await?;
+                        return self.start_replication().await;
                     }
-                }
-
-                if !self.response_buf.is_empty() {
-                    self.conn.write_all(&self.response_buf).await?;
+                    response => response.encode(&mut out),
                 }
             }
+            if !out.is_empty() {
+                self.conn.write_reply(&out).await?;
+            }
+            // Clearing also releases shared values, so an idle connection holds none.
+            out.clear();
+            self.response_buf = out;
         }
         Ok(())
     }
 
+    /// Run one command, turning a failure into an error reply.
+    async fn execute(&mut self, request: &Request) -> Response {
+        self.process(request).await.unwrap_or_else(|e| {
+            eprintln!("Error processing command: {e}");
+            Value::Error(e.to_string()).into()
+        })
+    }
+
+    /// Run one command and return its reply.
+    ///
     /// # Errors
     /// Returns a `RedisError` for invalid commands, auth failures, or command-specific errors.
-    pub async fn process(&mut self, cmd_line: &Value) -> Result<Option<Value>> {
-        let (command, args) = extract_command(cmd_line)?;
+    async fn process(&mut self, request: &Request) -> Result<Response> {
+        let command = extract_command(request)?;
+        let args = request.args();
 
         if !self.authenticated && command != Command::Auth {
             bail!("NOAUTH Authentication required.")
@@ -256,74 +213,90 @@ impl Server {
         }
 
         if matches!(self.mode, ClientMode::Transaction { .. }) {
-            return self.process_transaction(command, cmd_line).await;
+            return self.process_transaction(command, request).await;
         }
 
         let response = match command {
-            Command::Acl => Some(self.handle_acl(args)?),
-            Command::Auth => Some(self.handle_auth(args)?),
-            Command::BLPop => Some(self.handle_blpop(args).await?),
-            Command::Cmd => Some(Value::Array(vec![])),
-            Command::Config => Some(self.handle_config(args)?),
-            Command::DbSize => Some(self.handle_db_size()),
+            Command::Acl => self.handle_acl(args)?.into(),
+            Command::Auth => self.handle_auth(args)?.into(),
+            Command::BLPop => self.handle_blpop(args).await?.into(),
+            Command::Cmd => Value::Array(vec![]).into(),
+            Command::Config => self.handle_config(args)?.into(),
+            Command::DbSize => self.handle_db_size().into(),
             Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
-            Command::Echo => Some(handle_echo(args)?),
-            Command::FlushAll => Some(self.handle_flushall()),
-            Command::GeoAdd => Some(self.handle_geoadd(args)?),
-            Command::GeoDist => Some(self.handle_geodist(args)?),
-            Command::GeoPos => Some(self.handle_geopos(args)?),
-            Command::GeoSearch => Some(self.handle_geosearch(args)?),
-            Command::Get => Some(self.handle_get(args)?),
-            Command::Incr => Some(self.handle_incr(args)?),
-            Command::Info => Some(self.handle_info()),
-            Command::Keys => Some(self.handle_keys(args)?),
-            Command::LLen => Some(self.handle_llen(args)?),
-            Command::LPop => Some(self.handle_lpop(args)?),
-            Command::LPush => Some(self.handle_lpush(args)?),
-            Command::LRange => Some(self.handle_lrange(args)?),
-            Command::Multi => Some(self.handle_multi()),
-            Command::Ping => Some(self.handle_ping(args)),
-            Command::Publish => Some(self.handle_publish(args)?),
-            Command::PSync => self.handle_psync().await?,
-            Command::ReplConf => Some(Value::String("OK".into())),
-            Command::RPush => Some(self.handle_rpush(args)?),
-            Command::Set => Some(self.handle_set(args)?),
-            Command::Subscribe => self.handle_subscribe(args).await?,
-            Command::Type => Some(self.handle_type(args)?),
-            Command::Unsubscribe => self.handle_unsubscribe(args).await?,
-            Command::Unwatch => Some(self.handle_unwatch()),
-            Command::Wait => Some(self.handle_wait(args).await?),
-            Command::Watch => Some(self.handle_watch(args)?),
-            Command::XAdd => Some(self.handle_xadd(args)?),
-            Command::XRange => Some(self.handle_xrange(args)?),
-            Command::XRead => Some(self.handle_xread(args).await?),
-            Command::ZAdd => Some(self.handle_zadd(args)?),
-            Command::ZCard => Some(self.handle_zcard(args)?),
-            Command::ZRange => Some(self.handle_zrange(args)?),
-            Command::ZRank => Some(self.handle_zrank(args)?),
-            Command::ZRem => Some(self.handle_zrem(args)?),
-            Command::ZScore => Some(self.handle_zscore(args)?),
+            Command::Echo => handle_echo(args)?.into(),
+            Command::FlushAll => self.handle_flushall().into(),
+            Command::GeoAdd => self.handle_geoadd(args)?.into(),
+            Command::GeoDist => self.handle_geodist(args)?.into(),
+            Command::GeoPos => self.handle_geopos(args)?.into(),
+            Command::GeoSearch => self.handle_geosearch(args)?.into(),
+            Command::Get => self.handle_get(args)?,
+            Command::Incr => self.handle_incr(args)?.into(),
+            Command::Info => self.handle_info().into(),
+            Command::Keys => self.handle_keys(args)?.into(),
+            Command::LLen => self.handle_llen(args)?.into(),
+            Command::LPop => self.handle_lpop(args)?.into(),
+            Command::LPush => self.handle_lpush(args)?.into(),
+            Command::LRange => self.handle_lrange(args)?.into(),
+            Command::Multi => self.handle_multi().into(),
+            Command::Ping => self.handle_ping(args).into(),
+            Command::Publish => self.handle_publish(args)?.into(),
+            Command::PSync => Response::Replicate,
+            Command::ReplConf => Value::String("OK".into()).into(),
+            Command::RPush => self.handle_rpush(args)?.into(),
+            Command::Set => {
+                self.handle_set(args)?;
+                Response::Static(b"+OK\r\n")
+            }
+            Command::Subscribe => self.handle_subscribe(args)?,
+            Command::Type => self.handle_type(args)?.into(),
+            Command::Unsubscribe => self.handle_unsubscribe(args)?,
+            Command::Unwatch => self.handle_unwatch().into(),
+            Command::Wait => self.handle_wait(args).await?.into(),
+            Command::Watch => self.handle_watch(args)?.into(),
+            Command::XAdd => self.handle_xadd(args)?.into(),
+            Command::XRange => self.handle_xrange(args)?.into(),
+            Command::XRead => self.handle_xread(args).await?.into(),
+            Command::ZAdd => self.handle_zadd(args)?.into(),
+            Command::ZCard => self.handle_zcard(args)?.into(),
+            Command::ZRange => self.handle_zrange(args)?.into(),
+            Command::ZRank => self.handle_zrank(args)?.into(),
+            Command::ZRem => self.handle_zrem(args)?.into(),
+            Command::ZScore => self.handle_zscore(args)?.into(),
         };
 
         if command.is_write() {
             if self.config.role == ReplicaType::Leader && self.config.replication.has_replicas() {
-                self.config.replication.publish(cmd_line);
+                // A copy, so queued replica messages do not pin the client's read buffer.
+                self.config
+                    .replication
+                    .publish(&Bytes::copy_from_slice(request.raw()));
                 self.config.replication.incr_num_commands();
             }
             if let Some(aof) = &self.config.aof {
-                aof.append(cmd_line)?;
+                aof.append(request.raw())?;
             }
         }
-
         Ok(response)
+    }
+
+    // GET key
+    fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
+        let key = args.bulk(0)?;
+        Ok(self.config.store.with_string(key, |rec| match rec {
+            // Shares the stored value: the guard is held only for a refcount increment.
+            Some(StringRecord::String(s)) => Response::Bulk(Arc::clone(s)),
+            Some(StringRecord::Integer(i)) => Value::Bulk(i.to_string()).into(),
+            None => Value::Null.into(),
+        }))
     }
 
     async fn process_transaction(
         &mut self,
         command: Command,
-        cmd_line: &Value,
-    ) -> Result<Option<Value>> {
-        let response = match command {
+        request: &Request,
+    ) -> Result<Response> {
+        match command {
             Command::Exec => {
                 let ClientMode::Transaction { queued_commands } = &mut self.mode else {
                     bail!("Expected transaction mode")
@@ -334,40 +307,35 @@ impl Server {
                 self.clear_watches();
 
                 if watch_violated {
-                    Some(Value::NullArray)
-                } else {
-                    let mut responses = Vec::with_capacity(commands.len());
-                    for cmd in commands {
-                        match Box::pin(self.process(&cmd)).await {
-                            Ok(Some(result)) => responses.push(result),
-                            Ok(None) => (),
-                            Err(e) => {
-                                eprintln!("Error processing command: {e}");
-                                responses.push(Value::Error(e.to_string()));
-                            }
-                        }
-                    }
-                    Some(Value::Array(responses))
+                    return Ok(Value::NullArray.into());
                 }
+                let mut replies = Vec::with_capacity(commands.len());
+                for cmd in &commands {
+                    replies.push(Box::pin(self.execute(cmd)).await);
+                }
+                Ok(Response::Array(replies))
             }
             Command::Discard => {
                 self.mode = ClientMode::Normal;
                 self.clear_watches();
-                Some(Value::String("OK".into()))
+                Ok(Value::String("OK".into()).into())
             }
             Command::Watch => bail!(RedisError::WatchInsideMulti),
+            // These reply more than once, or not at all, so they cannot fit EXEC's reply array.
+            Command::PSync | Command::Subscribe | Command::Unsubscribe => {
+                bail!("ERR Command not allowed inside a transaction")
+            }
             _ => {
                 if let ClientMode::Transaction { queued_commands } = &mut self.mode {
-                    queued_commands.push(cmd_line.clone());
+                    queued_commands.push(request.detach());
                 }
-                Some(Value::String("QUEUED".into()))
+                Ok(Value::String("QUEUED".into()).into())
             }
-        };
-        Ok(response)
+        }
     }
 
     // ACL subcommand
-    fn handle_acl(&self, args: &[Value]) -> Result<Value> {
+    fn handle_acl(&self, args: &[Bytes]) -> Result<Value> {
         let subcommand = args.bulk(0)?;
         match subcommand.to_lowercase().as_str() {
             "whoami" => Ok(Value::Bulk("default".into())),
@@ -399,7 +367,7 @@ impl Server {
                     .get_mut(&username)
                     .ok_or_else(|| anyhow::anyhow!("ERR User '{username}' does not exist"))?;
                 for rule in args.iter().skip(2) {
-                    let rule_str = unpack_bulk_string(rule)?;
+                    let rule_str = arg_str(rule)?;
                     if let Some(password) = rule_str.strip_prefix('>') {
                         let hash = Sha256::digest(password.as_bytes());
                         let hex_hash = format!("{hash:x}");
@@ -417,7 +385,7 @@ impl Server {
     }
 
     // AUTH [username] password
-    fn handle_auth(&mut self, args: &[Value]) -> Result<Value> {
+    fn handle_auth(&mut self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let username = args.bulk(0)?;
         let password = args.bulk(1)?;
@@ -440,7 +408,7 @@ impl Server {
     }
 
     // CONFIG GET parameter
-    fn handle_config(&self, args: &[Value]) -> Result<Value> {
+    fn handle_config(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let cmd = Command::from_str(args.bulk(0)?)?;
         let res = match cmd {
@@ -496,19 +464,19 @@ impl Server {
     }
 
     // KEYS pattern
-    fn handle_keys(&self, args: &[Value]) -> Result<Value> {
+    fn handle_keys(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
         let keys = self.config.store.keys(args.bulk(0)?)?;
         Ok(Value::Array(keys.into_iter().map(Value::Bulk).collect()))
     }
 
     // LLEN key
-    fn handle_llen(&self, args: &[Value]) -> Result<Value> {
+    fn handle_llen(&self, args: &[Bytes]) -> Result<Value> {
         Ok(Value::Integer(self.config.store.llen(args.bulk(0)?)?))
     }
 
     // LRANGE key start stop
-    fn handle_lrange(&self, args: &[Value]) -> Result<Value> {
+    fn handle_lrange(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(3)?;
         let key = args.bulk(0)?;
         let start = args.bulk(1)?.parse::<i64>()?;
@@ -519,24 +487,18 @@ impl Server {
     }
 
     // PING [message]
-    fn handle_ping(&self, args: &[Value]) -> Value {
-        let message = args.first().and_then(|v| match v {
-            Value::Bulk(msg) => Some(msg),
-            _ => None,
-        });
+    fn handle_ping(&self, args: &[Bytes]) -> Value {
+        let message = args.first().map(|msg| Value::BufBulk(msg.to_vec()));
         if matches!(self.mode, ClientMode::Subscribed { .. }) {
             let pong = Value::Bulk("pong".into());
-            let msg = Value::Bulk(message.cloned().unwrap_or_default());
-            Value::Array(vec![pong, msg])
-        } else if let Some(msg) = message {
-            Value::String(msg.clone())
+            Value::Array(vec![pong, message.unwrap_or(Value::Bulk(String::new()))])
         } else {
-            Value::String("PONG".to_string())
+            message.unwrap_or(Value::String("PONG".into()))
         }
     }
 
     // PUBLISH channel message
-    fn handle_publish(&self, args: &[Value]) -> Result<Value> {
+    fn handle_publish(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
         let subscribed = self.config.pubsub.publish(args.bulk(0)?, args.bulk(1)?);
         Ok(Value::Integer(
@@ -544,8 +506,9 @@ impl Server {
         ))
     }
 
-    // PSYNC replicationid offset
-    async fn handle_psync(&mut self) -> Result<Option<Value>> {
+    /// PSYNC: send a full resync, then stream write commands to this
+    /// connection, which is now a replica, until it closes.
+    async fn start_replication(&mut self) -> Result<()> {
         let msg = Value::String(format!("FULLRESYNC {REPL_ID} {REPL_OFFSET}"));
         let rdb = BASE64_STANDARD.decode(EMPTY_RDB_B64)?;
         let rdb_msg = format!("${}\r\n", rdb.len());
@@ -554,12 +517,11 @@ impl Server {
         self.conn.write_all(rdb_msg.as_bytes()).await?;
         self.conn.write_all(&rdb).await?;
         self.conn.flush().await?;
-        self.config.replication.run_replica(&mut self.conn).await?;
-        Ok(None)
+        self.config.replication.run_replica(&mut self.conn).await
     }
 
     // SUBSCRIBE channel [channel ...]
-    async fn handle_subscribe(&mut self, args: &[Value]) -> Result<Option<Value>> {
+    fn handle_subscribe(&mut self, args: &[Bytes]) -> Result<Response> {
         args.min_len(1)?;
         let channels = args.bulks_from(0)?;
 
@@ -573,39 +535,40 @@ impl Server {
             unreachable!()
         };
 
+        let mut replies = Vec::new();
         for channel in channels {
-            if subscriptions.contains_key(channel) {
-                continue;
+            // Already-subscribed channels are confirmed again, as Redis does.
+            if !subscriptions.contains_key(channel) {
+                let broadcast_rx = self.config.pubsub.subscribe(channel);
+                subscriptions.insert(channel.to_string(), BroadcastStream::new(broadcast_rx));
             }
-
-            let broadcast_rx = self.config.pubsub.subscribe(channel);
-            subscriptions.insert(channel.to_string(), BroadcastStream::new(broadcast_rx));
 
             let response = Value::Array(vec![
                 Value::Bulk("subscribe".into()),
                 Value::Bulk(channel.into()),
                 Value::Integer(i64::try_from(subscriptions.len()).unwrap_or(i64::MAX)),
             ]);
-            self.conn.write_value(&response).await?;
+            replies.push(response);
         }
 
-        Ok(None)
+        Ok(Response::Many(replies))
     }
 
     // TYPE key
-    fn handle_type(&self, args: &[Value]) -> Result<Value> {
+    fn handle_type(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
         Ok(Value::String(self.config.store.type_(args.bulk(0)?)))
     }
 
     // UNSUBSCRIBE [channel [channel ...]]
-    async fn handle_unsubscribe(&mut self, args: &[Value]) -> Result<Option<Value>> {
+    fn handle_unsubscribe(&mut self, args: &[Bytes]) -> Result<Response> {
         let ClientMode::Subscribed { subscriptions } = &mut self.mode else {
-            return Ok(Some(Value::Array(vec![
+            return Ok(Value::Array(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::Null,
                 Value::Integer(0),
-            ])));
+            ])
+            .into());
         };
 
         let channels = args.bulks_from(0)?;
@@ -619,6 +582,7 @@ impl Server {
                 .collect()
         };
 
+        let mut replies = Vec::new();
         for channel in target_channels {
             subscriptions.remove(&channel);
             let response = Value::Array(vec![
@@ -626,14 +590,14 @@ impl Server {
                 Value::Bulk(channel),
                 Value::Integer(i64::try_from(subscriptions.len()).unwrap_or(i64::MAX)),
             ]);
-            self.conn.write_value(&response).await?;
+            replies.push(response);
         }
 
         if subscriptions.is_empty() {
             self.mode = ClientMode::Normal;
         }
 
-        Ok(None)
+        Ok(Response::Many(replies))
     }
 
     // MULTI
@@ -651,7 +615,7 @@ impl Server {
     }
 
     // WATCH key [key ...]
-    fn handle_watch(&mut self, args: &[Value]) -> Result<Value> {
+    fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
         for key in args.bulks_from(0)? {
             self.config.store.add_watcher(key, Arc::clone(&self.dirty));
             self.watched_keys.push(key.to_string());
@@ -660,7 +624,7 @@ impl Server {
     }
 
     // WAIT numreplicas timeout
-    async fn handle_wait(&mut self, args: &[Value]) -> Result<Value> {
+    async fn handle_wait(&mut self, args: &[Bytes]) -> Result<Value> {
         if self.config.replication.get_num_commands() == 0 {
             return Ok(Value::Integer(
                 i64::try_from(self.config.replication.num_replicas()).unwrap_or(i64::MAX),
@@ -672,11 +636,9 @@ impl Server {
         let timeout_ms: u64 = args.bulk(1)?.parse()?;
 
         // Ask all replicas to send ACKs.
-        self.config.replication.publish(&Value::Array(vec![
-            Value::Bulk("REPLCONF".into()),
-            Value::Bulk("GETACK".into()),
-            Value::Bulk("*".into()),
-        ]));
+        self.config.replication.publish(&Bytes::from_static(
+            b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n",
+        ));
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut num_ack;
@@ -695,7 +657,7 @@ impl Server {
     }
 
     // XRANGE key start end
-    fn handle_xrange(&self, args: &[Value]) -> Result<Value> {
+    fn handle_xrange(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(3)?;
         let key = args.bulk(0)?;
         let start = args.bulk(1)?;
@@ -715,7 +677,7 @@ impl Server {
     }
 
     // XREAD [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
-    async fn handle_xread(&self, args: &[Value]) -> Result<Value> {
+    async fn handle_xread(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
 
         let mut args_iter = args.iter();
@@ -723,14 +685,14 @@ impl Server {
 
         loop {
             match args_iter.next() {
-                Some(Value::Bulk(b)) if b.to_lowercase() == "block" => {
-                    if let Some(Value::Bulk(ms)) = args_iter.next() {
-                        block_option = ms.parse()?;
+                Some(b) if b.eq_ignore_ascii_case(b"block") => {
+                    if let Some(ms) = args_iter.next() {
+                        block_option = arg_str(ms)?.parse()?;
                     } else {
                         bail!(RedisError::SyntaxError)
                     }
                 }
-                Some(Value::Bulk(b)) if b.to_lowercase() == "streams" => break,
+                Some(b) if b.eq_ignore_ascii_case(b"streams") => break,
                 _ => bail!(RedisError::SyntaxError),
             }
         }
@@ -747,7 +709,7 @@ impl Server {
         let streams: Vec<(&str, &str)> = stream_keys
             .iter()
             .zip(start_ids)
-            .map(|(key, id)| Ok((unpack_bulk_string(key)?, unpack_bulk_string(id)?)))
+            .map(|(key, id)| Ok((arg_str(key)?, arg_str(id)?)))
             .collect::<Result<_>>()?;
 
         let entries = self
@@ -776,13 +738,13 @@ impl Server {
     }
 
     // ZCARD key
-    fn handle_zcard(&self, args: &[Value]) -> Result<Value> {
+    fn handle_zcard(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
         Ok(Value::Integer(self.config.store.zcard(args.bulk(0)?)?))
     }
 
     // ZRANGE key start stop
-    fn handle_zrange(&self, args: &[Value]) -> Result<Value> {
+    fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(3)?;
         let key = args.bulk(0)?;
         let start = args.bulk(1)?.parse::<i64>()?;
@@ -799,7 +761,7 @@ impl Server {
     }
 
     // ZRANK key member
-    fn handle_zrank(&self, args: &[Value]) -> Result<Value> {
+    fn handle_zrank(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
         match self.config.store.zrank(args.bulk(0)?, args.bulk(1)?)? {
             Some(rank) => Ok(Value::Integer(rank)),
@@ -808,7 +770,7 @@ impl Server {
     }
 
     // ZSCORE key member
-    fn handle_zscore(&self, args: &[Value]) -> Result<Value> {
+    fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
         match self.config.store.zscore(args.bulk(0)?, args.bulk(1)?)? {
             Some(score) => Ok(Value::Bulk(score.to_string())),
@@ -817,7 +779,7 @@ impl Server {
     }
 
     // GEODIST key member1 member2
-    fn handle_geodist(&self, args: &[Value]) -> Result<Value> {
+    fn handle_geodist(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
         let distance = self
             .config
@@ -830,7 +792,7 @@ impl Server {
     }
 
     // GEOPOS key [member [member ...]]
-    fn handle_geopos(&self, args: &[Value]) -> Result<Value> {
+    fn handle_geopos(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
         let members = args.bulks_from(1)?;
         let positions = self.config.store.geopos(key, &members)?;
@@ -850,7 +812,7 @@ impl Server {
     }
 
     // GEOSEARCH key <FROMLONLAT longitude latitude> <BYRADIUS radius <M | KM |FT | MI>>
-    fn handle_geosearch(&self, args: &[Value]) -> Result<Value> {
+    fn handle_geosearch(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(7)?;
         let key = args.bulk(0)?;
         let from_lon = args.bulk(2)?.parse::<f64>()?;
@@ -899,31 +861,32 @@ fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
         .collect()
 }
 
-pub fn extract_command(value: &Value) -> Result<(Command, &[Value])> {
-    let Value::Array(args) = value else {
-        bail!("Expected array value")
-    };
-    let command_str = unpack_bulk_string(&args[0])?;
-    if let Ok(command) = Command::from_str(command_str) {
-        Ok((command, &args[1..]))
-    } else {
-        let arg_str_vec = QuotedArgs(
-            args[1..]
-                .iter()
-                .filter_map(|v| v.to_encoded_string().ok())
-                .collect::<Vec<_>>(),
-        );
-        bail!(RedisError::UnknownCommand(
-            command_str.to_string(),
-            arg_str_vec
-        ))
+/// Resolve the request's command name.
+///
+/// # Errors
+/// Returns `UnknownCommand` if the name is not a supported command.
+pub fn extract_command(request: &Request) -> Result<Command> {
+    let name = std::str::from_utf8(request.name()).ok();
+    if let Some(command) = name.and_then(|name| Command::from_str(name).ok()) {
+        return Ok(command);
     }
+    let quoted = QuotedArgs(
+        request
+            .args()
+            .iter()
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    );
+    bail!(RedisError::UnknownCommand(
+        String::from_utf8_lossy(request.name()).into_owned(),
+        quoted
+    ))
 }
 
 // ECHO message
-fn handle_echo(args: &[Value]) -> Result<Value> {
-    args.min_len(1)?;
-    Ok(args[0].clone())
+fn handle_echo(args: &[Bytes]) -> Result<Value> {
+    args.exact_len(1)?;
+    Ok(Value::BufBulk(args[0].to_vec()))
 }
 
 /// Command handlers shared between `Server` and `Follower`.
@@ -931,18 +894,18 @@ pub(crate) trait StoreCommands {
     fn store(&self) -> &Store;
 
     // SET key value [PX milliseconds]
-    fn handle_set(&self, args: &[Value]) -> Result<Value> {
+    fn handle_set(&self, args: &[Bytes]) -> Result<()> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
-        let value = args.bulk(1)?;
+        let value: &[u8] = &args[1];
 
         let expiry = match args.get(2) {
-            Some(Value::Bulk(option)) if option.eq_ignore_ascii_case("px") => {
+            Some(option) if option.eq_ignore_ascii_case(b"px") => {
                 let ms = match args.get(3) {
-                    Some(Value::Bulk(arg)) => {
-                        arg.parse::<u64>().map_err(|_| RedisError::InvalidInteger)?
-                    }
-                    _ => bail!(RedisError::SyntaxError),
+                    Some(arg) => arg_str(arg)?
+                        .parse::<u64>()
+                        .map_err(|_| RedisError::InvalidInteger)?,
+                    None => bail!(RedisError::SyntaxError),
                 };
                 Some(SystemTime::now() + Duration::from_millis(ms))
             }
@@ -950,31 +913,19 @@ pub(crate) trait StoreCommands {
             None => None,
         };
 
-        self.store().set(key.to_string(), value.into(), expiry);
-        Ok(Value::String("OK".into()))
-    }
-
-    // GET key
-    fn handle_get(&self, args: &[Value]) -> Result<Value> {
-        let key = args.bulk(0)?;
-        match self.store().get(key) {
-            Some(s) => Ok(Value::Bulk(s.to_string())),
-            None => Ok(Value::Null),
-        }
+        self.store().set(key, value.into(), expiry);
+        Ok(())
     }
 
     // XADD key <* | id> field value [field value ...]
-    fn handle_xadd(&self, args: &[Value]) -> Result<Value> {
+    fn handle_xadd(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let entry_id = args.bulk(1)?;
         let values = args[2..]
             .chunks(2)
             .map(|pair| match pair {
-                [field, value] => Ok((
-                    unpack_bulk_string(field)?.to_string(),
-                    unpack_bulk_string(value)?.to_string(),
-                )),
+                [field, value] => Ok((arg_str(field)?.to_string(), arg_str(value)?.to_string())),
                 _ => bail!(RedisError::InvalidArgument),
             })
             .collect::<Result<HashMap<_, _>>>()?;
@@ -990,14 +941,14 @@ pub(crate) trait StoreCommands {
     }
 
     // INCR key
-    fn handle_incr(&self, args: &[Value]) -> Result<Value> {
+    fn handle_incr(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
         let value = self.store().incr(key)?;
         Ok(Value::Integer(value))
     }
 
     // RPUSH key element [element ...]
-    fn handle_rpush(&self, args: &[Value]) -> Result<Value> {
+    fn handle_rpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let elements = args.bulks_from(1)?;
@@ -1006,25 +957,14 @@ pub(crate) trait StoreCommands {
     }
 
     // LPOP key [count]
-    fn handle_lpop(&self, args: &[Value]) -> Result<Value> {
+    fn handle_lpop(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
         let count = if let Some(arg) = args.get(1) {
-            match arg {
-                Value::Bulk(c) => {
-                    let parsed = c.parse::<i64>()?;
-                    if parsed < 0 {
-                        bail!(RedisError::InvalidInteger)
-                    }
-                    Some(usize::try_from(parsed).unwrap_or(usize::MAX))
-                }
-                Value::Integer(c) => {
-                    if *c < 0 {
-                        bail!(RedisError::InvalidInteger)
-                    }
-                    Some(usize::try_from(*c).unwrap_or(usize::MAX))
-                }
-                _ => bail!(RedisError::SyntaxError),
+            let parsed = arg_str(arg)?.parse::<i64>()?;
+            if parsed < 0 {
+                bail!(RedisError::InvalidInteger)
             }
+            Some(usize::try_from(parsed).unwrap_or(usize::MAX))
         } else {
             None
         };
@@ -1041,7 +981,7 @@ pub(crate) trait StoreCommands {
     }
 
     // LPUSH key element [element ...]
-    fn handle_lpush(&self, args: &[Value]) -> Result<Value> {
+    fn handle_lpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let elements = args.bulks_from(1)?;
@@ -1050,12 +990,12 @@ pub(crate) trait StoreCommands {
     }
 
     // BLPOP key [key ...] timeout
-    async fn handle_blpop(&self, args: &[Value]) -> Result<Value> {
+    async fn handle_blpop(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let timeout = args.bulk(args.len() - 1)?.parse::<f64>()?;
         let keys = args[..args.len() - 1]
             .iter()
-            .map(unpack_bulk_string)
+            .map(arg_str)
             .collect::<Result<Vec<_>>>()?;
         let elements = self.store().blpop(&keys, timeout).await?;
 
@@ -1068,7 +1008,7 @@ pub(crate) trait StoreCommands {
 
     // ZADD key score member [score member ...]
     #[allow(clippy::similar_names)]
-    fn handle_zadd(&self, args: &[Value]) -> Result<Value> {
+    fn handle_zadd(&self, args: &[Bytes]) -> Result<Value> {
         if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
             bail!(RedisError::InvalidArgument);
         }
@@ -1087,7 +1027,7 @@ pub(crate) trait StoreCommands {
     }
 
     // ZREM key member [member ...]
-    fn handle_zrem(&self, args: &[Value]) -> Result<Value> {
+    fn handle_zrem(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let members = args.bulks_from(1)?;
@@ -1097,7 +1037,7 @@ pub(crate) trait StoreCommands {
 
     // GEOADD key longitude latitude member [longitude latitude member ...]
     #[allow(clippy::similar_names, clippy::cast_precision_loss)]
-    fn handle_geoadd(&self, args: &[Value]) -> Result<Value> {
+    fn handle_geoadd(&self, args: &[Bytes]) -> Result<Value> {
         let arg_len = args.len();
         if arg_len < 4 || !(arg_len - 1).is_multiple_of(3) {
             bail!(RedisError::InvalidArgument)
@@ -1106,9 +1046,9 @@ pub(crate) trait StoreCommands {
         let key = args.bulk(0)?;
         let mut parsed_entries = Vec::with_capacity((arg_len - 1) / 3);
         for chunk in args[1..].chunks(3) {
-            let longitude = unpack_bulk_string(&chunk[0])?.parse::<f64>()?;
-            let latitude = unpack_bulk_string(&chunk[1])?.parse::<f64>()?;
-            let member = unpack_bulk_string(&chunk[2])?;
+            let longitude = arg_str(&chunk[0])?.parse::<f64>()?;
+            let latitude = arg_str(&chunk[1])?.parse::<f64>()?;
+            let member = arg_str(&chunk[2])?;
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
@@ -1126,10 +1066,8 @@ pub(crate) trait StoreCommands {
         Ok(Value::Integer(added))
     }
 
-    /// Dispatch a single write command against the store. Used for AOF replay
-    /// and replication streams where only mutation effects matter.
-    async fn dispatch_write(&self, cmd: &Value) -> Result<()> {
-        let (command, args) = extract_command(cmd)?;
+    /// Apply a write command from the AOF or the leader, without replying.
+    async fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
         match command {
             Command::Set => {
                 self.handle_set(args)?;
@@ -1161,7 +1099,7 @@ pub(crate) trait StoreCommands {
             Command::GeoAdd => {
                 self.handle_geoadd(args)?;
             }
-            _ => bail!("unsupported command in AOF replay: {command}"),
+            _ => bail!("not a write command: {command}"),
         }
         Ok(())
     }

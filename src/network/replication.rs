@@ -5,12 +5,12 @@ use std::sync::{
 
 use ahash::RandomState;
 use anyhow::Result;
+use bytes::Bytes;
 use dashmap::DashMap;
-use resp::Value;
 use strum::Display;
 use tokio::sync::mpsc;
 
-use super::server::Connection;
+use super::connection::Connection;
 
 const BROADCAST_CHANNEL_SIZE: usize = 16;
 
@@ -25,12 +25,13 @@ pub enum ReplicaType {
 #[derive(Default)]
 pub struct ReplicationHub {
     next_id: AtomicUsize,
-    senders: DashMap<usize, mpsc::Sender<Value>, RandomState>,
+    senders: DashMap<usize, mpsc::Sender<Bytes>, RandomState>,
     state: Arc<ReplicationState>,
 }
 
 impl ReplicationHub {
-    pub fn publish(&self, msg: &Value) {
+    /// Forward an already RESP-encoded write command to every replica.
+    pub fn publish(&self, msg: &Bytes) {
         self.senders
             .retain(|_, sender| sender.try_send(msg.clone()).is_ok());
     }
@@ -58,21 +59,24 @@ impl ReplicationHub {
 
     pub async fn run_replica(&self, conn: &mut Connection) -> Result<()> {
         let (id, mut rx) = self.register();
+        let mut acks = Vec::new();
         loop {
             tokio::select! {
                 maybe_msg = rx.recv() => {
                     if let Some(msg) = maybe_msg {
-                        conn.write_value(&msg).await?;
+                        conn.write_all(&msg).await?;
                     } else {
                         break;
                     }
                 }
-                ack = conn.read_value() => {
-                    if let Err(e) = ack {
+                read = conn.read_requests(&mut acks) => {
+                    if let Err(e) = read {
                         eprintln!("Error reading ACK: {e}");
                         break;
                     }
-                    self.state.incr_num_ack();
+                    for _ in acks.drain(..) {
+                        self.state.incr_num_ack();
+                    }
                 }
             }
         }
@@ -80,7 +84,7 @@ impl ReplicationHub {
         Ok(())
     }
 
-    fn register(&self) -> (usize, mpsc::Receiver<Value>) {
+    fn register(&self) -> (usize, mpsc::Receiver<Bytes>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(BROADCAST_CHANNEL_SIZE);
         self.senders.insert(id, tx);

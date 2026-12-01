@@ -1,6 +1,5 @@
 use std::fs;
 
-use resp::Value;
 use tempfile::tempdir;
 
 use redis_rs::AofWriter;
@@ -47,18 +46,32 @@ fn setup_returns_existing_commands_for_replay() {
     let (_writer, commands) =
         AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
     assert_eq!(commands.len(), 2);
-    assert_eq!(
-        commands[0],
-        Value::Array(vec![
-            Value::Bulk("SET".into()),
-            Value::Bulk("k".into()),
-            Value::Bulk("v".into()),
-        ])
-    );
-    assert_eq!(
-        commands[1],
-        Value::Array(vec![Value::Bulk("INCR".into()), Value::Bulk("k".into()),])
-    );
+    assert_eq!(commands[0].name(), b"SET");
+    assert_eq!(commands[0].args(), [&b"k"[..], b"v"]);
+    assert_eq!(commands[1].name(), b"INCR");
+    assert_eq!(commands[1].args(), [&b"k"[..]]);
+}
+
+#[test]
+fn setup_reads_binary_values_and_ignores_truncated_tail() {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.1.incr.aof"),
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2\r\n\xff\x00\r\n*2\r\n$4\r\nINCR",
+    )
+    .unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        "file appendonly.aof.1.incr.aof seq 1 type i\n",
+    )
+    .unwrap();
+
+    let (_writer, commands) =
+        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].args(), [&b"k"[..], b"\xff\x00"]);
 }
 
 #[test]
@@ -78,11 +91,7 @@ fn setup_reuses_existing_manifest_incr_filename() {
     let (writer, _) =
         AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", true).unwrap();
     writer
-        .append(&Value::Array(vec![
-            Value::Bulk("SET".into()),
-            Value::Bulk("k".into()),
-            Value::Bulk("v".into()),
-        ]))
+        .append(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
         .unwrap();
     drop(writer);
 
@@ -116,18 +125,9 @@ fn append_concatenates_multiple_commands() {
         AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
 
     writer
-        .append(&Value::Array(vec![
-            Value::Bulk("SET".into()),
-            Value::Bulk("a".into()),
-            Value::Bulk("1".into()),
-        ]))
+        .append(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
         .unwrap();
-    writer
-        .append(&Value::Array(vec![
-            Value::Bulk("INCR".into()),
-            Value::Bulk("a".into()),
-        ]))
-        .unwrap();
+    writer.append(b"*2\r\n$4\r\nINCR\r\n$1\r\na\r\n").unwrap();
     drop(writer);
 
     let contents = fs::read(
