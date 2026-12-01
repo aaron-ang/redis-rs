@@ -19,7 +19,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64, read_utf8};
 use self::packed::{listpack, ziplist, Element};
 use super::sorted_set::SortedSetRecord;
-use super::stream::{StreamEntryId, StreamRecord};
+use super::stream::{StreamEntryId, StreamFields, StreamRecord};
 use super::{RecordType, RedisData};
 
 const MAGIC: &[u8] = b"REDIS";
@@ -241,7 +241,7 @@ fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {
 fn read_stream_node(
     master: StreamEntryId,
     elements: Vec<Element>,
-    out: &mut BTreeMap<StreamEntryId, HashMap<String, String>>,
+    out: &mut BTreeMap<StreamEntryId, StreamFields>,
 ) -> Result<()> {
     let mut elements = elements.into_iter();
     let mut next = || elements.next().context("Truncated stream listpack");
@@ -261,15 +261,15 @@ fn read_stream_node(
         let ms_delta = u64::try_from(next()?.to_int()?)?;
         let seq_delta = u64::try_from(next()?.to_int()?)?;
         let fields = if flags & STREAM_ITEM_SAMEFIELDS == 0 {
-            let mut fields = HashMap::new();
+            let mut fields = Vec::new();
             for _ in 0..next()?.to_int()? {
-                fields.insert(next()?.into_utf8()?, next()?.into_utf8()?);
+                fields.push((next()?.into_utf8()?, next()?.into_utf8()?));
             }
             fields
         } else {
-            let mut fields = HashMap::with_capacity(master_fields.len());
+            let mut fields = Vec::with_capacity(master_fields.len());
             for field in &master_fields {
-                fields.insert(field.clone(), next()?.into_utf8()?);
+                fields.push((field.clone(), next()?.into_utf8()?));
             }
             fields
         };
@@ -386,13 +386,14 @@ mod tests {
         let ids: Vec<_> = all.iter().map(|(id, _)| id.to_string()).collect();
         assert_eq!(ids.len(), 10);
         assert!(!ids.contains(&"1700000000003-0".to_string()));
+        let owned = |kv: &[(&str, &str)]| -> Vec<(String, String)> {
+            kv.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+        };
         let (_, last) = all.iter().last().unwrap();
-        assert_eq!(last["other"], "field");
+        assert_eq!(*last, owned(&[("other", "field")]));
+        // Fields come back in the order XADD gave them.
         let (_, first) = all.iter().next().unwrap();
-        assert_eq!(
-            (first["name"].as_str(), first["count"].as_str()),
-            ("n1", "1")
-        );
+        assert_eq!(*first, owned(&[("name", "n1"), ("count", "1")]));
 
         // Every entry deleted: the last ID still holds, so new IDs grow.
         let s3 = stream(&entries, "s3");

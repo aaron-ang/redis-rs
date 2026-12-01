@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc,
-    time::SystemTime,
-};
+use std::{borrow::Cow, cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::SystemTime};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
@@ -973,7 +970,7 @@ pub(crate) trait StoreCommands {
                 [field, value] => Ok((arg_str(field)?.to_string(), arg_str(value)?.to_string())),
                 _ => bail!(RedisError::InvalidArgument),
             })
-            .collect::<Result<HashMap<_, _>>>()?;
+            .collect::<Result<Vec<_>>>()?;
 
         if values.is_empty() {
             bail!(RedisError::InvalidArgument)

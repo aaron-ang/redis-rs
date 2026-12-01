@@ -23,7 +23,7 @@ use crate::types::{RedisError, StringRecord, XReadBlockType};
 
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
-use super::stream::{StreamEntryId, StreamRecord, StreamValue};
+use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
 
 pub enum RecordType {
     String(StringRecord),
@@ -389,7 +389,7 @@ impl Store {
         &self,
         key: &str,
         entry_id: &str,
-        values: HashMap<String, String>,
+        values: StreamFields,
     ) -> Result<StreamEntryId> {
         self.with_stream_mut(key, |stream| Ok((stream.xadd(entry_id, values)?, true)))
     }

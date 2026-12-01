@@ -33,7 +33,7 @@ impl StreamRecord {
     /// newest entry if entries were deleted, so new IDs keep increasing.
     pub(super) fn from_entries(
         id: &str,
-        entries: BTreeMap<StreamEntryId, HashMap<String, String>>,
+        entries: BTreeMap<StreamEntryId, StreamFields>,
         last_entry_id: StreamEntryId,
     ) -> Self {
         Self {
@@ -48,11 +48,7 @@ impl StreamRecord {
         self.last_entry_id
     }
 
-    pub fn xadd(
-        &mut self,
-        entry_id_str: &str,
-        values: HashMap<String, String>,
-    ) -> Result<StreamEntryId> {
+    pub fn xadd(&mut self, entry_id_str: &str, values: StreamFields) -> Result<StreamEntryId> {
         let entry_id = self.generate_entry_id(entry_id_str)?;
         self.validate_entry_id(entry_id)?;
 
@@ -82,7 +78,7 @@ impl StreamRecord {
         end: StreamEntryId,
         start_exclusive: bool,
     ) -> StreamValue {
-        let result: BTreeMap<StreamEntryId, HashMap<String, String>> = self
+        let result: BTreeMap<StreamEntryId, StreamFields> = self
             .value
             .0
             .range(start..=end)
@@ -140,15 +136,19 @@ impl StreamRecord {
     }
 }
 
+/// An entry's fields and values, in the order they were added. Redis keeps
+/// them in order, duplicates included, and never looks one up by name.
+pub type StreamFields = Vec<(String, String)>;
+
 #[derive(Clone)]
-pub struct StreamValue(BTreeMap<StreamEntryId, HashMap<String, String>>);
+pub struct StreamValue(BTreeMap<StreamEntryId, StreamFields>);
 
 impl StreamValue {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&StreamEntryId, &HashMap<String, String>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&StreamEntryId, &StreamFields)> {
         self.0.iter()
     }
 }
@@ -227,6 +227,19 @@ impl FromStr for StreamEntryId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xadd_keeps_field_order_and_duplicates() {
+        let mut stream = StreamRecord::new("s");
+        let fields: StreamFields = [("z", "1"), ("a", "2"), ("z", "3")]
+            .iter()
+            .map(|&(k, v)| (k.into(), v.into()))
+            .collect();
+        stream.xadd("1-1", fields.clone()).unwrap();
+        let all = stream.xrange(StreamEntryId::default(), StreamEntryId::MAX, false);
+        let (_, stored) = all.iter().next().unwrap();
+        assert_eq!(*stored, fields);
+    }
 
     #[test]
     fn test_stream_entry_id_ordering() {
