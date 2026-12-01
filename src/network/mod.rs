@@ -2,6 +2,7 @@ mod aof;
 pub(crate) mod args;
 mod connection;
 mod follower;
+mod io_threads;
 mod pubsub;
 mod replication;
 pub(crate) mod reply;

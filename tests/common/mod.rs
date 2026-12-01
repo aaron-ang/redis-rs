@@ -46,8 +46,14 @@ pub fn start_server(leader_port: Option<u16>) -> u16 {
                     }
                 });
             }
-            let _ = serve(listener, config).await;
+            let _ = serve(listener, config, io_threads()).await;
         });
     });
     port
+}
+
+/// I/O threads for test servers: `REDIS_RS_TEST_IO_THREADS`, or 1. Run the
+/// suite again with it set to cover the threaded socket path.
+fn io_threads() -> usize {
+    std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().expect("a thread count"))
 }

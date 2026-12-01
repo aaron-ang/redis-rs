@@ -7,7 +7,7 @@ use bytes::Bytes;
 use strum::Display;
 use tokio::sync::{mpsc, Notify};
 
-use super::connection::Connection;
+use super::io_threads::ClientConn;
 use super::request::Request;
 
 const BROADCAST_CHANNEL_SIZE: usize = 16;
@@ -76,7 +76,7 @@ impl ReplicationHub {
     ///
     /// # Errors
     /// Returns an error if writing to the replica fails.
-    pub async fn run_replica(&self, conn: &mut Connection, offset: usize) -> Result<()> {
+    pub async fn run_replica(&self, conn: &mut ClientConn, offset: usize) -> Result<()> {
         let (id, mut rx) = self.register(offset);
         let mut acks = Vec::new();
         loop {

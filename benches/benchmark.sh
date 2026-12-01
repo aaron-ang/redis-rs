@@ -11,6 +11,8 @@ LATENCY_THREADS="${LATENCY_THREADS:-4}"
 TARGETS="${TARGETS:-rs redis}"
 # Redis I/O threads (Redis >= 6). Unset: Redis default, all work on one thread.
 REDIS_IO_THREADS="${REDIS_IO_THREADS:-}"
+# Our I/O threads, counted the same way. Unset: all work on one thread.
+RS_IO_THREADS="${RS_IO_THREADS:-}"
 
 # Move into benches directory if not already there
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -80,10 +82,16 @@ if [[ -n "${REDIS_IO_THREADS}" ]]; then
     BASELINE="${BASELINE} io-threads ${REDIS_IO_THREADS}"
 fi
 
+RS_ARGS=(--port "${PORT}")
+if [[ -n "${RS_IO_THREADS}" ]]; then
+    RS_ARGS+=(--io-threads "${RS_IO_THREADS}")
+    OURS="${OURS} io-threads ${RS_IO_THREADS}"
+fi
+
 if wants rs; then
     echo "=== Benchmark: ${OURS} ==="
     build_rs
-    start_server "${RS_BIN}" --port "${PORT}"
+    start_server "${RS_BIN}" "${RS_ARGS[@]}"
     run_suite "${OURS}"
 fi
 

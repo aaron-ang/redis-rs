@@ -99,6 +99,7 @@ Environment variables:
 | `THREADS`, `CLIENTS`, `PIPELINE`   | `6`, `50`, `10` | Throughput benchmark load                            |
 | `LATENCY_THREADS`, `LATENCY_CLIENTS` | `4`, `50` | Latency benchmark load                                   |
 | `REDIS_IO_THREADS`                 | unset       | Run Redis with `--io-threads N`                          |
+| `RS_IO_THREADS`                    | unset       | Run the Rust server with `--io-threads N`                |
 | `KEY_MAX`                          | `1699396`   | Key space size                                           |
 | `SERVER_CPUS`, `CLIENT_CPUS`       | unset       | Linux only: pin server and memtier with `taskset -c`     |
 

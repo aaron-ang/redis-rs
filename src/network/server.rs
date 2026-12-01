@@ -6,7 +6,7 @@ use bytes::Bytes;
 use resp::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     time::{timeout, Duration},
 };
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
@@ -18,6 +18,7 @@ use crate::types::{Command, QuotedArgs, RedisError, StringRecord, XReadBlockType
 
 use super::args::{arg_str, Args};
 use super::connection::Connection;
+use super::io_threads::{ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub};
 use super::reply::Reply;
 use super::request::Request;
@@ -82,7 +83,7 @@ impl Response {
 
 pub struct Server {
     config: Config,
-    conn: Connection,
+    conn: ClientConn,
     mode: ClientMode,
     authenticated: bool,
     watched_keys: Vec<String>,
@@ -90,18 +91,29 @@ pub struct Server {
     response_buf: Reply,
 }
 
-/// Accept connections until the listener fails, serving each on this
-/// thread. Must run inside a [`tokio::task::LocalSet`].
+/// Accept connections until the listener fails, running every command on
+/// this thread. With `io_threads` above 1, sockets are read and written by
+/// `io_threads - 1` extra threads, as in Redis. Must run inside a
+/// [`tokio::task::LocalSet`].
 ///
 /// # Errors
-/// Returns an error if accepting a connection fails.
-pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
+/// Returns an error if the I/O threads cannot start or accepting fails.
+pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> Result<()> {
+    let threads = if io_threads > 1 {
+        Some(IoThreads::start(io_threads - 1)?)
+    } else {
+        None
+    };
     loop {
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
+        let conn = match &threads {
+            Some(threads) => threads.assign(stream)?,
+            None => ClientConn::Direct(Connection::new(stream)),
+        };
         let config = config.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = Server::new(config, stream).handle_conn().await {
+            if let Err(e) = Server::new(config, conn).handle_conn().await {
                 eprintln!("Error handling connection: {e:?}");
             }
         });
@@ -109,7 +121,7 @@ pub async fn serve(listener: TcpListener, config: Config) -> Result<()> {
 }
 
 impl Server {
-    pub fn new(config: Config, stream: TcpStream) -> Self {
+    pub fn new(config: Config, conn: ClientConn) -> Self {
         let authenticated = config
             .acl_users
             .borrow()
@@ -117,7 +129,7 @@ impl Server {
             .is_some_and(|user| user.flags.contains("nopass"));
         Server {
             config,
-            conn: Connection::new(stream),
+            conn,
             mode: ClientMode::Normal,
             authenticated,
             watched_keys: Vec::new(),
@@ -174,33 +186,33 @@ impl Server {
 
             let mut out = std::mem::take(&mut self.response_buf);
             for request in &requests {
-                if !out.is_empty() && extract_command(request).is_ok_and(Command::may_block) {
+                let command = extract_command(request);
+                if !out.is_empty() && command.as_ref().is_ok_and(|c| c.may_block()) {
                     // Earlier pipelined replies must not wait for this one.
-                    self.conn.write_reply(&out).await?;
-                    out.clear();
+                    self.conn.write_reply(&mut out).await?;
                 }
-                match self.execute(request).await {
+                match self.execute(command, request).await {
                     Response::Replicate => {
                         // Earlier replies must reach the replica before the RDB transfer.
-                        self.conn.write_reply(&out).await?;
+                        self.conn.write_reply(&mut out).await?;
                         return self.start_replication().await;
                     }
                     response => response.encode(&mut out),
                 }
             }
-            if !out.is_empty() {
-                self.conn.write_reply(&out).await?;
-            }
-            // Clearing also releases shared values, so an idle connection holds none.
-            out.clear();
+            self.conn.finish_batch(&mut out, &mut requests).await?;
             self.response_buf = out;
         }
         Ok(())
     }
 
     /// Run one command, turning a failure into an error reply.
-    async fn execute(&mut self, request: &Request) -> Response {
-        self.process(request).await.unwrap_or_else(|e| {
+    async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
+        let response = match command {
+            Ok(command) => self.process(command, request).await,
+            Err(e) => Err(e),
+        };
+        response.unwrap_or_else(|e| {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
         })
@@ -210,8 +222,7 @@ impl Server {
     ///
     /// # Errors
     /// Returns a `RedisError` for invalid commands, auth failures, or command-specific errors.
-    async fn process(&mut self, request: &Request) -> Result<Response> {
-        let command = extract_command(request)?;
+    async fn process(&mut self, command: Command, request: &Request) -> Result<Response> {
         let args = request.args();
 
         if !self.authenticated && command != Command::Auth {
@@ -337,7 +348,7 @@ impl Server {
                 }
                 let mut replies = Vec::with_capacity(commands.len());
                 for cmd in &commands {
-                    replies.push(Box::pin(self.execute(cmd)).await);
+                    replies.push(Box::pin(self.execute(extract_command(cmd), cmd)).await);
                 }
                 Ok(Response::Array(replies))
             }
@@ -544,7 +555,6 @@ impl Server {
         self.conn.write_value(&msg).await?;
         self.conn.write_all(rdb_msg.as_bytes()).await?;
         self.conn.write_all(&rdb).await?;
-        self.conn.flush().await?;
         self.config
             .replication
             .run_replica(&mut self.conn, offset)
