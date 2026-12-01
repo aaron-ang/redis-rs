@@ -1,0 +1,141 @@
+mod common;
+
+use std::time::Duration;
+
+use resp::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+
+const RDB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/redis-8.12-all-types.rdb"
+));
+
+fn encode(parts: &[&str]) -> Vec<u8> {
+    Value::Array(
+        parts
+            .iter()
+            .map(|s| Value::Bulk((*s).to_string()))
+            .collect(),
+    )
+    .encode()
+}
+
+/// Send one command and return its reply.
+async fn request(stream: &mut TcpStream, parts: &[&str]) -> String {
+    stream.write_all(&encode(parts)).await.unwrap();
+    let mut buf = vec![0; 4096];
+    let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("reply")
+        .unwrap();
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Poll the replica until `key` has a value, so tests do not race the
+/// replication stream.
+async fn wait_for_key(replica: &mut TcpStream, key: &str) -> String {
+    for _ in 0..100 {
+        let reply = request(replica, &["GET", key]).await;
+        if reply != "$-1\r\n" {
+            return reply;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{key} never reached the replica");
+}
+
+/// A leader that sends its whole handshake, snapshot and first commands in
+/// one write, so the replica must keep every byte it has buffered.
+#[tokio::test]
+async fn replica_keeps_bytes_buffered_with_the_handshake() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replica_port = common::start_server(Some(leader_port));
+    let (mut conn, _) = leader.accept().await.unwrap();
+
+    let set = encode(&["SET", "foo", "bar"]);
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
+    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    burst.extend(RDB);
+    burst.extend(&set);
+    burst.extend(b"*0\r\n"); // Empty arrays still count towards the offset.
+    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.write_all(&burst).await.unwrap();
+
+    let expected_ack = encode(&["REPLCONF", "ACK", &(100 + set.len() + 4).to_string()]);
+    let mut received = Vec::new();
+    let mut buf = vec![0; 4096];
+    // Unprompted ACKs may arrive around it, with other offsets.
+    while !received
+        .windows(expected_ack.len())
+        .any(|window| window == expected_ack)
+    {
+        let n = timeout(Duration::from_secs(5), conn.read(&mut buf))
+            .await
+            .expect("ACK from the replica")
+            .unwrap();
+        assert_ne!(
+            n,
+            0,
+            "replica closed: {}",
+            String::from_utf8_lossy(&received)
+        );
+        received.extend(&buf[..n]);
+    }
+
+    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&mut replica, &["GET", "foo"]).await,
+        "$3\r\nbar\r\n"
+    );
+    // Loaded from the leader's snapshot.
+    assert_eq!(
+        request(&mut replica, &["GET", "str"]).await,
+        "$5\r\nhello\r\n"
+    );
+}
+
+/// Start a leader and a replica, and return connections to both once the
+/// replica has finished its handshake.
+async fn leader_and_replica() -> (TcpStream, TcpStream) {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server(Some(leader_port));
+    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
+        .await
+        .unwrap();
+    // Writes before the handshake ends are not replicated, so repeat one
+    // until the replica has it.
+    for attempt in 0.. {
+        assert!(attempt < 100, "replica never finished its handshake");
+        request(&mut leader, &["SET", "warmup", "1"]).await;
+        sleep(Duration::from_millis(20)).await;
+        if request(&mut replica, &["GET", "warmup"]).await != "$-1\r\n" {
+            break;
+        }
+    }
+    (leader, replica)
+}
+
+#[tokio::test]
+async fn wait_counts_a_replica_that_applied_the_write() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    assert_eq!(request(&mut leader, &["SET", "k", "v"]).await, "+OK\r\n");
+    assert_eq!(request(&mut leader, &["WAIT", "1", "2000"]).await, ":1\r\n");
+    assert_eq!(wait_for_key(&mut replica, "k").await, "$1\r\nv\r\n");
+}
+
+#[tokio::test]
+async fn wait_times_out_with_the_replicas_that_caught_up() {
+    let (mut leader, _replica) = leader_and_replica().await;
+    // Let unprompted ACKs arrive: they must not count as extra replicas.
+    sleep(Duration::from_millis(1200)).await;
+    request(&mut leader, &["SET", "k", "v"]).await;
+    assert_eq!(request(&mut leader, &["WAIT", "2", "300"]).await, ":1\r\n");
+}

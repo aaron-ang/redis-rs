@@ -63,7 +63,7 @@ async fn read_response(stream: &mut TcpStream) -> String {
 
 #[tokio::test]
 async fn test_basic_pipelining() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -84,7 +84,7 @@ async fn test_basic_pipelining() {
 
 #[tokio::test]
 async fn test_pipelined_get_responses() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -115,7 +115,7 @@ async fn test_pipelined_get_responses() {
 
 #[tokio::test]
 async fn test_pipelining_preserves_order() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -143,7 +143,7 @@ async fn test_pipelining_preserves_order() {
 
 #[tokio::test]
 async fn test_partial_command_buffering() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -173,7 +173,7 @@ async fn test_partial_command_buffering() {
 
 #[tokio::test]
 async fn test_mixed_commands_pipeline() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -199,7 +199,7 @@ async fn test_mixed_commands_pipeline() {
 
 #[tokio::test]
 async fn test_large_pipeline() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -222,7 +222,7 @@ async fn test_large_pipeline() {
 
 #[tokio::test]
 async fn test_error_in_pipeline() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -247,7 +247,7 @@ async fn test_error_in_pipeline() {
 
 #[tokio::test]
 async fn test_get_inside_transaction_is_queued() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -271,7 +271,7 @@ async fn test_get_inside_transaction_is_queued() {
 
 #[tokio::test]
 async fn test_protocol_error_after_valid_commands() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -297,7 +297,7 @@ async fn test_protocol_error_after_valid_commands() {
 
 #[tokio::test]
 async fn test_empty_array_is_ignored() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -310,7 +310,7 @@ async fn test_empty_array_is_ignored() {
 
 #[tokio::test]
 async fn test_unknown_command_quotes_plain_args() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -326,7 +326,7 @@ async fn test_unknown_command_quotes_plain_args() {
 
 #[tokio::test]
 async fn test_set_with_px_and_large_value() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -350,7 +350,7 @@ async fn test_set_with_px_and_large_value() {
 
 #[tokio::test]
 async fn test_subscribed_pipeline_keeps_reply_order() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -376,7 +376,7 @@ async fn test_subscribed_pipeline_keeps_reply_order() {
 
 #[tokio::test]
 async fn test_binary_and_shared_values_round_trip() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();
@@ -408,7 +408,7 @@ async fn test_binary_and_shared_values_round_trip() {
 
 #[tokio::test]
 async fn test_subscribe_inside_multi_is_rejected() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .unwrap();

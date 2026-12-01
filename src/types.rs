@@ -40,6 +40,7 @@ pub enum Command {
     PSync,
     ReplConf,
     RPush,
+    Select,
     Set,
     Subscribe,
     Type,
