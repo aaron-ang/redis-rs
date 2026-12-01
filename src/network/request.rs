@@ -23,6 +23,9 @@ pub struct Request {
     raw: Bytes,
     /// Command name followed by its arguments.
     parts: SmallVec<[Bytes; INLINE_ARGS]>,
+    /// Where the frame starts among the bytes consumed by its batch,
+    /// counting skipped empty arrays. A replica uses it for its offset.
+    offset: usize,
 }
 
 impl Request {
@@ -44,6 +47,16 @@ impl Request {
         &self.raw
     }
 
+    /// Where the frame starts among the bytes its batch consumed.
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub(super) fn shift_offset(&mut self, by: usize) {
+        self.offset += by;
+    }
+
     /// Copy this request into its own allocation, so holding it (e.g. queued
     /// in MULTI) does not keep the whole read buffer it came from alive.
     ///
@@ -54,7 +67,7 @@ impl Request {
         let mut requests = Vec::with_capacity(1);
         split_requests(&mut BytesMut::from(&self.raw[..]), &mut requests)
             .ok()
-            .and_then(|()| requests.pop())
+            .and_then(|_| requests.pop())
             .expect("a parsed frame parses again")
     }
 }
@@ -94,8 +107,9 @@ pub struct RequestParser {
 const INLINE_FRAMES: usize = 16;
 
 impl RequestParser {
-    /// Move every complete request at the front of `buf` into `out`. Empty
-    /// arrays are skipped, as Redis does; a partial frame stays in `buf`.
+    /// Move every complete request at the front of `buf` into `out` and
+    /// return the number of bytes consumed. Empty arrays are skipped, as
+    /// Redis does, but still count as consumed; a partial frame stays in `buf`.
     ///
     /// All complete frames are split off as one shared chunk, and each
     /// request's arguments are slices of it: nothing is copied.
@@ -104,7 +118,11 @@ impl RequestParser {
     /// Returns `ParseError` if the first frame is malformed. A malformed
     /// frame after complete ones is reported on the next call, so the
     /// commands before it still run.
-    pub fn split(&mut self, buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
+    pub fn split(
+        &mut self,
+        buf: &mut BytesMut,
+        out: &mut Vec<Request>,
+    ) -> Result<usize, ParseError> {
         let mut frames = SmallVec::<[Frame; INLINE_FRAMES]>::new();
         let mut consumed = 0;
         let mut has_request = false;
@@ -141,11 +159,12 @@ impl RequestParser {
                         .iter()
                         .map(|&(from, to)| chunk.slice(start + from..start + to))
                         .collect(),
+                    offset: start,
                 });
             }
             start = end;
         }
-        Ok(())
+        Ok(consumed)
     }
 }
 
@@ -154,7 +173,7 @@ impl RequestParser {
 ///
 /// # Errors
 /// Returns `ParseError` if the first frame is malformed.
-pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<(), ParseError> {
+pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<usize, ParseError> {
     RequestParser::default().split(buf, out)
 }
 
@@ -240,7 +259,7 @@ fn parse_header(
 mod tests {
     use super::*;
 
-    fn split(input: &[u8]) -> (Result<(), ParseError>, Vec<Request>, BytesMut) {
+    fn split(input: &[u8]) -> (Result<usize, ParseError>, Vec<Request>, BytesMut) {
         let mut buf = BytesMut::from(input);
         let mut out = Vec::new();
         let result = split_requests(&mut buf, &mut out);
@@ -284,10 +303,13 @@ mod tests {
 
     #[test]
     fn skips_empty_and_null_arrays() {
-        let (result, out, rest) = split(b"*0\r\n*-1\r\n*1\r\n$4\r\nPING\r\n");
-        result.unwrap();
+        let input = b"*0\r\n*-1\r\n*1\r\n$4\r\nPING\r\n*0\r\n";
+        let (result, out, rest) = split(input);
+        // Skipped arrays still count towards the bytes consumed and offsets.
+        assert_eq!(result.unwrap(), input.len());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name(), b"PING");
+        assert_eq!(out[0].offset(), b"*0\r\n*-1\r\n".len());
         assert!(rest.is_empty());
     }
 

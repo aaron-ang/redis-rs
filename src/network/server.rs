@@ -7,7 +7,7 @@ use resp::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     net::{TcpListener, TcpStream},
-    time::{sleep, Duration, Instant},
+    time::{timeout, Duration},
 };
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
@@ -18,12 +18,11 @@ use crate::types::{Command, QuotedArgs, RedisError, StringRecord, XReadBlockType
 
 use super::args::{arg_str, Args};
 use super::connection::Connection;
-use super::replication::ReplicaType;
+use super::replication::{ReplicaType, ReplicationHub};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::ParseError;
 
-pub const REPL_OFFSET: usize = 0;
 pub const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 pub const EMPTY_RDB_B64: &str = "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJpdHPAQPoFY3RpbWXCbQi8ZfoIdXNlZC1tZW3CsMQQAPoIYW9mLWJhc2XAAP/wbjv+wP9aog==";
 
@@ -255,6 +254,7 @@ impl Server {
             Command::PSync => Response::Replicate,
             Command::ReplConf => Value::String("OK".into()).into(),
             Command::RPush => self.handle_rpush(args)?.into(),
+            Command::Select => handle_select(args)?.into(),
             Command::Set => {
                 self.handle_set(args)?;
                 Response::Static(b"+OK\r\n")
@@ -277,12 +277,8 @@ impl Server {
         };
 
         if command.is_write() {
-            if self.config.role == ReplicaType::Leader && self.config.replication.has_replicas() {
-                // A copy, so queued replica messages do not pin the client's read buffer.
-                self.config
-                    .replication
-                    .publish(&Bytes::copy_from_slice(request.raw()));
-                self.config.replication.incr_num_commands();
+            if self.config.role == ReplicaType::Leader {
+                self.config.replication.publish(request.raw());
             }
             if let Some(aof) = &self.config.aof {
                 aof.append(request.raw())?;
@@ -468,8 +464,9 @@ impl Server {
     // INFO
     fn handle_info(&self) -> Value {
         let value = format!(
-            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{REPL_OFFSET}",
-            self.config.role
+            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}",
+            self.config.role,
+            self.config.replication.offset()
         );
         Value::Bulk(value)
     }
@@ -520,7 +517,8 @@ impl Server {
     /// PSYNC: send a full resync, then stream write commands to this
     /// connection, which is now a replica, until it closes.
     async fn start_replication(&mut self) -> Result<()> {
-        let msg = Value::String(format!("FULLRESYNC {REPL_ID} {REPL_OFFSET}"));
+        let offset = self.config.replication.offset();
+        let msg = Value::String(format!("FULLRESYNC {REPL_ID} {offset}"));
         let rdb = BASE64_STANDARD.decode(EMPTY_RDB_B64)?;
         let rdb_msg = format!("${}\r\n", rdb.len());
 
@@ -528,7 +526,10 @@ impl Server {
         self.conn.write_all(rdb_msg.as_bytes()).await?;
         self.conn.write_all(&rdb).await?;
         self.conn.flush().await?;
-        self.config.replication.run_replica(&mut self.conn).await
+        self.config
+            .replication
+            .run_replica(&mut self.conn, offset)
+            .await
     }
 
     // SUBSCRIBE channel [channel ...]
@@ -635,36 +636,32 @@ impl Server {
     }
 
     // WAIT numreplicas timeout
+    // WAIT numreplicas timeout
     async fn handle_wait(&mut self, args: &[Bytes]) -> Result<Value> {
-        if self.config.replication.get_num_commands() == 0 {
-            return Ok(Value::Integer(
-                i64::try_from(self.config.replication.num_replicas()).unwrap_or(i64::MAX),
-            ));
-        }
-
         args.exact_len(2)?;
         let num_replicas: usize = args.bulk(0)?.parse()?;
         let timeout_ms: u64 = args.bulk(1)?.parse()?;
-
-        // Ask all replicas to send ACKs.
-        self.config.replication.publish(&Bytes::from_static(
-            b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n",
-        ));
-
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut num_ack;
-
-        loop {
-            num_ack = self.config.replication.get_num_ack();
-            if num_ack >= num_replicas || Instant::now() >= deadline {
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
+        let hub = &self.config.replication;
+        // Every write so far must be acknowledged.
+        let target = hub.offset();
+        let count = |hub: &ReplicationHub| i64::try_from(hub.num_acked(target)).unwrap_or(i64::MAX);
+        if hub.num_acked(target) >= num_replicas {
+            return Ok(Value::Integer(count(hub)));
         }
 
-        self.config.replication.reset();
-
-        Ok(Value::Integer(i64::try_from(num_ack).unwrap_or(i64::MAX)))
+        hub.publish(b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
+        let enough = async {
+            while hub.num_acked(target) < num_replicas {
+                hub.ack_received().await;
+            }
+        };
+        // A timeout of 0 waits forever, as in Redis.
+        if timeout_ms == 0 {
+            enough.await;
+        } else {
+            let _ = timeout(Duration::from_millis(timeout_ms), enough).await;
+        }
+        Ok(Value::Integer(count(hub)))
     }
 
     // XRANGE key start end
@@ -898,6 +895,16 @@ pub fn extract_command(request: &Request) -> Result<Command> {
 fn handle_echo(args: &[Bytes]) -> Result<Value> {
     args.exact_len(1)?;
     Ok(Value::BufBulk(args[0].to_vec()))
+}
+
+// SELECT index. Only database 0 exists.
+fn handle_select(args: &[Bytes]) -> Result<Value> {
+    args.exact_len(1)?;
+    match arg_str(&args[0])?.parse::<i64>() {
+        Ok(0) => Ok(Value::String("OK".into())),
+        Ok(_) => bail!("ERR DB index is out of range"),
+        Err(_) => bail!("ERR value is not an integer or out of range"),
+    }
 }
 
 /// Command handlers shared between `Server` and `Follower`.

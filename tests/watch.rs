@@ -41,7 +41,7 @@ async fn read_all(stream: &mut TcpStream) -> String {
 
 #[tokio::test]
 async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut a = connect(port).await;
     let mut b = connect(port).await;
 
@@ -78,7 +78,7 @@ async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
 
 #[tokio::test]
 async fn exec_commits_when_watched_key_is_unchanged() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut a = connect(port).await;
 
     send(&mut a, &cmd(&["SET", "k", "1"])).await;
@@ -100,7 +100,7 @@ async fn exec_commits_when_watched_key_is_unchanged() {
 
 #[tokio::test]
 async fn exec_aborts_when_watched_key_is_modified_by_blpop() {
-    let port = common::start_server();
+    let port = common::start_server(None);
     let mut a = connect(port).await;
     let mut b = connect(port).await;
 

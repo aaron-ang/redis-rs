@@ -106,6 +106,23 @@ impl Store {
         }
     }
 
+    /// Replace the whole dataset with the contents of an RDB file, as a
+    /// replica does on a full resync. Every watched key counts as modified.
+    ///
+    /// # Errors
+    /// Returns an error if the RDB cannot be parsed; the store is unchanged.
+    pub fn load_rdb(&self, rdb: &[u8]) -> Result<()> {
+        let entries = rdb::load(rdb)?;
+        *self.entries.borrow_mut() = entries
+            .into_iter()
+            .map(|(key, data)| (Key::from(key), data))
+            .collect();
+        for flag in self.watchers.borrow().values().flatten() {
+            flag.set(true);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_shared(self) -> Rc<Self> {
         Rc::new(self)
