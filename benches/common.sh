@@ -49,8 +49,20 @@ memtier() {
 }
 
 ensure_port_free() {
-    # A plain TCP connect: returns at once whether or not the listener speaks RESP.
-    if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+    # A plain TCP connect, run in the background so a host that drops packets
+    # cannot hang the check. A refused connection exits at once.
+    (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null &
+    local pid=$! tries=0
+    while kill -0 "${pid}" 2>/dev/null && ((tries++ < 20)); do
+        sleep 0.1
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null
+        wait "${pid}" 2>/dev/null
+        echo "Port ${PORT} did not answer a connect within 2s. Check it or set PORT=<free port>."
+        exit 1
+    fi
+    if wait "${pid}"; then
         echo "Port ${PORT} already has a server listening. Stop it or set PORT=<free port>."
         exit 1
     fi
