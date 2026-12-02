@@ -2,21 +2,30 @@
 //!
 //! One thread runs every command. With `--io-threads N`, `N - 1` more
 //! threads own the client sockets: each reads and parses requests, hands
-//! them to the main thread over a channel, and writes the replies it gets
-//! back. The keyspace never leaves the main thread, so it needs no locks.
+//! them to the main thread, and writes the replies it gets back. The
+//! keyspace never leaves the main thread, so it needs no locks.
+//!
+//! Like Redis, the two sides trade work in batches. Messages for all the
+//! connections of one I/O thread queue up on the sending thread and cross
+//! in a single channel send, so a thread is woken once per batch rather
+//! than once per request.
 
-use std::cell::Cell;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Poll, Waker};
 
+use ahash::RandomState;
 use anyhow::{bail, Result};
 use resp::Value;
 use tokio::{
     net::TcpStream,
     runtime,
     sync::{mpsc, Notify},
+    task::LocalSet,
 };
 
 use super::connection::Connection;
@@ -24,29 +33,190 @@ use super::reply::Reply;
 use super::request::Request;
 use super::resp::encode_into;
 
+/// A batch of parsed requests and the bytes they took, or the read error
+/// that ended the connection.
+type Batch = Result<(Vec<Request>, usize)>;
+
+type ConnId = u64;
+
+type Map<V> = HashMap<ConnId, V, RandomState>;
+
 /// Bytes pushed to a connection, rather than sent in reply to a request,
 /// that may wait unwritten on its I/O thread before the sender waits too, as
-/// it would on a full socket. Bounds what a subscriber or replica that stops
-/// reading can hold.
+/// it would on a full socket. Replies need no limit: each answers requests
+/// read, and a socket reads no more requests while a write to it waits.
 const MAX_UNWRITTEN: usize = 1024 * 1024;
 
 /// Pushed bytes not yet written, shared by both ends of a connection.
 #[derive(Default)]
 struct Unwritten {
     bytes: AtomicUsize,
-    /// Wakes the sender once `bytes` drops, or the socket closes.
+    /// The socket task has ended, or will never start.
+    closed: AtomicBool,
     drained: Notify,
 }
 
-/// A batch of parsed requests and the bytes they took, or the read error
-/// that ended the connection.
-type Batch = Result<(Vec<Request>, usize)>;
+/// Marks `Unwritten` closed and wakes its sender once dropped: when the
+/// socket task ends, even by panic, or with an `Open` that never arrives.
+struct SocketEnd(Arc<Unwritten>);
 
-enum Outbound {
+impl Drop for SocketEnd {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.drained.notify_one();
+    }
+}
+
+/// From the command thread to an I/O thread.
+enum ToIo {
+    Open(ConnId, std::net::TcpStream, SocketEnd),
+    Socket(ConnId, ToSocket),
+    /// The command thread dropped the connection.
+    Close(ConnId),
+}
+
+/// From the command thread to one socket.
+enum ToSocket {
+    /// The command thread took the last batch, so the next may be read.
+    Credit,
     /// Replies, and the requests they answer: the requests are dropped on
     /// the I/O thread, whose cache holds their buffer's reference count.
     Reply(Reply, Vec<Request>),
     Bytes(Vec<u8>),
+}
+
+/// From an I/O thread to the command thread.
+enum ToCmd {
+    Batch(ConnId, Batch),
+    /// The socket closed or failed.
+    Closed(ConnId),
+}
+
+/// The waker of one task on this thread.
+#[derive(Default)]
+struct Signal(Cell<Option<Waker>>);
+
+impl Signal {
+    fn register(&self, waker: &Waker) {
+        let waker = match self.0.take() {
+            Some(old) if old.will_wake(waker) => old,
+            _ => waker.clone(),
+        };
+        self.0.set(Some(waker));
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake();
+        }
+    }
+}
+
+/// Messages for one task on this thread.
+struct Queue<T> {
+    items: RefCell<VecDeque<T>>,
+    closed: Cell<bool>,
+    signal: Signal,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self {
+            items: RefCell::default(),
+            closed: Cell::new(false),
+            signal: Signal::default(),
+        }
+    }
+}
+
+impl<T> Queue<T> {
+    fn push(&self, item: T) {
+        self.items.borrow_mut().push_back(item);
+        self.signal.wake();
+    }
+
+    fn close(&self) {
+        self.closed.set(true);
+        self.signal.wake();
+    }
+
+    /// The next item, or `None` once the queue is closed and drained.
+    /// Cancel-safe.
+    async fn recv(&self) -> Option<T> {
+        poll_fn(|cx| {
+            if let Some(item) = self.items.borrow_mut().pop_front() {
+                return Poll::Ready(Some(item));
+            }
+            if self.closed.get() {
+                return Poll::Ready(None);
+            }
+            self.signal.register(cx.waker());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Messages sent to the other thread at once, unless the batch ends
+/// first. Matches Redis' `IO_THREAD_MAX_PENDING_CLIENTS` of 16 clients, as a
+/// client's batch takes up to two messages. Without it, an I/O thread would
+/// idle while the command thread works through every other connection.
+const MAX_BATCH: usize = 32;
+
+/// Messages for the other thread, sent together.
+struct Outbox<T> {
+    items: RefCell<Vec<T>>,
+    signal: Signal,
+    tx: mpsc::UnboundedSender<Vec<T>>,
+}
+
+impl<T> Outbox<T> {
+    fn new(tx: mpsc::UnboundedSender<Vec<T>>) -> Self {
+        Self {
+            items: RefCell::default(),
+            signal: Signal::default(),
+            tx,
+        }
+    }
+
+    fn push(&self, msg: T) {
+        let full = {
+            let mut items = self.items.borrow_mut();
+            items.push(msg);
+            items.len() >= MAX_BATCH
+        };
+        if full {
+            self.send();
+        } else {
+            self.signal.wake();
+        }
+    }
+
+    fn send(&self) {
+        let msgs = std::mem::take(&mut *self.items.borrow_mut());
+        if !msgs.is_empty() {
+            // If the other thread has stopped, its dispatcher reports it.
+            let _ = self.tx.send(msgs);
+        }
+    }
+}
+
+/// Send what was pushed to `outbox` and not sent yet. The first push wakes
+/// this task, which then runs after the tasks that were already ready, so
+/// their messages join the same send.
+async fn flush<T>(outbox: Rc<Outbox<T>>) {
+    while !outbox.tx.is_closed() {
+        poll_fn(|cx| {
+            if outbox.items.borrow().is_empty() {
+                outbox.signal.register(cx.waker());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        outbox.send();
+    }
 }
 
 /// A client connection as the command thread sees it.
@@ -59,10 +229,9 @@ pub enum ClientConn {
 
 /// The command thread's end of a socket owned by an I/O thread.
 pub struct ThreadedConn {
-    requests: mpsc::Receiver<Batch>,
-    /// Unbounded, so the command thread never waits on a slow client; replies
-    /// are bounded by the requests read, and pushed bytes by `unwritten`.
-    replies: mpsc::UnboundedSender<Outbound>,
+    id: ConnId,
+    batches: Rc<Queue<Batch>>,
+    link: Rc<Link>,
     unwritten: Arc<Unwritten>,
 }
 
@@ -74,14 +243,7 @@ impl ClientConn {
     pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
         match self {
             ClientConn::Direct(conn) => conn.read_requests(out).await,
-            ClientConn::Threaded(conn) => match conn.requests.recv().await {
-                Some(batch) => {
-                    let (requests, consumed) = batch?;
-                    *out = requests;
-                    Ok(consumed)
-                }
-                None => bail!("Connection closed"),
-            },
+            ClientConn::Threaded(conn) => conn.read_requests(out).await,
         }
     }
 
@@ -97,7 +259,7 @@ impl ClientConn {
                 reply.clear();
             }
             ClientConn::Threaded(conn) => {
-                conn.send(Outbound::Reply(std::mem::take(reply), Vec::new()))?;
+                conn.send(ToSocket::Reply(std::mem::take(reply), Vec::new()))?;
             }
         }
         Ok(())
@@ -116,7 +278,7 @@ impl ClientConn {
         match self {
             ClientConn::Direct(_) if reply.is_empty() => Ok(()),
             ClientConn::Direct(_) => self.write_reply(reply).await,
-            ClientConn::Threaded(conn) => conn.send(Outbound::Reply(
+            ClientConn::Threaded(conn) => conn.send(ToSocket::Reply(
                 std::mem::take(reply),
                 std::mem::take(requests),
             )),
@@ -147,10 +309,24 @@ impl ClientConn {
 }
 
 impl ThreadedConn {
-    fn send(&self, msg: Outbound) -> Result<()> {
-        if self.replies.send(msg).is_err() {
+    async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
+        let Some(batch) = self.batches.recv().await else {
+            bail!("Connection closed");
+        };
+        self.link
+            .outbox
+            .push(ToIo::Socket(self.id, ToSocket::Credit));
+        let (requests, consumed) = batch?;
+        *out = requests;
+        Ok(consumed)
+    }
+
+    fn send(&self, msg: ToSocket) -> Result<()> {
+        // `closed` is set on the I/O thread before the queue hears of it.
+        if self.batches.closed.get() || self.unwritten.closed.load(Ordering::Acquire) {
             bail!("Connection closed");
         }
+        self.link.outbox.push(ToIo::Socket(self.id, msg));
         Ok(())
     }
 
@@ -159,9 +335,9 @@ impl ThreadedConn {
         self.unwritten
             .bytes
             .fetch_add(bytes.len(), Ordering::AcqRel);
-        self.send(Outbound::Bytes(bytes))?;
+        self.send(ToSocket::Bytes(bytes))?;
         while self.unwritten.bytes.load(Ordering::Acquire) > MAX_UNWRITTEN {
-            if self.replies.is_closed() {
+            if self.unwritten.closed.load(Ordering::Acquire) {
                 bail!("Connection closed");
             }
             self.unwritten.drained.notified().await;
@@ -170,44 +346,82 @@ impl ThreadedConn {
     }
 }
 
-struct NewConn {
-    stream: std::net::TcpStream,
-    requests: mpsc::Sender<Batch>,
-    replies: mpsc::UnboundedReceiver<Outbound>,
-    unwritten: Arc<Unwritten>,
+impl Drop for ThreadedConn {
+    fn drop(&mut self) {
+        self.link.conns.borrow_mut().remove(&self.id);
+        if !self.batches.closed.get() {
+            self.link.outbox.push(ToIo::Close(self.id));
+        }
+    }
 }
 
-/// The I/O threads, which take new connections in turn.
+/// The command thread's end of one I/O thread.
+struct Link {
+    outbox: Rc<Outbox<ToIo>>,
+    conns: RefCell<Map<Rc<Queue<Batch>>>>,
+    stopped: Cell<bool>,
+}
+
+/// Deliver each I/O-thread message to its connection.
+async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<ToCmd>>) {
+    while let Some(msgs) = rx.recv().await {
+        let conns = link.conns.borrow();
+        for msg in msgs {
+            match msg {
+                ToCmd::Batch(id, batch) => {
+                    if let Some(batches) = conns.get(&id) {
+                        batches.push(batch);
+                    }
+                }
+                ToCmd::Closed(id) => {
+                    if let Some(batches) = conns.get(&id) {
+                        batches.close();
+                    }
+                }
+            }
+        }
+    }
+    link.stopped.set(true);
+    for batches in link.conns.borrow().values() {
+        batches.close();
+    }
+}
+
+/// The I/O threads, which take new connections in turn. Must be started
+/// on a [`LocalSet`].
 pub struct IoThreads {
-    threads: Vec<mpsc::UnboundedSender<NewConn>>,
+    links: Vec<Rc<Link>>,
     next: Cell<usize>,
+    next_id: Cell<ConnId>,
 }
 
 impl IoThreads {
     /// # Errors
     /// Returns an error if a thread or its runtime cannot be started.
     pub fn start(count: usize) -> Result<Self> {
-        let mut threads = Vec::with_capacity(count);
+        let mut links = Vec::with_capacity(count);
         for i in 0..count {
             let runtime = runtime::Builder::new_current_thread().enable_io().build()?;
-            let (tx, mut rx) = mpsc::unbounded_channel::<NewConn>();
+            let (to_io, from_cmd) = mpsc::unbounded_channel();
+            let (to_cmd, from_io) = mpsc::unbounded_channel();
             std::thread::Builder::new()
                 .name(format!("io-thread-{}", i + 1))
                 .spawn(move || {
-                    runtime.block_on(async move {
-                        while let Some(new) = rx.recv().await {
-                            tokio::spawn(async move {
-                                let _wake = WakeOnDrop(Arc::clone(&new.unwritten));
-                                run_socket(new).await;
-                            });
-                        }
-                    });
+                    LocalSet::new().block_on(&runtime, run_io_thread(from_cmd, to_cmd));
                 })?;
-            threads.push(tx);
+            let link = Rc::new(Link {
+                outbox: Rc::new(Outbox::new(to_io)),
+                conns: RefCell::default(),
+                stopped: Cell::new(false),
+            });
+            tokio::task::spawn_local(flush(Rc::clone(&link.outbox)));
+            tokio::task::spawn_local(dispatch_to_conns(Rc::clone(&link), from_io));
+            links.push(link);
         }
         Ok(Self {
-            threads,
+            links,
             next: Cell::new(0),
+            next_id: Cell::new(0),
         })
     }
 
@@ -217,76 +431,120 @@ impl IoThreads {
     /// # Errors
     /// Returns an error if the socket cannot be moved or the thread is gone.
     pub fn assign(&self, stream: TcpStream) -> Result<ClientConn> {
-        // Only the latest batch is read ahead; the rest waits in the socket.
-        let (requests_tx, requests_rx) = mpsc::channel(1);
-        let (replies_tx, replies_rx) = mpsc::unbounded_channel();
-        let unwritten = Arc::new(Unwritten::default());
         let i = self.next.get();
-        self.next.set((i + 1) % self.threads.len());
-        let new = NewConn {
-            stream: stream.into_std()?,
-            requests: requests_tx,
-            replies: replies_rx,
-            unwritten: Arc::clone(&unwritten),
-        };
-        if self.threads[i].send(new).is_err() {
+        self.next.set((i + 1) % self.links.len());
+        let link = &self.links[i];
+        if link.stopped.get() {
             bail!("I/O thread {} has stopped", i + 1);
         }
+        let stream = stream.into_std()?;
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let batches = Rc::new(Queue::default());
+        link.conns.borrow_mut().insert(id, Rc::clone(&batches));
+        let unwritten = Arc::new(Unwritten::default());
+        link.outbox
+            .push(ToIo::Open(id, stream, SocketEnd(Arc::clone(&unwritten))));
         Ok(ClientConn::Threaded(ThreadedConn {
-            requests: requests_rx,
-            replies: replies_tx,
+            id,
+            batches,
+            link: Rc::clone(link),
             unwritten,
         }))
     }
 }
 
-/// Serve one socket on an I/O thread until the command thread drops its end.
-/// Wakes a sender waiting on `unwritten` once the socket task ends, even by
-/// panic. The replies receiver is dropped by then, so the sender sees it
-/// closed.
-struct WakeOnDrop(Arc<Unwritten>);
+type Sockets = Rc<RefCell<Map<Rc<Queue<ToSocket>>>>>;
 
-impl Drop for WakeOnDrop {
+/// Forgets a socket and tells the command thread it closed once dropped:
+/// when its task ends, even by panic.
+struct SocketTask {
+    id: ConnId,
+    sockets: Sockets,
+    outbox: Rc<Outbox<ToCmd>>,
+}
+
+impl Drop for SocketTask {
     fn drop(&mut self) {
-        self.0.drained.notify_one();
+        self.sockets.borrow_mut().remove(&self.id);
+        self.outbox.push(ToCmd::Closed(self.id));
     }
 }
 
-async fn run_socket(new: NewConn) {
-    let NewConn {
-        stream,
-        requests,
-        mut replies,
-        unwritten,
-    } = new;
+/// Serve the sockets the command thread sends until it stops.
+async fn run_io_thread(
+    mut rx: mpsc::UnboundedReceiver<Vec<ToIo>>,
+    tx: mpsc::UnboundedSender<Vec<ToCmd>>,
+) {
+    let outbox = Rc::new(Outbox::new(tx));
+    tokio::task::spawn_local(flush(Rc::clone(&outbox)));
+    let sockets: Sockets = Rc::default();
+    while let Some(msgs) = rx.recv().await {
+        for msg in msgs {
+            match msg {
+                ToIo::Open(id, stream, end) => {
+                    let inbox = Rc::new(Queue::default());
+                    sockets.borrow_mut().insert(id, Rc::clone(&inbox));
+                    let task = SocketTask {
+                        id,
+                        sockets: Rc::clone(&sockets),
+                        outbox: Rc::clone(&outbox),
+                    };
+                    tokio::task::spawn_local(async move {
+                        run_socket(id, stream, &inbox, &task.outbox, &end.0).await;
+                        drop(task);
+                    });
+                }
+                ToIo::Socket(id, msg) => {
+                    if let Some(inbox) = sockets.borrow().get(&id) {
+                        inbox.push(msg);
+                    }
+                }
+                ToIo::Close(id) => {
+                    if let Some(inbox) = sockets.borrow().get(&id) {
+                        inbox.close();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serve one socket on an I/O thread until it fails or the command thread
+/// drops its end.
+async fn run_socket(
+    id: ConnId,
+    stream: std::net::TcpStream,
+    inbox: &Queue<ToSocket>,
+    outbox: &Outbox<ToCmd>,
+    unwritten: &Unwritten,
+) {
     let Ok(stream) = TcpStream::from_std(stream) else {
         return;
     };
     let mut conn = Connection::new(stream);
     let mut batch = Vec::new();
-    // A batch the command thread has not taken yet. Waiting for it to be
-    // taken must not stop replies from being written.
-    let mut pending: Option<Batch> = None;
+    // Only the latest batch is read ahead; the rest waits in the socket.
+    let mut credit = true;
     let mut reading = true;
     loop {
         tokio::select! {
-            read = conn.read_requests(&mut batch), if reading && pending.is_none() => {
+            read = conn.read_requests(&mut batch), if reading && credit => {
                 let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
                 // After a read error, only replies (such as the error) remain.
                 reading = msg.is_ok();
-                pending = Some(msg);
+                credit = false;
+                outbox.push(ToCmd::Batch(id, msg));
             }
-            permit = requests.reserve(), if pending.is_some() => {
-                let Ok(permit) = permit else {
-                    return;
-                };
-                permit.send(pending.take().expect("guarded by the branch condition"));
-            }
-            msg = replies.recv() => {
+            msg = inbox.recv() => {
                 let written = match msg {
-                    Some(Outbound::Reply(reply, _requests)) if reply.is_empty() => Ok(()),
-                    Some(Outbound::Reply(reply, _requests)) => conn.write_reply(&reply).await,
-                    Some(Outbound::Bytes(bytes)) => {
+                    Some(ToSocket::Credit) => {
+                        credit = true;
+                        Ok(())
+                    }
+                    Some(ToSocket::Reply(reply, _requests)) if reply.is_empty() => Ok(()),
+                    Some(ToSocket::Reply(reply, _requests)) => conn.write_reply(&reply).await,
+                    Some(ToSocket::Bytes(bytes)) => {
                         let written = conn.write_all(&bytes).await;
                         let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
                         if before > MAX_UNWRITTEN {
