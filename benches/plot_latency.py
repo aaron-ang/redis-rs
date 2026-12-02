@@ -51,12 +51,29 @@ def parse_hdr_file(path):
 
 
 def label_from_path(path):
-    """Derive a legend label from the file path."""
+    """Derive a run label from the file path."""
     base = os.path.basename(path)
     name = os.path.splitext(base)[0]
     for suffix in ("_FULL_RUN_1", "_GET_command_run_1", "_SET_command_run_1"):
         name = name.replace(suffix, "")
     return name
+
+
+def split_label(label):
+    """Split "redis-rust io-threads 5" into ("redis-rust", "--io-threads 5")."""
+    name, sep, threads = label.partition(" io-threads ")
+    return name, f"--io-threads {threads}" if sep else "1 thread"
+
+
+# Categorical slots 1 and 2: one color per server, the same in every panel.
+SERVER_COLORS = ["#257de0", "#f47230"]
+TEXT = "#191919"
+TEXT_SECONDARY = "#666666"
+GRID = "#e5e5e5"
+
+
+def server_name(name):
+    return "Rust" if name == "redis-rust" else name.replace("redis v", "Redis ")
 
 
 def main():
@@ -73,44 +90,57 @@ def main():
     )
     args = parser.parse_args()
 
-    fig, ax = plt.subplots(figsize=(12, 6))
-
+    # One panel per thread setting, so each panel holds a pair to compare.
+    runs = {}
     for path in args.files:
         percentiles, values = parse_hdr_file(path)
         if not percentiles:
             print(f"Warning: no data in {path}", file=sys.stderr)
             continue
-        # X-axis: 1/(1-percentile), log scale — same as the HdrHistogram website
-        inv = [1.0 / (1.0 - p) for p in percentiles if p < 1.0]
-        values = values[: len(inv)]
-        ax.plot(inv, values, linewidth=1.5, label=label_from_path(path))
+        name, threads = split_label(label_from_path(path))
+        runs.setdefault(threads, []).append((name, percentiles, values))
+    if not runs:
+        sys.exit("No data to plot")
 
-    ax.set_xscale("log")
-    ax.set_xlabel("Percentile (%)")
-    ax.set_ylabel("Latency (ms)")
-    ax.set_title(args.title)
+    panels = sorted(runs, key=lambda t: (t != "1 thread", t))
+    names = sorted({name for series in runs.values() for name, _, _ in series})
+    names.sort(key=lambda n: n != "redis-rust")
+    colors = {n: SERVER_COLORS[i % len(SERVER_COLORS)] for i, n in enumerate(names)}
 
-    # Custom x-axis labels showing percentiles instead of raw 1/(1-p) values
+    plt.rcParams.update({"text.color": TEXT, "axes.labelcolor": TEXT})
+    fig, axes = plt.subplots(
+        1, len(panels), figsize=(6.5 * len(panels), 5.5), squeeze=False
+    )
     percentile_ticks = [1, 10, 100, 1000, 10000, 100000]
-    percentile_labels = [
-        "0%",
-        "90%",
-        "99%",
-        "99.9%",
-        "99.99%",
-        "99.999%",
-    ]
-    ax.set_xticks(percentile_ticks)
-    ax.set_xticklabels(percentile_labels)
-    ax.set_xticks([], minor=True)
-    ax.set_xlim(left=1)
-    ax.set_ylim(bottom=0)
+    percentile_labels = ["0%", "90%", "99%", "99.9%", "99.99%", "99.999%"]
 
-    ax.grid(False)
-    ax.legend()
+    for ax, threads in zip(axes[0], panels):
+        for name, percentiles, values in sorted(runs[threads], key=lambda r: names.index(r[0])):
+            # X-axis: 1/(1-percentile), log scale, as on the HdrHistogram website.
+            inv = [1.0 / (1.0 - p) for p in percentiles]
+            ax.plot(inv, values, linewidth=2, color=colors[name], label=server_name(name))
+        ax.set_title(threads, fontsize=12, color=TEXT)
+        ax.set_xscale("log")
+        ax.set_xticks(percentile_ticks)
+        ax.set_xticklabels(percentile_labels)
+        ax.set_xticks([], minor=True)
+        ax.set_xlim(left=1)
+        ax.set_ylim(bottom=0)
+        ax.set_xlabel("Percentile")
+        ax.grid(axis="y", color=GRID, linewidth=1)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(GRID)
+        ax.tick_params(colors=TEXT_SECONDARY, length=0)
+    axes[0][0].set_ylabel("Latency (ms)")
+    axes[0][0].legend(frameon=False, loc="upper left")
 
+    fig.suptitle(args.title, fontsize=14, color=TEXT)
+    fig.tight_layout()
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
-    fig.savefig(args.output, dpi=150, bbox_inches="tight")
+    fig.savefig(args.output, dpi=150, bbox_inches="tight", facecolor="white")
     print(f"Saved to {args.output}")
 
 
