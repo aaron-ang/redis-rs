@@ -65,8 +65,17 @@ def split_label(label):
     return name, f"--io-threads {threads}" if sep else "1 thread"
 
 
-# Categorical slots 1 and 2: one color per server, the same in every panel.
-SERVER_COLORS = ["#257de0", "#f47230"]
+# Categorical slots in fixed order: one color per server, the same in every panel.
+SERVER_COLORS = [
+    "#257de0",
+    "#f47230",
+    "#00b894",
+    "#f2a600",
+    "#ee7fac",
+    "#008a17",
+    "#6a4ce2",
+    "#ec4647",
+]
 TEXT = "#191919"
 TEXT_SECONDARY = "#666666"
 GRID = "#e5e5e5"
@@ -105,7 +114,9 @@ def main():
     panels = sorted(runs, key=lambda t: (t != "1 thread", t))
     names = sorted({name for series in runs.values() for name, _, _ in series})
     names.sort(key=lambda n: n != "redis-rs")
-    colors = {n: SERVER_COLORS[i % len(SERVER_COLORS)] for i, n in enumerate(names)}
+    if len(names) > len(SERVER_COLORS):
+        sys.exit(f"At most {len(SERVER_COLORS)} servers can be told apart")
+    colors = dict(zip(names, SERVER_COLORS))
 
     plt.rcParams.update({"text.color": TEXT, "axes.labelcolor": TEXT})
     fig, axes = plt.subplots(
