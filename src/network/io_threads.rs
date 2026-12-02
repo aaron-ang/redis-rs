@@ -206,16 +206,23 @@ async fn run_socket(new: NewConn) {
     };
     let mut conn = Connection::new(stream);
     let mut batch = Vec::new();
+    // A batch the command thread has not taken yet. Waiting for it to be
+    // taken must not stop replies from being written.
+    let mut pending: Option<Batch> = None;
     let mut reading = true;
     loop {
         tokio::select! {
-            read = conn.read_requests(&mut batch), if reading => {
+            read = conn.read_requests(&mut batch), if reading && pending.is_none() => {
                 let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
                 // After a read error, only replies (such as the error) remain.
                 reading = msg.is_ok();
-                if requests.send(msg).await.is_err() {
+                pending = Some(msg);
+            }
+            permit = requests.reserve(), if pending.is_some() => {
+                let Ok(permit) = permit else {
                     return;
-                }
+                };
+                permit.send(pending.take().expect("guarded by the branch condition"));
             }
             msg = replies.recv() => {
                 let written = match msg {

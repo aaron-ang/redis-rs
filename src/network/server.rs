@@ -108,7 +108,13 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
         let conn = match &threads {
-            Some(threads) => threads.assign(stream)?,
+            Some(threads) => match threads.assign(stream) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    eprintln!("Dropping connection from {addr}: {e:?}");
+                    continue;
+                }
+            },
             None => ClientConn::Direct(Connection::new(stream)),
         };
         let config = config.clone();
@@ -545,18 +551,22 @@ impl Server {
     /// PSYNC: send a full resync, then stream write commands to this
     /// connection, which is now a replica, until it closes.
     async fn start_replication(&mut self) -> Result<()> {
-        let offset = self.config.replication.offset();
+        let hub = Rc::clone(&self.config.replication);
+        let (id, offset, rx) = hub.register();
+        if let Err(e) = self.send_snapshot(offset).await {
+            hub.unregister(id);
+            return Err(e);
+        }
+        hub.run_replica(&mut self.conn, id, rx).await
+    }
+
+    async fn send_snapshot(&mut self, offset: usize) -> Result<()> {
         let msg = Value::String(format!("FULLRESYNC {REPL_ID} {offset}"));
         let rdb = BASE64_STANDARD.decode(EMPTY_RDB_B64)?;
         let rdb_msg = format!("${}\r\n", rdb.len());
-
         self.conn.write_value(&msg).await?;
         self.conn.write_all(rdb_msg.as_bytes()).await?;
-        self.conn.write_all(&rdb).await?;
-        self.config
-            .replication
-            .run_replica(&mut self.conn, offset)
-            .await
+        self.conn.write_all(&rdb).await
     }
 
     // SUBSCRIBE channel [channel ...]
