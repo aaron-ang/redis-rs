@@ -17,6 +17,7 @@ pub fn start_server(leader_port: Option<u16>) -> u16 {
     std::thread::spawn(move || {
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
+            .on_thread_park(redis_rs::park_command_thread)
             .build()
             .unwrap();
         LocalSet::new().block_on(&runtime, async move {
