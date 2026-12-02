@@ -21,8 +21,8 @@ The server is pinned to 5 Cortex-X925 cores of a 20-core aarch64 machine, and th
 | ------------------------------- | --------- | --------- | ---------------- |
 | Redis                           | 877,554   | 914,701   | 3.42             |
 | **redis-rs**                    | 979,606   | 1,021,073 | 3.06             |
-| Redis (`--io-threads 5`)        | 2,277,280 | 2,373,678 | 1.32             |
-| **redis-rs (`--io-threads 5`)** | 3,037,241 | 3,165,808 | 0.99             |
+| Redis (`--io-threads 5`)        | 2,309,584 | 2,407,349 | 1.30             |
+| **redis-rs (`--io-threads 5`)** | 3,626,678 | 3,780,196 | 0.83             |
 
 ### Latency
 
@@ -34,8 +34,8 @@ The server is pinned to 5 Cortex-X925 cores of a 20-core aarch64 machine, and th
 | ------------------------------- | --------- | -------- | -------- | ---------- |
 | Redis                           | 1.08      | 1.07     | 2.05     | 2.48       |
 | **redis-rs**                    | 1.11      | 1.11     | 1.36     | 1.50       |
-| Redis (`--io-threads 5`)        | 0.37      | 0.34     | 0.68     | 0.72       |
-| **redis-rs (`--io-threads 5`)** | 0.34      | 0.33     | 0.57     | 0.77       |
+| Redis (`--io-threads 5`)        | 0.35      | 0.32     | 0.53     | 0.71       |
+| **redis-rs (`--io-threads 5`)** | 0.33      | 0.32     | 0.46     | 0.61       |
 
 # Features
 
