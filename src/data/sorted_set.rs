@@ -32,12 +32,8 @@ impl SortedSetRecord {
         let score_of = OrderedFloat(score);
 
         match self.by_member.get(&member_str) {
-            Some(&old_score) if old_score == score_of => {
-                // Member exists with the same score, nothing to do
-                false
-            }
+            Some(&old_score) if old_score == score_of => false,
             Some(&old_score) => {
-                // Member exists with a different score, update
                 let old_entry = Entry {
                     score: old_score,
                     member: member_str.clone(),
@@ -51,7 +47,6 @@ impl SortedSetRecord {
                 false
             }
             None => {
-                // New member, insert
                 self.by_score.insert(Entry {
                     score: score_of,
                     member: member_str.clone(),

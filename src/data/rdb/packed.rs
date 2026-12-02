@@ -84,8 +84,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Decode a listpack.
-///
 /// Layout: `<total-bytes u32><count u16> <entry>* 0xff`, where each entry is
 /// `<encoding+data><backlen>` and `backlen` stores the entry's length again
 /// so the list can be walked backwards.

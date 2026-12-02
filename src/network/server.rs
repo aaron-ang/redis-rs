@@ -14,7 +14,7 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 use crate::config::Config;
 use crate::data::{Store, StreamValue};
 use crate::geo::{encode, is_valid_coordinate};
-use crate::types::{Command, QuotedArgs, RedisError, StringRecord, XReadBlockType};
+use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::args::{arg_str, Args};
 use super::connection::Connection;
@@ -161,7 +161,7 @@ impl Server {
         let mut requests = Vec::new();
         loop {
             let read = if let ClientMode::Subscribed { subscriptions } = &mut self.mode {
-                // Subscribed mode: also forward messages from subscribed channels.
+                // Also forward messages from subscribed channels.
                 tokio::select! {
                     Some((channel, msg)) = subscriptions.next() => {
                         if let Ok(msg) = msg {
@@ -223,8 +223,6 @@ impl Server {
         })
     }
 
-    /// Run one command and return its reply.
-    ///
     /// # Errors
     /// Returns a `RedisError` for invalid commands, auth failures, or command-specific errors.
     async fn process(&mut self, command: Command, request: &Request) -> Result<Response> {
@@ -327,8 +325,7 @@ impl Server {
         let key = args.bulk(0)?;
         self.config.store.with_string(key, |rec| match rec {
             // Shares the stored value: the guard is held only for a refcount increment.
-            Some(StringRecord::String(s)) => Response::Bulk(Arc::clone(s)),
-            Some(StringRecord::Integer(i)) => Value::Bulk(i.to_string()).into(),
+            Some(value) => Response::Bulk(Arc::clone(value)),
             None => Value::Null.into(),
         })
     }
@@ -376,7 +373,6 @@ impl Server {
         }
     }
 
-    // ACL subcommand
     fn handle_acl(&self, args: &[Bytes]) -> Result<Value> {
         let subcommand = args.bulk(0)?;
         match subcommand.to_lowercase().as_str() {
@@ -485,18 +481,15 @@ impl Server {
         Ok(res)
     }
 
-    // DBSIZE
     fn handle_db_size(&self) -> Value {
         Value::Integer(i64::try_from(self.config.store.db_size()).unwrap_or(i64::MAX))
     }
 
-    // FLUSHALL
     fn handle_flushall(&self) -> Value {
         self.config.store.flushall();
         Value::String("OK".into())
     }
 
-    // INFO
     fn handle_info(&self) -> Value {
         let value = format!(
             "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}",
@@ -571,7 +564,6 @@ impl Server {
         args.min_len(1)?;
         let channels = args.bulks_from(0)?;
 
-        // Ensure we're in Subscribed mode
         if !matches!(self.mode, ClientMode::Subscribed { .. }) {
             self.mode = ClientMode::Subscribed {
                 subscriptions: StreamMap::new(),
@@ -646,7 +638,6 @@ impl Server {
         Ok(Response::Many(replies))
     }
 
-    // MULTI
     fn handle_multi(&mut self) -> Value {
         self.mode = ClientMode::Transaction {
             queued_commands: Vec::new(),
@@ -654,7 +645,6 @@ impl Server {
         Value::String("OK".into())
     }
 
-    // UNWATCH
     fn handle_unwatch(&mut self) -> Value {
         self.clear_watches();
         Value::String("OK".into())
@@ -669,7 +659,6 @@ impl Server {
         Ok(Value::String("OK".into()))
     }
 
-    // WAIT numreplicas timeout
     // WAIT numreplicas timeout
     async fn handle_wait(&mut self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
@@ -903,8 +892,6 @@ fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
         .collect()
 }
 
-/// Resolve the request's command name.
-///
 /// # Errors
 /// Returns `UnknownCommand` if the name is not a supported command.
 pub fn extract_command(request: &Request) -> Result<Command> {
