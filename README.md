@@ -17,12 +17,12 @@ The server is pinned to 5 Cortex-X925 cores of a 20-core aarch64 machine, and th
 
 300 connections, pipeline of 10.
 
-| Implementation              | Ops/sec   | KB/sec    | Avg Latency (ms) |
-| --------------------------- | --------- | --------- | ---------------- |
-| Redis                       | 881,892   | 919,222   | 3.40             |
-| **Rust**                    | 988,252   | 1,030,085 | 3.03             |
-| Redis (`--io-threads 5`)    | 2,259,572 | 2,355,220 | 1.33             |
-| **Rust (`--io-threads 5`)** | 2,873,864 | 2,995,516 | 1.04             |
+| Implementation                  | Ops/sec   | KB/sec    | Avg Latency (ms) |
+| ------------------------------- | --------- | --------- | ---------------- |
+| Redis                           | 881,892   | 919,222   | 3.40             |
+| **redis-rs**                    | 988,252   | 1,030,085 | 3.03             |
+| Redis (`--io-threads 5`)        | 2,259,572 | 2,355,220 | 1.33             |
+| **redis-rs (`--io-threads 5`)** | 2,873,864 | 2,995,516 | 1.04             |
 
 ### Latency
 
@@ -30,12 +30,12 @@ The server is pinned to 5 Cortex-X925 cores of a 20-core aarch64 machine, and th
 
 ![Latency by Percentile Distribution](assets/latency.png)
 
-| Implementation              | Mean (ms) | p50 (ms) | p99 (ms) | p99.9 (ms) |
-| --------------------------- | --------- | -------- | -------- | ---------- |
-| Redis                       | 1.06      | 1.06     | 2.04     | 2.43       |
-| **Rust**                    | 1.10      | 1.10     | 1.34     | 1.50       |
-| Redis (`--io-threads 5`)    | 0.36      | 0.34     | 0.68     | 0.72       |
-| **Rust (`--io-threads 5`)** | 0.34      | 0.34     | 0.60     | 0.83       |
+| Implementation                  | Mean (ms) | p50 (ms) | p99 (ms) | p99.9 (ms) |
+| ------------------------------- | --------- | -------- | -------- | ---------- |
+| Redis                           | 1.06      | 1.06     | 2.04     | 2.43       |
+| **redis-rs**                    | 1.10      | 1.10     | 1.34     | 1.50       |
+| Redis (`--io-threads 5`)        | 0.36      | 0.34     | 0.68     | 0.72       |
+| **redis-rs (`--io-threads 5`)** | 0.34      | 0.34     | 0.60     | 0.83       |
 
 # Features
 

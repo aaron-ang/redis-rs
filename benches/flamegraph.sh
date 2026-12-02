@@ -48,14 +48,14 @@ start_flamegraph() {
     FLAME_PID=$!
 }
 
-echo "=== Generating Flamegraph for Rust Redis Implementation ==="
+echo "=== Generating Flamegraph for redis-rs ==="
 export CARGO_PROFILE_RELEASE_DEBUG=true
 export RUSTFLAGS="-Cforce-frame-pointers=yes"
 build_rs
 start_server "${RS_BIN}" --port "${PORT}"
 
 load_data "redis-rs"
-start_flamegraph ../assets/flamegraph-rs.svg "Redis Rust Implementation"
+start_flamegraph ../assets/flamegraph-rs.svg "redis-rs"
 run_benchmark "redis-rs"
 cleanup
 
@@ -63,7 +63,7 @@ echo "=== Generating Flamegraph for Redis Server ==="
 start_server redis-server --port "${PORT}" --save "" --appendonly no
 
 load_data "baseline"
-start_flamegraph ../assets/flamegraph-redis-server.svg "Redis Baseline"
+start_flamegraph ../assets/flamegraph-redis-server.svg "Redis v$(redis_version)"
 run_benchmark "baseline"
 cleanup
 

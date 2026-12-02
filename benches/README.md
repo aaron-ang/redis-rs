@@ -28,12 +28,12 @@ RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/benchmark.sh
 
 ## Prerequisites
 
-| Tool                        | macOS                            | Linux (Debian/Ubuntu)                                                                                                                       |
-| --------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool                        | macOS                            | Linux (Debian/Ubuntu)                                                                                                                      |
+| --------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `redis-server`, `redis-cli` | `brew install redis`             | `sudo apt install redis-server` (from the [Redis apt repo](https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/)) |
-| `memtier_benchmark`         | `brew install memtier_benchmark` | `sudo apt install memtier-benchmark` (same Redis apt repo)                                                                                  |
-| `uv` (latency chart)        | `brew install uv`                | `curl -LsSf https://astral.sh/uv/install.sh \| sh`                                                                                          |
-| `flamegraph` (optional)     | `cargo install flamegraph`       | `cargo install flamegraph` (uses `perf`: `sudo apt install linux-tools-$(uname -r)`)                                                        |
+| `memtier_benchmark`         | `brew install memtier_benchmark` | `sudo apt install memtier-benchmark` (same Redis apt repo)                                                                                 |
+| `uv` (latency chart)        | `brew install uv`                | `curl -LsSf https://astral.sh/uv/install.sh \| sh`                                                                                         |
+| `flamegraph` (optional)     | `cargo install flamegraph`       | `cargo install flamegraph` (uses `perf`: `sudo apt install linux-tools-$(uname -r)`)                                                       |
 
 ## Throughput and latency
 
@@ -43,7 +43,7 @@ RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/benchmark.sh
 
 The script will:
 
-1. Run **throughput benchmarks** against both Redis baseline and Rust implementation
+1. Run **throughput benchmarks** against both Redis and redis-rs
 2. Run **latency benchmarks** against both implementations
 3. Generate HDR histogram files for detailed latency analysis
 4. Output results to the `benches/out/` directory and print a summary
@@ -61,11 +61,11 @@ Environment variables:
 | `THREADS`, `CLIENTS`, `PIPELINE`     | `6`, `50`, `10` | Throughput benchmark load                            |
 | `LATENCY_THREADS`, `LATENCY_CLIENTS` | `4`, `50`       | Latency benchmark load                               |
 | `REDIS_IO_THREADS`                   | unset           | Run Redis with `--io-threads N`                      |
-| `RS_IO_THREADS`                      | unset           | Run the Rust server with `--io-threads N`            |
+| `RS_IO_THREADS`                      | unset           | Run redis-rs with `--io-threads N`                   |
 | `KEY_MAX`                            | `1699396`       | Key space size                                       |
 | `SERVER_CPUS`, `CLIENT_CPUS`         | unset           | Linux only: pin server and memtier with `taskset -c` |
 
-Pinning reduces noise, especially on hybrid CPUs. Example: benchmark only the Rust server, with the server and the client on separate cores:
+Pinning reduces noise, especially on hybrid CPUs. Example: benchmark only redis-rs, with the server and the client on separate cores:
 
 ```bash
 TARGETS=rs SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19 ./benches/benchmark.sh
@@ -83,10 +83,10 @@ Both servers run with their defaults: commands and I/O on one thread, no pipelin
 
 On Linux this samples with `perf`. If `perf` is not allowed, lower `kernel.perf_event_paranoid` (e.g. `sudo sysctl kernel.perf_event_paranoid=1`). On macOS, `flamegraph` uses DTrace and needs `sudo`.
 
-### Rust Implementation
+### redis-rs
 
-![Rust Implementation Flamegraph](../assets/flamegraph-rs.svg)
+![redis-rs Flamegraph](../assets/flamegraph-rs.svg)
 
-### Baseline
+### Redis
 
-![Baseline Flamegraph](../assets/flamegraph-redis-server.svg)
+![Redis Flamegraph](../assets/flamegraph-redis-server.svg)
