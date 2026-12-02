@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ahash::RandomState;
 use anyhow::Result;
@@ -18,12 +19,24 @@ pub enum ReplicaType {
     Follower,
 }
 
+/// Bytes queued for one replica beyond which it is dropped, like Redis'
+/// default `client-output-buffer-limit replica` hard limit.
+const MAX_QUEUED: usize = 256 * 1024 * 1024;
+
 /// A connected replica, as the leader sees it.
 struct Replica {
-    /// Unbounded: the replica task cannot drain it while a batch runs.
+    /// Unbounded, as the replica task cannot drain it while a batch runs;
+    /// `queued` bounds it instead.
     sender: mpsc::UnboundedSender<Bytes>,
+    queued: Rc<Cell<usize>>,
     /// Last replication offset the replica acknowledged.
     acked: usize,
+}
+
+/// The stream queued for one replica.
+pub struct ReplicaFeed {
+    rx: mpsc::UnboundedReceiver<Bytes>,
+    queued: Rc<Cell<usize>>,
 }
 
 #[derive(Default)]
@@ -47,7 +60,15 @@ impl ReplicationHub {
         }
         // A copy, so queued messages do not pin the sender's read buffer.
         let msg = Bytes::copy_from_slice(msg);
-        replicas.retain(|_, replica| replica.sender.send(msg.clone()).is_ok());
+        replicas.retain(|id, replica| {
+            let queued = replica.queued.get() + msg.len();
+            if queued > MAX_QUEUED {
+                eprintln!("Dropping replica {id}: more than {MAX_QUEUED} bytes queued");
+                return false;
+            }
+            replica.queued.set(queued);
+            replica.sender.send(msg.clone()).is_ok()
+        });
     }
 
     #[must_use]
@@ -71,19 +92,21 @@ impl ReplicationHub {
 
     /// Add a replica at the current offset. Writes published from now on
     /// are queued for it, even before its snapshot has been sent.
-    pub fn register(&self) -> (usize, usize, mpsc::UnboundedReceiver<Bytes>) {
+    pub fn register(&self) -> (usize, usize, ReplicaFeed) {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let offset = self.offset.get();
         let (sender, rx) = mpsc::unbounded_channel();
+        let queued = Rc::default();
         self.replicas.borrow_mut().insert(
             id,
             Replica {
                 sender,
+                queued: Rc::clone(&queued),
                 acked: offset,
             },
         );
-        (id, offset, rx)
+        (id, offset, ReplicaFeed { rx, queued })
     }
 
     pub fn unregister(&self, id: usize) {
@@ -99,29 +122,33 @@ impl ReplicationHub {
         &self,
         conn: &mut ClientConn,
         id: usize,
-        mut rx: mpsc::UnboundedReceiver<Bytes>,
+        feed: ReplicaFeed,
     ) -> Result<()> {
+        let result = self.forward(conn, id, feed).await;
+        self.unregister(id);
+        result
+    }
+
+    async fn forward(&self, conn: &mut ClientConn, id: usize, mut feed: ReplicaFeed) -> Result<()> {
         let mut acks = Vec::new();
         loop {
             tokio::select! {
-                maybe_msg = rx.recv() => {
-                    if let Some(msg) = maybe_msg {
-                        conn.write_all(&msg).await?;
-                    } else {
-                        break;
-                    }
+                maybe_msg = feed.rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        return Ok(());
+                    };
+                    feed.queued.set(feed.queued.get() - msg.len());
+                    conn.write_all(&msg).await?;
                 }
                 read = conn.read_requests(&mut acks) => {
                     if let Err(e) = read {
                         eprintln!("Error reading ACK: {e}");
-                        break;
+                        return Ok(());
                     }
                     self.record_acks(id, &acks);
                 }
             }
         }
-        self.unregister(id);
-        Ok(())
     }
 
     /// Record `REPLCONF ACK <offset>` messages from replica `id`.
