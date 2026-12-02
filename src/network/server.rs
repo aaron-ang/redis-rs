@@ -184,6 +184,11 @@ impl Server {
                 break;
             }
 
+            if requests.len() > 1 {
+                self.config
+                    .store
+                    .prefetch_strings(requests.iter().filter_map(get_key));
+            }
             let mut out = std::mem::take(&mut self.response_buf);
             for request in &requests {
                 let command = extract_command(request);
@@ -918,6 +923,14 @@ pub fn extract_command(request: &Request) -> Result<Command> {
         String::from_utf8_lossy(request.name()).into_owned(),
         quoted
     ))
+}
+
+/// The key of a `GET` request.
+fn get_key(request: &Request) -> Option<&str> {
+    match request.args() {
+        [key] if request.name().eq_ignore_ascii_case(b"GET") => std::str::from_utf8(key).ok(),
+        _ => None,
+    }
 }
 
 /// `LPOP key`, RESP-encoded.

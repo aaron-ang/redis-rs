@@ -5,6 +5,7 @@ use std::{
     fs, io,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -180,6 +181,25 @@ impl Store {
     /// Run `f` on the string value at `key` while the map is borrowed, so the
     /// caller can read it without cloning. `f` gets `None` for a missing,
     /// expired, or non-string key. `f` must not touch the store.
+    /// Bring the entries for `keys`, and the counters of the strings they
+    /// hold, into cache before a batch of reads runs. The lookups here are
+    /// independent, so the CPU overlaps their memory accesses; done one
+    /// command at a time, each miss would wait for the last. Redis 8 does
+    /// the same for batches of commands from its I/O threads.
+    pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+        let entries = self.entries.borrow();
+        for key in keys {
+            if let Some(RedisData {
+                record: RecordType::String(StringRecord::String(value)),
+                ..
+            }) = entries.get(key)
+            {
+                // Reading the value takes its reference count, a write.
+                prefetch_for_write(Arc::as_ptr(value).cast::<u8>());
+            }
+        }
+    }
+
     /// Run `f` on the string at `key`, or on `None` if the key is missing.
     ///
     /// # Errors
@@ -621,6 +641,26 @@ impl Store {
 
         Ok(results)
     }
+}
+
+/// Hint that the cache line holding an `Arc`'s reference counts, just
+/// before its data at `data`, will be written soon.
+#[inline]
+fn prefetch_for_write(data: *const u8) {
+    // The counts are the two words before the data.
+    let counts = data.wrapping_sub(2 * std::mem::size_of::<usize>());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch is a hint: it never faults or changes memory.
+    unsafe {
+        std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) counts, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(counts.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = counts;
 }
 
 #[cfg(test)]
