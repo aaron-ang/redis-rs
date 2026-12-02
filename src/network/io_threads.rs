@@ -14,9 +14,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
@@ -163,19 +164,52 @@ impl<T> Queue<T> {
 /// idle while the command thread works through every other connection.
 const MAX_BATCH: usize = 32;
 
+/// How long a thread with nothing to do waits for a batch before it parks.
+/// The threads trade batches back and forth, so without this each would
+/// often sleep just before the other's batch arrives, then wake late.
+const PARK_SPIN: Duration = Duration::from_micros(20);
+
+/// Counts the batches sent to one thread.
+type Doorbell = Arc<AtomicU64>;
+
+/// The command thread's doorbell.
+static CMD_DOORBELL: LazyLock<Doorbell> = LazyLock::new(Doorbell::default);
+
+/// Whether I/O threads have started, so batches may reach the command thread.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Wait up to [`PARK_SPIN`] for the next batch, unless it already came.
+fn spin_before_park(doorbell: &AtomicU64) {
+    let rung = doorbell.load(Ordering::Acquire);
+    let start = Instant::now();
+    while doorbell.load(Ordering::Acquire) == rung && start.elapsed() < PARK_SPIN {
+        std::hint::spin_loop();
+    }
+}
+
+/// The command thread's park hook. Without I/O threads, nothing rings its
+/// doorbell, so it parks at once.
+pub fn park_command_thread() {
+    if STARTED.load(Ordering::Relaxed) {
+        spin_before_park(&CMD_DOORBELL);
+    }
+}
+
 /// Messages for the other thread, sent together.
 struct Outbox<T> {
     items: RefCell<Vec<T>>,
     signal: Signal,
     tx: mpsc::UnboundedSender<Vec<T>>,
+    doorbell: Doorbell,
 }
 
 impl<T> Outbox<T> {
-    fn new(tx: mpsc::UnboundedSender<Vec<T>>) -> Self {
+    fn new(tx: mpsc::UnboundedSender<Vec<T>>, doorbell: Doorbell) -> Self {
         Self {
             items: RefCell::default(),
             signal: Signal::default(),
             tx,
+            doorbell,
         }
     }
 
@@ -197,6 +231,7 @@ impl<T> Outbox<T> {
         if !msgs.is_empty() {
             // If the other thread has stopped, its dispatcher reports it.
             let _ = self.tx.send(msgs);
+            self.doorbell.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -401,7 +436,12 @@ impl IoThreads {
     pub fn start(count: usize) -> Result<Self> {
         let mut links = Vec::with_capacity(count);
         for i in 0..count {
-            let runtime = runtime::Builder::new_current_thread().enable_io().build()?;
+            let doorbell = Doorbell::default();
+            let rung = Arc::clone(&doorbell);
+            let runtime = runtime::Builder::new_current_thread()
+                .enable_io()
+                .on_thread_park(move || spin_before_park(&rung))
+                .build()?;
             let (to_io, from_cmd) = mpsc::unbounded_channel();
             let (to_cmd, from_io) = mpsc::unbounded_channel();
             std::thread::Builder::new()
@@ -410,7 +450,7 @@ impl IoThreads {
                     LocalSet::new().block_on(&runtime, run_io_thread(from_cmd, to_cmd));
                 })?;
             let link = Rc::new(Link {
-                outbox: Rc::new(Outbox::new(to_io)),
+                outbox: Rc::new(Outbox::new(to_io, doorbell)),
                 conns: RefCell::default(),
                 stopped: Cell::new(false),
             });
@@ -418,6 +458,7 @@ impl IoThreads {
             tokio::task::spawn_local(dispatch_to_conns(Rc::clone(&link), from_io));
             links.push(link);
         }
+        STARTED.store(true, Ordering::Relaxed);
         Ok(Self {
             links,
             next: Cell::new(0),
@@ -476,7 +517,7 @@ async fn run_io_thread(
     mut rx: mpsc::UnboundedReceiver<Vec<ToIo>>,
     tx: mpsc::UnboundedSender<Vec<ToCmd>>,
 ) {
-    let outbox = Rc::new(Outbox::new(tx));
+    let outbox = Rc::new(Outbox::new(tx, Arc::clone(&CMD_DOORBELL)));
     tokio::task::spawn_local(flush(Rc::clone(&outbox)));
     let sockets: Sockets = Rc::default();
     while let Some(msgs) = rx.recv().await {

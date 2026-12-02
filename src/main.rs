@@ -59,9 +59,13 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
 }
 
 /// Like Redis, one thread runs every command, so the keyspace needs no locks.
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    LocalSet::new().run_until(run()).await
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        // Waits briefly for the I/O threads before sleeping.
+        .enable_all()
+        .on_thread_park(redis_rs::park_command_thread)
+        .build()?
+        .block_on(LocalSet::new().run_until(run()))
 }
 
 async fn run() -> Result<()> {
