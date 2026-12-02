@@ -107,6 +107,10 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     loop {
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
+        // Like Redis: a reply must not wait for the ACK of the previous one.
+        if let Err(e) = stream.set_nodelay(true) {
+            eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
+        }
         let conn = match &threads {
             Some(threads) => match threads.assign(stream) {
                 Ok(conn) => conn,
