@@ -73,7 +73,7 @@ run_suite() {
 
 mkdir -p out
 
-OURS="redis-rust"
+OURS="redis-rs"
 BASELINE="redis v$(redis_version 2>/dev/null || echo unknown)"
 REDIS_ARGS=(--port "${PORT}" --save "" --appendonly no)
 if [[ -n "${REDIS_IO_THREADS}" ]]; then

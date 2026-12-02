@@ -60,7 +60,7 @@ def label_from_path(path):
 
 
 def split_label(label):
-    """Split "redis-rust io-threads 5" into ("redis-rust", "--io-threads 5")."""
+    """Split "redis-rs io-threads 5" into ("redis-rs", "--io-threads 5")."""
     name, sep, threads = label.partition(" io-threads ")
     return name, f"--io-threads {threads}" if sep else "1 thread"
 
@@ -73,7 +73,7 @@ GRID = "#e5e5e5"
 
 
 def server_name(name):
-    return "Rust" if name == "redis-rust" else name.replace("redis v", "Redis ")
+    return "redis-rs" if name == "redis-rs" else name.replace("redis v", "Redis ")
 
 
 def main():
@@ -104,7 +104,7 @@ def main():
 
     panels = sorted(runs, key=lambda t: (t != "1 thread", t))
     names = sorted({name for series in runs.values() for name, _, _ in series})
-    names.sort(key=lambda n: n != "redis-rust")
+    names.sort(key=lambda n: n != "redis-rs")
     colors = {n: SERVER_COLORS[i % len(SERVER_COLORS)] for i, n in enumerate(names)}
 
     plt.rcParams.update({"text.color": TEXT, "axes.labelcolor": TEXT})
