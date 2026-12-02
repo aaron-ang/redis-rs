@@ -14,7 +14,6 @@ REDIS_IO_THREADS="${REDIS_IO_THREADS:-}"
 # Our I/O threads, counted the same way. Unset: all work on one thread.
 RS_IO_THREADS="${RS_IO_THREADS:-}"
 
-# Move into benches directory if not already there
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 # shellcheck source=common.sh

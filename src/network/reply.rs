@@ -14,6 +14,10 @@ use super::resp::{encode_bulk_bytes, encode_header, encode_into};
 
 /// Values at least this long are sent by reference rather than copied.
 /// Below it, a copy is cheaper than an extra `iovec` entry.
+///
+/// Redis and Valkey share only from 16 KiB (64 KiB with I/O threads), but
+/// their reference path costs more than one reference-count update, and
+/// with I/O threads a copy makes the command thread read the whole value.
 const SHARE_MIN_LEN: usize = 512;
 
 /// RESP-encoded replies for one batch of requests.
@@ -31,7 +35,6 @@ impl Reply {
         self.buf.is_empty() && self.shared.is_empty()
     }
 
-    /// Empty the buffer, keeping its capacity and releasing shared values.
     pub fn clear(&mut self) {
         self.buf.clear();
         self.shared.clear();
@@ -60,13 +63,11 @@ impl Reply {
         self.buf.extend_from_slice(b"\r\n");
     }
 
-    /// The reply as contiguous bytes, if nothing is held by reference.
     #[must_use]
     pub fn as_contiguous(&self) -> Option<&[u8]> {
         self.shared.is_empty().then_some(self.buf.as_slice())
     }
 
-    /// The reply as a list of slices, in wire order.
     #[must_use]
     pub fn io_slices(&self) -> SmallVec<[IoSlice<'_>; 32]> {
         let mut slices = SmallVec::with_capacity(2 * self.shared.len() + 1);

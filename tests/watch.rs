@@ -45,11 +45,9 @@ async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
     let mut a = connect(port).await;
     let mut b = connect(port).await;
 
-    // Seed the key.
     send(&mut a, &cmd(&["SET", "k", "1"])).await;
     let _ = read_all(&mut a).await;
 
-    // Client A watches k, then enters MULTI and queues a SET.
     send(&mut a, &cmd(&["WATCH", "k"])).await;
     send(&mut a, &cmd(&["MULTI"])).await;
     send(&mut a, &cmd(&["SET", "k", "from-a"])).await;
@@ -59,7 +57,6 @@ async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
     send(&mut b, &cmd(&["SET", "k", "from-b"])).await;
     let _ = read_all(&mut b).await;
 
-    // Client A EXEC must return NullArray (*-1\r\n).
     send(&mut a, &cmd(&["EXEC"])).await;
     let resp = read_all(&mut a).await;
     assert!(
@@ -67,7 +64,6 @@ async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
         "expected null array, got {resp:?}"
     );
 
-    // Confirm k was not overwritten by the aborted transaction.
     send(&mut a, &cmd(&["GET", "k"])).await;
     let resp = read_all(&mut a).await;
     assert!(
@@ -104,7 +100,6 @@ async fn exec_aborts_when_watched_key_is_modified_by_blpop() {
     let mut a = connect(port).await;
     let mut b = connect(port).await;
 
-    // Seed a list with one element.
     send(&mut a, &cmd(&["RPUSH", "q", "first"])).await;
     let _ = read_all(&mut a).await;
 

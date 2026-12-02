@@ -108,7 +108,6 @@ fn setup_reuses_existing_manifest_incr_filename() {
         written,
         b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n".to_vec()
     );
-    // The default-named file should NOT have been created or written.
     assert!(!aof_dir.join("appendonly.aof.1.incr.aof").exists());
 }
 

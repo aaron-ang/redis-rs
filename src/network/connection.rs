@@ -14,7 +14,8 @@ use super::reply::Reply;
 use super::request::{Request, RequestParser};
 use super::resp::{encode_into, find_crlf};
 
-/// Initial and minimum free space for a read buffer.
+/// Initial and minimum free space for a read buffer. Matches Redis'
+/// `PROTO_IOBUF_LEN`.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 pub struct Connection {
@@ -36,7 +37,7 @@ impl Connection {
         }
     }
 
-    /// Read more bytes from the socket straight into `buffer`. Cancel-safe.
+    /// Cancel-safe.
     async fn fill_buffer(&mut self) -> Result<()> {
         // Reclaims consumed space at the front before growing, once the
         // previous batch's requests (which share that memory) are dropped.
@@ -118,7 +119,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Write `reply`, sending shared values straight from the store.
     pub async fn write_reply(&mut self, reply: &Reply) -> Result<()> {
         if let Some(bytes) = reply.as_contiguous() {
             return self.write_all(bytes).await;

@@ -7,14 +7,12 @@ pub fn encode_header(prefix: u8, len: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n");
 }
 
-/// Encode `bytes` as a RESP bulk string into `out`.
 pub fn encode_bulk_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     encode_header(b'$', bytes.len(), out);
     out.extend_from_slice(bytes);
     out.extend_from_slice(b"\r\n");
 }
 
-/// Encode a RESP Value directly into an existing buffer, avoiding intermediate allocation.
 pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Null => out.extend_from_slice(b"$-1\r\n"),
@@ -47,7 +45,6 @@ pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
 
 /// Largest bulk string or array length accepted: Redis' default `proto-max-bulk-len`.
 const MAX_LEN: usize = 512 * 1024 * 1024;
-/// Digits in the largest accepted length.
 const MAX_LEN_DIGITS: usize = MAX_LEN.ilog10() as usize + 1;
 /// Longest valid `*<len>\r\n` / `$<len>\r\n` line. Longer input without a
 /// CRLF can never parse.
