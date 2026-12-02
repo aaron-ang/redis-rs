@@ -18,7 +18,7 @@ Both benchmarks use GET only, 1024-byte values, ~1.7M keys and 60-second runs.
 | Throughput | 6       | 50 each, 300 total | 10       |
 | Latency    | 4       | 50 each, 200 total | 1        |
 
-They come from:
+Each published figure is the median of three runs of:
 
 ```bash
 export SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19
