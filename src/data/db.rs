@@ -3,6 +3,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     fs, io,
+    num::NonZeroU64,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -20,39 +21,46 @@ use tokio::{
 };
 
 use crate::geo::{decode, get_distance};
-use crate::types::{RedisError, StringRecord, XReadBlockType};
+use crate::types::{RedisError, XReadBlockType};
 
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
 
-pub enum RecordType {
-    String(StringRecord),
-    Stream(StreamRecord),
+pub enum Value {
+    /// Shared so replies can send it without copying.
+    String(Arc<[u8]>),
+    // Boxed so that map buckets, which mostly hold strings, stay one cache line.
+    Stream(Box<StreamRecord>),
     List(VecDeque<String>),
-    SortedSet(SortedSetRecord),
+    SortedSet(Box<SortedSetRecord>),
 }
 
-pub struct RedisData {
-    pub(super) record: RecordType,
-    pub(super) expiry: Option<SystemTime>,
+pub struct Entry {
+    pub(super) value: Value,
+    /// Unix milliseconds, the resolution Redis keeps. Half the size of an
+    /// `Option<SystemTime>`, which keeps map buckets small.
+    pub(super) expiry: Option<NonZeroU64>,
 }
 
-impl RedisData {
-    pub fn new(record: RecordType, expiry: Option<SystemTime>) -> Self {
-        RedisData { record, expiry }
+impl Entry {
+    pub fn new(value: Value, expiry: Option<SystemTime>) -> Self {
+        Entry {
+            value,
+            expiry: expiry.map(unix_millis),
+        }
     }
 
     pub(super) fn new_stream(key: &str) -> Self {
-        RedisData {
-            record: RecordType::Stream(StreamRecord::new(key)),
+        Entry {
+            value: Value::Stream(Box::new(StreamRecord::new(key))),
             expiry: None,
         }
     }
 
     pub(super) fn new_sorted_set() -> Self {
-        RedisData {
-            record: RecordType::SortedSet(SortedSetRecord::new()),
+        Entry {
+            value: Value::SortedSet(Box::new(SortedSetRecord::new())),
             expiry: None,
         }
     }
@@ -61,8 +69,28 @@ impl RedisData {
         let Some(expiry) = self.expiry else {
             return false;
         };
-        expiry < SystemTime::now()
+        expiry.get() < unix_millis(SystemTime::now()).get()
     }
+}
+
+/// Add 1 to the decimal integer in `value`.
+fn incr(value: &mut Arc<[u8]>) -> Result<i64> {
+    let n = std::str::from_utf8(value)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|n| n.checked_add(1))
+        .ok_or(RedisError::InvalidInteger)?;
+    *value = Arc::from(itoa::Buffer::new().format(n).as_bytes());
+    Ok(n)
+}
+
+/// `time` in Unix milliseconds. Times before 1970 become 1 ms, which has
+/// already passed.
+fn unix_millis(time: SystemTime) -> NonZeroU64 {
+    let millis = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    NonZeroU64::new(millis).unwrap_or(NonZeroU64::MIN)
 }
 
 /// Store key. Keys up to 24 bytes live inline in the map bucket, so a lookup
@@ -75,7 +103,7 @@ type Map<K, V> = HashMap<K, V, RandomState>;
 /// borrow must never be held across an `.await`.
 #[derive(Default)]
 pub struct Store {
-    pub(super) entries: RefCell<Map<Key, RedisData>>,
+    pub(super) entries: RefCell<Map<Key, Entry>>,
     list_waiters: RefCell<Map<String, VecDeque<oneshot::Sender<()>>>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
 }
@@ -95,7 +123,7 @@ impl Store {
     }
 
     #[must_use]
-    pub fn new_with_entries(entries: HashMap<String, RedisData>) -> Self {
+    pub fn new_with_entries(entries: HashMap<String, Entry>) -> Self {
         Store {
             entries: RefCell::new(
                 entries
@@ -134,7 +162,6 @@ impl Store {
         let Some(wait_queue) = waiters.get_mut(key) else {
             return;
         };
-        // Notify the first waiter
         while let Some(sender) = wait_queue.pop_front() {
             if sender.send(()).is_ok() {
                 return;
@@ -178,19 +205,15 @@ impl Store {
         self.entries.borrow_mut().clear();
     }
 
-    /// Run `f` on the string value at `key` while the map is borrowed, so the
-    /// caller can read it without cloning. `f` gets `None` for a missing,
-    /// expired, or non-string key. `f` must not touch the store.
     /// Bring the entries for `keys`, and the counters of the strings they
     /// hold, into cache before a batch of reads runs. The lookups here are
     /// independent, so the CPU overlaps their memory accesses; done one
-    /// command at a time, each miss would wait for the last. Redis 8 does
-    /// the same for batches of commands from its I/O threads.
+    /// command at a time, each miss would wait for the last.
     pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
         let entries = self.entries.borrow();
         for key in keys {
-            if let Some(RedisData {
-                record: RecordType::String(StringRecord::String(value)),
+            if let Some(Entry {
+                value: Value::String(value),
                 ..
             }) = entries.get(key)
             {
@@ -201,14 +224,11 @@ impl Store {
     }
 
     /// Run `f` on the string at `key`, or on `None` if the key is missing.
+    /// `f` must not touch the store.
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
-    pub fn with_string<R>(
-        &self,
-        key: &str,
-        f: impl FnOnce(Option<&StringRecord>) -> R,
-    ) -> Result<R> {
+    pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
         let mut entries = self.entries.borrow_mut();
         let Some(entry) = entries.get(key) else {
             return Ok(f(None));
@@ -217,30 +237,29 @@ impl Store {
             entries.remove(key);
             return Ok(f(None));
         }
-        match &entry.record {
-            RecordType::String(rec) => Ok(f(Some(rec))),
+        match &entry.value {
+            Value::String(rec) => Ok(f(Some(rec))),
             _ => bail!(RedisError::WrongType),
         }
     }
 
-    pub fn set(&self, key: &str, value: StringRecord, expiry: Option<SystemTime>) {
+    pub fn set(&self, key: &str, value: Arc<[u8]>, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
-        self.entries.borrow_mut().insert(
-            Key::from(key),
-            RedisData::new(RecordType::String(value), expiry),
-        );
+        self.entries
+            .borrow_mut()
+            .insert(Key::from(key), Entry::new(Value::String(value), expiry));
     }
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-string value.
     pub fn incr(&self, key: &str) -> Result<i64> {
-        self.with_record_mut(key, |rec: &mut StringRecord| Ok((rec.incr()?, true)))
+        self.with_value_mut(key, |value: &mut Arc<[u8]>| Ok((incr(value)?, true)))
     }
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn rpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
-        let len = self.with_record_mut(key, |list: &mut VecDeque<String>| {
+        let len = self.with_value_mut(key, |list: &mut VecDeque<String>| {
             for element in elements {
                 list.push_back(element.to_string());
             }
@@ -260,10 +279,10 @@ impl Store {
         };
 
         loop {
-            // 1. Non-blocking check for data, respecting key order.
+            // Non-blocking check for data, respecting key order.
             for &key in keys {
                 let popped: Option<String> =
-                    self.with_record_get_mut(key, |list: &mut VecDeque<String>| {
+                    self.with_value_get_mut(key, |list: &mut VecDeque<String>| {
                         let popped = list.pop_front();
                         let changed = popped.is_some();
                         Ok((popped, changed))
@@ -273,7 +292,6 @@ impl Store {
                 }
             }
 
-            // 2. Register a waiter for each key
             let receivers: Vec<_> = {
                 let mut waiters = self.list_waiters.borrow_mut();
                 keys.iter()
@@ -285,7 +303,6 @@ impl Store {
                     .collect()
             };
 
-            // 3. Wait for a notification or timeout
             let wait_all = select_all(receivers);
             let Some(deadline) = deadline else {
                 let _ = wait_all.await;
@@ -299,15 +316,13 @@ impl Store {
             if time::timeout(remaining_duration, wait_all).await.is_err() {
                 return Ok(None);
             }
-
-            // 4. Loop back to check for data again
         }
     }
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<String>> {
-        self.with_record_get_mut(key, |list: &mut VecDeque<String>| {
+        self.with_value_get_mut(key, |list: &mut VecDeque<String>| {
             let mut result = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(val) = list.pop_front() {
@@ -324,7 +339,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
-        let len = self.with_record_mut(key, |list: &mut VecDeque<String>| {
+        let len = self.with_value_mut(key, |list: &mut VecDeque<String>| {
             for element in elements {
                 list.push_front(element.to_string());
             }
@@ -341,7 +356,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(Vec::new());
         };
-        let RecordType::List(list) = &entry.record else {
+        let Value::List(list) = &entry.value else {
             bail!(RedisError::WrongType);
         };
 
@@ -360,7 +375,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(0);
         };
-        let RecordType::List(list) = &entry.record else {
+        let Value::List(list) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         Ok(i64::try_from(list.len()).unwrap_or(i64::MAX))
@@ -394,11 +409,11 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return "none".into();
         };
-        let type_ = match &entry.record {
-            RecordType::String(_) => "string",
-            RecordType::Stream(_) => "stream",
-            RecordType::List(_) => "list",
-            RecordType::SortedSet(_) => "zset",
+        let type_ = match &entry.value {
+            Value::String(_) => "string",
+            Value::Stream(_) => "stream",
+            Value::List(_) => "list",
+            Value::SortedSet(_) => "zset",
         };
         type_.into()
     }
@@ -429,7 +444,7 @@ impl Store {
         let entry = entries
             .get(key)
             .ok_or_else(|| anyhow::anyhow!(RedisError::KeyNotFound))?;
-        let RecordType::Stream(stream) = &entry.record else {
+        let Value::Stream(stream) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         Ok(stream.xrange(start, end, false))
@@ -452,7 +467,7 @@ impl Store {
                 let Some(entry) = entries.get_mut(stream_key) else {
                     continue;
                 };
-                let RecordType::Stream(stream) = &mut entry.record else {
+                let Value::Stream(stream) = &mut entry.value else {
                     bail!(RedisError::WrongType);
                 };
                 if start_id == "$" {
@@ -492,7 +507,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zadd(&self, key: &str, member: &str, score: f64) -> Result<bool> {
-        self.with_record_mut(key, |s: &mut SortedSetRecord| {
+        self.with_value_mut(key, |s: &mut SortedSetRecord| {
             Ok((s.add(member, score), true))
         })
     }
@@ -504,7 +519,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(0);
         };
-        let RecordType::SortedSet(sorted_set) = &entry.record else {
+        let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         Ok(sorted_set.len())
@@ -517,7 +532,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(Vec::new());
         };
-        let RecordType::SortedSet(sorted_set) = &entry.record else {
+        let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         Ok(sorted_set.range(start, end))
@@ -530,7 +545,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(None);
         };
-        let RecordType::SortedSet(sorted_set) = &entry.record else {
+        let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         Ok(sorted_set.rank(member))
@@ -539,7 +554,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
-        self.with_record_mut(key, |s: &mut SortedSetRecord| {
+        self.with_value_mut(key, |s: &mut SortedSetRecord| {
             let removed = s.remove(members);
             Ok((removed, removed > 0))
         })
@@ -552,7 +567,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(None);
         };
-        let RecordType::SortedSet(sorted_set) = &entry.record else {
+        let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         Ok(sorted_set.score(member))
@@ -567,7 +582,7 @@ impl Store {
             let Some(entry) = entries.get(key) else {
                 return Ok(None);
             };
-            let RecordType::SortedSet(sorted_set) = &entry.record else {
+            let Value::SortedSet(sorted_set) = &entry.value else {
                 bail!(RedisError::WrongType);
             };
             (sorted_set.score(member1), sorted_set.score(member2))
@@ -591,7 +606,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(vec![None; members.len()]);
         };
-        let RecordType::SortedSet(sorted_set) = &entry.record else {
+        let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
         let positions = members
@@ -620,7 +635,7 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(Vec::new());
         };
-        let RecordType::SortedSet(sorted_set) = &entry.record else {
+        let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
 

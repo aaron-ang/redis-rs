@@ -20,7 +20,7 @@ use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u
 use self::packed::{listpack, ziplist, Element};
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord};
-use super::{RecordType, RedisData};
+use super::{Entry, Value};
 
 const MAGIC: &[u8] = b"REDIS";
 
@@ -66,7 +66,7 @@ const STREAM_ITEM_DELETED: i64 = 1 << 0;
 const STREAM_ITEM_SAMEFIELDS: i64 = 1 << 1;
 
 /// Read an RDB snapshot and return the keys of database 0.
-pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, RedisData>> {
+pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
     let mut header = [0; 9];
     r.read_exact(&mut header)?;
     ensure!(
@@ -116,32 +116,32 @@ pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, RedisData>> {
             HASH_TEMPLATE => bail!("RDB holds hashes, which redis-rs does not support"),
             value_type => {
                 let key = read_utf8(&mut r)?;
-                let record = read_value(&mut r, value_type, &key)
+                let value = read_value(&mut r, value_type, &key)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = expiry.take();
                 if db == 0 {
-                    entries.insert(key, RedisData::new(record, expiry));
+                    entries.insert(key, Entry::new(value, expiry));
                 }
             }
         }
     }
 }
 
-fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<RecordType> {
+fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<Value> {
     Ok(match value_type {
-        TYPE_STRING => RecordType::String(read_string(r)?),
-        TYPE_LIST => RecordType::List(
+        TYPE_STRING => Value::String(read_string(r)?),
+        TYPE_LIST => Value::List(
             (0..read_len(r)?)
                 .map(|_| read_utf8(r))
                 .collect::<Result<_>>()?,
         ),
-        TYPE_LIST_ZIPLIST => RecordType::List(utf8_all(ziplist(&read_bytes(r)?)?)?),
+        TYPE_LIST_ZIPLIST => Value::List(utf8_all(ziplist(&read_bytes(r)?)?)?),
         TYPE_LIST_QUICKLIST => {
             let mut list = VecDeque::new();
             for _ in 0..read_len(r)? {
                 list.extend(utf8_all(ziplist(&read_bytes(r)?)?)?);
             }
-            RecordType::List(list)
+            Value::List(list)
         }
         TYPE_LIST_QUICKLIST_2 => {
             let mut list = VecDeque::new();
@@ -152,7 +152,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<RecordTyp
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
             }
-            RecordType::List(list)
+            Value::List(list)
         }
         TYPE_ZSET | TYPE_ZSET_2 => {
             let mut set = SortedSetRecord::new();
@@ -165,15 +165,15 @@ fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<RecordTyp
                 };
                 set.add(&member, score);
             }
-            RecordType::SortedSet(set)
+            Value::SortedSet(Box::new(set))
         }
-        TYPE_ZSET_ZIPLIST => RecordType::SortedSet(sorted_set(ziplist(&read_bytes(r)?)?)?),
-        TYPE_ZSET_LISTPACK => RecordType::SortedSet(sorted_set(listpack(&read_bytes(r)?)?)?),
+        TYPE_ZSET_ZIPLIST => Value::SortedSet(Box::new(sorted_set(ziplist(&read_bytes(r)?)?)?)),
+        TYPE_ZSET_LISTPACK => Value::SortedSet(Box::new(sorted_set(listpack(&read_bytes(r)?)?)?)),
         TYPE_STREAM_LISTPACKS
         | TYPE_STREAM_LISTPACKS_2
         | TYPE_STREAM_LISTPACKS_3
         | TYPE_STREAM_LISTPACKS_4
-        | TYPE_STREAM_LISTPACKS_5 => RecordType::Stream(read_stream(r, value_type, key)?),
+        | TYPE_STREAM_LISTPACKS_5 => Value::Stream(Box::new(read_stream(r, value_type, key)?)),
         2 | 11 | 20 | 34 | 35 => bail!("sets are not supported"),
         4 | 9 | 13 | 16 | 22..=25 | 29..=32 => bail!("hashes are not supported"),
         other => bail!("RDB value type {other} is not supported"),
@@ -305,7 +305,6 @@ fn skip_idempotency_records<R: Read>(r: &mut R) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::StringRecord;
 
     #[test]
     fn missing_database_section_is_empty() {
@@ -320,22 +319,22 @@ mod tests {
         "/tests/fixtures/redis-8.12-all-types.rdb"
     ));
 
-    fn list(entries: &HashMap<String, RedisData>, key: &str) -> Vec<String> {
-        let RecordType::List(list) = &entries[key].record else {
+    fn list(entries: &HashMap<String, Entry>, key: &str) -> Vec<String> {
+        let Value::List(list) = &entries[key].value else {
             panic!("{key} is not a list");
         };
         list.iter().cloned().collect()
     }
 
-    fn sorted_set<'a>(entries: &'a HashMap<String, RedisData>, key: &str) -> &'a SortedSetRecord {
-        let RecordType::SortedSet(set) = &entries[key].record else {
+    fn sorted_set<'a>(entries: &'a HashMap<String, Entry>, key: &str) -> &'a SortedSetRecord {
+        let Value::SortedSet(set) = &entries[key].value else {
             panic!("{key} is not a sorted set");
         };
         set
     }
 
-    fn stream<'a>(entries: &'a HashMap<String, RedisData>, key: &str) -> &'a StreamRecord {
-        let RecordType::Stream(stream) = &entries[key].record else {
+    fn stream<'a>(entries: &'a HashMap<String, Entry>, key: &str) -> &'a StreamRecord {
+        let Value::Stream(stream) = &entries[key].value else {
             panic!("{key} is not a stream");
         };
         stream
@@ -353,14 +352,14 @@ mod tests {
         ];
         assert_eq!(keys, expected);
 
-        let string = |key: &str| match &entries[key].record {
-            RecordType::String(s) => s.clone(),
+        let string = |key: &str| match &entries[key].value {
+            Value::String(s) => s.clone(),
             _ => panic!("{key} is not a string"),
         };
-        assert_eq!(string("str"), "hello".into());
-        assert_eq!(string("int"), StringRecord::Integer(-42));
-        assert_eq!(string("big"), "abc".repeat(300).as_str().into()); // LZF
-        assert_eq!(string("bin"), "café".into());
+        assert_eq!(&*string("str"), b"hello");
+        assert_eq!(&*string("int"), b"-42");
+        assert_eq!(&*string("big"), "abc".repeat(300).as_bytes()); // LZF
+        assert_eq!(&*string("bin"), "café".as_bytes());
         assert!(entries["ttlkey"].expiry.is_some());
         assert!(entries["str"].expiry.is_none());
 

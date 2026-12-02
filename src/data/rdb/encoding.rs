@@ -6,8 +6,6 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Result};
 use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 
-use crate::types::StringRecord;
-
 /// A length prefix: either a plain length or one of the special string
 /// encodings that share its first byte.
 enum Length {
@@ -47,7 +45,6 @@ pub(super) fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
     }
 }
 
-/// A length or count.
 pub(super) fn read_len<R: Read>(r: &mut R) -> Result<usize> {
     Ok(usize::try_from(read_u64(r)?)?)
 }
@@ -73,11 +70,11 @@ fn read_raw<R: Read>(r: &mut R) -> Result<Raw> {
     })
 }
 
-/// A string value, keeping Redis' integer encodings as integers.
-pub(super) fn read_string<R: Read>(r: &mut R) -> Result<StringRecord> {
+/// A string value. Integer encodings become their decimal text.
+pub(super) fn read_string<R: Read>(r: &mut R) -> Result<Arc<[u8]>> {
     Ok(match read_raw(r)? {
-        Raw::Bytes(bytes) => StringRecord::String(Arc::from(bytes)),
-        Raw::Int(i) => StringRecord::Integer(i),
+        Raw::Bytes(bytes) => Arc::from(bytes),
+        Raw::Int(i) => Arc::from(itoa::Buffer::new().format(i).as_bytes()),
     })
 }
 
@@ -179,10 +176,8 @@ mod tests {
             (&[0xC1, 0x18, 0xFC][..], -1000),
             (&[0xC2, 0x60, 0x79, 0xFE, 0xFF][..], -100_000),
         ] {
-            let StringRecord::Integer(i) = read_string(&mut &rdb[..]).unwrap() else {
-                panic!("expected an integer");
-            };
-            assert_eq!(i, expected);
+            let value = read_string(&mut &rdb[..]).unwrap();
+            assert_eq!(&*value, expected.to_string().as_bytes());
         }
     }
 

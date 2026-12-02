@@ -52,7 +52,6 @@ impl StreamRecord {
         let entry_id = self.generate_entry_id(entry_id_str)?;
         self.validate_entry_id(entry_id)?;
 
-        // Notify listeners whose expected_id is less than or equal to the new entry_id
         let message = (
             self.stream_id.clone(),
             StreamValue(BTreeMap::from([(entry_id, values.clone())])),
@@ -63,9 +62,9 @@ impl StreamRecord {
                 for tx in senders {
                     let _ = tx.try_send(message.clone());
                 }
-                false // Remove this listener after notification
+                false
             } else {
-                true // Keep this listener
+                true
             }
         });
 

@@ -1,12 +1,8 @@
-use std::{fmt, str::FromStr, sync::Arc, time::Duration};
+use std::{fmt, str::FromStr, time::Duration};
 
 use anyhow::Result;
 use strum::{Display, EnumString};
 use thiserror::Error;
-
-// ============================================================================
-// CORE PROTOCOL TYPES
-// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Display, EnumString)]
 #[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
@@ -129,59 +125,6 @@ pub enum RedisError {
     InvalidCoordinates(f64, f64),
     #[error("ERR WATCH inside MULTI is not allowed")]
     WatchInsideMulti,
-}
-
-// ============================================================================
-// CORE DATA TYPES
-// ============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum StringRecord {
-    /// Binary-safe value. Shared so replies can send it without copying.
-    String(Arc<[u8]>),
-    Integer(i64),
-}
-
-impl StringRecord {
-    pub fn incr(&mut self) -> Result<i64> {
-        match self {
-            StringRecord::String(s) => {
-                let val = std::str::from_utf8(s)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .ok_or(RedisError::InvalidInteger)?
-                    .checked_add(1)
-                    .ok_or(RedisError::InvalidInteger)?;
-                *s = Arc::from(itoa::Buffer::new().format(val).as_bytes());
-                Ok(val)
-            }
-            StringRecord::Integer(i) => {
-                *i = i.checked_add(1).ok_or(RedisError::InvalidInteger)?;
-                Ok(*i)
-            }
-        }
-    }
-}
-
-impl fmt::Display for StringRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StringRecord::String(s) => f.write_str(&String::from_utf8_lossy(s)),
-            StringRecord::Integer(i) => write!(f, "{i}"),
-        }
-    }
-}
-
-impl From<&[u8]> for StringRecord {
-    fn from(value: &[u8]) -> Self {
-        StringRecord::String(Arc::from(value))
-    }
-}
-
-impl From<&str> for StringRecord {
-    fn from(value: &str) -> Self {
-        value.as_bytes().into()
-    }
 }
 
 #[derive(PartialEq)]
