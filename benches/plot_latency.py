@@ -135,7 +135,12 @@ def main():
             ax.spines[side].set_color(GRID)
         ax.tick_params(colors=TEXT_SECONDARY, length=0)
     axes[0][0].set_ylabel("Latency (ms)")
-    axes[0][0].legend(frameon=False, loc="upper left")
+    # One legend for every panel, as each may show a different set of servers.
+    handles = {}
+    for ax in axes[0]:
+        for handle, label in zip(*ax.get_legend_handles_labels()):
+            handles.setdefault(label, handle)
+    axes[0][0].legend(handles.values(), handles.keys(), frameon=False, loc="upper left")
 
     fig.suptitle(args.title, fontsize=14, color=TEXT)
     fig.tight_layout()

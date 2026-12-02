@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ahash::RandomState;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bytes::Bytes;
 use strum::Display;
 use tokio::sync::{mpsc, Notify};
@@ -28,15 +28,25 @@ struct Replica {
     /// Unbounded, as the replica task cannot drain it while a batch runs;
     /// `queued` bounds it instead.
     sender: mpsc::UnboundedSender<Bytes>,
-    queued: Rc<Cell<usize>>,
-    /// Last replication offset the replica acknowledged.
+    feed: Rc<FeedState>,
+    /// Last replication offset the replica acknowledged, 0 until it does.
     acked: usize,
+    /// Whether its snapshot has been sent, so `WAIT` may count it.
+    online: bool,
+}
+
+/// Shared by the hub and the task that forwards a replica's stream.
+#[derive(Default)]
+struct FeedState {
+    queued: Cell<usize>,
+    /// Interrupts the forwarding task once the replica is dropped.
+    dropped: Notify,
 }
 
 /// The stream queued for one replica.
 pub struct ReplicaFeed {
     rx: mpsc::UnboundedReceiver<Bytes>,
-    queued: Rc<Cell<usize>>,
+    state: Rc<FeedState>,
 }
 
 #[derive(Default)]
@@ -61,12 +71,14 @@ impl ReplicationHub {
         // A copy, so queued messages do not pin the sender's read buffer.
         let msg = Bytes::copy_from_slice(msg);
         replicas.retain(|id, replica| {
-            let queued = replica.queued.get() + msg.len();
+            let queued = replica.feed.queued.get() + msg.len();
             if queued > MAX_QUEUED {
                 eprintln!("Dropping replica {id}: more than {MAX_QUEUED} bytes queued");
+                // Also stops a write the replica is not reading.
+                replica.feed.dropped.notify_one();
                 return false;
             }
-            replica.queued.set(queued);
+            replica.feed.queued.set(queued);
             replica.sender.send(msg.clone()).is_ok()
         });
     }
@@ -81,7 +93,7 @@ impl ReplicationHub {
         self.replicas
             .borrow()
             .values()
-            .filter(|replica| replica.acked >= offset)
+            .filter(|replica| replica.online && replica.acked >= offset)
             .count()
     }
 
@@ -97,24 +109,27 @@ impl ReplicationHub {
         self.next_id.set(id + 1);
         let offset = self.offset.get();
         let (sender, rx) = mpsc::unbounded_channel();
-        let queued = Rc::default();
+        let state = Rc::new(FeedState::default());
         self.replicas.borrow_mut().insert(
             id,
             Replica {
                 sender,
-                queued: Rc::clone(&queued),
-                acked: offset,
+                feed: Rc::clone(&state),
+                // Like Redis, which counts a replica for `WAIT` only once it
+                // acknowledges the offset.
+                acked: 0,
+                online: false,
             },
         );
-        (id, offset, ReplicaFeed { rx, queued })
+        (id, offset, ReplicaFeed { rx, state })
     }
 
     pub fn unregister(&self, id: usize) {
         self.replicas.borrow_mut().remove(&id);
     }
 
-    /// Serve `conn` as registered replica `id`: forward the stream to it and
-    /// record its acknowledgements.
+    /// Serve `conn` as registered replica `id`, whose snapshot has been
+    /// sent: forward the stream to it and record its acknowledgements.
     ///
     /// # Errors
     /// Returns an error if writing to the replica fails.
@@ -124,6 +139,10 @@ impl ReplicationHub {
         id: usize,
         feed: ReplicaFeed,
     ) -> Result<()> {
+        if let Some(replica) = self.replicas.borrow_mut().get_mut(&id) {
+            // Like Redis, which counts only online replicas for `WAIT`.
+            replica.online = true;
+        }
         let result = self.forward(conn, id, feed).await;
         self.unregister(id);
         result
@@ -137,8 +156,11 @@ impl ReplicationHub {
                     let Some(msg) = maybe_msg else {
                         return Ok(());
                     };
-                    feed.queued.set(feed.queued.get() - msg.len());
-                    conn.write_all(&msg).await?;
+                    feed.state.queued.set(feed.state.queued.get() - msg.len());
+                    tokio::select! {
+                        written = conn.write_all(&msg) => written?,
+                        () = feed.state.dropped.notified() => bail!("Replica dropped: too much queued"),
+                    }
                 }
                 read = conn.read_requests(&mut acks) => {
                     if let Err(e) = read {

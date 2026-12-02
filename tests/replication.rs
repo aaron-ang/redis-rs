@@ -5,7 +5,7 @@ use std::time::Duration;
 use resp::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -68,13 +68,19 @@ async fn replica_keeps_bytes_buffered_with_the_handshake() {
     let mut received = Vec::new();
     let mut buf = vec![0; 4096];
     // Unprompted ACKs may arrive around it, with other offsets.
+    let deadline = Instant::now() + Duration::from_secs(5);
     while !received
         .windows(expected_ack.len())
         .any(|window| window == expected_ack)
     {
-        let n = timeout(Duration::from_secs(5), conn.read(&mut buf))
+        let n = timeout_at(deadline, conn.read(&mut buf))
             .await
-            .expect("ACK from the replica")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no ACK for the expected offset: {}",
+                    String::from_utf8_lossy(&received)
+                )
+            })
             .unwrap();
         assert_ne!(
             n,

@@ -89,6 +89,9 @@ pub struct Server {
     watched_keys: Vec<String>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
+    /// Replication offset just after this client's last propagated write,
+    /// which `WAIT` waits for, as Redis' `woff`.
+    write_offset: usize,
 }
 
 /// Accept connections until the listener fails, running every command on
@@ -145,6 +148,7 @@ impl Server {
             watched_keys: Vec::new(),
             dirty: Rc::default(),
             response_buf: Reply::default(),
+            write_offset: 0,
         }
     }
 
@@ -322,6 +326,7 @@ impl Server {
         if let Some(raw) = propagate {
             if self.config.role == ReplicaType::Leader {
                 self.config.replication.publish(&raw);
+                self.write_offset = self.config.replication.offset();
             }
             if let Some(aof) = &self.config.aof {
                 aof.append(&raw)?;
@@ -679,8 +684,8 @@ impl Server {
         let num_replicas: usize = args.bulk(0)?.parse()?;
         let timeout_ms: u64 = args.bulk(1)?.parse()?;
         let hub = &self.config.replication;
-        // Every write so far must be acknowledged.
-        let target = hub.offset();
+        // This client's writes must be acknowledged, not later ones.
+        let target = self.write_offset;
         let count = |hub: &ReplicationHub| i64::try_from(hub.num_acked(target)).unwrap_or(i64::MAX);
         if hub.num_acked(target) >= num_replicas {
             return Ok(Value::Integer(count(hub)));
