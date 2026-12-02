@@ -1,0 +1,92 @@
+# Benchmarks
+
+Throughput and latency benchmarks against Redis, using `memtier_benchmark` with configuration guidelines inspired by [Microsoft Azure's Redis best practices](https://learn.microsoft.com/en-us/azure/redis/best-practices-performance). Results are in the [main README](../README.md#performance-benchmarks-).
+
+Both scripts run on Linux and macOS.
+
+## Setup behind the published results
+
+- **Machine**: 20-core aarch64 (10× Cortex-X925, 10× Cortex-A725), Linux 6.17
+- **Server**: pinned to 5 Cortex-X925 cores (`SERVER_CPUS=5-9`)
+- **Client**: `memtier_benchmark` pinned to the other 15 cores (`CLIENT_CPUS=0-4,10-19`)
+- **Baseline**: Redis v8.12.0 (jemalloc-5.3.0), with `--save "" --appendonly no`
+
+Both benchmarks use GET only, 1024-byte values, ~1.7M keys and 60-second runs.
+
+| Benchmark  | Threads | Connections        | Pipeline |
+| ---------- | ------- | ------------------ | -------- |
+| Throughput | 6       | 50 each, 300 total | 10       |
+| Latency    | 4       | 50 each, 200 total | 1        |
+
+They come from:
+
+```bash
+export SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19
+./benches/benchmark.sh
+RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/benchmark.sh
+```
+
+## Prerequisites
+
+| Tool                        | macOS                            | Linux (Debian/Ubuntu)                                                                                                                       |
+| --------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `redis-server`, `redis-cli` | `brew install redis`             | `sudo apt install redis-server` (from the [Redis apt repo](https://redis.io/docs/latest/operate/oss_and_stack/install/install-stack/apt/)) |
+| `memtier_benchmark`         | `brew install memtier_benchmark` | `sudo apt install memtier-benchmark` (same Redis apt repo)                                                                                  |
+| `uv` (latency chart)        | `brew install uv`                | `curl -LsSf https://astral.sh/uv/install.sh \| sh`                                                                                          |
+| `flamegraph` (optional)     | `cargo install flamegraph`       | `cargo install flamegraph` (uses `perf`: `sudo apt install linux-tools-$(uname -r)`)                                                        |
+
+## Throughput and latency
+
+```bash
+./benches/benchmark.sh
+```
+
+The script will:
+
+1. Run **throughput benchmarks** against both Redis baseline and Rust implementation
+2. Run **latency benchmarks** against both implementations
+3. Generate HDR histogram files for detailed latency analysis
+4. Output results to the `benches/out/` directory and print a summary
+5. Generate the latency percentile chart at `assets/latency.png` from every run in `benches/out/`
+
+Servers listen on port `6380` so a system Redis on `6379` (the apt package starts one as a systemd service) is never benchmarked by mistake. The script stops if the port is already taken.
+
+Environment variables:
+
+| Variable                             | Default         | Purpose                                              |
+| ------------------------------------ | --------------- | ---------------------------------------------------- |
+| `PORT`                               | `6380`          | Port for the server under test                       |
+| `TARGETS`                            | `rs redis`      | Which servers to benchmark                           |
+| `TEST_TIME`                          | `60`            | Seconds per benchmark                                |
+| `THREADS`, `CLIENTS`, `PIPELINE`     | `6`, `50`, `10` | Throughput benchmark load                            |
+| `LATENCY_THREADS`, `LATENCY_CLIENTS` | `4`, `50`       | Latency benchmark load                               |
+| `REDIS_IO_THREADS`                   | unset           | Run Redis with `--io-threads N`                      |
+| `RS_IO_THREADS`                      | unset           | Run the Rust server with `--io-threads N`            |
+| `KEY_MAX`                            | `1699396`       | Key space size                                       |
+| `SERVER_CPUS`, `CLIENT_CPUS`         | unset           | Linux only: pin server and memtier with `taskset -c` |
+
+Pinning reduces noise, especially on hybrid CPUs. Example: benchmark only the Rust server, with the server and the client on separate cores:
+
+```bash
+TARGETS=rs SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19 ./benches/benchmark.sh
+```
+
+The latency chart includes every run in `benches/out/`, so separate invocations share one chart.
+
+## Flamegraphs
+
+```bash
+./benches/flamegraph.sh
+```
+
+Both servers run with their defaults: commands and I/O on one thread, no pipelining.
+
+On Linux this samples with `perf`. If `perf` is not allowed, lower `kernel.perf_event_paranoid` (e.g. `sudo sysctl kernel.perf_event_paranoid=1`). On macOS, `flamegraph` uses DTrace and needs `sudo`.
+
+### Rust Implementation
+
+![Rust Implementation Flamegraph](../assets/flamegraph-rs.svg)
+
+### Baseline
+
+![Baseline Flamegraph](../assets/flamegraph-redis-server.svg)
