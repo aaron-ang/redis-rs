@@ -10,8 +10,6 @@ use tokio::sync::{mpsc, Notify};
 use super::io_threads::ClientConn;
 use super::request::Request;
 
-const BROADCAST_CHANNEL_SIZE: usize = 16;
-
 #[derive(Clone, PartialEq, Display)]
 pub enum ReplicaType {
     #[strum(serialize = "master")]
@@ -22,7 +20,8 @@ pub enum ReplicaType {
 
 /// A connected replica, as the leader sees it.
 struct Replica {
-    sender: mpsc::Sender<Bytes>,
+    /// Unbounded: the replica task cannot drain it while a batch runs.
+    sender: mpsc::UnboundedSender<Bytes>,
     /// Last replication offset the replica acknowledged.
     acked: usize,
 }
@@ -48,7 +47,7 @@ impl ReplicationHub {
         }
         // A copy, so queued messages do not pin the sender's read buffer.
         let msg = Bytes::copy_from_slice(msg);
-        replicas.retain(|_, replica| replica.sender.try_send(msg.clone()).is_ok());
+        replicas.retain(|_, replica| replica.sender.send(msg.clone()).is_ok());
     }
 
     #[must_use]
@@ -70,13 +69,38 @@ impl ReplicationHub {
         self.acked.notified().await;
     }
 
-    /// Serve `conn` as a replica that has been sent everything up to
-    /// `offset`: forward the stream to it and record its acknowledgements.
+    /// Add a replica at the current offset. Writes published from now on
+    /// are queued for it, even before its snapshot has been sent.
+    pub fn register(&self) -> (usize, usize, mpsc::UnboundedReceiver<Bytes>) {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let offset = self.offset.get();
+        let (sender, rx) = mpsc::unbounded_channel();
+        self.replicas.borrow_mut().insert(
+            id,
+            Replica {
+                sender,
+                acked: offset,
+            },
+        );
+        (id, offset, rx)
+    }
+
+    pub fn unregister(&self, id: usize) {
+        self.replicas.borrow_mut().remove(&id);
+    }
+
+    /// Serve `conn` as registered replica `id`: forward the stream to it and
+    /// record its acknowledgements.
     ///
     /// # Errors
     /// Returns an error if writing to the replica fails.
-    pub async fn run_replica(&self, conn: &mut ClientConn, offset: usize) -> Result<()> {
-        let (id, mut rx) = self.register(offset);
+    pub async fn run_replica(
+        &self,
+        conn: &mut ClientConn,
+        id: usize,
+        mut rx: mpsc::UnboundedReceiver<Bytes>,
+    ) -> Result<()> {
         let mut acks = Vec::new();
         loop {
             tokio::select! {
@@ -118,23 +142,5 @@ impl ReplicationHub {
             replica.acked = replica.acked.max(offset);
         }
         self.acked.notify_waiters();
-    }
-
-    fn register(&self, offset: usize) -> (usize, mpsc::Receiver<Bytes>) {
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
-        let (sender, rx) = mpsc::channel(BROADCAST_CHANNEL_SIZE);
-        self.replicas.borrow_mut().insert(
-            id,
-            Replica {
-                sender,
-                acked: offset,
-            },
-        );
-        (id, rx)
-    }
-
-    fn unregister(&self, id: usize) {
-        self.replicas.borrow_mut().remove(&id);
     }
 }

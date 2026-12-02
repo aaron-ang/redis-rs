@@ -171,3 +171,24 @@ async fn blpop_propagates_only_the_pop() {
         "*1\r\n$1\r\nb\r\n"
     );
 }
+
+#[tokio::test]
+async fn a_long_pipeline_of_writes_keeps_the_replica() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+
+    // One batch of writes runs without yielding, so the replica cannot
+    // drain its queue until the batch is done.
+    let burst: Vec<u8> = (0..100)
+        .flat_map(|i| encode(&["SET", &format!("k{i}"), "v"]))
+        .collect();
+    leader.write_all(&burst).await.unwrap();
+    let mut replies = vec![0; b"+OK\r\n".len() * 100];
+    timeout(Duration::from_secs(5), leader.read_exact(&mut replies))
+        .await
+        .expect("replies")
+        .unwrap();
+
+    assert_eq!(wait_for_key(&mut replica, "k99").await, "$1\r\nv\r\n");
+    request(&mut leader, &["SET", "after", "1"]).await;
+    assert_eq!(wait_for_key(&mut replica, "after").await, "$1\r\n1\r\n");
+}
