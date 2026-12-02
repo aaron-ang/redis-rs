@@ -556,12 +556,12 @@ impl Server {
     /// connection, which is now a replica, until it closes.
     async fn start_replication(&mut self) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        let (id, offset, rx) = hub.register();
+        let (id, offset, feed) = hub.register();
         if let Err(e) = self.send_snapshot(offset).await {
             hub.unregister(id);
             return Err(e);
         }
-        hub.run_replica(&mut self.conn, id, rx).await
+        hub.run_replica(&mut self.conn, id, feed).await
     }
 
     async fn send_snapshot(&mut self, offset: usize) -> Result<()> {
