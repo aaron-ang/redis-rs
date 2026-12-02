@@ -3,7 +3,6 @@ use bytes::Bytes;
 
 use crate::types::RedisError;
 
-/// Borrow an argument as UTF-8 text.
 pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
     match std::str::from_utf8(arg) {
         Ok(s) => Ok(s),

@@ -110,8 +110,6 @@ fn read_resp_commands(incr_path: &Path) -> Result<(Vec<Request>, u64)> {
     Ok((commands, u64::try_from(valid)?))
 }
 
-/// Executes AOF commands against a `Store` at startup, reconstructing
-/// its state from previously persisted write commands.
 pub struct AofReplayer {
     store: Rc<Store>,
 }

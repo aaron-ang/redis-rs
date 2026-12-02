@@ -56,7 +56,6 @@ impl ReplicationHub {
         self.offset.get()
     }
 
-    /// Replicas that have acknowledged at least `offset`.
     #[must_use]
     pub fn num_acked(&self, offset: usize) -> usize {
         self.replicas

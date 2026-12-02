@@ -16,7 +16,6 @@ const INLINE_ARGS: usize = 4;
 /// buffered bytes can hold, whatever count the client declares.
 const MIN_BULK_LEN: usize = b"$0\r\n\r\n".len();
 
-/// One parsed client command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// The complete RESP frame, as received. Forwarded as-is to the AOF and replicas.
@@ -29,19 +28,16 @@ pub struct Request {
 }
 
 impl Request {
-    /// Command name, as sent by the client.
     #[must_use]
     pub fn name(&self) -> &[u8] {
         &self.parts[0]
     }
 
-    /// Arguments after the command name.
     #[must_use]
     pub fn args(&self) -> &[Bytes] {
         &self.parts[1..]
     }
 
-    /// The complete RESP-encoded frame.
     #[must_use]
     pub fn raw(&self) -> &Bytes {
         &self.raw
@@ -74,7 +70,6 @@ impl Request {
 
 /// Byte layout of one frame, relative to its start.
 struct Frame {
-    /// Length of the whole frame.
     len: usize,
     /// `(start, end)` of each bulk string's data. Empty for `*0` / `*-1`.
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
@@ -90,7 +85,6 @@ struct Partial {
     count: Option<usize>,
     /// Offset just past the last complete argument.
     pos: usize,
-    /// Arguments parsed so far.
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
     /// Buffer length needed before parsing can progress.
     need: usize,
@@ -110,9 +104,6 @@ impl RequestParser {
     /// Move every complete request at the front of `buf` into `out` and
     /// return the number of bytes consumed. Empty arrays are skipped, as
     /// Redis does, but still count as consumed; a partial frame stays in `buf`.
-    ///
-    /// All complete frames are split off as one shared chunk, and each
-    /// request's arguments are slices of it: nothing is copied.
     ///
     /// # Errors
     /// Returns `ParseError` if the first frame is malformed. A malformed

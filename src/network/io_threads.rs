@@ -20,7 +20,6 @@ use super::resp::encode_into;
 /// that ended the connection.
 type Batch = Result<(Vec<Request>, usize)>;
 
-/// Bytes on their way to a client socket.
 enum Outbound {
     /// Replies, and the requests they answer: the requests are dropped on
     /// the I/O thread, whose cache holds their buffer's reference count.
@@ -132,7 +131,6 @@ impl ThreadedConn {
     }
 }
 
-/// A socket being handed to an I/O thread, with its channel ends.
 struct NewConn {
     stream: std::net::TcpStream,
     requests: mpsc::Sender<Batch>,
@@ -146,8 +144,6 @@ pub struct IoThreads {
 }
 
 impl IoThreads {
-    /// Start `count` I/O threads.
-    ///
     /// # Errors
     /// Returns an error if a thread or its runtime cannot be started.
     pub fn start(count: usize) -> Result<Self> {

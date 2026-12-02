@@ -5,7 +5,6 @@ TEST_TIME="${TEST_TIME:-30}"
 
 FLAME_PID=""
 
-# Move into benches directory if not already there
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 # shellcheck source=common.sh
