@@ -26,6 +26,12 @@ export SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19
 RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/benchmark.sh
 ```
 
+`benchmark.sh` charts the latest run of each server and setting in `benches/out/`. For the published chart, the run with the median p99.99 was picked by hand for each server and setting, and plotted with:
+
+```bash
+uv run benches/plot_latency.py <the four *_FULL_RUN_1.txt files> -o assets/latency.png
+```
+
 ## Prerequisites
 
 | Tool                        | macOS                            | Linux (Debian/Ubuntu)                                                                                                                      |

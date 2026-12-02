@@ -6,15 +6,37 @@
 //! back. The keyspace never leaves the main thread, so it needs no locks.
 
 use std::cell::Cell;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use anyhow::{bail, Result};
 use resp::Value;
-use tokio::{net::TcpStream, runtime, sync::mpsc};
+use tokio::{
+    net::TcpStream,
+    runtime,
+    sync::{mpsc, Notify},
+};
 
 use super::connection::Connection;
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::encode_into;
+
+/// Bytes pushed to a connection, rather than sent in reply to a request,
+/// that may wait unwritten on its I/O thread before the sender waits too, as
+/// it would on a full socket. Bounds what a subscriber or replica that stops
+/// reading can hold.
+const MAX_UNWRITTEN: usize = 1024 * 1024;
+
+/// Pushed bytes not yet written, shared by both ends of a connection.
+#[derive(Default)]
+struct Unwritten {
+    bytes: AtomicUsize,
+    /// Wakes the sender once `bytes` drops, or the socket closes.
+    drained: Notify,
+}
 
 /// A batch of parsed requests and the bytes they took, or the read error
 /// that ended the connection.
@@ -38,8 +60,10 @@ pub enum ClientConn {
 /// The command thread's end of a socket owned by an I/O thread.
 pub struct ThreadedConn {
     requests: mpsc::Receiver<Batch>,
-    /// Unbounded, so the command thread never waits on a slow client.
+    /// Unbounded, so the command thread never waits on a slow client; replies
+    /// are bounded by the requests read, and pushed bytes by `unwritten`.
     replies: mpsc::UnboundedSender<Outbound>,
+    unwritten: Arc<Unwritten>,
 }
 
 impl ClientConn {
@@ -107,7 +131,7 @@ impl ClientConn {
             ClientConn::Threaded(conn) => {
                 let mut buf = Vec::new();
                 encode_into(value, &mut buf);
-                conn.send(Outbound::Bytes(buf))
+                conn.push(buf).await
             }
         }
     }
@@ -117,7 +141,7 @@ impl ClientConn {
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         match self {
             ClientConn::Direct(conn) => conn.write_all(bytes).await,
-            ClientConn::Threaded(conn) => conn.send(Outbound::Bytes(bytes.to_vec())),
+            ClientConn::Threaded(conn) => conn.push(bytes.to_vec()).await,
         }
     }
 }
@@ -129,12 +153,28 @@ impl ThreadedConn {
         }
         Ok(())
     }
+
+    /// Send bytes that answer no request, waiting while too many are unwritten.
+    async fn push(&self, bytes: Vec<u8>) -> Result<()> {
+        self.unwritten
+            .bytes
+            .fetch_add(bytes.len(), Ordering::AcqRel);
+        self.send(Outbound::Bytes(bytes))?;
+        while self.unwritten.bytes.load(Ordering::Acquire) > MAX_UNWRITTEN {
+            if self.replies.is_closed() {
+                bail!("Connection closed");
+            }
+            self.unwritten.drained.notified().await;
+        }
+        Ok(())
+    }
 }
 
 struct NewConn {
     stream: std::net::TcpStream,
     requests: mpsc::Sender<Batch>,
     replies: mpsc::UnboundedReceiver<Outbound>,
+    unwritten: Arc<Unwritten>,
 }
 
 /// The I/O threads, which take new connections in turn.
@@ -156,7 +196,10 @@ impl IoThreads {
                 .spawn(move || {
                     runtime.block_on(async move {
                         while let Some(new) = rx.recv().await {
-                            tokio::spawn(run_socket(new));
+                            tokio::spawn(async move {
+                                let _wake = WakeOnDrop(Arc::clone(&new.unwritten));
+                                run_socket(new).await;
+                            });
                         }
                     });
                 })?;
@@ -177,12 +220,14 @@ impl IoThreads {
         // Only the latest batch is read ahead; the rest waits in the socket.
         let (requests_tx, requests_rx) = mpsc::channel(1);
         let (replies_tx, replies_rx) = mpsc::unbounded_channel();
+        let unwritten = Arc::new(Unwritten::default());
         let i = self.next.get();
         self.next.set((i + 1) % self.threads.len());
         let new = NewConn {
             stream: stream.into_std()?,
             requests: requests_tx,
             replies: replies_rx,
+            unwritten: Arc::clone(&unwritten),
         };
         if self.threads[i].send(new).is_err() {
             bail!("I/O thread {} has stopped", i + 1);
@@ -190,16 +235,29 @@ impl IoThreads {
         Ok(ClientConn::Threaded(ThreadedConn {
             requests: requests_rx,
             replies: replies_tx,
+            unwritten,
         }))
     }
 }
 
 /// Serve one socket on an I/O thread until the command thread drops its end.
+/// Wakes a sender waiting on `unwritten` once the socket task ends, even by
+/// panic. The replies receiver is dropped by then, so the sender sees it
+/// closed.
+struct WakeOnDrop(Arc<Unwritten>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.drained.notify_one();
+    }
+}
+
 async fn run_socket(new: NewConn) {
     let NewConn {
         stream,
         requests,
         mut replies,
+        unwritten,
     } = new;
     let Ok(stream) = TcpStream::from_std(stream) else {
         return;
@@ -228,7 +286,14 @@ async fn run_socket(new: NewConn) {
                 let written = match msg {
                     Some(Outbound::Reply(reply, _requests)) if reply.is_empty() => Ok(()),
                     Some(Outbound::Reply(reply, _requests)) => conn.write_reply(&reply).await,
-                    Some(Outbound::Bytes(bytes)) => conn.write_all(&bytes).await,
+                    Some(Outbound::Bytes(bytes)) => {
+                        let written = conn.write_all(&bytes).await;
+                        let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+                        if before > MAX_UNWRITTEN {
+                            unwritten.drained.notify_one();
+                        }
+                        written
+                    }
                     None => return,
                 };
                 if written.is_err() {
