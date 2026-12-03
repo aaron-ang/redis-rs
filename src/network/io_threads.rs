@@ -10,7 +10,7 @@
 //! in a single channel send, so a thread is woken once per batch rather
 //! than once per request.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -175,8 +175,8 @@ const PARK_SPIN: Duration = Duration::from_micros(20);
 type Doorbell = Arc<AtomicU64>;
 
 thread_local! {
-    /// The command thread's doorbell, once it has I/O threads.
-    static CMD_DOORBELL: OnceCell<Doorbell> = const { OnceCell::new() };
+    /// The command thread's doorbell, while it has I/O threads.
+    static CMD_DOORBELL: RefCell<Option<Doorbell>> = const { RefCell::new(None) };
 }
 
 /// Wait up to [`PARK_SPIN`] for the next batch. A batch sent just before
@@ -198,7 +198,7 @@ fn spin_before_park(doorbell: &AtomicU64) {
 pub fn park_command_thread() {
     // Never fails, even once the thread-local is gone at thread exit.
     let _ = CMD_DOORBELL.try_with(|doorbell| {
-        if let Some(doorbell) = doorbell.get() {
+        if let Some(doorbell) = &*doorbell.borrow() {
             spin_before_park(doorbell);
         }
     });
@@ -443,9 +443,7 @@ impl IoThreads {
     /// # Errors
     /// Returns an error if a thread or its runtime cannot be started.
     pub fn start(count: usize) -> Result<Self> {
-        let cmd_doorbell = CMD_DOORBELL
-            .with(|doorbell| doorbell.get().cloned())
-            .unwrap_or_default();
+        let cmd_doorbell = Doorbell::default();
         let mut links = Vec::with_capacity(count);
         for i in 0..count {
             let doorbell = Doorbell::default();
@@ -474,10 +472,8 @@ impl IoThreads {
         }
         // `start` runs on the command thread, whose park hook reads this.
         // Set only once every thread has started, so a failed start leaves
-        // the hook idle.
-        CMD_DOORBELL.with(|doorbell| {
-            doorbell.get_or_init(|| cmd_doorbell);
-        });
+        // the hook idle, and cleared on drop.
+        CMD_DOORBELL.with(|doorbell| *doorbell.borrow_mut() = Some(cmd_doorbell));
         Ok(Self {
             links,
             next: Cell::new(0),
@@ -511,6 +507,13 @@ impl IoThreads {
             link: Rc::clone(link),
             unwritten,
         }))
+    }
+}
+
+impl Drop for IoThreads {
+    /// A later runtime on this thread without I/O threads parks at once.
+    fn drop(&mut self) {
+        let _ = CMD_DOORBELL.try_with(|doorbell| doorbell.borrow_mut().take());
     }
 }
 
