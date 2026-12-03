@@ -97,7 +97,8 @@ pub struct Server {
 /// Accept connections until the listener fails, running every command on
 /// this thread. With `io_threads` above 1, sockets are read and written by
 /// `io_threads - 1` extra threads, as in Redis. Must run inside a
-/// [`tokio::task::LocalSet`].
+/// [`tokio::task::LocalSet`], on a runtime built with
+/// `on_thread_park(park_command_thread)`.
 ///
 /// # Errors
 /// Returns an error if the I/O threads cannot start or accepting fails.
