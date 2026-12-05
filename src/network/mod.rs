@@ -12,7 +12,7 @@ mod server;
 
 pub use aof::{AofReplayer, AofWriter};
 pub use follower::Follower;
-pub use io_threads::park_command_thread;
+pub use io_threads::command_runtime;
 pub use pubsub::PubSub;
 pub use replication::{ReplicaType, ReplicationHub};
 pub use request::Request;

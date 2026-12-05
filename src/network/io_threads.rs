@@ -15,9 +15,9 @@ use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
@@ -46,7 +46,10 @@ type Map<V> = HashMap<ConnId, V, RandomState>;
 /// that may wait unwritten on its I/O thread before the sender waits too, as
 /// it would on a full socket. Replies need no limit: each answers requests
 /// read, and a socket reads no more requests while a write to it waits.
-const MAX_UNWRITTEN: usize = 1024 * 1024;
+/// Matches the soft limit in Redis' default `client-output-buffer-limit
+/// pubsub 32mb 8mb 60`. Redis disconnects a subscriber that stays past it
+/// for 60 seconds; here the sender waits instead, with no time limit.
+const MAX_UNWRITTEN: usize = 8 * 1024 * 1024;
 
 /// Pushed bytes not yet written, shared by both ends of a connection.
 #[derive(Default)]
@@ -164,44 +167,163 @@ impl<T> Queue<T> {
 /// idle while the command thread works through every other connection.
 const MAX_BATCH: usize = 32;
 
-/// How long a thread with nothing to do waits for a batch before it parks.
-/// The threads trade batches back and forth, so without this each would
-/// often sleep just before the other's batch arrives, then wake late. The
-/// wait does not watch sockets, so a request that arrives during it waits
-/// too.
-const PARK_SPIN: Duration = Duration::from_micros(20);
+/// The longest a thread with nothing to do waits for a batch before it
+/// parks, in nanoseconds, while the command thread is busy. The wait does
+/// not watch sockets, so requests that arrive during it pile up and cross
+/// together in the next batch rather than one or two at a time. Fewer, larger
+/// batches cost the command thread less per request, which matters only
+/// when it is busy, as NIC interrupt coalescing trades a few microseconds
+/// of latency for fewer interrupts under load.
+///
+/// The wait ends early when a batch arrives, and parks when it runs out, so
+/// it is also a spin before blocking. Spinning for as long as blocking costs
+/// costs at most twice the best possible choice (Karlin, Manasse, McGeoch
+/// and Owicki, "Competitive Randomized Algorithms for Non-Uniform Problems",
+/// SODA 1990). Blocking costs differ by machine, and a spin of `s` where
+/// blocking costs `b` costs at most `1 + max(b/s, s/b)` times the best
+/// choice, so the limit is the geometric midpoint of the likely costs: about
+/// 2 µs to wake an awake core on bare metal, and up to 200 µs on a virtual
+/// machine, where KVM by default polls an idle virtual CPU for up to 200 µs
+/// on x86 before it deschedules it. No machine in that range does worse than
+/// 11 times the best choice.
+const MAX_SPIN_NANOS: u64 = 20_000;
 
-/// Counts the batches sent to one thread.
-type Doorbell = Arc<AtomicU64>;
+/// Whether threads wait before parking, set by the command thread from its
+/// load at each park, and read by its I/O threads.
+type Coalesce = Arc<AtomicBool>;
 
-thread_local! {
-    /// The command thread's doorbell, while it has I/O threads.
-    static CMD_DOORBELL: RefCell<Option<Doorbell>> = const { RefCell::new(None) };
+/// What the command thread's park hooks use, while it has I/O threads.
+struct CmdPark {
+    doorbell: Doorbell,
+    coalesce: Coalesce,
 }
 
-/// Wait up to [`PARK_SPIN`] for the next batch. A batch sent just before
-/// the wait starts does not end it, so the wait gathers more work; ending
-/// it at once measured higher tail latency. Yields while waiting, so
-/// a thread sharing the core can run.
-fn spin_before_park(doorbell: &AtomicU64) {
-    let rung = doorbell.load(Ordering::Acquire);
-    let start = Instant::now();
-    while doorbell.load(Ordering::Acquire) == rung && start.elapsed() < PARK_SPIN {
+/// Set when a batch is sent to one thread, and cleared when that thread runs
+/// out of work.
+type Doorbell = Arc<AtomicU64>;
+
+/// Nanoseconds since the first call.
+fn clock() -> u64 {
+    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn ring(doorbell: &AtomicU64) {
+    // Skip the write while it is set, so a busy receiver's cache line is not
+    // pulled away on every batch.
+    if doorbell.load(Ordering::Relaxed) == 0 {
+        doorbell.store(1, Ordering::Release);
+    }
+}
+
+/// The command thread's load: the share of its time spent working, not
+/// waiting or parked. Kept as moving averages of the time worked and of the
+/// time between wake-ups, each moved 1/8 of the way toward every new
+/// sample, the weight TCP gives round-trip times (RFC 6298).
+struct Load {
+    /// When the thread last woke.
+    woke: Cell<Option<u64>>,
+    /// How long it worked after it last woke, until it ran out of work.
+    worked: Cell<u64>,
+    /// Average time worked per wake-up, in nanoseconds.
+    busy: Cell<u64>,
+    /// Average time between wake-ups, in nanoseconds.
+    cycle: Cell<u64>,
+}
+
+thread_local! {
+    static CMD_PARK: RefCell<Option<CmdPark>> = const { RefCell::new(None) };
+
+    static LOAD: Load = const {
+        Load {
+            woke: Cell::new(None),
+            worked: Cell::new(0),
+            busy: Cell::new(0),
+            cycle: Cell::new(0),
+        }
+    };
+}
+
+/// Before the command thread parks, decide from its load whether threads
+/// coalesce, and if so, wait for the next batch up to [`MAX_SPIN_NANOS`].
+/// Threads coalesce while it works more than half the time. In the simplest
+/// queueing model (M/M/1), that is where a request waits in the queue as
+/// long as it takes to serve, so queueing delay starts to dominate and fewer
+/// handoffs pay for the wait. Once the average falls below it, waiting only
+/// adds latency and burns CPU, so threads park at once. Time spent waiting
+/// does not count as work, so waiting cannot keep itself on.
+fn before_park(park: &CmdPark) {
+    let _ = LOAD.try_with(|load| {
+        let doorbell = &park.doorbell;
+        doorbell.store(0, Ordering::Relaxed);
+        let now = clock();
+        if let Some(woke) = load.woke.get() {
+            load.worked.set(now - woke);
+        }
+        let coalesce = load.busy.get() > load.cycle.get() / 2;
+        park.coalesce.store(coalesce, Ordering::Relaxed);
+        if coalesce {
+            spin(doorbell, now);
+        }
+    });
+}
+
+/// Before an I/O thread parks, wait for the next batch up to
+/// [`MAX_SPIN_NANOS`] if the command thread was busy when it last parked,
+/// and park at once otherwise.
+fn before_io_park(doorbell: &AtomicU64, coalesce: &AtomicBool) {
+    doorbell.store(0, Ordering::Relaxed);
+    if coalesce.load(Ordering::Relaxed) {
+        spin(doorbell, clock());
+    }
+}
+
+/// Wait from `start` until a batch is sent to this thread or
+/// [`MAX_SPIN_NANOS`] pass. A batch sent before the wait starts does not
+/// end it, so the wait gathers more work. Yields while waiting, so a thread
+/// sharing the core can run.
+fn spin(doorbell: &AtomicU64, start: u64) {
+    while doorbell.load(Ordering::Acquire) == 0 && clock() - start < MAX_SPIN_NANOS {
         std::thread::yield_now();
     }
 }
 
-/// The park hook for the runtime that runs [`serve`](super::serve), which
-/// must install it with `on_thread_park`, or its thread parks without
-/// waiting for the I/O threads. Without I/O threads, no batch can arrive,
-/// so it parks at once.
-pub fn park_command_thread() {
-    // Never fails, even once the thread-local is gone at thread exit.
-    let _ = CMD_DOORBELL.try_with(|doorbell| {
-        if let Some(doorbell) = &*doorbell.borrow() {
-            spin_before_park(doorbell);
+/// Add the time worked and the time since the last wake-up to the command
+/// thread's load.
+fn after_unpark() {
+    let _ = LOAD.try_with(|load| {
+        let now = clock();
+        if let Some(woke) = load.woke.replace(Some(now)) {
+            let (busy, cycle) = (load.busy.get(), load.cycle.get());
+            load.busy.set(busy - busy / 8 + load.worked.get() / 8);
+            load.cycle.set(cycle - cycle / 8 + (now - woke) / 8);
         }
     });
+}
+
+/// Run `f` on the command thread's park state, if it has I/O threads.
+/// Never fails, even once the thread-local is gone at thread exit.
+fn with_cmd_park(f: impl FnOnce(&CmdPark)) {
+    let _ = CMD_PARK.try_with(|park| {
+        if let Some(park) = &*park.borrow() {
+            f(park);
+        }
+    });
+}
+
+/// Build the runtime for the command thread, which runs
+/// [`serve`](super::serve). With I/O threads, it tracks its load, and waits
+/// briefly for their batches before parking while busy. Without them, it
+/// parks at once.
+///
+/// # Errors
+/// Returns an error if the runtime cannot be built.
+pub fn command_runtime() -> std::io::Result<runtime::Runtime> {
+    runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_park(|| with_cmd_park(before_park))
+        .on_thread_unpark(|| with_cmd_park(|_| after_unpark()))
+        .build()
 }
 
 /// Messages for the other thread, sent together.
@@ -240,7 +362,7 @@ impl<T> Outbox<T> {
         if !msgs.is_empty() {
             // If the other thread has stopped, its dispatcher reports it.
             let _ = self.tx.send(msgs);
-            self.doorbell.fetch_add(1, Ordering::Release);
+            ring(&self.doorbell);
         }
     }
 }
@@ -444,13 +566,14 @@ impl IoThreads {
     /// Returns an error if a thread or its runtime cannot be started.
     pub fn start(count: usize) -> Result<Self> {
         let cmd_doorbell = Doorbell::default();
+        let coalesce = Coalesce::default();
         let mut links = Vec::with_capacity(count);
         for i in 0..count {
             let doorbell = Doorbell::default();
-            let rung = Arc::clone(&doorbell);
+            let (parked, coalescing) = (Arc::clone(&doorbell), Arc::clone(&coalesce));
             let runtime = runtime::Builder::new_current_thread()
                 .enable_io()
-                .on_thread_park(move || spin_before_park(&rung))
+                .on_thread_park(move || before_io_park(&parked, &coalescing))
                 .build()?;
             let cmd_doorbell = Arc::clone(&cmd_doorbell);
             let (to_io, from_cmd) = mpsc::unbounded_channel();
@@ -473,7 +596,12 @@ impl IoThreads {
         // `start` runs on the command thread, whose park hook reads this.
         // Set only once every thread has started, so a failed start leaves
         // the hook idle, and cleared on drop.
-        CMD_DOORBELL.with(|doorbell| *doorbell.borrow_mut() = Some(cmd_doorbell));
+        CMD_PARK.with(|park| {
+            *park.borrow_mut() = Some(CmdPark {
+                doorbell: cmd_doorbell,
+                coalesce,
+            });
+        });
         Ok(Self {
             links,
             next: Cell::new(0),
@@ -511,9 +639,16 @@ impl IoThreads {
 }
 
 impl Drop for IoThreads {
-    /// A later runtime on this thread without I/O threads parks at once.
+    /// A later runtime on this thread without I/O threads parks at once,
+    /// and one with new I/O threads starts its load afresh.
     fn drop(&mut self) {
-        let _ = CMD_DOORBELL.try_with(|doorbell| doorbell.borrow_mut().take());
+        let _ = CMD_PARK.try_with(|park| park.borrow_mut().take());
+        let _ = LOAD.try_with(|load| {
+            load.woke.set(None);
+            load.worked.set(0);
+            load.busy.set(0);
+            load.cycle.set(0);
+        });
     }
 }
 
