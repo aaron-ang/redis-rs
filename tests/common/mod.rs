@@ -2,7 +2,7 @@
 
 use std::net::TcpListener as StdTcpListener;
 
-use tokio::{net::TcpListener, runtime, task::LocalSet};
+use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{serve, AofOptions, Config, Follower, ReplicaType, Store};
 
@@ -15,11 +15,7 @@ pub fn start_server(leader_port: Option<u16>) -> u16 {
     listener.set_nonblocking(true).unwrap();
 
     std::thread::spawn(move || {
-        let runtime = runtime::Builder::new_current_thread()
-            .enable_all()
-            .on_thread_park(redis_rs::park_command_thread)
-            .build()
-            .unwrap();
+        let runtime = redis_rs::command_runtime().unwrap();
         LocalSet::new().block_on(&runtime, async move {
             let listener = TcpListener::from_std(listener).unwrap();
             let store = Store::from_path(&None, &None).unwrap();
