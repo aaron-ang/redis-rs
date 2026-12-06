@@ -26,7 +26,7 @@ use tokio::{
     net::TcpStream,
     runtime,
     sync::{mpsc, Notify},
-    task::LocalSet,
+    task::{AbortHandle, LocalSet},
 };
 
 use super::connection::Connection;
@@ -77,6 +77,9 @@ enum ToIo {
     Socket(ConnId, ToSocket),
     /// The command thread dropped the connection.
     Close(ConnId),
+    /// The command thread dropped its I/O threads: end the thread and its
+    /// sockets.
+    Stop,
 }
 
 /// From the command thread to one socket.
@@ -568,6 +571,7 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
 /// on a [`LocalSet`].
 pub struct IoThreads {
     links: Vec<Rc<Link>>,
+    flushes: Vec<AbortHandle>,
     next: Cell<usize>,
     next_id: Cell<ConnId>,
 }
@@ -578,7 +582,14 @@ impl IoThreads {
     pub fn start(count: usize) -> Result<Self> {
         let cmd_doorbell = Doorbell::default();
         let coalesce = Coalesce::default();
-        let mut links = Vec::with_capacity(count);
+        // Built first, so a failed start drops it and stops the threads
+        // already started.
+        let mut pool = Self {
+            links: Vec::with_capacity(count),
+            flushes: Vec::with_capacity(count),
+            next: Cell::new(0),
+            next_id: Cell::new(0),
+        };
         for i in 0..count {
             let doorbell = Doorbell::default();
             let (parked, coalescing) = (Arc::clone(&doorbell), Arc::clone(&coalesce));
@@ -600,9 +611,10 @@ impl IoThreads {
                 conns: RefCell::default(),
                 stopped: Cell::new(false),
             });
-            tokio::task::spawn_local(flush(Rc::clone(&link.outbox)));
+            let flush = tokio::task::spawn_local(flush(Rc::clone(&link.outbox)));
+            pool.flushes.push(flush.abort_handle());
             tokio::task::spawn_local(dispatch_to_conns(Rc::clone(&link), from_io));
-            links.push(link);
+            pool.links.push(link);
         }
         // `start` runs on the command thread, whose park hook reads this.
         // Set only once every thread has started, so a failed start leaves
@@ -613,11 +625,7 @@ impl IoThreads {
                 coalesce,
             });
         });
-        Ok(Self {
-            links,
-            next: Cell::new(0),
-            next_id: Cell::new(0),
-        })
+        Ok(pool)
     }
 
     /// Move `stream` to the next I/O thread, and return the command
@@ -650,9 +658,19 @@ impl IoThreads {
 }
 
 impl Drop for IoThreads {
-    /// A later runtime on this thread without I/O threads parks at once,
-    /// and one with new I/O threads starts its load afresh.
+    /// Stops the I/O threads, even while connections still hold their
+    /// links: each thread's dispatcher then marks it stopped. Replies not
+    /// yet written are dropped with their sockets. A later
+    /// runtime on this thread without I/O threads parks at once, and one
+    /// with new I/O threads starts its load afresh.
     fn drop(&mut self) {
+        for link in &self.links {
+            link.outbox.push(ToIo::Stop);
+            link.outbox.send();
+        }
+        for flush in &self.flushes {
+            flush.abort();
+        }
         let _ = CMD_PARK.try_with(|park| park.borrow_mut().take());
         let _ = LOAD.try_with(|load| {
             load.woke.set(None);
@@ -715,6 +733,7 @@ async fn run_io_thread(
                         inbox.close();
                     }
                 }
+                ToIo::Stop => return,
             }
         }
     }
@@ -774,7 +793,29 @@ async fn run_socket(
 
 #[cfg(test)]
 mod tests {
-    use super::{average, is_busy};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use tokio::task::LocalSet;
+
+    use super::{average, command_runtime, is_busy, IoThreads};
+
+    #[test]
+    fn dropping_the_pool_stops_its_threads() {
+        let runtime = command_runtime().unwrap();
+        LocalSet::new().block_on(&runtime, async {
+            let pool = IoThreads::start(2).unwrap();
+            let links: Vec<_> = pool.links.iter().map(Rc::clone).collect();
+            drop(pool);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !links.iter().all(|link| link.stopped.get()) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("I/O threads still running after the pool dropped");
+        });
+    }
 
     #[test]
     fn busy_above_half_the_cycle() {
