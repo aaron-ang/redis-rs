@@ -9,33 +9,33 @@ It aims to replicate core Redis functionalities, including event loops and the R
 
 # Performance Benchmarks 📊
 
-Benchmarked against Redis v8.12.0 with `memtier_benchmark`: GET only, 1 KiB values, ~1.7M keys. Both servers run commands on a single thread, so the keyspace needs no locks and MULTI/EXEC, WATCH and blocking commands behave as in Redis. With `--io-threads N`, both also move socket reads, request parsing and reply writes onto `N - 1` extra threads, so each is benchmarked both ways.
+Benchmarked against Redis v8.12.0 with `memtier_benchmark`. Both servers run commands on a single thread, so the keyspace needs no locks and MULTI/EXEC, WATCH and blocking commands behave as in Redis. With `--io-threads N`, both also move socket reads, request parsing and reply writes onto `N - 1` extra threads, so each is benchmarked both ways.
 
-The server is pinned to 5 Cortex-X925 cores of a 20-core aarch64 machine, and the client to the other 15. Each figure is the median of three 60-second runs. See [benches/README.md](benches/README.md) for the full setup, how to run the benchmarks, and flamegraphs.
+Each figure is the median of three runs. See [benches/README.md](benches/README.md) for the setup, how to run the benchmarks, and flamegraphs.
 
 ### Throughput
 
-300 connections, pipeline of 10.
+Pipelined GETs.
 
 | Implementation                  | Ops/sec   | KB/sec    | Avg Latency (ms) |
 | ------------------------------- | --------- | --------- | ---------------- |
-| Redis                           | 877,554   | 914,701   | 3.42             |
-| **redis-rs**                    | 979,606   | 1,021,073 | 3.06             |
-| Redis (`--io-threads 5`)        | 2,309,584 | 2,407,349 | 1.30             |
-| **redis-rs (`--io-threads 5`)** | 3,626,678 | 3,780,196 | 0.83             |
+| Redis                           | 898,424   | 936,455   | 3.34             |
+| **redis-rs**                    | 968,430   | 1,009,424 | 3.10             |
+| Redis (`--io-threads 5`)        | 2,297,052 | 2,394,287 | 1.30             |
+| **redis-rs (`--io-threads 5`)** | 3,703,663 | 3,860,440 | 0.81             |
 
 ### Latency
 
-200 connections, no pipelining. The chart shows the run with the median p99.99 for each server. Beyond p99.99, latency varies from run to run for both servers, so the order of the two lines there can flip.
+One GET at a time per connection.
 
 ![Latency by Percentile Distribution](assets/latency.png)
 
 | Implementation                  | Mean (ms) | p50 (ms) | p99 (ms) | p99.9 (ms) |
 | ------------------------------- | --------- | -------- | -------- | ---------- |
-| Redis                           | 1.08      | 1.07     | 2.05     | 2.48       |
-| **redis-rs**                    | 1.11      | 1.11     | 1.36     | 1.50       |
-| Redis (`--io-threads 5`)        | 0.35      | 0.32     | 0.53     | 0.71       |
-| **redis-rs (`--io-threads 5`)** | 0.33      | 0.32     | 0.46     | 0.61       |
+| Redis                           | 1.26      | 1.23     | 2.34     | 2.90       |
+| **redis-rs**                    | 1.20      | 1.19     | 1.50     | 1.64       |
+| Redis (`--io-threads 5`)        | 0.33      | 0.30     | 0.50     | 0.52       |
+| **redis-rs (`--io-threads 5`)** | 0.32      | 0.32     | 0.39     | 0.45       |
 
 # Features
 

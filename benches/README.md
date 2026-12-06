@@ -8,25 +8,18 @@ Both scripts run on Linux and macOS.
 
 - **Machine**: 20-core aarch64 (10× Cortex-X925, 10× Cortex-A725), Linux 6.17
 - **Server**: pinned to 5 Cortex-X925 cores (`SERVER_CPUS=5-9`)
-- **Client**: `memtier_benchmark` pinned to the other 15 cores (`CLIENT_CPUS=0-4,10-19`)
+- **Client**: `memtier_benchmark` pinned to the other 5 Cortex-X925 cores (`CLIENT_CPUS=15-19`). Given the Cortex-A725 cores too, the scheduler placed the client's threads on either kind from run to run, and latency changed with it. The throughput benchmark's 6 client threads share these 5 cores.
 - **Baseline**: Redis v8.12.0 (jemalloc-5.3.0), with `--save "" --appendonly no`
 
-Both benchmarks use GET only, 1024-byte values, ~1.7M keys and 60-second runs.
-
-| Benchmark  | Threads | Connections        | Pipeline |
-| ---------- | ------- | ------------------ | -------- |
-| Throughput | 6       | 50 each, 300 total | 10       |
-| Latency    | 4       | 50 each, 200 total | 1        |
-
-Each published figure is the median of three runs of:
+Both benchmarks GET 1024-byte values, with the script's default load and run length (see [environment variables](#environment-variables)). Each published figure is the median of three runs of:
 
 ```bash
-export SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19
+export SERVER_CPUS=5-9 CLIENT_CPUS=15-19
 ./benches/benchmark.sh
 RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/benchmark.sh
 ```
 
-`benchmark.sh` charts the latest run of each server and setting in `benches/out/`. For the published chart, the run with the median p99.99 was picked by hand for each server and setting, and plotted with:
+`benchmark.sh` charts the latest run of each server and setting in `benches/out/`. For the published chart, the run with the median p99.99 was picked by hand for each server and setting, since beyond p99.99 latency varies from run to run for both servers and the order of the lines there can flip. It was plotted with:
 
 ```bash
 uv run benches/plot_latency.py <the four *_FULL_RUN_1.txt files> -o assets/latency.png
@@ -57,7 +50,7 @@ The script will:
 
 Servers listen on port `6380` so a system Redis on `6379` (the apt package starts one as a systemd service) is never benchmarked by mistake. The script stops if the port is already taken.
 
-Environment variables:
+### Environment variables
 
 | Variable                             | Default         | Purpose                                              |
 | ------------------------------------ | --------------- | ---------------------------------------------------- |
@@ -65,19 +58,13 @@ Environment variables:
 | `TARGETS`                            | `rs redis`      | Which servers to benchmark                           |
 | `TEST_TIME`                          | `60`            | Seconds per benchmark                                |
 | `THREADS`, `CLIENTS`, `PIPELINE`     | `6`, `50`, `10` | Throughput benchmark load                            |
-| `LATENCY_THREADS`, `LATENCY_CLIENTS` | `4`, `50`       | Latency benchmark load                               |
+| `LATENCY_THREADS`, `LATENCY_CLIENTS` | `4`, `50`       | Latency benchmark load, without pipelining           |
 | `REDIS_IO_THREADS`                   | unset           | Run Redis with `--io-threads N`                      |
 | `RS_IO_THREADS`                      | unset           | Run redis-rs with `--io-threads N`                   |
 | `KEY_MAX`                            | `1699396`       | Key space size                                       |
 | `SERVER_CPUS`, `CLIENT_CPUS`         | unset           | Linux only: pin server and memtier with `taskset -c` |
 
-Pinning reduces noise, especially on hybrid CPUs. Example: benchmark only redis-rs, with the server and the client on separate cores:
-
-```bash
-TARGETS=rs SERVER_CPUS=5-9 CLIENT_CPUS=0-4,10-19 ./benches/benchmark.sh
-```
-
-The latency chart includes every run in `benches/out/`, so separate invocations share one chart.
+Example: benchmark only redis-rs with `TARGETS=rs ./benches/benchmark.sh`.
 
 ## Flamegraphs
 
