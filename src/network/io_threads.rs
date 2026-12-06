@@ -42,13 +42,11 @@ type ConnId = u64;
 
 type Map<V> = HashMap<ConnId, V, RandomState>;
 
-/// Bytes pushed to a connection, rather than sent in reply to a request,
-/// that may wait unwritten on its I/O thread before the sender waits too, as
-/// it would on a full socket. Replies need no limit: each answers requests
-/// read, and a socket reads no more requests while a write to it waits.
-/// Matches the soft limit in Redis' default `client-output-buffer-limit
-/// pubsub 32mb 8mb 60`. Redis disconnects a subscriber that stays past it
-/// for 60 seconds; here the sender waits instead, with no time limit.
+/// Pushed bytes (not replies) that may wait unwritten on an I/O thread
+/// before the sender waits too. Replies need no limit: a socket reads no
+/// more requests while a write to it waits. Matches the soft limit in
+/// Redis' `client-output-buffer-limit pubsub 32mb 8mb 60`, but the sender
+/// waits with no time limit instead of disconnecting the client.
 const MAX_UNWRITTEN: usize = 8 * 1024 * 1024;
 
 /// Pushed bytes not yet written, shared by both ends of a connection.
@@ -77,8 +75,7 @@ enum ToIo {
     Socket(ConnId, ToSocket),
     /// The command thread dropped the connection.
     Close(ConnId),
-    /// The command thread dropped its I/O threads: end the thread and its
-    /// sockets.
+    /// The pool was dropped: end the thread and its sockets.
     Stop,
 }
 
@@ -164,35 +161,24 @@ impl<T> Queue<T> {
     }
 }
 
-/// Messages sent to the other thread at once, unless the batch ends
-/// first. Matches Redis' `IO_THREAD_MAX_PENDING_CLIENTS` of 16 clients, as a
-/// client's batch takes up to two messages. Without it, an I/O thread would
-/// idle while the command thread works through every other connection.
+/// Messages that trigger an early send, so an I/O thread need not idle
+/// while the command thread works through every other connection. Matches
+/// Redis' `IO_THREAD_MAX_PENDING_CLIENTS` of 16, at two messages per client.
 const MAX_BATCH: usize = 32;
 
-/// The longest a thread with nothing to do waits for a batch before it
-/// parks, in nanoseconds, while the command thread is busy. The wait does
-/// not watch sockets, so requests that arrive during it pile up and cross
-/// together in the next batch rather than one or two at a time. Fewer, larger
-/// batches cost the command thread less per request, which matters only
-/// when it is busy, as NIC interrupt coalescing trades a few microseconds
-/// of latency for fewer interrupts under load.
+/// The longest an idle thread waits for a batch before parking, while the
+/// command thread is busy. The wait does not watch sockets, so requests
+/// pile up and cross in larger batches, like NIC interrupt coalescing.
 ///
-/// The wait ends early when a batch arrives, and parks when it runs out, so
-/// it is also a spin before blocking. Spinning for as long as blocking costs
-/// costs at most twice the best possible choice (Karlin, Manasse, McGeoch
-/// and Owicki, "Competitive Randomized Algorithms for Non-Uniform Problems",
-/// SODA 1990). Blocking costs differ by machine, and a spin of `s` where
-/// blocking costs `b` costs at most `1 + max(b/s, s/b)` times the best
-/// choice, so the limit is the geometric midpoint of the likely costs: about
-/// 2 µs to wake an awake core on bare metal, and up to 200 µs on a virtual
-/// machine, where KVM by default polls an idle virtual CPU for up to 200 µs
-/// on x86 before it deschedules it. No machine in that range does worse than
-/// 11 times the best choice.
+/// A spin of `s` where blocking costs `b` costs at most `1 + max(b/s, s/b)`
+/// times the best choice (Karlin, Manasse, McGeoch and Owicki, SODA 1990).
+/// 20 µs is the geometric midpoint of waking a core on bare metal (about
+/// 2 µs) and on a KVM guest (up to 200 µs, the x86 `halt_poll_ns` default),
+/// so no machine in that range does worse than 11 times the best.
 const MAX_SPIN_NANOS: u64 = 20_000;
 
-/// Whether threads wait before parking, set by the command thread from its
-/// load at each park, and read by its I/O threads.
+/// Whether threads wait before parking. Set by the command thread at each
+/// park.
 type Coalesce = Arc<AtomicBool>;
 
 /// What the command thread's park hooks use, while it has I/O threads.
@@ -219,14 +205,12 @@ fn ring(doorbell: &AtomicU64) {
     }
 }
 
-/// The command thread's load: the share of its time spent working, not
-/// waiting or parked. Kept as moving averages of the time worked and of the
-/// time between wake-ups, each moved 1/8 of the way toward every new
-/// sample, the weight TCP gives round-trip times (RFC 6298).
+/// The command thread's share of time spent working, as moving averages
+/// weighted 1/8 per sample, like TCP round-trip times (RFC 6298).
 struct Load {
     /// When the thread last woke.
     woke: Cell<Option<u64>>,
-    /// How long it worked after it last woke, until it ran out of work.
+    /// How long it worked after it last woke.
     worked: Cell<u64>,
     /// Average time worked per wake-up, in nanoseconds.
     busy: Cell<u64>,
@@ -247,14 +231,10 @@ thread_local! {
     };
 }
 
-/// Before the command thread parks, decide from its load whether threads
-/// coalesce, and if so, wait for the next batch up to [`MAX_SPIN_NANOS`].
-/// Threads coalesce while it works more than half the time. In the simplest
-/// queueing model (M/M/1), that is where a request waits in the queue as
-/// long as it takes to serve, so queueing delay starts to dominate and fewer
-/// handoffs pay for the wait. Once the average falls below it, waiting only
-/// adds latency and burns CPU, so threads park at once. Time spent waiting
-/// does not count as work, so waiting cannot keep itself on.
+/// Before the command thread parks, set whether threads coalesce, and if
+/// so, wait up to [`MAX_SPIN_NANOS`] for a batch. They coalesce while it
+/// works over half the time: in M/M/1, where queueing delay equals service
+/// time. Waiting does not count as work, so it cannot keep itself on.
 fn before_park(park: &CmdPark) {
     let _ = LOAD.try_with(|load| {
         let doorbell = &park.doorbell;
@@ -271,8 +251,6 @@ fn before_park(park: &CmdPark) {
     });
 }
 
-/// Whether working `busy` out of every `cycle` nanoseconds is more than half
-/// the time.
 fn is_busy(busy: u64, cycle: u64) -> bool {
     busy > cycle / 2
 }
@@ -282,9 +260,8 @@ fn average(avg: u64, sample: u64) -> u64 {
     avg - avg / 8 + sample / 8
 }
 
-/// Before an I/O thread parks, wait for the next batch up to
-/// [`MAX_SPIN_NANOS`] if the command thread was busy when it last parked,
-/// and park at once otherwise.
+/// Before an I/O thread parks, wait up to [`MAX_SPIN_NANOS`] for a batch
+/// if threads coalesce.
 fn before_io_park(doorbell: &AtomicU64, coalesce: &AtomicBool) {
     doorbell.store(0, Ordering::Relaxed);
     if coalesce.load(Ordering::Relaxed) {
@@ -292,18 +269,15 @@ fn before_io_park(doorbell: &AtomicU64, coalesce: &AtomicBool) {
     }
 }
 
-/// Wait from `start` until a batch is sent to this thread or
-/// [`MAX_SPIN_NANOS`] pass. A batch sent before the wait starts does not
-/// end it, so the wait gathers more work. Yields while waiting, so a thread
-/// sharing the core can run.
+/// Wait from `start` until a batch arrives or [`MAX_SPIN_NANOS`] pass,
+/// yielding the core.
 fn spin(doorbell: &AtomicU64, start: u64) {
     while doorbell.load(Ordering::Acquire) == 0 && clock() - start < MAX_SPIN_NANOS {
         std::thread::yield_now();
     }
 }
 
-/// Add the time worked and the time since the last wake-up to the command
-/// thread's load.
+/// Fold the last wake-up into the command thread's load.
 fn after_unpark() {
     let _ = LOAD.try_with(|load| {
         let now = clock();
@@ -316,7 +290,6 @@ fn after_unpark() {
 }
 
 /// Run `f` on the command thread's park state, if it has I/O threads.
-/// Never fails, even once the thread-local is gone at thread exit.
 fn with_cmd_park(f: impl FnOnce(&CmdPark)) {
     let _ = CMD_PARK.try_with(|park| {
         if let Some(park) = &*park.borrow() {
@@ -326,9 +299,7 @@ fn with_cmd_park(f: impl FnOnce(&CmdPark)) {
 }
 
 /// Build the runtime for the command thread, which runs
-/// [`serve`](super::serve). With I/O threads, it tracks its load, and waits
-/// briefly for their batches before parking while busy. Without them, it
-/// parks at once.
+/// [`serve`](super::serve), with the park hooks above.
 ///
 /// # Errors
 /// Returns an error if the runtime cannot be built.
@@ -381,9 +352,8 @@ impl<T> Outbox<T> {
     }
 }
 
-/// Send what was pushed to `outbox` and not sent yet. The first push wakes
-/// this task, which then runs after the tasks that were already ready, so
-/// their messages join the same send.
+/// Send what was pushed to `outbox`. Runs after the tasks already ready,
+/// so their messages join the same send.
 async fn flush<T>(outbox: Rc<Outbox<T>>) {
     while !outbox.tx.is_closed() {
         poll_fn(|cx| {
@@ -582,8 +552,7 @@ impl IoThreads {
     pub fn start(count: usize) -> Result<Self> {
         let cmd_doorbell = Doorbell::default();
         let coalesce = Coalesce::default();
-        // Built first, so a failed start drops it and stops the threads
-        // already started.
+        // Built first, so a failed start stops the threads already started.
         let mut pool = Self {
             links: Vec::with_capacity(count),
             flushes: Vec::with_capacity(count),
@@ -616,9 +585,7 @@ impl IoThreads {
             tokio::task::spawn_local(dispatch_to_conns(Rc::clone(&link), from_io));
             pool.links.push(link);
         }
-        // `start` runs on the command thread, whose park hook reads this.
-        // Set only once every thread has started, so a failed start leaves
-        // the hook idle, and cleared on drop.
+        // Set last, so a failed start leaves the park hook idle.
         CMD_PARK.with(|park| {
             *park.borrow_mut() = Some(CmdPark {
                 doorbell: cmd_doorbell,
@@ -658,11 +625,8 @@ impl IoThreads {
 }
 
 impl Drop for IoThreads {
-    /// Stops the I/O threads, even while connections still hold their
-    /// links: each thread's dispatcher then marks it stopped. Replies not
-    /// yet written are dropped with their sockets. A later
-    /// runtime on this thread without I/O threads parks at once, and one
-    /// with new I/O threads starts its load afresh.
+    /// Stops the I/O threads, even while connections hold their links.
+    /// Unwritten replies are dropped. Resets the park state and load.
     fn drop(&mut self) {
         for link in &self.links {
             link.outbox.push(ToIo::Stop);
