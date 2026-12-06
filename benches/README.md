@@ -11,7 +11,7 @@ Both scripts run on Linux and macOS.
 - **Client**: `memtier_benchmark` pinned to the other 5 Cortex-X925 cores (`CLIENT_CPUS=15-19`). Given the Cortex-A725 cores too, the scheduler placed the client's threads on either kind from run to run, and latency changed with it. The throughput benchmark's 6 client threads share these 5 cores.
 - **Baseline**: Redis v8.12.0 (jemalloc-5.3.0), with `--save "" --appendonly no`
 
-Both benchmarks GET 1024-byte values, with the script's default load and run length (see [environment variables](#environment-variables)). Each published figure is the median of three runs of:
+Both benchmarks GET 1024-byte values, with the script's default load and run length (see [environment variables](#environment-variables)). Each published figure is the median of three runs of the commands below. Each run overwrites the files in `benches/out/` from the last run with the same setting, so copy them aside first:
 
 ```bash
 export SERVER_CPUS=5-9 CLIENT_CPUS=15-19

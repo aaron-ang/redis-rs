@@ -11,7 +11,7 @@ It aims to replicate core Redis functionalities, including event loops and the R
 
 Benchmarked against Redis v8.12.0 with `memtier_benchmark`. Both servers run commands on a single thread, so the keyspace needs no locks and MULTI/EXEC, WATCH and blocking commands behave as in Redis. With `--io-threads N`, both also move socket reads, request parsing and reply writes onto `N - 1` extra threads, so each is benchmarked both ways.
 
-Each figure is the median of three runs. See [benches/README.md](benches/README.md) for the setup, how to run the benchmarks, and flamegraphs.
+Each table figure is the median of three runs. The chart shows, for each server and setting, the one run with the median p99.99. See [benches/README.md](benches/README.md) for the setup, how to run the benchmarks, and flamegraphs.
 
 ### Throughput
 
