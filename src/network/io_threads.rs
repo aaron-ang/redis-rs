@@ -260,12 +260,23 @@ fn before_park(park: &CmdPark) {
         if let Some(woke) = load.woke.get() {
             load.worked.set(now - woke);
         }
-        let coalesce = load.busy.get() > load.cycle.get() / 2;
+        let coalesce = is_busy(load.busy.get(), load.cycle.get());
         park.coalesce.store(coalesce, Ordering::Relaxed);
         if coalesce {
             spin(doorbell, now);
         }
     });
+}
+
+/// Whether working `busy` out of every `cycle` nanoseconds is more than half
+/// the time.
+fn is_busy(busy: u64, cycle: u64) -> bool {
+    busy > cycle / 2
+}
+
+/// Move a moving average 1/8 of the way toward `sample`.
+fn average(avg: u64, sample: u64) -> u64 {
+    avg - avg / 8 + sample / 8
 }
 
 /// Before an I/O thread parks, wait for the next batch up to
@@ -295,8 +306,8 @@ fn after_unpark() {
         let now = clock();
         if let Some(woke) = load.woke.replace(Some(now)) {
             let (busy, cycle) = (load.busy.get(), load.cycle.get());
-            load.busy.set(busy - busy / 8 + load.worked.get() / 8);
-            load.cycle.set(cycle - cycle / 8 + (now - woke) / 8);
+            load.busy.set(average(busy, load.worked.get()));
+            load.cycle.set(average(cycle, now - woke));
         }
     });
 }
@@ -758,5 +769,31 @@ async fn run_socket(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{average, is_busy};
+
+    #[test]
+    fn busy_above_half_the_cycle() {
+        assert!(!is_busy(0, 1_000));
+        assert!(!is_busy(500, 1_000));
+        assert!(is_busy(501, 1_000));
+        assert!(is_busy(1_000, 1_000));
+    }
+
+    #[test]
+    fn average_moves_an_eighth_toward_the_sample() {
+        assert_eq!(average(0, 8_000), 1_000);
+        assert_eq!(average(8_000, 0), 7_000);
+        assert_eq!(average(4_000, 4_000), 4_000);
+    }
+
+    #[test]
+    fn average_converges_to_a_steady_sample() {
+        let avg = (0..100).fold(0, |avg, _| average(avg, 10_000));
+        assert!((9_900..=10_000).contains(&avg), "{avg}");
     }
 }
