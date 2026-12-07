@@ -22,7 +22,7 @@ use crate::data::{Store, StreamValue};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
 
-use super::args::{arg_str, Args};
+use super::args::{arg_str, parse_score, Args};
 use super::connection::Connection;
 use super::io_threads::{ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub};
@@ -635,7 +635,12 @@ impl Server {
         // `offset` and none after it.
         let rdb = self.config.store.to_rdb();
         let sent = match rdb {
-            Ok(rdb) => self.send_snapshot(offset, rdb).await,
+            // Stop writing if the hub drops the replica meanwhile, so the
+            // snapshot and the writes queued behind it are freed.
+            Ok(rdb) => tokio::select! {
+                sent = self.send_snapshot(offset, rdb) => sent,
+                () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
+            },
             Err(e) => Err(e),
         };
         if let Err(e) = sent {
@@ -1288,7 +1293,7 @@ pub(crate) trait StoreCommands {
         // Parse every pair first, so bad input changes nothing.
         let members = args[1..]
             .chunks(2)
-            .map(|pair| Ok((arg_str(&pair[0])?.parse::<f64>()?, arg_str(&pair[1])?)))
+            .map(|pair| Ok((parse_score(&pair[0])?, arg_str(&pair[1])?)))
             .collect::<Result<Vec<_>>>()?;
         Ok(Value::Integer(self.store().zadd(key, &members)?))
     }

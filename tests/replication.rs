@@ -168,8 +168,9 @@ async fn a_new_replica_loads_the_leaders_data() {
         "*2\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n\
          *2\r\n$3\r\n2-0\r\n*2\r\n$1\r\ng\r\n$1\r\nw\r\n"
     );
-    // Sent with its expiry, so the replica hides it.
+    // Sent with its expiry, so the replica hides it but counts it.
     assert_eq!(request(&mut replica, &["GET", "gone"]).await, "$-1\r\n");
+    assert_eq!(request(&mut replica, &["DBSIZE"]).await, ":5\r\n");
 
     // Writes after the snapshot follow it.
     request(&mut leader, &["SET", "after", "1"]).await;

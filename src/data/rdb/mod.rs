@@ -267,9 +267,10 @@ fn read_stream_node(
 
     for _ in 0..live + deleted {
         let flags = next()?.to_int()?;
-        let ms_delta = u64::try_from(next()?.to_int()?)?;
-        // Redis stores the wrapping difference, negative when a later
-        // millisecond restarts the sequence.
+        // Redis stores both deltas as wrapping differences: the time can be
+        // more than `i64::MAX` past the master's, and the sequence restarts
+        // in a later millisecond.
+        let ms_delta = next()?.to_int()?.cast_unsigned();
         let seq_delta = next()?.to_int()?.cast_unsigned();
         let fields = if flags & STREAM_ITEM_SAMEFIELDS == 0 {
             let mut fields = Vec::new();

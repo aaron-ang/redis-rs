@@ -487,3 +487,16 @@ async fn zadd_with_a_bad_score_changes_nothing() {
     assert!(response.starts_with('-'), "{response}");
     assert!(response.ends_with("\r\n+none\r\n"), "{response}");
 }
+
+#[tokio::test]
+async fn zadd_rejects_a_nan_score() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(&mut stream, &[build_command(&["ZADD", "z", "nan", "m"])]).await;
+    assert_eq!(
+        read_response(&mut stream).await,
+        "-ERR value is not a valid float\r\n"
+    );
+}
