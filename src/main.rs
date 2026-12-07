@@ -14,7 +14,9 @@ use tokio::{
     task::LocalSet,
 };
 
-use redis_rs::{serve, AofOptions, AofReplayer, AofWriter, Config, Follower, ReplicaType, Store};
+use redis_rs::{
+    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, ReplicaType, Store,
+};
 
 const PORT: u16 = 6379;
 
@@ -68,13 +70,14 @@ async fn run() -> Result<()> {
     let io_threads = usize::from(args.io_threads);
     let mut config = setup_config(args)?;
 
+    // Rejected even without an AOF, as Redis does.
+    let fsync: AppendFsync = config.appendfsync.parse()?;
     if config.appendonly {
-        let fsync_always = config.appendfsync.eq_ignore_ascii_case("always");
         let (writer, existing) = AofWriter::setup(
             &config.dir,
             &config.appenddirname,
             &config.appendfilename,
-            fsync_always,
+            fsync,
         )?;
         if !existing.is_empty() {
             AofReplayer::new(config.store.clone()).replay(&existing)?;

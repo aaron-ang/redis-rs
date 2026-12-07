@@ -4,6 +4,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     rc::Rc,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
+    thread,
+    time::Duration,
 };
 
 use anyhow::{bail, Result};
@@ -14,9 +21,36 @@ use crate::data::Store;
 use super::request::{split_requests, Request};
 use super::server::{extract_command, StoreCommands};
 
+/// When the AOF is fsynced, as Redis' `appendfsync`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppendFsync {
+    /// After every write.
+    Always,
+    /// Once a second, on a background thread.
+    EverySec,
+    /// Never; the kernel flushes when it chooses.
+    No,
+}
+
+impl FromStr for AppendFsync {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "always" => Ok(Self::Always),
+            "everysec" => Ok(Self::EverySec),
+            "no" => Ok(Self::No),
+            _ => bail!("appendfsync must be always, everysec or no, not {s:?}"),
+        }
+    }
+}
+
 pub struct AofWriter {
     file: RefCell<File>,
-    fsync_always: bool,
+    fsync: AppendFsync,
+    /// Set by each write and cleared by the `everysec` thread before it
+    /// fsyncs. The thread exits once the writer drops this.
+    dirty: Arc<AtomicBool>,
 }
 
 impl AofWriter {
@@ -29,7 +63,7 @@ impl AofWriter {
         dir: &Path,
         appenddirname: &str,
         appendfilename: &str,
-        fsync_always: bool,
+        fsync: AppendFsync,
     ) -> Result<(Self, Vec<Request>)> {
         let aof_dir = dir.join(appenddirname);
         fs::create_dir_all(&aof_dir)?;
@@ -60,10 +94,20 @@ impl AofWriter {
             file.set_len(valid_len)?;
         }
 
+        let dirty = Arc::new(AtomicBool::new(false));
+        if fsync == AppendFsync::EverySec {
+            let file = file.try_clone()?;
+            let dirty = Arc::downgrade(&dirty);
+            thread::Builder::new()
+                .name("aof-fsync".into())
+                .spawn(move || fsync_every_second(&file, &dirty))?;
+        }
+
         Ok((
             AofWriter {
                 file: RefCell::new(file),
-                fsync_always,
+                fsync,
+                dirty,
             },
             existing,
         ))
@@ -76,10 +120,29 @@ impl AofWriter {
     pub fn append(&self, buf: &[u8]) -> Result<()> {
         let mut file = self.file.borrow_mut();
         file.write_all(buf)?;
-        if self.fsync_always {
-            file.sync_data()?;
+        match self.fsync {
+            AppendFsync::Always => file.sync_data()?,
+            AppendFsync::EverySec => self.dirty.store(true, Ordering::Release),
+            AppendFsync::No => {}
         }
         Ok(())
+    }
+}
+
+/// Fsync `file` once a second if it was written to, until the writer that
+/// owns `dirty` is dropped. Failures are logged and retried, as Redis does.
+fn fsync_every_second(file: &File, dirty: &Weak<AtomicBool>) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let Some(dirty) = dirty.upgrade() else {
+            return;
+        };
+        if dirty.swap(false, Ordering::Acquire) {
+            if let Err(e) = file.sync_data() {
+                dirty.store(true, Ordering::Relaxed);
+                eprintln!("AOF fsync failed: {e}");
+            }
+        }
     }
 }
 
@@ -133,5 +196,32 @@ impl AofReplayer {
 impl StoreCommands for AofReplayer {
     fn store(&self) -> &Store {
         &self.store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Poll `done` until it holds, failing after a generous deadline.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fsync_thread_clears_dirty_and_exits_with_the_writer() {
+        let file = tempfile::tempfile().unwrap();
+        let dirty = Arc::new(AtomicBool::new(true));
+        let weak = Arc::downgrade(&dirty);
+        let thread = thread::spawn(move || fsync_every_second(&file, &weak));
+
+        wait_until("never fsynced", || !dirty.load(Ordering::Acquire));
+        drop(dirty);
+        wait_until("thread outlived the writer", || thread.is_finished());
+        thread.join().unwrap();
     }
 }
