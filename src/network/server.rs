@@ -103,6 +103,15 @@ pub struct Server {
     in_exec: bool,
 }
 
+/// Aborts a task once dropped, so it ends with the scope that started it.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Accept connections until the listener fails, running every command on
 /// this thread. With `io_threads` above 1, sockets are read and written by
 /// `io_threads - 1` extra threads, as in Redis. Must run inside a
@@ -116,17 +125,21 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     } else {
         None
     };
-    if let Some(aof) = config.aof.clone() {
-        // As Redis' serverCron: buffered AOF bytes land once the file can
-        // be written again, even if no command comes to retry them.
-        tokio::task::spawn_local(async move {
-            let mut ticks = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                ticks.tick().await;
-                let _ = aof.check();
-            }
-        });
-    }
+    // As Redis' serverCron: buffered AOF bytes land once the file can be
+    // written again, even if no command comes to retry them. Stopped when
+    // this returns or is dropped, so it writes nothing for a server gone.
+    let _aof_retry = config.aof.clone().map(|aof| {
+        AbortOnDrop(
+            tokio::task::spawn_local(async move {
+                let mut ticks = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    ticks.tick().await;
+                    let _ = aof.check();
+                }
+            })
+            .abort_handle(),
+        )
+    });
     loop {
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
