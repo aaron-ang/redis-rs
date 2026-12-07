@@ -240,6 +240,17 @@ async fn a_replica_rejects_client_writes() {
         "-READONLY You can't write against a read only replica.\r\n"
     );
     assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+
+    // Inside MULTI the write is rejected as it is queued, and EXEC aborts.
+    assert_eq!(request(&mut replica, &["MULTI"]).await, "+OK\r\n");
+    assert!(request(&mut replica, &["SET", "k", "v"])
+        .await
+        .starts_with("-READONLY"));
+    assert_eq!(request(&mut replica, &["GET", "k"]).await, "+QUEUED\r\n");
+    assert_eq!(
+        request(&mut replica, &["EXEC"]).await,
+        "-EXECABORT Transaction discarded because of previous errors.\r\n"
+    );
 }
 
 /// A leader whose client flushed from database 1: the replica must still

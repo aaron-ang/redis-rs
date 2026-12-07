@@ -38,6 +38,8 @@ enum ClientMode {
     Normal,
     Transaction {
         queued_commands: Vec<Request>,
+        /// A command was rejected while queuing, so `EXEC` must abort.
+        aborted: bool,
     },
     Subscribed {
         subscriptions: StreamMap<String, BroadcastStream<String>>,
@@ -269,11 +271,7 @@ impl Server {
             return self.process_transaction(command, request).await;
         }
 
-        // As in Redis with `replica-read-only yes`: a replica's data comes
-        // only from its leader.
-        if command.is_write() && self.config.role != ReplicaType::Leader {
-            bail!(RedisError::ReadOnlyReplica)
-        }
+        self.check_writable(command)?;
 
         // What to send to replicas and the AOF: the request as received, by default.
         let mut propagate = command
@@ -406,14 +404,22 @@ impl Server {
     ) -> Result<Response> {
         match command {
             Command::Exec => {
-                let ClientMode::Transaction { queued_commands } = &mut self.mode else {
+                let ClientMode::Transaction {
+                    queued_commands,
+                    aborted,
+                } = &mut self.mode
+                else {
                     bail!("Expected transaction mode")
                 };
+                let aborted = *aborted;
                 let watch_violated = self.dirty.get();
                 let commands = std::mem::take(queued_commands);
                 self.mode = ClientMode::Normal;
                 self.clear_watches();
 
+                if aborted {
+                    bail!(RedisError::ExecAbort);
+                }
                 if watch_violated {
                     return Ok(Value::NullArray.into());
                 }
@@ -437,9 +443,19 @@ impl Server {
                 bail!("ERR Command not allowed inside a transaction")
             }
             _ => {
-                if let ClientMode::Transaction { queued_commands } = &mut self.mode {
-                    queued_commands.push(request.detach());
+                let writable = self.check_writable(command);
+                if let ClientMode::Transaction {
+                    queued_commands,
+                    aborted,
+                } = &mut self.mode
+                {
+                    if writable.is_err() {
+                        *aborted = true;
+                    } else {
+                        queued_commands.push(request.detach());
+                    }
                 }
+                writable?;
                 Ok(Value::String("QUEUED".into()).into())
             }
         }
@@ -721,9 +737,19 @@ impl Server {
         Ok(Response::Many(replies))
     }
 
+    /// As in Redis with `replica-read-only yes`: a replica's data comes
+    /// only from its leader.
+    fn check_writable(&self, command: Command) -> Result<()> {
+        if command.is_write() && self.config.role != ReplicaType::Leader {
+            bail!(RedisError::ReadOnlyReplica)
+        }
+        Ok(())
+    }
+
     fn handle_multi(&mut self) -> Value {
         self.mode = ClientMode::Transaction {
             queued_commands: Vec::new(),
+            aborted: false,
         };
         Value::String("OK".into())
     }

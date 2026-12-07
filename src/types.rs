@@ -106,6 +106,8 @@ pub enum RedisError {
     SyntaxError,
     #[error("READONLY You can't write against a read only replica.")]
     ReadOnlyReplica,
+    #[error("EXECABORT Transaction discarded because of previous errors.")]
+    ExecAbort,
     #[error("ERR wrong number of arguments for command")]
     InvalidArgument,
     #[error("ERR value is not an integer or out of range")]
