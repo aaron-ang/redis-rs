@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use base64::prelude::*;
 use bytes::Bytes;
 use resp::Value;
 use sha2::{Digest, Sha256};
@@ -32,7 +31,6 @@ use super::request::Request;
 use super::resp::{encode_into, ParseError};
 
 pub const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
-pub const EMPTY_RDB_B64: &str = "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJpdHPAQPoFY3RpbWXCbQi8ZfoIdXNlZC1tZW3CsMQQAPoIYW9mLWJhc2XAAP/wbjv+wP9aog==";
 
 enum ClientMode {
     Normal,
@@ -633,16 +631,22 @@ impl Server {
     async fn start_replication(&mut self) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
         let (id, offset, feed) = hub.register();
-        if let Err(e) = self.send_snapshot(offset).await {
+        // Taken before anything yields, so it holds every write up to
+        // `offset` and none after it.
+        let rdb = self.config.store.to_rdb();
+        let sent = match rdb {
+            Ok(rdb) => self.send_snapshot(offset, rdb).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
             hub.unregister(id);
             return Err(e);
         }
         hub.run_replica(&mut self.conn, id, feed).await
     }
 
-    async fn send_snapshot(&mut self, offset: usize) -> Result<()> {
+    async fn send_snapshot(&mut self, offset: usize, rdb: Vec<u8>) -> Result<()> {
         let msg = Value::String(format!("FULLRESYNC {REPL_ID} {offset}"));
-        let rdb = BASE64_STANDARD.decode(EMPTY_RDB_B64)?;
         let rdb_msg = format!("${}\r\n", rdb.len());
         self.conn.write_value(&msg).await?;
         self.conn.write_all(rdb_msg.as_bytes()).await?;

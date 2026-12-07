@@ -56,7 +56,9 @@ async fn replica_keeps_bytes_buffered_with_the_handshake() {
     let (mut conn, _) = leader.accept().await.unwrap();
 
     let set = encode(&["SET", "foo", "bar"]);
-    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
+    // With the newlines a Redis leader sends to keep the link alive while
+    // it prepares the snapshot.
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n\n+FULLRESYNC 0123 100\r\n\n\n".to_vec();
     burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
     burst.extend(RDB);
     burst.extend(&set);
@@ -116,8 +118,8 @@ async fn leader_and_replica() -> (TcpStream, TcpStream) {
     let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
         .await
         .unwrap();
-    // Writes before the handshake ends are not replicated, so repeat one
-    // until the replica has it.
+    // Wait until the replica has synced: a write reaches it either in the
+    // snapshot or in the stream that follows.
     for attempt in 0.. {
         assert!(attempt < 100, "replica never finished its handshake");
         request(&mut leader, &["SET", "warmup", "1"]).await;
@@ -127,6 +129,51 @@ async fn leader_and_replica() -> (TcpStream, TcpStream) {
         }
     }
     (leader, replica)
+}
+
+/// A replica that connects after the leader has data starts with it, from
+/// the leader's snapshot.
+#[tokio::test]
+async fn a_new_replica_loads_the_leaders_data() {
+    let leader_port = common::start_server(None);
+    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    for command in [
+        &["SET", "s", "v", "PX", "100000"][..],
+        &["SET", "gone", "v", "PXAT", "1"],
+        &["RPUSH", "l", "a", "b"],
+        &["ZADD", "z", "1.5", "m"],
+        &["XADD", "x", "1-1", "f", "v"],
+        &["XADD", "x", "2-0", "g", "w"],
+    ] {
+        assert!(!request(&mut leader, command).await.starts_with('-'));
+    }
+
+    let replica_port = common::start_server(Some(leader_port));
+    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
+        .await
+        .unwrap();
+    assert_eq!(wait_for_key(&mut replica, "s").await, "$1\r\nv\r\n");
+    assert_eq!(
+        request(&mut replica, &["LRANGE", "l", "0", "-1"]).await,
+        "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    );
+    assert_eq!(
+        request(&mut replica, &["ZSCORE", "z", "m"]).await,
+        "$3\r\n1.5\r\n"
+    );
+    assert_eq!(
+        request(&mut replica, &["XRANGE", "x", "-", "+"]).await,
+        "*2\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n\
+         *2\r\n$3\r\n2-0\r\n*2\r\n$1\r\ng\r\n$1\r\nw\r\n"
+    );
+    // Sent with its expiry, so the replica hides it.
+    assert_eq!(request(&mut replica, &["GET", "gone"]).await, "$-1\r\n");
+
+    // Writes after the snapshot follow it.
+    request(&mut leader, &["SET", "after", "1"]).await;
+    assert_eq!(wait_for_key(&mut replica, "after").await, "$1\r\n1\r\n");
 }
 
 #[tokio::test]
@@ -280,7 +327,9 @@ async fn flushall_from_another_database_reaches_the_replica() {
     let mut stream = encode(&["SET", "foo", "bar"]);
     stream.extend(encode(&["SELECT", "1"]));
     stream.extend(encode(&["FLUSHALL"]));
-    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
+    // With the newlines a Redis leader sends to keep the link alive while
+    // it prepares the snapshot.
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n\n+FULLRESYNC 0123 100\r\n\n\n".to_vec();
     burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
     burst.extend(RDB);
     burst.extend(&stream);

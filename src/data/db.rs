@@ -231,6 +231,22 @@ impl Store {
         Ok(())
     }
 
+    /// The whole dataset as an RDB file, as a leader sends on a full
+    /// resync. Expired keys are kept with their expiry, for the replica to
+    /// drop when the leader's `DEL` arrives.
+    ///
+    /// # Errors
+    /// Returns an error if a stream ID does not fit the RDB format.
+    pub fn to_rdb(&self) -> Result<Vec<u8>> {
+        let mut rdb = Vec::new();
+        let entries = self.entries.borrow();
+        rdb::save(
+            &mut rdb,
+            entries.iter().map(|(key, entry)| (key.as_str(), entry)),
+        )?;
+        Ok(rdb)
+    }
+
     #[must_use]
     pub fn to_shared(self) -> Rc<Self> {
         Rc::new(self)

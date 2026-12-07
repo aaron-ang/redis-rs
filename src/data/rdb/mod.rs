@@ -8,6 +8,9 @@
 
 mod encoding;
 mod packed;
+mod save;
+
+pub(super) use save::save;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
@@ -211,7 +214,7 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
         let master = read_bytes(r)?;
         ensure!(master.len() == 16, "Stream node key is not a stream ID");
         let master = StreamEntryId::new(
-            u64::from_be_bytes(master[..8].try_into()?).into(),
+            u64::from_be_bytes(master[..8].try_into()?),
             u64::from_be_bytes(master[8..].try_into()?),
         );
         read_stream_node(master, listpack(&read_bytes(r)?)?, &mut entries)?;
@@ -237,7 +240,7 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
 fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {
     let ms = read_u64(r)?;
     let seq = read_u64(r)?;
-    Ok(StreamEntryId::new(ms.into(), seq))
+    Ok(StreamEntryId::new(ms, seq))
 }
 
 /// One stream listpack. It starts with a master entry,
@@ -265,7 +268,9 @@ fn read_stream_node(
     for _ in 0..live + deleted {
         let flags = next()?.to_int()?;
         let ms_delta = u64::try_from(next()?.to_int()?)?;
-        let seq_delta = u64::try_from(next()?.to_int()?)?;
+        // Redis stores the wrapping difference, negative when a later
+        // millisecond restarts the sequence.
+        let seq_delta = next()?.to_int()?.cast_unsigned();
         let fields = if flags & STREAM_ITEM_SAMEFIELDS == 0 {
             let mut fields = Vec::new();
             for _ in 0..next()?.to_int()? {
@@ -283,7 +288,7 @@ fn read_stream_node(
         if flags & STREAM_ITEM_DELETED == 0 {
             let id = master
                 .offset(ms_delta, seq_delta)
-                .context("Stream entry ID overflows")?;
+                .context("Stream entry ID is before its node's")?;
             out.insert(id, fields);
         }
     }

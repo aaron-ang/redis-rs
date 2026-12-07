@@ -3,7 +3,7 @@
 use std::io::IoSlice;
 
 use anyhow::{bail, ensure, Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use resp::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -78,12 +78,16 @@ impl Connection {
     }
 
     /// Read one CRLF-terminated line, such as a handshake reply, without the
-    /// CRLF. Bytes after it stay buffered for the next read.
+    /// CRLF. Bytes after it stay buffered for the next read. Leading `\n`s
+    /// are skipped: a Redis leader sends them to keep the link alive while
+    /// it prepares a snapshot.
     ///
     /// # Errors
     /// Returns an error if the connection closes, or the line is not UTF-8.
     pub async fn read_line(&mut self) -> Result<String> {
         loop {
+            let newlines = self.buffer.iter().take_while(|&&b| b == b'\n').count();
+            self.buffer.advance(newlines);
             if let Some(end) = find_crlf(&self.buffer) {
                 let line = self.buffer.split_to(end + 2);
                 return Ok(std::str::from_utf8(&line[..end])?.to_owned());
