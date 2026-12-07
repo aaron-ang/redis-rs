@@ -112,6 +112,8 @@ pub enum RedisError {
     InvalidArgument,
     #[error("ERR value is not an integer or out of range")]
     InvalidInteger,
+    #[error("ERR value is not a valid float")]
+    InvalidFloat,
     #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
     WrongType,
     #[error("ERR no such key")]

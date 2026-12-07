@@ -75,6 +75,9 @@ enum ToIo {
     Socket(ConnId, ToSocket),
     /// The command thread dropped the connection.
     Close(ConnId),
+    /// The command thread gave up on the connection: close the socket
+    /// now, even in the middle of a write.
+    Abort(ConnId),
     /// The pool was dropped: end the thread and its sockets.
     Stop,
 }
@@ -456,6 +459,20 @@ impl ClientConn {
             ClientConn::Threaded(conn) => conn.push(bytes.to_vec()).await,
         }
     }
+
+    /// Drop what is still queued for the socket on its I/O thread, such as
+    /// a snapshot a peer that stopped reading would never take, and close
+    /// it there; what the kernel already buffered is still sent. Dropping
+    /// a threaded connection instead writes everything queued first. A
+    /// direct connection queues nothing, so this leaves it as it is: it
+    /// closes once dropped.
+    pub fn abort(&mut self) {
+        match self {
+            // Dropping the stream closes it: nothing is queued elsewhere.
+            ClientConn::Direct(_) => {}
+            ClientConn::Threaded(conn) => conn.abort(),
+        }
+    }
 }
 
 impl ThreadedConn {
@@ -493,6 +510,14 @@ impl ThreadedConn {
             self.unwritten.drained.notified().await;
         }
         Ok(())
+    }
+}
+
+impl ThreadedConn {
+    fn abort(&self) {
+        if !self.batches.closed.get() {
+            self.link.outbox.push(ToIo::Abort(self.id));
+        }
     }
 }
 
@@ -645,7 +670,15 @@ impl Drop for IoThreads {
     }
 }
 
-type Sockets = Rc<RefCell<Map<Rc<Queue<ToSocket>>>>>;
+/// What the command thread sends one socket.
+#[derive(Default)]
+struct Inbox {
+    messages: Queue<ToSocket>,
+    /// Ends the socket task, even while a write is pending.
+    abort: Notify,
+}
+
+type Sockets = Rc<RefCell<Map<Rc<Inbox>>>>;
 
 /// Forgets a socket and tells the command thread it closed once dropped:
 /// when its task ends, even by panic.
@@ -675,7 +708,7 @@ async fn run_io_thread(
         for msg in msgs {
             match msg {
                 ToIo::Open(id, stream, end) => {
-                    let inbox = Rc::new(Queue::default());
+                    let inbox = Rc::new(Inbox::default());
                     sockets.borrow_mut().insert(id, Rc::clone(&inbox));
                     let task = SocketTask {
                         id,
@@ -683,18 +716,27 @@ async fn run_io_thread(
                         outbox: Rc::clone(&outbox),
                     };
                     tokio::task::spawn_local(async move {
-                        run_socket(id, stream, &inbox, &task.outbox, &end.0).await;
+                        tokio::select! {
+                            () = run_socket(id, stream, &inbox.messages, &task.outbox, &end.0) => {}
+                            () = inbox.abort.notified() => {}
+                        }
                         drop(task);
                     });
                 }
                 ToIo::Socket(id, msg) => {
                     if let Some(inbox) = sockets.borrow().get(&id) {
-                        inbox.push(msg);
+                        inbox.messages.push(msg);
                     }
                 }
                 ToIo::Close(id) => {
                     if let Some(inbox) = sockets.borrow().get(&id) {
-                        inbox.close();
+                        inbox.messages.close();
+                    }
+                }
+                ToIo::Abort(id) => {
+                    if let Some(inbox) = sockets.borrow().get(&id) {
+                        // Stored, so it holds even before the task first polls.
+                        inbox.abort.notify_one();
                     }
                 }
                 ToIo::Stop => return,
@@ -760,9 +802,52 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::task::LocalSet;
 
-    use super::{average, command_runtime, is_busy, IoThreads};
+    use super::{average, command_runtime, is_busy, IoThreads, MAX_UNWRITTEN};
+
+    /// Bytes a peer that stops reading during a large write receives once
+    /// it reads again, after the connection is dropped, aborted first if
+    /// `abort`.
+    fn received_after_a_stall(abort: bool) -> usize {
+        const LEN: usize = 4 * MAX_UNWRITTEN;
+        let runtime = command_runtime().unwrap();
+        LocalSet::new().block_on(&runtime, async {
+            let pool = IoThreads::start(1).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = pool.assign(stream).unwrap();
+            let bytes = vec![0; LEN];
+            let write = tokio::time::timeout(Duration::from_millis(200), conn.write_all(&bytes));
+            assert!(write.await.is_err(), "the write finished with no reader");
+            if abort {
+                conn.abort();
+            }
+            drop(conn);
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut received))
+                .await
+                .expect("the socket stayed open")
+                .unwrap();
+            received.len()
+        })
+    }
+
+    #[test]
+    fn aborting_stops_a_stalled_write() {
+        // Well short of the whole write, so more than the kernel's buffers.
+        assert!(received_after_a_stall(true) < 2 * MAX_UNWRITTEN);
+    }
+
+    #[test]
+    fn dropping_finishes_a_stalled_write() {
+        assert_eq!(received_after_a_stall(false), 4 * MAX_UNWRITTEN);
+    }
 
     #[test]
     fn dropping_the_pool_stops_its_threads() {

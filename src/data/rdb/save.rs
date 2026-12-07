@@ -1,0 +1,445 @@
+//! Writing RDB snapshots, as a leader sends to a replica on a full resync.
+//!
+//! Each value uses the simplest encoding that Redis still loads: plain
+//! strings, a list as a sequence of strings, a sorted set with binary
+//! scores, and a stream as listpack nodes. The checksum is zero, which
+//! Redis reads as "saved without a checksum" and does not verify.
+
+use std::io::Write;
+
+use anyhow::{Context, Result};
+
+use super::{
+    EOF, EXPIRETIME_MS, SELECTDB, STREAM_ITEM_SAMEFIELDS, TYPE_LIST, TYPE_STREAM_LISTPACKS,
+    TYPE_STRING, TYPE_ZSET_2,
+};
+use crate::data::sorted_set::SortedSetRecord;
+use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
+use crate::data::{Entry, Value};
+
+/// Version 11 is the newest that every type written here belongs to.
+const HEADER: &[u8] = b"REDIS0011";
+
+/// Limits on one stream node, as Redis' defaults `stream-node-max-entries`
+/// and `stream-node-max-bytes`. A node closes once it reaches either one.
+const STREAM_NODE_ENTRIES: usize = 100;
+const STREAM_NODE_BYTES: usize = 4096;
+
+/// Write every key in `entries`, with its expiry, as database 0.
+pub(in crate::data) fn save<'a>(
+    w: &mut impl Write,
+    entries: impl IntoIterator<Item = (&'a str, &'a Entry)>,
+) -> Result<()> {
+    w.write_all(HEADER)?;
+    w.write_all(&[SELECTDB])?;
+    write_len(w, 0)?;
+    for (key, entry) in entries {
+        if let Some(expiry) = entry.expiry {
+            w.write_all(&[EXPIRETIME_MS])?;
+            w.write_all(&expiry.get().to_le_bytes())?;
+        }
+        let value_type = match &entry.value {
+            Value::String(_) => TYPE_STRING,
+            Value::List(_) => TYPE_LIST,
+            Value::SortedSet(_) => TYPE_ZSET_2,
+            Value::Stream(_) => TYPE_STREAM_LISTPACKS,
+        };
+        w.write_all(&[value_type])?;
+        write_string(w, key.as_bytes())?;
+        match &entry.value {
+            Value::String(s) => write_string(w, s)?,
+            Value::List(list) => {
+                write_len(w, list.len())?;
+                for item in list {
+                    write_string(w, item.as_bytes())?;
+                }
+            }
+            Value::SortedSet(set) => write_sorted_set(w, set)?,
+            Value::Stream(stream) => write_stream(w, stream)?,
+        }
+    }
+    w.write_all(&[EOF])?;
+    w.write_all(&[0; 8])?;
+    Ok(())
+}
+
+fn write_len(w: &mut impl Write, len: usize) -> Result<()> {
+    write_u64(w, u64::try_from(len)?)
+}
+
+/// A length or counter in the shortest of the RDB's four widths.
+fn write_u64(w: &mut impl Write, len: u64) -> Result<()> {
+    match len {
+        0..0x40 => w.write_all(&[u8::try_from(len)?])?,
+        0x40..0x4000 => w.write_all(&(u16::try_from(len)? | 0x4000).to_be_bytes())?,
+        0x4000..=0xffff_ffff => {
+            w.write_all(&[0x80])?;
+            w.write_all(&u32::try_from(len)?.to_be_bytes())?;
+        }
+        _ => {
+            w.write_all(&[0x81])?;
+            w.write_all(&len.to_be_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    write_len(w, bytes.len())?;
+    w.write_all(bytes)?;
+    Ok(())
+}
+
+fn write_sorted_set(w: &mut impl Write, set: &SortedSetRecord) -> Result<()> {
+    write_len(w, usize::try_from(set.len())?)?;
+    for member in set.members() {
+        let score = set
+            .score(member)
+            .context("Sorted set member without a score")?;
+        write_string(w, member.as_bytes())?;
+        w.write_all(&score.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Nodes keyed by their first entry's ID, then the length, the last ID, and
+/// no consumer groups.
+fn write_stream(w: &mut impl Write, stream: &StreamRecord) -> Result<()> {
+    let entries: Vec<_> = stream.entries().collect();
+    let mut nodes = Vec::new();
+    let mut rest = &entries[..];
+    while let Some(&(master, _)) = rest.first() {
+        let (node, used) = stream_node(rest)?;
+        nodes.push((*master, node));
+        rest = &rest[used..];
+    }
+    write_len(w, nodes.len())?;
+    for (master, node) in nodes {
+        let (ms, seq) = master.parts();
+        write_string(w, &[ms.to_be_bytes(), seq.to_be_bytes()].concat())?;
+        write_string(w, &node)?;
+    }
+    write_len(w, entries.len())?;
+    let (ms, seq) = stream.last_entry_id().parts();
+    write_u64(w, ms)?;
+    write_u64(w, seq)?;
+    write_len(w, 0)
+}
+
+/// The listpack of one node, holding entries from the start of `entries`
+/// until it reaches a node limit, and how many entries it took. The layout
+/// is the one `read_stream_node` documents. The master entry takes the
+/// first entry's ID and field names, and entries with the same names store
+/// only their values.
+fn stream_node(entries: &[(&StreamEntryId, &StreamFields)]) -> Result<(Vec<u8>, usize)> {
+    let (master, master_fields) = entries[0];
+    let (master_ms, master_seq) = master.parts();
+    let mut items = Listpack::default();
+    let mut used = 0;
+    for &(id, fields) in entries {
+        if used == STREAM_NODE_ENTRIES || items.body.len() >= STREAM_NODE_BYTES {
+            break;
+        }
+        used += 1;
+        let (ms, seq) = id.parts();
+        let same = fields.len() == master_fields.len()
+            && fields
+                .iter()
+                .zip(master_fields)
+                .all(|((a, _), (b, _))| a == b);
+        items.int(if same { STREAM_ITEM_SAMEFIELDS } else { 0 });
+        // Both deltas are stored as wrapping differences, as Redis does:
+        // the time can be more than `i64::MAX` past the master's, and the
+        // sequence restarts in a later millisecond.
+        items.int(ms.wrapping_sub(master_ms).cast_signed());
+        items.int(seq.wrapping_sub(master_seq).cast_signed());
+        if same {
+            for (_, value) in fields {
+                items.string(value.as_bytes());
+            }
+        } else {
+            items.int(i64::try_from(fields.len())?);
+            for (field, value) in fields {
+                items.string(field.as_bytes());
+                items.string(value.as_bytes());
+            }
+        }
+        // The entry's element count, so the listpack can be read backwards.
+        let values = fields.len();
+        let count = if same { values } else { 2 * values + 1 };
+        items.int(i64::try_from(count + 3)?);
+    }
+
+    let mut lp = Listpack::default();
+    lp.int(i64::try_from(used)?);
+    lp.int(0); // Deleted entries.
+    lp.int(i64::try_from(master_fields.len())?);
+    for (field, _) in master_fields {
+        lp.string(field.as_bytes());
+    }
+    lp.int(0);
+    lp.body.extend_from_slice(&items.body);
+    lp.count += items.count;
+    Ok((lp.finish()?, used))
+}
+
+/// A listpack under construction: `<total-bytes u32><count u16> <entry>*
+/// 0xff`, where each entry is `<encoding+data><backlen>`.
+#[derive(Default)]
+struct Listpack {
+    body: Vec<u8>,
+    count: usize,
+}
+
+impl Listpack {
+    fn int(&mut self, i: i64) {
+        let start = self.body.len();
+        match i {
+            0..=127 => self.body.push(u8::try_from(i).unwrap_or_default()),
+            -4096..=4095 => {
+                let raw = u16::try_from(i & 0x1fff).unwrap_or_default();
+                self.body.extend_from_slice(&(raw | 0xc000).to_be_bytes());
+            }
+            _ => {
+                let (tag, width) = match i {
+                    -0x8000..=0x7fff => (0xf1, 2),
+                    -0x80_0000..=0x7f_ffff => (0xf2, 3),
+                    -0x8000_0000..=0x7fff_ffff => (0xf3, 4),
+                    _ => (0xf4, 8),
+                };
+                self.body.push(tag);
+                self.body.extend_from_slice(&i.to_le_bytes()[..width]);
+            }
+        }
+        self.end_entry(start);
+    }
+
+    fn string(&mut self, bytes: &[u8]) {
+        let start = self.body.len();
+        let len = bytes.len();
+        if len < 64 {
+            self.body.push(0x80 | u8::try_from(len).unwrap_or_default());
+        } else if len < 4096 {
+            let header = u16::try_from(len).unwrap_or_default() | 0xe000;
+            self.body.extend_from_slice(&header.to_be_bytes());
+        } else {
+            self.body.push(0xf0);
+            self.body
+                .extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
+        }
+        self.body.extend_from_slice(bytes);
+        self.end_entry(start);
+    }
+
+    /// Append the backlen of the entry that began at `start`: its length in
+    /// 7-bit groups, most significant first, with the high bit set on every
+    /// byte but the first. The width follows Redis' thresholds exactly,
+    /// since Redis checks it.
+    fn end_entry(&mut self, start: usize) {
+        let len = self.body.len() - start;
+        let width = match len {
+            0..=127 => 1,
+            128..16_383 => 2,
+            16_383..2_097_151 => 3,
+            2_097_151..268_435_455 => 4,
+            _ => 5,
+        };
+        for i in (0..width).rev() {
+            let group = u8::try_from((len >> (7 * i)) & 0x7f).unwrap_or_default();
+            self.body
+                .push(if i == width - 1 { group } else { group | 0x80 });
+        }
+        self.count += 1;
+    }
+
+    /// # Errors
+    /// Returns an error if the listpack is too large for its 32-bit size.
+    fn finish(self) -> Result<Vec<u8>> {
+        let total = 4 + 2 + self.body.len() + 1;
+        let size = u32::try_from(total).context("Stream node too large for a listpack")?;
+        // Past `u16::MAX - 1`, the count is 65535: "unknown, walk the list".
+        let count = u16::try_from(self.count).unwrap_or(u16::MAX);
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&self.body);
+        out.push(0xff);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::super::{load, packed};
+    use super::*;
+
+    fn fields(kv: &[(&str, &str)]) -> StreamFields {
+        kv.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    fn round_trip(entries: &HashMap<String, Entry>) -> HashMap<String, Entry> {
+        let mut rdb = Vec::new();
+        save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e))).unwrap();
+        load(&rdb[..]).unwrap()
+    }
+
+    #[test]
+    fn every_type_loads_back() {
+        let expiry = Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123));
+        let long = "x".repeat(5000);
+        let mut set = SortedSetRecord::new();
+        set.add("a", 1.5);
+        set.add("inf", f64::INFINITY);
+        let mut stream = StreamRecord::new();
+        // Enough entries for several nodes; a later millisecond restarts
+        // the sequence, and some entries have their own field names.
+        for i in 0..250 {
+            let ms = 1 + i / 3;
+            let id = format!("{ms}-{}", i % 3 + if ms % 2 == 1 { 10 } else { 0 });
+            let kv = if i % 7 == 0 {
+                fields(&[("other", &long), ("n", "-5000")])
+            } else {
+                fields(&[("name", "v"), ("n", &i.to_string())])
+            };
+            stream.xadd(&id, kv).unwrap();
+        }
+        let entries = HashMap::from([
+            (
+                "s".to_owned(),
+                Entry::new(Value::String(Arc::from(&b"v"[..])), expiry),
+            ),
+            (
+                "big".to_owned(),
+                Entry::new(Value::String(long.as_bytes().into()), None),
+            ),
+            (
+                "l".to_owned(),
+                Entry::new(
+                    Value::List(VecDeque::from(["a".into(), long.clone()])),
+                    None,
+                ),
+            ),
+            (
+                "z".to_owned(),
+                Entry::new(Value::SortedSet(Box::new(set)), None),
+            ),
+            (
+                "x".to_owned(),
+                Entry::new(Value::Stream(Box::new(stream.clone())), None),
+            ),
+        ]);
+
+        let loaded = round_trip(&entries);
+        assert_eq!(loaded.len(), entries.len());
+        assert_eq!(loaded["s"].expiry, entries["s"].expiry);
+        assert!(loaded["big"].expiry.is_none());
+        let Value::String(big) = &loaded["big"].value else {
+            panic!("big is not a string")
+        };
+        assert_eq!(&**big, long.as_bytes());
+        let Value::List(list) = &loaded["l"].value else {
+            panic!("l is not a list")
+        };
+        assert_eq!(list, &["a".to_owned(), long.clone()]);
+        let Value::SortedSet(z) = &loaded["z"].value else {
+            panic!("z is not a sorted set")
+        };
+        assert_eq!(z.score("a"), Some(1.5));
+        assert_eq!(z.score("inf"), Some(f64::INFINITY));
+        let Value::Stream(x) = &loaded["x"].value else {
+            panic!("x is not a stream")
+        };
+        assert_eq!(x.last_entry_id(), stream.last_entry_id());
+        let all = |s: &StreamRecord| {
+            s.entries()
+                .map(|(id, f)| (*id, f.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(all(x), all(&stream));
+    }
+
+    #[test]
+    fn a_time_gap_past_i64_loads_back() {
+        let mut stream = StreamRecord::new();
+        for id in ["1-0", "9223372036854775809-0", "18446744073709551615-7"] {
+            stream.xadd(id, fields(&[("f", "v")])).unwrap();
+        }
+        let entries = HashMap::from([(
+            "x".to_owned(),
+            Entry::new(Value::Stream(Box::new(stream.clone())), None),
+        )]);
+        let Value::Stream(x) = &round_trip(&entries)["x"].value else {
+            panic!("x is not a stream")
+        };
+        let ids = |s: &StreamRecord| s.entries().map(|(id, _)| *id).collect::<Vec<_>>();
+        assert_eq!(ids(x), ids(&stream));
+    }
+
+    #[test]
+    fn stream_nodes_stop_at_the_byte_limit() {
+        let mut stream = StreamRecord::new();
+        let value = "v".repeat(1000);
+        for i in 1..=10 {
+            stream
+                .xadd(&format!("{i}-0"), fields(&[("f", &value)]))
+                .unwrap();
+        }
+        let entries: Vec<_> = stream.entries().collect();
+        let (node, used) = stream_node(&entries).unwrap();
+        // The node closes with the entry that takes it past the limit.
+        assert_eq!(used, 5);
+        assert!(node.len() < STREAM_NODE_BYTES + 2 * value.len());
+    }
+
+    #[test]
+    fn listpack_entries_decode_at_every_width() {
+        let ints = [
+            0,
+            127,
+            128,
+            -1,
+            -4096,
+            4095,
+            4096,
+            -32_768,
+            32_767,
+            -8_388_608,
+            8_388_607,
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+            i64::MIN,
+            i64::MAX,
+        ];
+        // String lengths at each header width, and entries whose backlen
+        // sits on Redis' width thresholds.
+        let lens = [0, 63, 64, 4095, 4096, 16_378, 16_379, 2_097_146];
+        let mut lp = Listpack::default();
+        for &i in &ints {
+            lp.int(i);
+        }
+        for &len in &lens {
+            lp.string(&vec![b'x'; len]);
+        }
+        let decoded = packed::listpack(&lp.finish().unwrap()).unwrap();
+        let (int_part, str_part) = decoded.split_at(ints.len());
+        for (element, &i) in int_part.iter().zip(&ints) {
+            assert_eq!(*element, packed::Element::Int(i));
+        }
+        for (element, &len) in str_part.iter().zip(&lens) {
+            assert_eq!(*element, packed::Element::Bytes(vec![b'x'; len]));
+        }
+    }
+
+    #[test]
+    fn backlen_uses_redis_widths() {
+        // A 16383-byte entry takes three backlen bytes, starting 0x00.
+        let mut lp = Listpack::default();
+        lp.string(&vec![b'x'; 16_378]);
+        let blob = lp.finish().unwrap();
+        assert_eq!(blob[blob.len() - 4..], [0x00, 0xff, 0xff, 0xff]);
+    }
+}

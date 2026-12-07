@@ -34,6 +34,10 @@ impl StreamRecord {
         self.value.0.len()
     }
 
+    pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (&StreamEntryId, &StreamFields)> {
+        self.value.0.iter()
+    }
+
     pub fn last_entry_id(&self) -> StreamEntryId {
         self.last_entry_id
     }
@@ -65,7 +69,7 @@ impl StreamRecord {
     fn generate_entry_id(&self, entry_id: &str) -> Result<StreamEntryId> {
         if entry_id == "*" {
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-            let mut ts_ms = now.as_millis();
+            let mut ts_ms = u64::try_from(now.as_millis())?;
             let seq_num = match ts_ms.cmp(&self.last_entry_id.ts_ms) {
                 Ordering::Less | Ordering::Equal => {
                     ts_ms = self.last_entry_id.ts_ms;
@@ -81,7 +85,7 @@ impl StreamRecord {
             .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidEntryId))?;
 
         if seq_no_str == "*" {
-            let ts_ms = ts_str.parse::<u128>()?;
+            let ts_ms = ts_str.parse::<u64>()?;
             match ts_ms.cmp(&self.last_entry_id.ts_ms) {
                 Ordering::Less => anyhow::bail!(RedisError::XAddIdInvalidSequence),
                 Ordering::Equal => Ok(StreamEntryId::new(ts_ms, self.last_entry_id.seq_no + 1)),
@@ -125,22 +129,26 @@ impl StreamValue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct StreamEntryId {
-    ts_ms: u128,
+    ts_ms: u64,
     seq_no: u64,
 }
 
 impl StreamEntryId {
-    pub(super) fn new(ts_ms: u128, seq_no: u64) -> Self {
+    pub(super) fn new(ts_ms: u64, seq_no: u64) -> Self {
         Self { ts_ms, seq_no }
     }
 
-    /// This ID moved forward by a stream listpack's delta encoding, or
-    /// `None` if the sequence number overflows.
+    /// This ID moved by a stream listpack's delta encoding. The sequence
+    /// delta wraps, as Redis writes it, so a later millisecond can restart
+    /// the sequence; `None` if the result is not after this ID.
     pub(super) fn offset(self, ms: u64, seq: u64) -> Option<Self> {
-        Some(Self::new(
-            self.ts_ms + u128::from(ms),
-            self.seq_no.checked_add(seq)?,
-        ))
+        let id = Self::new(self.ts_ms.checked_add(ms)?, self.seq_no.wrapping_add(seq));
+        (id >= self).then_some(id)
+    }
+
+    /// The millisecond time and sequence number.
+    pub(super) fn parts(self) -> (u64, u64) {
+        (self.ts_ms, self.seq_no)
     }
 
     pub fn parse_start_range(s: &str) -> Result<Self> {
@@ -168,7 +176,7 @@ impl StreamEntryId {
     }
 
     pub const MAX: Self = Self {
-        ts_ms: u128::MAX,
+        ts_ms: u64::MAX,
         seq_no: u64::MAX,
     };
 }
@@ -209,6 +217,15 @@ mod tests {
         let all = stream.xrange(StreamEntryId::default(), StreamEntryId::MAX, false);
         let (_, stored) = all.iter().next().unwrap();
         assert_eq!(*stored, fields);
+    }
+
+    #[test]
+    fn xadd_rejects_a_time_past_u64() {
+        let mut stream = StreamRecord::new();
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        assert!(stream.xadd("18446744073709551616-0", fields()).is_err());
+        assert!(stream.xadd("18446744073709551616-*", fields()).is_err());
+        assert!(stream.xadd("18446744073709551615-1", fields()).is_ok());
     }
 
     #[test]
