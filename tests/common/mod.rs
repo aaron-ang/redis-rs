@@ -1,15 +1,28 @@
 //! Shared setup for tests that talk to a running server.
 
-use std::net::TcpListener as StdTcpListener;
+// Each test crate uses only some of these helpers.
+#![allow(dead_code)]
+
+use std::{net::TcpListener as StdTcpListener, rc::Rc};
 
 use tokio::{net::TcpListener, task::LocalSet};
 
-use redis_rs::{serve, AofOptions, Config, Follower, ReplicaType, Store};
+use redis_rs::{serve, AofOptions, AofWriter, Config, Follower, ReplicaType, Store};
 
 /// Start a server on its own thread and return its port: a replica of the
 /// server on `leader_port` if given, otherwise a leader. Like the real
 /// binary, it runs every connection on one single-threaded runtime.
 pub fn start_server(leader_port: Option<u16>) -> u16 {
+    start(leader_port, None)
+}
+
+/// Start a leader whose AOF is the writer `aof` makes on the server's
+/// thread, which the writer cannot leave.
+pub fn start_server_with_aof(aof: impl FnOnce() -> AofWriter + Send + 'static) -> u16 {
+    start(None, Some(Box::new(aof)))
+}
+
+fn start(leader_port: Option<u16>, aof: Option<Box<dyn FnOnce() -> AofWriter + Send>>) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -23,7 +36,7 @@ pub fn start_server(leader_port: Option<u16>) -> u16 {
                 Some(_) => ReplicaType::Follower,
                 None => ReplicaType::Leader,
             };
-            let config = Config::new(
+            let mut config = Config::new(
                 port,
                 None,
                 None,
@@ -32,6 +45,7 @@ pub fn start_server(leader_port: Option<u16>) -> u16 {
                 role,
                 leader_port.map(|p| format!("127.0.0.1 {p}")),
             );
+            config.aof = aof.map(|make| Rc::new(make()));
             if let Some(leader_port) = leader_port {
                 let leader = tokio::net::TcpStream::connect(("127.0.0.1", leader_port))
                     .await
