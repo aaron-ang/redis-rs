@@ -2,13 +2,18 @@ use std::fs;
 
 use tempfile::tempdir;
 
-use redis_rs::AofWriter;
+use redis_rs::{AofWriter, AppendFsync};
 
 #[test]
 fn setup_creates_dir_file_and_manifest_when_missing() {
     let tmp = tempdir().unwrap();
-    let (writer, _) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (writer, _) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     drop(writer);
 
     let aof_dir = tmp.path().join("appendonlydir");
@@ -43,8 +48,13 @@ fn setup_returns_existing_commands_for_replay() {
     )
     .unwrap();
 
-    let (_writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0].name(), b"SET");
     assert_eq!(commands[0].args(), [&b"k"[..], b"v"]);
@@ -68,16 +78,26 @@ fn setup_reads_binary_values_and_ignores_truncated_tail() {
     )
     .unwrap();
 
-    let (writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].args(), [&b"k"[..], b"\xff\x00"]);
 
     // The torn tail is cut, so the next command starts a clean frame.
     writer.append(b"*1\r\n$4\r\nPING\r\n").unwrap();
     drop(writer);
-    let (_writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[1].name(), b"PING");
 }
@@ -96,8 +116,13 @@ fn setup_reuses_existing_manifest_incr_filename() {
     )
     .unwrap();
 
-    let (writer, _) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", true).unwrap();
+    let (writer, _) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::Always,
+    )
+    .unwrap();
     writer
         .append(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
         .unwrap();
@@ -122,14 +147,25 @@ fn setup_errors_on_malformed_manifest() {
     )
     .unwrap();
 
-    assert!(AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).is_err());
+    assert!(AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No
+    )
+    .is_err());
 }
 
 #[test]
 fn append_concatenates_multiple_commands() {
     let tmp = tempdir().unwrap();
-    let (writer, _) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (writer, _) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
 
     writer
         .append(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
@@ -167,11 +203,47 @@ fn replay_pops_for_blpop_whatever_its_timeout() {
     )
     .unwrap();
 
-    let (_writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     let store = std::rc::Rc::new(redis_rs::Store::default());
     redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
         .replay(&commands)
         .unwrap();
     assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b"]);
+}
+
+#[test]
+fn appendfsync_parses_like_redis() {
+    assert_eq!(
+        "always".parse::<AppendFsync>().unwrap(),
+        AppendFsync::Always
+    );
+    assert_eq!(
+        "EverySec".parse::<AppendFsync>().unwrap(),
+        AppendFsync::EverySec
+    );
+    assert_eq!("no".parse::<AppendFsync>().unwrap(), AppendFsync::No);
+    assert!("sometimes".parse::<AppendFsync>().is_err());
+}
+
+#[test]
+fn everysec_appends_through_the_writer() {
+    let tmp = tempdir().unwrap();
+    let (writer, _) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::EverySec,
+    )
+    .unwrap();
+    writer.append(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    drop(writer);
+
+    let incr = tmp.path().join("appendonlydir/appendonly.aof.1.incr.aof");
+    assert_eq!(fs::read(incr).unwrap(), b"*1\r\n$4\r\nPING\r\n");
 }
