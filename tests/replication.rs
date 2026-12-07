@@ -272,4 +272,56 @@ async fn flushall_from_another_database_reaches_the_replica() {
         .unwrap();
     assert_eq!(request(&mut replica, &["GET", "foo"]).await, "$-1\r\n");
     assert_eq!(request(&mut replica, &["DBSIZE"]).await, ":0\r\n");
+
+/// Read from `conn` until `needle` appears, and return everything read.
+async fn read_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut buf = vec![0; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received.windows(needle.len()).any(|w| w == needle) {
+        let n = timeout_at(deadline, conn.read(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {}", String::from_utf8_lossy(&received)))
+            .unwrap();
+        assert_ne!(n, 0, "closed: {}", String::from_utf8_lossy(&received));
+        received.extend(&buf[..n]);
+    }
+    received
+}
+
+#[tokio::test]
+async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
+    let leader_port = common::start_server(None);
+    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    for command in [
+        &["PING"][..],
+        &["REPLCONF", "listening-port", "1"],
+        &["REPLCONF", "capa", "psync2"],
+        &["PSYNC", "?", "-1"],
+    ] {
+        replica.write_all(&encode(command)).await.unwrap();
+    }
+    read_until(&mut replica, b"FULLRESYNC").await;
+
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    for ttl in [&["PX", "0"][..], &["PX", "-1"], &["PXAT", "0"]] {
+        let command = [&["SET", "k", "v"][..], ttl].concat();
+        assert_eq!(
+            request(&mut client, &command).await,
+            "-ERR invalid expire time in 'set' command\r\n"
+        );
+    }
+    assert_eq!(
+        request(&mut client, &["SET", "k", "v", "PX", "100000"]).await,
+        "+OK\r\n"
+    );
+    read_until(
+        &mut replica,
+        b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$13\r\n",
+    )
+    .await;
 }

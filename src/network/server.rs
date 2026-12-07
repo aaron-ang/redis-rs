@@ -1,4 +1,11 @@
-use std::{borrow::Cow, cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::SystemTime};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    rc::Rc,
+    str::FromStr,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
@@ -311,7 +318,10 @@ impl Server {
             Command::RPush => self.handle_rpush(args)?.into(),
             Command::Select => handle_select(args)?.into(),
             Command::Set => {
-                self.handle_set(args)?;
+                if let Some(expiry) = self.handle_set(args)? {
+                    // A relative TTL would restart when replayed.
+                    propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
+                }
                 Response::Static(b"+OK\r\n")
             }
             Command::Subscribe => self.handle_subscribe(args)?,
@@ -1001,6 +1011,25 @@ fn xadd_frame(args: &[Bytes], id: &str) -> Vec<u8> {
     frame
 }
 
+/// `SET key value PXAT unix-time-milliseconds`, RESP-encoded.
+fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
+    let ms = expiry
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let parts = [
+        b"SET",
+        &args[0][..],
+        &args[1][..],
+        b"PXAT",
+        ms.to_string().as_bytes(),
+    ]
+    .map(|part| Value::BufBulk(part.to_vec()));
+    let mut frame = Vec::new();
+    encode_into(&Value::Array(parts.into()), &mut frame);
+    frame
+}
+
 /// `LPOP key`, RESP-encoded.
 fn lpop_frame(key: &str) -> Vec<u8> {
     format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
@@ -1026,28 +1055,42 @@ fn handle_select(args: &[Bytes]) -> Result<Value> {
 pub(crate) trait StoreCommands {
     fn store(&self) -> &Store;
 
-    // SET key value [PX milliseconds]
-    fn handle_set(&self, args: &[Bytes]) -> Result<()> {
+    /// `SET key value [PX milliseconds | PXAT unix-time-milliseconds]`.
+    /// Returns the expiry, if any.
+    fn handle_set(&self, args: &[Bytes]) -> Result<Option<SystemTime>> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let value: &[u8] = &args[1];
 
         let expiry = match args.get(2) {
-            Some(option) if option.eq_ignore_ascii_case(b"px") => {
+            Some(option) => {
+                let start = if option.eq_ignore_ascii_case(b"px") {
+                    SystemTime::now()
+                } else if option.eq_ignore_ascii_case(b"pxat") {
+                    UNIX_EPOCH
+                } else {
+                    bail!(RedisError::SyntaxError)
+                };
                 let ms = match args.get(3) {
                     Some(arg) => arg_str(arg)?
-                        .parse::<u64>()
+                        .parse::<i64>()
                         .map_err(|_| RedisError::InvalidInteger)?,
                     None => bail!(RedisError::SyntaxError),
                 };
-                Some(SystemTime::now() + Duration::from_millis(ms))
+                let expiry = u64::try_from(ms)
+                    .ok()
+                    .filter(|&ms| ms > 0)
+                    .and_then(|ms| start.checked_add(Duration::from_millis(ms)));
+                match expiry {
+                    Some(expiry) => Some(expiry),
+                    None => bail!("ERR invalid expire time in 'set' command"),
+                }
             }
-            Some(_) => bail!(RedisError::SyntaxError),
             None => None,
         };
 
         self.store().set(key, value.into(), expiry);
-        Ok(())
+        Ok(expiry)
     }
 
     // XADD key <* | id> field value [field value ...]
