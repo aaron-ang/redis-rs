@@ -576,18 +576,6 @@ impl Server {
         Value::Integer(i64::try_from(self.config.store.db_size()).unwrap_or(i64::MAX))
     }
 
-    // FLUSHALL [ASYNC | SYNC]
-    fn handle_flushall(&self, args: &[Bytes]) -> Result<Value> {
-        match args {
-            [] => {}
-            [mode] if mode.eq_ignore_ascii_case(b"async") || mode.eq_ignore_ascii_case(b"sync") => {
-            }
-            _ => bail!(RedisError::SyntaxError),
-        }
-        self.config.store.flushall();
-        Ok(Value::String("OK".into()))
-    }
-
     fn handle_info(&self) -> Value {
         let value = format!(
             "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}",
@@ -1183,6 +1171,20 @@ pub(crate) trait StoreCommands {
         Ok(Value::Integer(i64::try_from(removed).unwrap_or(i64::MAX)))
     }
 
+    // FLUSHALL [ASYNC | SYNC]
+    fn handle_flushall(&self, args: &[Bytes]) -> Result<Value> {
+        // Without an argument the flush is synchronous, matching Redis'
+        // default of `lazyfree-lazy-user-flush no`: a client that relies on
+        // the memory being free when OK arrives keeps that guarantee.
+        match args {
+            [] => self.store().flushall(),
+            [mode] if mode.eq_ignore_ascii_case(b"sync") => self.store().flushall(),
+            [mode] if mode.eq_ignore_ascii_case(b"async") => self.store().flushall_async(),
+            _ => bail!(RedisError::SyntaxError),
+        }
+        Ok(Value::String("OK".into()))
+    }
+
     // XADD key <* | id> field value [field value ...]
     fn handle_xadd(&self, args: &[Bytes]) -> Result<String> {
         args.min_len(2)?;
@@ -1366,7 +1368,10 @@ pub(crate) trait StoreCommands {
             Command::Del => {
                 self.handle_del(args)?;
             }
-            Command::FlushAll => self.store().flushall(),
+            // Honour a propagated ASYNC, so a replica does not stall either.
+            Command::FlushAll => {
+                self.handle_flushall(args)?;
+            }
             _ => bail!("not a write command: {command}"),
         }
         Ok(())

@@ -23,6 +23,7 @@ use tokio::{
 use crate::geo::{decode, get_distance};
 use crate::types::{RedisError, XReadBlockType};
 
+use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
@@ -177,6 +178,9 @@ pub struct Store {
     /// [`Store::take_expired`].
     expired: RefCell<Vec<String>>,
     expiry_mode: Cell<ExpiryMode>,
+    /// Drops large removed values off the command thread. Declared last, so
+    /// it drops after the maps and its thread has nothing left to wait for.
+    lazy_free: LazyFree,
 }
 
 impl Store {
@@ -213,10 +217,14 @@ impl Store {
     /// Returns an error if the RDB cannot be parsed; the store is unchanged.
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<()> {
         let entries = rdb::load(rdb)?;
-        *self.entries.borrow_mut() = entries
-            .into_iter()
-            .map(|(key, data)| (Key::from(key), data))
-            .collect();
+        let old = std::mem::replace(
+            &mut *self.entries.borrow_mut(),
+            entries
+                .into_iter()
+                .map(|(key, data)| (Key::from(key), data))
+                .collect(),
+        );
+        self.free_entries(old);
         for flag in self.watchers.borrow().values().flatten() {
             flag.set(true);
         }
@@ -292,7 +300,10 @@ impl Store {
             .get(key)
             .is_some_and(|entry| self.expired(entry));
         if expired && self.expiry_mode.get() == ExpiryMode::Drop {
-            self.entries.borrow_mut().remove(key);
+            let entry = self.entries.borrow_mut().remove(key);
+            if let Some(entry) = entry {
+                self.free_value(entry.value);
+            }
             self.expired_dropped(key);
         }
         expired
@@ -324,6 +335,7 @@ impl Store {
                 if !self.expired(&entry) {
                     removed += 1;
                 }
+                self.free_value(entry.value);
             }
         }
         removed
@@ -342,15 +354,49 @@ impl Store {
         self.entries.borrow().len()
     }
 
-    /// Remove every key. As in Redis, watchers of keys that existed count
-    /// as modified.
+    /// Remove every key, freeing them before returning, as `FLUSHALL SYNC`
+    /// does. As in Redis, watchers of keys that existed count as modified.
     pub fn flushall(&self) {
+        drop(self.empty());
+    }
+
+    /// Remove every key and free them in the background, as `FLUSHALL
+    /// ASYNC` does. The keyspace is empty as soon as this returns.
+    pub fn flushall_async(&self) {
+        let emptied = self.empty();
+        self.free_entries(emptied);
+    }
+
+    /// Swap in an empty keyspace, mark watchers of keys that existed as
+    /// modified, and return the old keyspace for the caller to free.
+    fn empty(&self) -> Map<Key, Entry> {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
         for (key, flags) in self.watchers.borrow().iter() {
             if emptied.contains_key(key.as_str()) {
                 for flag in flags {
                     flag.set(true);
                 }
+            }
+        }
+        emptied
+    }
+
+    /// Drop `value`, which has left the keyspace, in the background if it
+    /// is large. Redis does the same for deleted, overwritten and expired
+    /// keys when lazy freeing is on.
+    pub(super) fn free_value(&self, value: Value) {
+        self.lazy_free.free_value(value);
+    }
+
+    /// Drop a whole keyspace that has been swapped out. A large one goes to
+    /// the background as one piece, like Redis' `emptyDbAsync`; a small one
+    /// is freed entry by entry, so only its large values leave the thread.
+    fn free_entries(&self, entries: Map<Key, Entry>) {
+        if entries.len() > LAZYFREE_THRESHOLD {
+            self.lazy_free.free(entries);
+        } else {
+            for (_, entry) in entries {
+                self.free_value(entry.value);
             }
         }
     }
@@ -390,9 +436,13 @@ impl Store {
 
     pub fn set(&self, key: &str, value: Arc<[u8]>, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
-        self.entries
+        let old = self
+            .entries
             .borrow_mut()
             .insert(Key::from(key), Entry::new(Value::String(value), expiry));
+        if let Some(old) = old {
+            self.free_value(old.value);
+        }
     }
 
     /// # Errors
@@ -560,7 +610,9 @@ impl Store {
             }
         }
         for key in &expired {
-            entries.remove(key);
+            if let Some(entry) = entries.remove(key) {
+                self.free_value(entry.value);
+            }
         }
         drop(entries);
         for key in &expired {
@@ -1245,5 +1297,105 @@ mod tests {
         store.lpop("l", 3).unwrap();
         assert_eq!(range(0, -1), none);
         assert_eq!(range(0, 0), none);
+    }
+
+    fn big_list() -> Value {
+        Value::List((0..=LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect())
+    }
+
+    fn insert(store: &Store, key: &str, value: Value, expiry: Option<NonZeroU64>) {
+        store
+            .entries
+            .borrow_mut()
+            .insert(Key::from(key), Entry { value, expiry });
+    }
+
+    #[test]
+    fn overwriting_or_deleting_a_large_value_frees_it_in_the_background() {
+        let store = Store::default();
+        insert(&store, "k", big_list(), None);
+        store.set("k", Arc::from(&b"v"[..]), None);
+        assert!(store.lazy_free.is_started());
+
+        let store = Store::default();
+        insert(&store, "k", big_list(), None);
+        assert_eq!(store.del(&["k"]), 1);
+        assert!(store.lazy_free.is_started());
+    }
+
+    #[test]
+    fn small_values_are_freed_inline() {
+        let store = Store::default();
+        let small = Value::List((0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect());
+        insert(&store, "k", small, None);
+        store.set("k", Arc::from(&b"v"[..]), None);
+        store.set("k", Arc::from(&b"w"[..]), None);
+        assert_eq!(store.del(&["k"]), 1);
+        assert!(!store.lazy_free.is_started());
+    }
+
+    #[test]
+    fn expired_large_values_are_freed_in_the_background() {
+        let expired = Some(NonZeroU64::MIN);
+        // Each way an expired key leaves the keyspace on access.
+        let paths: [fn(&Store); 4] = [
+            |store| assert!(store.with_string("k", |rec| rec.is_none()).unwrap()),
+            |store| assert_eq!(store.keys("*").unwrap(), Vec::<String>::new()),
+            |store| assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new()),
+            |store| {
+                store
+                    .add_stream_entry("k", "*", vec![("f".into(), "v".into())])
+                    .unwrap();
+            },
+        ];
+        for path in paths {
+            let store = Store::default();
+            insert(&store, "k", big_list(), expired);
+            path(&store);
+            assert!(store.lazy_free.is_started());
+            assert_eq!(store.take_expired(), ["k"]);
+        }
+    }
+
+    #[test]
+    fn a_replica_keeps_expired_values_until_the_leader_deletes_them() {
+        let store = Store::default();
+        store.set_expiry_mode(ExpiryMode::Hide);
+        insert(&store, "k", big_list(), Some(NonZeroU64::MIN));
+        assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
+        assert_eq!(store.db_size(), 1);
+        assert!(!store.lazy_free.is_started());
+    }
+
+    #[test]
+    fn flushall_async_hands_off_a_large_keyspace() {
+        let store = Store::default();
+        for i in 0..=LAZYFREE_THRESHOLD {
+            store.set(&i.to_string(), Arc::from(&b"v"[..]), None);
+        }
+        let flag = Rc::new(Cell::new(false));
+        store.add_watcher("0", flag.clone());
+        store.flushall_async();
+        assert_eq!(store.db_size(), 0);
+        assert!(flag.get());
+        assert!(store.lazy_free.is_started());
+    }
+
+    #[test]
+    fn flushall_async_frees_a_small_keyspace_inline() {
+        let store = Store::default();
+        store.set("k", Arc::from(&b"v"[..]), None);
+        store.flushall_async();
+        assert_eq!(store.db_size(), 0);
+        assert!(!store.lazy_free.is_started());
+    }
+
+    #[test]
+    fn flushall_sync_frees_inline() {
+        let store = Store::default();
+        insert(&store, "k", big_list(), None);
+        store.flushall();
+        assert_eq!(store.db_size(), 0);
+        assert!(!store.lazy_free.is_started());
     }
 }

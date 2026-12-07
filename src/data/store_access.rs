@@ -96,7 +96,8 @@ impl Store {
                 let entry = slot.into_mut();
                 let expired = self.expired(entry);
                 if expired {
-                    *entry = T::default_entry();
+                    let old = std::mem::replace(entry, T::default_entry());
+                    self.free_value(old.value);
                 }
                 (entry, expired, expired)
             }
@@ -134,8 +135,11 @@ impl Store {
             if self.expired(entry) {
                 // Only a leader removes it; a replica waits for its `DEL`.
                 if self.expiry_mode() == ExpiryMode::Drop {
-                    entries.remove(key);
+                    let removed = entries.remove(key);
                     drop(entries);
+                    if let Some(removed) = removed {
+                        self.free_value(removed.value);
+                    }
                     self.expired_dropped(key);
                 }
                 return Ok(R::default());
