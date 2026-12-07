@@ -285,11 +285,12 @@ impl Server {
                 Command::Auth => self.handle_auth(args)?.into(),
                 Command::BLPop => {
                     // Inside EXEC, as in Redis, it does not wait.
-                    let popped = if self.in_exec {
-                        self.blpop_now(args)?
-                    } else {
-                        self.handle_blpop(args).await?
-                    };
+                    let mut popped = self.blpop_now(args)?;
+                    if popped.is_none() && !self.in_exec {
+                        // Send the `DEL`s for keys found expired before waiting.
+                        self.propagate(None)?;
+                        popped = self.handle_blpop(args).await?;
+                    }
                     // As in Redis, replicas see the pop that happened, or nothing.
                     propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
                     match popped {
@@ -818,7 +819,7 @@ impl Server {
     }
 
     // XREAD [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
-    async fn handle_xread(&self, args: &[Bytes]) -> Result<Value> {
+    async fn handle_xread(&mut self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
 
         let mut args_iter = args.iter();
@@ -857,11 +858,18 @@ impl Server {
             .map(|(key, id)| Ok((arg_str(key)?, arg_str(id)?)))
             .collect::<Result<_>>()?;
 
-        let entries = self
-            .config
-            .store
-            .get_bulk_stream_entries(&streams, block_option)
+        let store = Rc::clone(&self.config.store);
+        let mut entries = store
+            .get_bulk_stream_entries(&streams, XReadBlockType::NoWait)
             .await?;
+        if entries.is_empty() && block_option != XReadBlockType::NoWait {
+            // Send the `DEL`s for streams found expired before waiting.
+            // Nothing yields between the two calls, so `$` means the same.
+            self.propagate(None)?;
+            entries = store
+                .get_bulk_stream_entries(&streams, block_option)
+                .await?;
+        }
 
         if entries.is_empty() {
             Ok(Value::NullArray)

@@ -380,6 +380,36 @@ async fn a_key_dropped_on_expiry_propagates_a_del_first() {
     read_until(&mut replica, &encode(&["DEL", "g"])).await;
 }
 
+/// The `DEL` goes out even when the command that dropped the key fails,
+/// and before a blocking command waits.
+#[tokio::test]
+async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+
+    request(&mut client, &["SET", "s", "v", "PXAT", "1"]).await;
+    assert!(request(&mut client, &["XADD", "s", "0-0", "f", "v"])
+        .await
+        .starts_with('-'));
+    read_until(&mut replica, &encode(&["DEL", "s"])).await;
+
+    request(&mut client, &["SET", "l", "v", "PXAT", "1"]).await;
+    let command = encode(&["BLPOP", "l", "0"]);
+    client.write_all(&command).await.unwrap();
+    read_until(&mut replica, &encode(&["DEL", "l"])).await;
+
+    let mut reader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    request(&mut reader, &["SET", "x", "v", "PXAT", "1"]).await;
+    let command = encode(&["XREAD", "BLOCK", "0", "STREAMS", "x", "0"]);
+    reader.write_all(&command).await.unwrap();
+    read_until(&mut replica, &encode(&["DEL", "x"])).await;
+}
+
 #[tokio::test]
 async fn del_removes_keys_and_reaches_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
