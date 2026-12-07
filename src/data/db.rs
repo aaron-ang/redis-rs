@@ -13,10 +13,9 @@ use std::{
 use ahash::RandomState;
 use anyhow::{bail, Result};
 use compact_str::CompactString;
-use futures::future::select_all;
 use glob::Pattern;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::mpsc,
     time::{self, Duration, Instant},
 };
 
@@ -102,6 +101,9 @@ type Map<K, V> = HashMap<K, V, RandomState>;
 /// Wakes a blocked `XREAD`, which then reads the store again. A wake-up
 /// carries no entry, since the stream may change before the reader runs.
 type StreamSender = mpsc::Sender<()>;
+/// Blocked `BLPOP`s on one key, by the ID of each, oldest first.
+type ListWaiters = VecDeque<(u64, mpsc::Sender<String>)>;
+
 /// One key's blocked `XREAD`s, by the ID of each read, so a read that ends
 /// removes its own without scanning the others. IDs increase, so the map
 /// keeps the order the reads blocked in.
@@ -121,6 +123,75 @@ pub enum ExpiryMode {
     /// Applying the leader's stream or loading the AOF: keys never expire,
     /// so writes apply as they did on the leader.
     Ignore,
+}
+
+/// The registrations of one blocked `BLPOP`, removed when it ends.
+struct ListWait<'a> {
+    store: &'a Store,
+    keys: Vec<String>,
+    id: u64,
+    tx: mpsc::Sender<String>,
+    rx: mpsc::Receiver<String>,
+}
+
+impl<'a> ListWait<'a> {
+    /// Queue a new waiter at the back of every key in `keys`.
+    fn register(store: &'a Store, keys: &[&str]) -> Self {
+        let id = store.next_list_wait.get();
+        store.next_list_wait.set(id + 1);
+        let (tx, rx) = mpsc::channel(1);
+        let mut waiters = store.list_waiters.borrow_mut();
+        for &key in keys {
+            waiters
+                .entry(key.to_owned())
+                .or_default()
+                .push_back((id, tx.clone()));
+        }
+        let keys = keys.iter().map(|&key| key.to_owned()).collect();
+        Self {
+            store,
+            keys,
+            id,
+            tx,
+            rx,
+        }
+    }
+
+    /// Put the waiter back in the queue of `key`, whose wake-up took it
+    /// out, at its own place: ahead of the waiters that came after it.
+    fn requeue(&self, key: String) {
+        let mut waiters = self.store.list_waiters.borrow_mut();
+        let queue = waiters.entry(key).or_default();
+        let at = queue.partition_point(|&(other, _)| other < self.id);
+        queue.insert(at, (self.id, self.tx.clone()));
+    }
+}
+
+impl Drop for ListWait<'_> {
+    fn drop(&mut self) {
+        {
+            let mut waiters = self.store.list_waiters.borrow_mut();
+            for key in &self.keys {
+                if let Some(queue) = waiters.get_mut(key) {
+                    // Ordered by ID, so its entries (more than one if the key
+                    // was named twice) are found without a scan.
+                    let start = queue.partition_point(|&(id, _)| id < self.id);
+                    let end = queue.partition_point(|&(id, _)| id <= self.id);
+                    queue.drain(start..end);
+                    if queue.is_empty() {
+                        waiters.remove(key);
+                    }
+                }
+            }
+        }
+        // Dropped with a wake-up it never ran for: the next waiter on that
+        // key gets it instead, if the key still holds an element.
+        if let Ok(key) = self.rx.try_recv() {
+            if self.store.list_len(&key) > 0 {
+                self.store.wake_list_waiters(&key, 1);
+            }
+        }
+    }
 }
 
 /// The waiters one blocked `XREAD` registered, removed when it ends.
@@ -165,7 +236,13 @@ impl Drop for StreamWait<'_> {
 #[derive(Default)]
 pub struct Store {
     pub(super) entries: RefCell<Map<Key, Entry>>,
-    list_waiters: RefCell<Map<String, VecDeque<oneshot::Sender<()>>>>,
+    /// Each blocked `BLPOP` holds one channel, with a sender on every key
+    /// it waits on; a full channel marks a waiter already woken. A wake-up
+    /// carries the key it is for. Each queue is ordered by the ID of the
+    /// `BLPOP`, oldest first.
+    list_waiters: RefCell<Map<String, ListWaiters>>,
+    /// The ID of the next blocked `BLPOP`.
+    next_list_wait: Cell<u64>,
     /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting
     /// on a missing, deleted or expired stream wakes once it is created.
     /// Each waits for an entry after its ID.
@@ -236,30 +313,8 @@ impl Store {
     fn wake_loaded_waiters(&self) {
         let lists: Vec<String> = self.list_waiters.borrow().keys().cloned().collect();
         for key in lists {
-            let len = match self.live(&key).as_deref() {
-                Some(Entry {
-                    value: Value::List(list),
-                    ..
-                }) => list.len(),
-                _ => continue,
-            };
-            // One BLPOP per element, oldest first, as pushes wake them.
-            let mut waiters = self.list_waiters.borrow_mut();
-            let Some(queue) = waiters.get_mut(&key) else {
-                continue;
-            };
-            let mut woken = 0;
-            while woken < len {
-                let Some(sender) = queue.pop_front() else {
-                    break;
-                };
-                if sender.send(()).is_ok() {
-                    woken += 1;
-                }
-            }
-            if queue.is_empty() {
-                waiters.remove(&key);
-            }
+            let len = self.list_len(&key);
+            self.wake_list_waiters(&key, len);
         }
         // The woken reader reads every key it waits on again, and drops its
         // registrations once it returns, as after `notify_stream_waiters`.
@@ -303,15 +358,45 @@ impl Store {
         Rc::new(self)
     }
 
-    fn notify_list_waiters(&self, key: &str) {
+    /// The length of the list at `key`, or 0 if it holds no list.
+    fn list_len(&self, key: &str) -> usize {
+        match self.live(key).as_deref() {
+            Some(Entry {
+                value: Value::List(list),
+                ..
+            }) => list.len(),
+            _ => 0,
+        }
+    }
+
+    /// Wake up to `count` `BLPOP`s waiting on `key`, oldest first: one per
+    /// element a push added, or per element a snapshot loaded. A waiter
+    /// that another key already woke is skipped, so it does not use up a
+    /// wake-up meant for the next one. Waking only for new elements leaves
+    /// the rest in line, rather than waking ones that find nothing and
+    /// wait again at the back.
+    fn wake_list_waiters(&self, key: &str, count: usize) {
         let mut waiters = self.list_waiters.borrow_mut();
-        let Some(wait_queue) = waiters.get_mut(key) else {
+        let Some(queue) = waiters.get_mut(key) else {
             return;
         };
-        while let Some(sender) = wait_queue.pop_front() {
-            if sender.send(()).is_ok() {
-                return;
+        let mut woken = 0;
+        let mut i = 0;
+        while woken < count && i < queue.len() {
+            // Woken by another key and not run yet: it keeps its place here
+            // in case that key no longer serves it.
+            if queue[i].1.capacity() == 0 {
+                i += 1;
+            } else if queue[i].1.try_send(key.to_owned()).is_ok() {
+                queue.remove(i);
+                woken += 1;
+            } else {
+                // Closed: a wait that ended without removing itself.
+                queue.remove(i);
             }
+        }
+        if queue.is_empty() {
+            waiters.remove(key);
         }
     }
 
@@ -526,10 +611,10 @@ impl Store {
             for element in elements {
                 list.push_back(element.to_string());
             }
-            Ok((i64::try_from(list.len()).unwrap_or(i64::MAX), true))
+            Ok((list.len(), true))
         })?;
-        self.notify_list_waiters(key);
-        Ok(len)
+        self.wake_list_waiters(key, elements.len());
+        Ok(i64::try_from(len).unwrap_or(i64::MAX))
     }
 
     /// Pop from the first non-empty list of `keys`, waiting up to `timeout`
@@ -551,46 +636,75 @@ impl Store {
             None
         };
 
+        // One registration for the whole wait, so the waiter keeps its
+        // place in each key's queue across wake-ups that find nothing.
+        let mut wait: Option<ListWait> = None;
+        // The key whose push woke this waiter, if any.
+        let mut woken_by: Option<String> = None;
         loop {
-            // Non-blocking check for data, respecting key order.
-            for &key in keys {
-                let popped: Option<String> =
-                    self.with_value_get_mut(key, |list: &mut VecDeque<String>| {
-                        let popped = list.pop_front();
-                        let changed = popped.is_some();
-                        Ok((popped, changed))
-                    })?;
-                if let Some(val) = popped {
-                    return Ok(Some((key.to_string(), val)));
-                }
+            // A waiter woken by a push takes from that key first, as Redis
+            // serves a blocked client from the key that became ready, so it
+            // does not take an element whose wake-up went to someone else.
+            // A key that no longer holds a list falls back to the scan.
+            let mut found = None;
+            if let Some(by) = &woken_by {
+                found = self.pop_first(&[by]).unwrap_or(None);
+            }
+            if found.is_none() {
+                found = self.pop_first(keys)?;
+            }
+            if found.is_some() {
+                return Ok(found);
             }
 
             before_wait()?;
-            let receivers: Vec<_> = {
-                let mut waiters = self.list_waiters.borrow_mut();
-                keys.iter()
-                    .map(|key| {
-                        let (tx, rx) = oneshot::channel();
-                        waiters.entry(key.to_string()).or_default().push_back(tx);
-                        rx
-                    })
-                    .collect()
+            let wait = match (&mut wait, woken_by.take()) {
+                (Some(wait), Some(by)) => {
+                    // The element was gone by the time it ran.
+                    wait.requeue(by);
+                    wait
+                }
+                (Some(wait), None) => wait,
+                (None, _) => wait.insert(ListWait::register(self, keys)),
             };
 
-            let wait_all = select_all(receivers);
-            let Some(deadline) = deadline else {
-                let _ = wait_all.await;
-                continue;
+            woken_by = match deadline {
+                None => wait.rx.recv().await,
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    match time::timeout(deadline - now, wait.rx.recv()).await {
+                        // Woken, but run only after its deadline, possibly
+                        // ahead of an older waiter woken by the same push.
+                        // It times out and leaves the wake-up unread, so
+                        // the guard passes it on.
+                        Ok(Some(by)) if Instant::now() >= deadline => {
+                            let _ = wait.tx.try_send(by);
+                            return Ok(None);
+                        }
+                        Ok(by) => by,
+                        Err(_) => return Ok(None),
+                    }
+                }
             };
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            let remaining_duration = deadline - now;
-            if time::timeout(remaining_duration, wait_all).await.is_err() {
-                return Ok(None);
+        }
+    }
+
+    /// Pop from the first non-empty list of `keys`, in order.
+    fn pop_first(&self, keys: &[&str]) -> Result<Option<(String, String)>> {
+        for &key in keys {
+            let popped = self.with_value_get_mut(key, |list: &mut VecDeque<String>| {
+                let popped = list.pop_front();
+                let changed = popped.is_some();
+                Ok((popped, changed))
+            })?;
+            if let Some(val) = popped {
+                return Ok(Some((key.to_owned(), val)));
             }
         }
+        Ok(None)
     }
 
     /// # Errors
@@ -617,10 +731,10 @@ impl Store {
             for element in elements {
                 list.push_front(element.to_string());
             }
-            Ok((i64::try_from(list.len()).unwrap_or(i64::MAX), true))
+            Ok((list.len(), true))
         })?;
-        self.notify_list_waiters(key);
-        Ok(len)
+        self.wake_list_waiters(key, elements.len());
+        Ok(i64::try_from(len).unwrap_or(i64::MAX))
     }
 
     /// # Errors
@@ -1176,6 +1290,284 @@ mod tests {
                 blocked.abort();
             })
             .await;
+    }
+
+    /// Start a `BLPOP` on `keys` that waits forever, and return once it
+    /// has registered and blocked.
+    async fn blocked_pop(
+        store: &Rc<Store>,
+        keys: &'static [&'static str],
+    ) -> tokio::task::JoinHandle<Option<(String, String)>> {
+        let waiting = Rc::new(Cell::new(false));
+        let handle = tokio::task::spawn_local({
+            let (store, waiting) = (Rc::clone(store), Rc::clone(&waiting));
+            async move {
+                store
+                    .blpop(keys, 0.0, || {
+                        waiting.set(true);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+        // Registration follows `before_wait` with no await between them.
+        while !waiting.get() {
+            tokio::task::yield_now().await;
+        }
+        handle
+    }
+
+    async fn popped(handle: tokio::task::JoinHandle<Option<(String, String)>>) -> (String, String) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("BLPOP still blocked")
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Pushes to two keys before any waiter runs, as in a transaction: the
+    /// waiter on both keys must not use up the wake-up of the second key.
+    #[tokio::test]
+    async fn a_waiter_woken_by_one_key_leaves_the_next_to_others() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let both = blocked_pop(&store, &["k1", "k2"]).await;
+                let second = blocked_pop(&store, &["k2"]).await;
+                store.rpush("k1", &["a"]).unwrap();
+                store.rpush("k2", &["b"]).unwrap();
+                assert_eq!(popped(both).await, ("k1".to_owned(), "a".to_owned()));
+                assert_eq!(popped(second).await, ("k2".to_owned(), "b".to_owned()));
+            })
+            .await;
+    }
+
+    /// One push of several elements serves as many waiters.
+    #[tokio::test]
+    async fn a_push_of_several_elements_wakes_as_many_waiters() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a", "b"]).unwrap();
+                assert_eq!(popped(first).await, ("k".to_owned(), "a".to_owned()));
+                assert_eq!(popped(second).await, ("k".to_owned(), "b".to_owned()));
+            })
+            .await;
+    }
+
+    /// Two pushes of one element before any waiter runs wake two waiters,
+    /// not three, so the third keeps its place ahead of the fourth.
+    #[tokio::test]
+    async fn pushes_wake_only_as_many_waiters_as_elements() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut waiters = Vec::new();
+                for _ in 0..4 {
+                    waiters.push(blocked_pop(&store, &["k"]).await);
+                }
+                store.rpush("k", &["a"]).unwrap();
+                store.rpush("k", &["b"]).unwrap();
+                let mut waiters = waiters.into_iter();
+                assert_eq!(popped(waiters.next().unwrap()).await.1, "a");
+                assert_eq!(popped(waiters.next().unwrap()).await.1, "b");
+                store.rpush("k", &["c"]).unwrap();
+                assert_eq!(popped(waiters.next().unwrap()).await.1, "c");
+                let last = waiters.next().unwrap();
+                tokio::task::yield_now().await;
+                assert!(!last.is_finished());
+                last.abort();
+            })
+            .await;
+    }
+
+    /// A waiter woken by one key takes from that key, not from an earlier
+    /// key whose wake-up went to another waiter.
+    #[tokio::test]
+    async fn a_woken_waiter_takes_from_the_key_that_woke_it() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let both = blocked_pop(&store, &["k1", "k2"]).await;
+                let first = blocked_pop(&store, &["k1"]).await;
+                store.rpush("k2", &["b"]).unwrap();
+                store.rpush("k1", &["a"]).unwrap();
+                assert_eq!(popped(both).await, ("k2".to_owned(), "b".to_owned()));
+                assert_eq!(popped(first).await, ("k1".to_owned(), "a".to_owned()));
+            })
+            .await;
+    }
+
+    /// A waiter woken for an element that is gone by the time it runs keeps
+    /// its place: here the element `B` was woken for is taken by `A`, whose
+    /// own key was emptied by a non-blocking pop.
+    #[tokio::test]
+    async fn a_waiter_woken_for_nothing_keeps_its_place() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let a = blocked_pop(&store, &["x", "y"]).await;
+                let b = blocked_pop(&store, &["y"]).await;
+                let c = blocked_pop(&store, &["y"]).await;
+                store.rpush("x", &["1"]).unwrap();
+                store.rpush("y", &["2"]).unwrap();
+                assert_eq!(store.lpop("x", 1).unwrap(), ["1"]);
+                assert_eq!(popped(a).await, ("y".to_owned(), "2".to_owned()));
+                tokio::task::yield_now().await;
+                store.rpush("y", &["3"]).unwrap();
+                assert_eq!(popped(b).await, ("y".to_owned(), "3".to_owned()));
+                tokio::task::yield_now().await;
+                assert!(!c.is_finished());
+                c.abort();
+            })
+            .await;
+    }
+
+    /// Waiters woken for elements that are gone go back in the order they
+    /// first waited, not the order they ran in.
+    #[tokio::test]
+    async fn waiters_woken_for_nothing_go_back_in_order() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                let third = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a", "b"]).unwrap();
+                assert_eq!(store.lpop("k", 2).unwrap(), ["a", "b"]);
+                tokio::task::yield_now().await;
+                store.rpush("k", &["c"]).unwrap();
+                assert_eq!(popped(first).await, ("k".to_owned(), "c".to_owned()));
+                tokio::task::yield_now().await;
+                assert!(!second.is_finished());
+                assert!(!third.is_finished());
+                second.abort();
+                third.abort();
+            })
+            .await;
+    }
+
+    /// A snapshot loaded while a push's wake-up is outstanding wakes one
+    /// waiter too many; that waiter keeps its place.
+    #[tokio::test]
+    async fn a_snapshot_after_a_push_keeps_waiters_in_order() {
+        let leader = Store::default();
+        leader.rpush("k", &["s"]).unwrap();
+        let rdb = leader.to_rdb().unwrap();
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let a = blocked_pop(&store, &["k"]).await;
+                let b = blocked_pop(&store, &["k"]).await;
+                let c = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["p"]).unwrap();
+                store.load_rdb(&rdb).unwrap();
+                assert_eq!(popped(a).await, ("k".to_owned(), "s".to_owned()));
+                tokio::task::yield_now().await;
+                store.rpush("k", &["t"]).unwrap();
+                assert_eq!(popped(b).await, ("k".to_owned(), "t".to_owned()));
+                tokio::task::yield_now().await;
+                assert!(!c.is_finished());
+                c.abort();
+            })
+            .await;
+    }
+
+    /// A waiter dropped after a wake-up it never ran for passes it on.
+    #[tokio::test]
+    async fn a_dropped_waiter_passes_its_wake_up_on() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a"]).unwrap();
+                first.abort();
+                assert_eq!(popped(second).await, ("k".to_owned(), "a".to_owned()));
+            })
+            .await;
+    }
+
+    /// A waiter whose waking key no longer holds a list scans its keys in
+    /// order instead of failing on that key.
+    #[tokio::test]
+    async fn a_waking_key_of_another_type_falls_back_to_the_scan() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let waiter = blocked_pop(&store, &["x", "y"]).await;
+                store.rpush("y", &["1"]).unwrap();
+                store.set("y", Arc::from(&b"v"[..]), None);
+                store.rpush("x", &["2"]).unwrap();
+                assert_eq!(popped(waiter).await, ("x".to_owned(), "2".to_owned()));
+            })
+            .await;
+    }
+
+    /// A dropped waiter does not pass its wake-up on to a key that no
+    /// longer holds a list.
+    #[tokio::test]
+    async fn a_dropped_waiter_keeps_a_wake_up_for_a_replaced_key() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a"]).unwrap();
+                store.set("k", Arc::from(&b"v"[..]), None);
+                first.abort();
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                assert!(!second.is_finished());
+                second.abort();
+            })
+            .await;
+    }
+
+    /// A waiter woken but run only after its deadline times out, and the
+    /// next waiter gets the element.
+    #[tokio::test]
+    async fn a_waiter_run_after_its_deadline_passes_its_wake_up_on() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let waiting = Rc::new(Cell::new(false));
+                let timed = tokio::task::spawn_local({
+                    let (store, waiting) = (Rc::clone(&store), Rc::clone(&waiting));
+                    async move {
+                        store
+                            .blpop(&["k"], 0.05, || {
+                                waiting.set(true);
+                                Ok(())
+                            })
+                            .await
+                            .unwrap()
+                    }
+                });
+                while !waiting.get() {
+                    tokio::task::yield_now().await;
+                }
+                let other = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a"]).unwrap();
+                // Block the thread past the deadline before the waiter runs.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                assert_eq!(timed.await.unwrap(), None);
+                assert_eq!(popped(other).await, ("k".to_owned(), "a".to_owned()));
+            })
+            .await;
+    }
+
+    /// A wait that times out does not leave its registration behind.
+    #[tokio::test]
+    async fn timed_out_waits_do_not_pile_up() {
+        let store = Store::default();
+        for _ in 0..3 {
+            assert_eq!(store.blpop(&["k"], 0.001, || Ok(())).await.unwrap(), None);
+        }
+        assert!(store.list_waiters.borrow().is_empty());
     }
 
     #[test]
