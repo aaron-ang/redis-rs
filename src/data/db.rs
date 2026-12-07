@@ -909,6 +909,39 @@ mod tests {
     }
 
     #[test]
+    fn emptying_a_list_or_sorted_set_deletes_the_key() {
+        let store = Store::default();
+        store.rpush("l", &["a", "b"]).unwrap();
+        assert_eq!(store.lpop("l", 1).unwrap(), ["a"]);
+        assert_eq!(store.type_("l"), "list");
+        let watched = Rc::new(Cell::new(false));
+        store.add_watcher("l", Rc::clone(&watched));
+        assert_eq!(store.lpop("l", 5).unwrap(), ["b"]);
+        assert_eq!(store.type_("l"), "none");
+        assert!(watched.get());
+
+        store.rpush("b", &["v"]).unwrap();
+        let popped = futures::executor::block_on(store.blpop(&["b"], 0.0, || Ok(()))).unwrap();
+        assert_eq!(popped, Some(("b".to_owned(), "v".to_owned())));
+        assert_eq!(store.type_("b"), "none");
+
+        // Deleting an already-empty list notifies watchers, too.
+        store.rpush("e", &[]).unwrap();
+        let empty = Rc::new(Cell::new(false));
+        store.add_watcher("e", Rc::clone(&empty));
+        assert_eq!(store.lpop("e", 0).unwrap(), Vec::<String>::new());
+        assert_eq!(store.type_("e"), "none");
+        assert!(empty.get());
+
+        store.zadd("z", &[(1.0, "m")]).unwrap();
+        assert_eq!(store.zrem("z", &["other"]).unwrap(), 0);
+        assert_eq!(store.type_("z"), "zset");
+        assert_eq!(store.zrem("z", &["m"]).unwrap(), 1);
+        assert_eq!(store.type_("z"), "none");
+        assert_eq!(store.db_size(), 0);
+    }
+
+    #[test]
     fn hide_mode_writes_leave_an_expired_key() {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));

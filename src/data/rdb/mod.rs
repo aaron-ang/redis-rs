@@ -119,7 +119,13 @@ pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
                 let value = read_value(&mut r, value_type, &key)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = expiry.take();
-                if db == 0 {
+                // Redis never keeps an empty list or sorted set, and skips one on load.
+                let empty = match &value {
+                    Value::List(list) => list.is_empty(),
+                    Value::SortedSet(set) => set.len() == 0,
+                    _ => false,
+                };
+                if db == 0 && !empty {
                     entries.insert(key, Entry::new(value, expiry));
                 }
             }
@@ -311,6 +317,22 @@ mod tests {
         // What Redis writes after saving an empty dataset: header, EOF, checksum.
         let rdb = [&b"REDIS0011"[..], &[EOF], &[0; 8]].concat();
         assert!(load(&rdb[..]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_lists_and_sorted_sets_are_skipped() {
+        let rdb = [
+            &b"REDIS0011"[..],
+            &[SELECTDB, 0],
+            &[TYPE_LIST, 1, b'l', 0],
+            &[TYPE_ZSET_2, 1, b'z', 0],
+            &[TYPE_STRING, 1, b's', 1, b'v'],
+            &[EOF],
+            &[0; 8],
+        ]
+        .concat();
+        let entries = load(&rdb[..]).unwrap();
+        assert_eq!(entries.keys().collect::<Vec<_>>(), ["s"]);
     }
 
     /// Written by redis-server 8.12; see `tests/fixtures/make-all-types-rdb.sh`.
