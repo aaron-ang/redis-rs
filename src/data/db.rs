@@ -441,7 +441,9 @@ impl Store {
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
-        self.with_stream_mut(key, |stream| Ok((stream.xadd(entry_id, values)?, true)))
+        self.with_value_mut(key, |stream: &mut StreamRecord| {
+            Ok((stream.xadd(entry_id, values)?, true))
+        })
     }
 
     /// # Errors
@@ -572,7 +574,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
-        self.with_value_mut(key, |s: &mut SortedSetRecord| {
+        self.with_value_get_mut(key, |s: &mut SortedSetRecord| {
             let removed = s.remove(members);
             Ok((removed, removed > 0))
         })
@@ -699,6 +701,42 @@ fn prefetch_for_write(data: *const u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xadd_rejects_other_types() {
+        let store = Store::default();
+        store.set("s", Arc::from(&b"v"[..]), None);
+        let err = store.add_stream_entry("s", "1-1", vec![("f".into(), "v".into())]);
+        assert!(err.unwrap_err().to_string().starts_with("WRONGTYPE"));
+        assert_eq!(store.type_("s"), "string");
+    }
+
+    #[test]
+    fn failed_xadd_does_not_create_the_key() {
+        let store = Store::default();
+        let err = store.add_stream_entry("s", "0-0", vec![("f".into(), "v".into())]);
+        assert!(err.is_err());
+        assert_eq!(store.type_("s"), "none");
+    }
+
+    #[test]
+    fn zrem_on_a_missing_key_does_not_create_it() {
+        let store = Store::default();
+        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        assert_eq!(store.type_("z"), "none");
+    }
+
+    #[test]
+    fn writes_treat_expired_keys_as_missing() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.set("k", Arc::from(&b"v"[..]), past);
+        assert_eq!(store.rpush("k", &["a"]).unwrap(), 1);
+        assert_eq!(store.type_("k"), "list");
+
+        store.set("k", Arc::from(&b"v"[..]), past);
+        assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
+    }
 
     #[test]
     fn with_string_rejects_other_types() {
