@@ -99,6 +99,22 @@ pub(super) type Key = CompactString;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
 
+/// How expired keys are treated, as in Redis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExpiryMode {
+    /// A leader: an expired key is dropped when accessed, and the leader
+    /// propagates a `DEL` for it (see [`Store::take_expired`]).
+    #[default]
+    Drop,
+    /// A replica serving clients: an expired key reads as missing, but
+    /// stays until the leader's `DEL`, so later writes from the leader
+    /// find it as the leader did.
+    Hide,
+    /// Applying the leader's stream or loading the AOF: keys never expire,
+    /// so writes apply as they did on the leader.
+    Ignore,
+}
+
 /// The keyspace. It is owned by one thread, so the maps need no locks; a
 /// borrow must never be held across an `.await`.
 #[derive(Default)]
@@ -109,6 +125,7 @@ pub struct Store {
     /// Keys dropped on access because they had expired, not yet taken by
     /// [`Store::take_expired`].
     expired: RefCell<Vec<String>>,
+    expiry_mode: Cell<ExpiryMode>,
 }
 
 impl Store {
@@ -191,6 +208,16 @@ impl Store {
         }
     }
 
+    /// Set how expired keys are treated, and return the previous mode.
+    pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
+        self.expiry_mode.replace(mode)
+    }
+
+    /// Whether `entry` counts as expired in the current mode.
+    pub(super) fn expired(&self, entry: &Entry) -> bool {
+        self.expiry_mode.get() != ExpiryMode::Ignore && entry.is_expired()
+    }
+
     /// Record that `key` was dropped because it had expired.
     pub(super) fn expired_dropped(&self, key: &str) {
         self.notify_watchers(key);
@@ -212,7 +239,7 @@ impl Store {
             let entry = self.entries.borrow_mut().remove(*key);
             if let Some(entry) = entry {
                 self.notify_watchers(key);
-                if !entry.is_expired() {
+                if !self.expired(&entry) {
                     removed += 1;
                 }
             }
@@ -274,10 +301,12 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Ok(f(None));
         };
-        if entry.is_expired() {
-            entries.remove(key);
-            drop(entries);
-            self.expired_dropped(key);
+        if self.expired(entry) {
+            if self.expiry_mode.get() == ExpiryMode::Drop {
+                entries.remove(key);
+                drop(entries);
+                self.expired_dropped(key);
+            }
             return Ok(f(None));
         }
         match &entry.value {
@@ -438,9 +467,12 @@ impl Store {
         let mut matched = Vec::new();
 
         let mut entries = self.entries.borrow_mut();
+        let drop_expired = self.expiry_mode.get() == ExpiryMode::Drop;
         for (key, data) in entries.iter() {
-            if data.is_expired() {
-                expired.push(key.clone());
+            if self.expired(data) {
+                if drop_expired {
+                    expired.push(key.clone());
+                }
             } else if pattern.matches(key) {
                 matched.push(key.to_string());
             }
@@ -804,6 +836,31 @@ mod tests {
         let missing = watch("missing");
         assert_eq!(store.lpop("missing", 1).unwrap(), Vec::<String>::new());
         assert!(!missing.get());
+    }
+
+    #[test]
+    fn expiry_modes_follow_redis() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        let read = |store: &Store| store.with_string("k", |v| v.is_some()).unwrap();
+
+        // A replica hides an expired key from clients but keeps it.
+        store.set("k", Arc::from(&b"10"[..]), past);
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert!(!read(&store));
+        assert_eq!(store.db_size(), 1);
+        assert_eq!(store.keys("*").unwrap(), Vec::<String>::new());
+        assert_eq!(store.db_size(), 1);
+
+        // The leader's next write finds it, as the leader did.
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        assert_eq!(store.incr("k").unwrap(), 11);
+
+        // A leader drops it and records the drop.
+        store.set_expiry_mode(ExpiryMode::Drop);
+        assert!(!read(&store));
+        assert_eq!(store.db_size(), 0);
+        assert_eq!(store.take_expired(), ["k"]);
     }
 
     #[test]

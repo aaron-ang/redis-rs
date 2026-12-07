@@ -293,19 +293,7 @@ async fn read_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
     let leader_port = common::start_server(None);
-    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    for command in [
-        &["PING"][..],
-        &["REPLCONF", "listening-port", "1"],
-        &["REPLCONF", "capa", "psync2"],
-        &["PSYNC", "?", "-1"],
-    ] {
-        replica.write_all(&encode(command)).await.unwrap();
-    }
-    read_until(&mut replica, b"FULLRESYNC").await;
-
+    let mut replica = fake_replica(leader_port).await;
     let mut client = TcpStream::connect(("127.0.0.1", leader_port))
         .await
         .unwrap();
@@ -332,6 +320,8 @@ async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
     .await;
 }
 
+/// Connect to `leader_port` as a replica and return the connection once the
+/// leader has accepted it.
 async fn fake_replica(leader_port: u16) -> TcpStream {
     let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
         .await
@@ -344,23 +334,8 @@ async fn fake_replica(leader_port: u16) -> TcpStream {
     ] {
         replica.write_all(&encode(command)).await.unwrap();
     }
-    read_stream_until(&mut replica, b"FULLRESYNC").await;
+    read_until(&mut replica, b"FULLRESYNC").await;
     replica
-}
-
-async fn read_stream_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
-    let mut received = Vec::new();
-    let mut buf = vec![0; 4096];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !received.windows(needle.len()).any(|w| w == needle) {
-        let n = timeout_at(deadline, conn.read(&mut buf))
-            .await
-            .unwrap_or_else(|_| panic!("timed out: {}", String::from_utf8_lossy(&received)))
-            .unwrap();
-        assert_ne!(n, 0, "closed: {}", String::from_utf8_lossy(&received));
-        received.extend(&buf[..n]);
-    }
-    received
 }
 
 #[tokio::test]
@@ -377,11 +352,11 @@ async fn a_key_dropped_on_expiry_propagates_a_del_first() {
     assert_eq!(request(&mut client, &["RPUSH", "k", "a"]).await, ":1\r\n");
     let mut expected = encode(&["DEL", "k"]);
     expected.extend(encode(&["RPUSH", "k", "a"]));
-    read_stream_until(&mut replica, &expected).await;
+    read_until(&mut replica, &expected).await;
 
     // A read that drops an expired key propagates its DEL too.
     assert_eq!(request(&mut client, &["GET", "g"]).await, "$-1\r\n");
-    read_stream_until(&mut replica, &encode(&["DEL", "g"])).await;
+    read_until(&mut replica, &encode(&["DEL", "g"])).await;
 }
 
 #[tokio::test]

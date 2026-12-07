@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use resp::Value;
 use tokio::{net::TcpStream, time};
 
-use crate::data::Store;
+use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
 use super::connection::Connection;
@@ -39,6 +39,8 @@ impl Follower {
     /// # Errors
     /// Returns an error if the connection to the leader fails or closes.
     pub async fn handle_conn(&mut self) -> Result<()> {
+        // Expired keys stay until the leader's `DEL`, as in Redis.
+        self.store().set_expiry_mode(ExpiryMode::Hide);
         self.connect_to_leader().await?;
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
@@ -68,9 +70,11 @@ impl Follower {
             // Writes to other databases are dropped, like their RDB data.
             // FLUSHALL clears every database, so it applies from any.
             command if command.is_write() && (self.db == 0 || command == Command::FlushAll) => {
+                // Writes from the leader find keys as the leader did; it
+                // sends a `DEL` for each key that expired there.
+                let mode = self.store().set_expiry_mode(ExpiryMode::Ignore);
                 let result = self.dispatch_write(command, request.args());
-                // The leader sends a `DEL` for each key that expired there.
-                self.store().take_expired();
+                self.store().set_expiry_mode(mode);
                 result
             }
             // Reads and PINGs from the leader change nothing on a replica.

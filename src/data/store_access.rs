@@ -83,7 +83,7 @@ impl Store {
         let (entry, created, expired) = match entries.entry(Key::from(key)) {
             Slot::Occupied(slot) => {
                 let entry = slot.into_mut();
-                let expired = entry.is_expired();
+                let expired = self.expired(entry);
                 if expired {
                     *entry = T::default_entry(key);
                 }
@@ -119,7 +119,7 @@ impl Store {
             let Some(entry) = entries.get_mut(key) else {
                 return Ok(R::default());
             };
-            if entry.is_expired() {
+            if self.expired(entry) {
                 entries.remove(key);
                 drop(entries);
                 self.expired_dropped(key);

@@ -16,7 +16,7 @@ use std::{
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 
-use crate::data::Store;
+use crate::data::{ExpiryMode, Store};
 
 use super::request::{split_requests, Request};
 use super::server::{extract_command, StoreCommands};
@@ -186,13 +186,14 @@ impl AofReplayer {
     /// # Errors
     /// Returns an error if any command cannot be dispatched.
     pub fn replay(&self, commands: &[Request]) -> Result<()> {
-        for cmd in commands {
-            let result = self.dispatch_write(extract_command(cmd)?, cmd.args());
-            // The file already holds a `DEL` for each key that expired live.
-            self.store.take_expired();
-            result?;
-        }
-        Ok(())
+        // Keys do not expire while loading, as in Redis: the file holds a
+        // `DEL` for each key that expired live.
+        let mode = self.store.set_expiry_mode(ExpiryMode::Ignore);
+        let result = commands
+            .iter()
+            .try_for_each(|cmd| self.dispatch_write(extract_command(cmd)?, cmd.args()));
+        self.store.set_expiry_mode(mode);
+        result
     }
 }
 
