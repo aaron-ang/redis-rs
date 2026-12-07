@@ -27,6 +27,9 @@ pub struct Follower {
 
 impl Follower {
     pub fn new(port: u16, store: Rc<Store>, leader_stream: TcpStream) -> Self {
+        // Expired keys stay until the leader's `DEL`, as in Redis. Set here,
+        // before any client runs, rather than once the task starts.
+        store.set_expiry_mode(ExpiryMode::Hide);
         Self {
             port,
             store,
@@ -39,8 +42,6 @@ impl Follower {
     /// # Errors
     /// Returns an error if the connection to the leader fails or closes.
     pub async fn handle_conn(&mut self) -> Result<()> {
-        // Expired keys stay until the leader's `DEL`, as in Redis.
-        self.store().set_expiry_mode(ExpiryMode::Hide);
         self.connect_to_leader().await?;
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
