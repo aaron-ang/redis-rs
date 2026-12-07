@@ -116,7 +116,7 @@ pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
             HASH_TEMPLATE => bail!("RDB holds hashes, which redis-rs does not support"),
             value_type => {
                 let key = read_utf8(&mut r)?;
-                let value = read_value(&mut r, value_type, &key)
+                let value = read_value(&mut r, value_type)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = expiry.take();
                 // Redis never keeps an empty list or sorted set, and skips one on load.
@@ -133,7 +133,7 @@ pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
     }
 }
 
-fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<Value> {
+fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
     Ok(match value_type {
         TYPE_STRING => Value::String(read_string(r)?),
         TYPE_LIST => Value::List(
@@ -179,7 +179,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<Value> {
         | TYPE_STREAM_LISTPACKS_2
         | TYPE_STREAM_LISTPACKS_3
         | TYPE_STREAM_LISTPACKS_4
-        | TYPE_STREAM_LISTPACKS_5 => Value::Stream(Box::new(read_stream(r, value_type, key)?)),
+        | TYPE_STREAM_LISTPACKS_5 => Value::Stream(Box::new(read_stream(r, value_type)?)),
         2 | 11 | 20 | 34 | 35 => bail!("sets are not supported"),
         4 | 9 | 13 | 16 | 22..=25 | 29..=32 => bail!("hashes are not supported"),
         other => bail!("RDB value type {other} is not supported"),
@@ -205,7 +205,7 @@ fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
     Ok(set)
 }
 
-fn read_stream<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<StreamRecord> {
+fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
     let mut entries = BTreeMap::new();
     for _ in 0..read_len(r)? {
         let master = read_bytes(r)?;
@@ -231,7 +231,7 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8, key: &str) -> Result<StreamRe
     if value_type >= TYPE_STREAM_LISTPACKS_4 {
         skip_idempotency_records(r)?;
     }
-    Ok(StreamRecord::from_entries(key, entries, last_id))
+    Ok(StreamRecord::from_entries(entries, last_id))
 }
 
 fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {

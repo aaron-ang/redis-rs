@@ -1,46 +1,32 @@
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashMap},
-    fmt,
-    str::FromStr,
-    time::SystemTime,
-};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, str::FromStr, time::SystemTime};
 
 use anyhow::Result;
-use tokio::sync::mpsc;
 
 use crate::types::RedisError;
 
 #[derive(Clone)]
 pub struct StreamRecord {
-    stream_id: String,
     value: StreamValue,
     last_entry_id: StreamEntryId,
-    listeners: HashMap<StreamEntryId, Vec<mpsc::Sender<(String, StreamValue)>>>,
 }
 
 impl StreamRecord {
-    pub fn new(id: &str) -> Self {
+    pub fn new() -> Self {
         Self {
-            stream_id: id.to_string(),
             value: StreamValue(BTreeMap::new()),
             last_entry_id: StreamEntryId::default(),
-            listeners: HashMap::new(),
         }
     }
 
     /// A stream restored from a snapshot. `last_entry_id` may be past the
     /// newest entry if entries were deleted, so new IDs keep increasing.
     pub(super) fn from_entries(
-        id: &str,
         entries: BTreeMap<StreamEntryId, StreamFields>,
         last_entry_id: StreamEntryId,
     ) -> Self {
         Self {
-            stream_id: id.to_string(),
             value: StreamValue(entries),
             last_entry_id,
-            listeners: HashMap::new(),
         }
     }
 
@@ -52,22 +38,7 @@ impl StreamRecord {
         let entry_id = self.generate_entry_id(entry_id_str)?;
         self.validate_entry_id(entry_id)?;
 
-        let message = (
-            self.stream_id.clone(),
-            StreamValue(BTreeMap::from([(entry_id, values.clone())])),
-        );
         self.value.0.insert(entry_id, values);
-        self.listeners.retain(|expected_id, senders| {
-            if *expected_id <= entry_id {
-                for tx in senders {
-                    let _ = tx.try_send(message.clone());
-                }
-                false
-            } else {
-                true
-            }
-        });
-
         Ok(entry_id)
     }
 
@@ -128,10 +99,6 @@ impl StreamRecord {
         }
         self.last_entry_id = entry_id;
         Ok(())
-    }
-
-    pub fn subscribe(&mut self, id: StreamEntryId, tx: mpsc::Sender<(String, StreamValue)>) {
-        self.listeners.entry(id).or_default().push(tx);
     }
 }
 
@@ -229,7 +196,7 @@ mod tests {
 
     #[test]
     fn xadd_keeps_field_order_and_duplicates() {
-        let mut stream = StreamRecord::new("s");
+        let mut stream = StreamRecord::new();
         let fields: StreamFields = [("z", "1"), ("a", "2"), ("z", "3")]
             .iter()
             .map(|&(k, v)| (k.into(), v.into()))
