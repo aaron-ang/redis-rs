@@ -465,6 +465,7 @@ impl Store {
     ) -> Result<HashMap<String, StreamValue>> {
         let mut res = HashMap::new();
         let (tx, mut rx) = mpsc::channel(streams.len());
+        let wait = block_option != XReadBlockType::NoWait;
 
         // Scoped so the borrow ends before waiting.
         {
@@ -477,20 +478,22 @@ impl Store {
                     bail!(RedisError::WrongType);
                 };
                 if start_id == "$" {
-                    stream.subscribe(stream.last_entry_id(), tx.clone());
+                    if wait {
+                        stream.subscribe(stream.last_entry_id(), tx.clone());
+                    }
                 } else {
                     let start = StreamEntryId::parse_start_range(start_id)?;
                     let range_entries = stream.xrange(start, StreamEntryId::MAX, true);
-                    if range_entries.is_empty() {
-                        stream.subscribe(start, tx.clone());
-                    } else {
+                    if !range_entries.is_empty() {
                         res.insert(stream_key.to_owned(), range_entries);
+                    } else if wait {
+                        stream.subscribe(start, tx.clone());
                     }
                 }
             }
         }
 
-        if block_option == XReadBlockType::NoWait || !res.is_empty() {
+        if !wait || !res.is_empty() {
             return Ok(res);
         }
 

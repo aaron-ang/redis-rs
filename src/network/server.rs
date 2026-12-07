@@ -92,6 +92,8 @@ pub struct Server {
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.
     write_offset: usize,
+    /// `EXEC` is running the queued commands, so none may block.
+    in_exec: bool,
 }
 
 /// Accept connections until the listener fails, running every command on
@@ -149,6 +151,7 @@ impl Server {
             dirty: Rc::default(),
             response_buf: Reply::default(),
             write_offset: 0,
+            in_exec: false,
         }
     }
 
@@ -267,7 +270,12 @@ impl Server {
             Command::Acl => self.handle_acl(args)?.into(),
             Command::Auth => self.handle_auth(args)?.into(),
             Command::BLPop => {
-                let popped = self.handle_blpop(args).await?;
+                // Inside EXEC, as in Redis, it does not wait.
+                let popped = if self.in_exec {
+                    self.blpop_now(args)?
+                } else {
+                    self.handle_blpop(args).await?
+                };
                 // As in Redis, replicas see the pop that happened, or nothing.
                 propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
                 match popped {
@@ -364,9 +372,11 @@ impl Server {
                     return Ok(Value::NullArray.into());
                 }
                 let mut replies = Vec::with_capacity(commands.len());
+                self.in_exec = true;
                 for cmd in &commands {
                     replies.push(Box::pin(self.execute(extract_command(cmd), cmd)).await);
                 }
+                self.in_exec = false;
                 Ok(Response::Array(replies))
             }
             Command::Discard => {
@@ -375,6 +385,7 @@ impl Server {
                 Ok(Value::String("OK".into()).into())
             }
             Command::Watch => bail!(RedisError::WatchInsideMulti),
+            Command::Multi => bail!("ERR MULTI calls can not be nested"),
             // These reply more than once, or not at all, so they cannot fit EXEC's reply array.
             Command::PSync | Command::Subscribe | Command::Unsubscribe => {
                 bail!("ERR Command not allowed inside a transaction")
@@ -687,7 +698,8 @@ impl Server {
         // This client's writes must be acknowledged, not later ones.
         let target = self.write_offset;
         let count = |hub: &ReplicationHub| i64::try_from(hub.num_acked(target)).unwrap_or(i64::MAX);
-        if hub.num_acked(target) >= num_replicas {
+        // Inside EXEC, as in Redis, report the count without waiting.
+        if self.in_exec || hub.num_acked(target) >= num_replicas {
             return Ok(Value::Integer(count(hub)));
         }
 
@@ -745,6 +757,10 @@ impl Server {
                 Some(b) if b.eq_ignore_ascii_case(b"streams") => break,
                 _ => bail!(RedisError::SyntaxError),
             }
+        }
+
+        if self.in_exec {
+            block_option = XReadBlockType::NoWait;
         }
 
         let stream_args = args_iter.collect::<Vec<_>>();
@@ -939,6 +955,28 @@ fn get_key(request: &Request) -> Option<&str> {
     }
 }
 
+/// The keys and timeout, in seconds, of `BLPOP key [key ...] timeout`.
+fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
+    args.min_len(2)?;
+    let timeout = args.bulk(args.len() - 1)?.parse::<f64>()?;
+    // Checked in Redis' order.
+    if timeout.is_nan() {
+        bail!("ERR timeout is not a float or out of range");
+    }
+    #[allow(clippy::cast_precision_loss)]
+    if timeout * 1000.0 > i64::MAX as f64 {
+        bail!("ERR timeout is out of range");
+    }
+    if timeout < 0.0 {
+        bail!("ERR timeout is negative");
+    }
+    let keys = args[..args.len() - 1]
+        .iter()
+        .map(arg_str)
+        .collect::<Result<_>>()?;
+    Ok((keys, timeout))
+}
+
 /// `LPOP key`, RESP-encoded.
 fn lpop_frame(key: &str) -> Vec<u8> {
     format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
@@ -1063,13 +1101,24 @@ pub(crate) trait StoreCommands {
     // BLPOP key [key ...] timeout
     /// Returns the key and element popped, or `None` on timeout.
     async fn handle_blpop(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
-        args.min_len(2)?;
-        let timeout = args.bulk(args.len() - 1)?.parse::<f64>()?;
-        let keys = args[..args.len() - 1]
-            .iter()
-            .map(arg_str)
-            .collect::<Result<Vec<_>>>()?;
+        let (keys, timeout) = blpop_args(args)?;
         self.store().blpop(&keys, timeout).await
+    }
+
+    /// `BLPOP` without waiting: pop from the first non-empty list, if any.
+    fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
+        let (keys, _) = blpop_args(args)?;
+        self.pop_first(keys)
+    }
+
+    /// Pop from the first of `keys` that holds a non-empty list, if any.
+    fn pop_first(&self, keys: Vec<&str>) -> Result<Option<(String, String)>> {
+        for key in keys {
+            if let Some(value) = self.store().lpop(key, 1)?.pop() {
+                return Ok(Some((key.to_owned(), value)));
+            }
+        }
+        Ok(None)
     }
 
     // ZADD key score member [score member ...]
@@ -1152,13 +1201,10 @@ pub(crate) trait StoreCommands {
             }
             Command::BLPop => {
                 // Older files and leaders sent BLPOP itself. Replaying must
-                // not block: pop from the first non-empty list, if any.
+                // not block, and must not reject a timeout they accepted.
                 args.min_len(2)?;
-                for key in &args[..args.len() - 1] {
-                    if !self.store().lpop(arg_str(key)?, 1)?.is_empty() {
-                        break;
-                    }
-                }
+                let keys = args[..args.len() - 1].iter().map(arg_str);
+                self.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
             }
             Command::XAdd => {
                 self.handle_xadd(args)?;
