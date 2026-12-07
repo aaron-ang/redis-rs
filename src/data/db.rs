@@ -586,7 +586,17 @@ impl Store {
         let id = self.with_value_mut(key, |stream: &mut StreamRecord| {
             Ok((stream.xadd(entry_id, values)?, true))
         })?;
-        if let Some(fields) = fields {
+        // A replica appends the leader's entry to a stream that expired
+        // here but whose `DEL` has not arrived. Readers see that stream as
+        // missing, so the entry wakes no one; they stay registered for the
+        // stream that may follow it.
+        let expired = || {
+            self.entries
+                .borrow()
+                .get(key)
+                .is_some_and(Entry::is_expired)
+        };
+        if let Some(fields) = fields.filter(|_| !expired()) {
             self.notify_stream_waiters(key, id, fields);
         }
         Ok(id)
@@ -1063,6 +1073,39 @@ mod tests {
                     Entry::new(Value::List(VecDeque::new()), past).expiry;
                 let read = read_after(&store, "exp", "0", || add("exp", "1-1")).await;
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
+
+                // An entry appended to an expired stream, as a replica does
+                // before the leader's `DEL`, wakes no one. Its recreation does.
+                add("hidden", "1-1");
+                store.entries.borrow_mut().get_mut("hidden").unwrap().expiry =
+                    Entry::new(Value::List(VecDeque::new()), past).expiry;
+                store.set_expiry_mode(ExpiryMode::Hide);
+                let reader = tokio::task::spawn_local({
+                    let store = Rc::clone(&store);
+                    async move {
+                        store
+                            .get_bulk_stream_entries(
+                                &[("hidden", "0")],
+                                XReadBlockType::WaitIndefinitely,
+                            )
+                            .await
+                            .unwrap()
+                    }
+                });
+                tokio::task::yield_now().await;
+                store.set_expiry_mode(ExpiryMode::Ignore);
+                add("hidden", "2-1");
+                tokio::task::yield_now().await;
+                assert!(!reader.is_finished());
+                store.del(&["hidden"]);
+                add("hidden", "3-1");
+                let read = reader.await.unwrap();
+                let ids: Vec<_> = read["hidden"]
+                    .iter()
+                    .map(|(id, _)| id.to_string())
+                    .collect();
+                assert_eq!(ids, ["3-1"]);
+                store.set_expiry_mode(ExpiryMode::Drop);
 
                 // Only an entry after the start ID wakes the reader.
                 let read = read_after(&store, "strict", "5-0", || add("strict", "5-0")).await;
