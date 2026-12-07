@@ -335,8 +335,13 @@ fn replay_applies_a_del() {
     )
     .unwrap();
 
-    let (_writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     let store = std::rc::Rc::new(redis_rs::Store::default());
     redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
         .replay(&commands)
