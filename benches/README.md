@@ -76,6 +76,8 @@ Both servers run with their defaults: commands and I/O on one thread, no pipelin
 
 On Linux this samples with `perf`. If `perf` is not allowed, lower `kernel.perf_event_paranoid` (e.g. `sudo sysctl kernel.perf_event_paranoid=1`). On macOS, `flamegraph` uses DTrace and needs `sudo`.
 
+The Redis graph uses the `redis-server` on `PATH`. Packaged builds are usually stripped, which leaves most frames unnamed; put a source build (`make` in the Redis tree keeps symbols) first on `PATH` to get function names.
+
 ### redis-rs
 
 ![redis-rs Flamegraph](../assets/flamegraph-rs.svg)
