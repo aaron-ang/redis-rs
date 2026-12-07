@@ -133,10 +133,13 @@ impl<'a> StreamWait<'a> {
         store.next_stream_wait.set(id + 1);
         let mut waiters = store.stream_waiters.borrow_mut();
         for &(key, start) in pending {
+            // A key named twice waits for an entry after the lower start.
             waiters
                 .entry(key.to_owned())
                 .or_default()
-                .insert(id, (start, tx.clone()));
+                .entry(id)
+                .and_modify(|(after, _)| *after = (*after).min(start))
+                .or_insert_with(|| (start, tx.clone()));
         }
         let keys = pending.iter().map(|&(key, _)| key.to_owned()).collect();
         Self { store, keys, id }
@@ -590,9 +593,10 @@ impl Store {
         values: StreamFields,
     ) -> Result<StreamEntryId> {
         let waited = self.stream_waiters.borrow().contains_key(key);
-        let fields = waited.then(|| values.clone());
-        let id = self.with_value_mut(key, |stream: &mut StreamRecord| {
-            Ok((stream.xadd(entry_id, values)?, true))
+        // Copied only once the append succeeds, and only if someone waits.
+        let (id, entry) = self.with_value_mut(key, |stream: &mut StreamRecord| {
+            let id = stream.xadd(entry_id, values)?;
+            Ok(((id, waited.then(|| stream.xrange(id, id, false))), true))
         })?;
         // A replica appends the leader's entry to a stream that expired
         // here but whose `DEL` has not arrived. Readers see that stream as
@@ -604,19 +608,19 @@ impl Store {
                 .get(key)
                 .is_some_and(Entry::is_expired)
         };
-        if let Some(fields) = fields.filter(|_| !expired()) {
-            self.notify_stream_waiters(key, id, fields);
+        if let Some(entry) = entry.filter(|_| !expired()) {
+            self.notify_stream_waiters(key, id, entry);
         }
         Ok(id)
     }
 
     /// Wake every `XREAD` on `key` waiting for an entry before `id`.
-    fn notify_stream_waiters(&self, key: &str, id: StreamEntryId, fields: StreamFields) {
+    fn notify_stream_waiters(&self, key: &str, id: StreamEntryId, entry: StreamValue) {
         let mut waiters = self.stream_waiters.borrow_mut();
         let Some(list) = waiters.get_mut(key) else {
             return;
         };
-        let message = (key.to_owned(), StreamValue::single(id, fields));
+        let message = (key.to_owned(), entry);
         list.retain(|_, (after, tx)| {
             if *after < id {
                 let _ = tx.try_send(message.clone());
@@ -1119,6 +1123,27 @@ mod tests {
                 let read = read_after(&store, "strict", "5-0", || add("strict", "5-0")).await;
                 assert_eq!(read, None);
                 tokio::task::yield_now().await;
+
+                // A key named twice wakes on an entry after either start.
+                let reader = tokio::task::spawn_local({
+                    let store = Rc::clone(&store);
+                    async move {
+                        store
+                            .get_bulk_stream_entries(
+                                &[("dup", "0-0"), ("dup", "100-0")],
+                                XReadBlockType::WaitIndefinitely,
+                            )
+                            .await
+                            .unwrap()
+                    }
+                });
+                tokio::task::yield_now().await;
+                add("dup", "1-0");
+                tokio::task::yield_now().await;
+                assert!(reader.is_finished());
+                let read = reader.await.unwrap();
+                let ids: Vec<_> = read["dup"].iter().map(|(id, _)| id.to_string()).collect();
+                assert_eq!(ids, ["1-0"]);
 
                 // Every read removed its waiters, woken or not.
                 assert!(store.stream_waiters.borrow().is_empty());

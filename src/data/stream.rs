@@ -110,11 +110,6 @@ pub type StreamFields = Vec<(String, String)>;
 pub struct StreamValue(BTreeMap<StreamEntryId, StreamFields>);
 
 impl StreamValue {
-    /// A range holding the one entry `id`.
-    pub(super) fn single(id: StreamEntryId, fields: StreamFields) -> Self {
-        Self(BTreeMap::from([(id, fields)]))
-    }
-
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
