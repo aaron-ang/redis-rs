@@ -460,10 +460,12 @@ impl ClientConn {
         }
     }
 
-    /// Close the socket without writing what is still queued for it on
-    /// its I/O thread, such as a snapshot a peer that stopped reading would
-    /// never take; what the kernel already buffered is still sent. Dropping
-    /// a connection instead writes everything already sent to it first.
+    /// Drop what is still queued for the socket on its I/O thread, such as
+    /// a snapshot a peer that stopped reading would never take, and close
+    /// it there; what the kernel already buffered is still sent. Dropping
+    /// a threaded connection instead writes everything queued first. A
+    /// direct connection queues nothing, so this leaves it as it is: it
+    /// closes once dropped.
     pub fn abort(&mut self) {
         match self {
             // Dropping the stream closes it: nothing is queued elsewhere.
