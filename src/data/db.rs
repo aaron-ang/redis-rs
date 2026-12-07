@@ -125,6 +125,69 @@ pub enum ExpiryMode {
     Ignore,
 }
 
+/// The registrations of one blocked `BLPOP`, removed when it ends.
+struct ListWait<'a> {
+    store: &'a Store,
+    keys: Vec<String>,
+    id: u64,
+    tx: mpsc::Sender<String>,
+    rx: mpsc::Receiver<String>,
+}
+
+impl<'a> ListWait<'a> {
+    /// Queue a new waiter at the back of every key in `keys`.
+    fn register(store: &'a Store, keys: &[&str]) -> Self {
+        let id = store.next_list_wait.get();
+        store.next_list_wait.set(id + 1);
+        let (tx, rx) = mpsc::channel(1);
+        let mut waiters = store.list_waiters.borrow_mut();
+        for &key in keys {
+            waiters
+                .entry(key.to_owned())
+                .or_default()
+                .push_back((id, tx.clone()));
+        }
+        let keys = keys.iter().map(|&key| key.to_owned()).collect();
+        Self {
+            store,
+            keys,
+            id,
+            tx,
+            rx,
+        }
+    }
+
+    /// Put the waiter back in the queue of `key`, whose wake-up took it
+    /// out, at its own place: ahead of the waiters that came after it.
+    fn requeue(&self, key: String) {
+        let mut waiters = self.store.list_waiters.borrow_mut();
+        let queue = waiters.entry(key).or_default();
+        let at = queue.partition_point(|&(other, _)| other < self.id);
+        queue.insert(at, (self.id, self.tx.clone()));
+    }
+}
+
+impl Drop for ListWait<'_> {
+    fn drop(&mut self) {
+        {
+            let mut waiters = self.store.list_waiters.borrow_mut();
+            for key in &self.keys {
+                if let Some(queue) = waiters.get_mut(key) {
+                    queue.retain(|&(id, _)| id != self.id);
+                    if queue.is_empty() {
+                        waiters.remove(key);
+                    }
+                }
+            }
+        }
+        // Dropped with a wake-up it never ran for: the next waiter on that
+        // key gets it instead.
+        if let Ok(key) = self.rx.try_recv() {
+            self.store.wake_list_waiters(&key, 1);
+        }
+    }
+}
+
 /// The waiters one blocked `XREAD` registered, removed when it ends.
 struct StreamWait<'a> {
     store: &'a Store,
@@ -309,17 +372,16 @@ impl Store {
         let mut woken = 0;
         let mut i = 0;
         while woken < count && i < queue.len() {
-            match queue[i].1.try_send(key.to_owned()) {
-                Ok(()) => {
-                    queue.remove(i);
-                    woken += 1;
-                }
-                // Woken by another key and not run yet: it keeps its place
-                // here in case that key no longer serves it.
-                Err(mpsc::error::TrySendError::Full(_)) => i += 1,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    queue.remove(i);
-                }
+            // Woken by another key and not run yet: it keeps its place here
+            // in case that key no longer serves it.
+            if queue[i].1.capacity() == 0 {
+                i += 1;
+            } else if queue[i].1.try_send(key.to_owned()).is_ok() {
+                queue.remove(i);
+                woken += 1;
+            } else {
+                // Closed: a wait that ended without removing itself.
+                queue.remove(i);
             }
         }
         if queue.is_empty() {
@@ -565,19 +627,17 @@ impl Store {
 
         // One registration for the whole wait, so the waiter keeps its
         // place in each key's queue across wake-ups that find nothing.
-        let (tx, mut rx) = mpsc::channel(1);
-        let mut registered = false;
-        let id = self.next_list_wait.get();
-        self.next_list_wait.set(id + 1);
+        let mut wait: Option<ListWait> = None;
         // The key whose push woke this waiter, if any.
         let mut woken_by: Option<String> = None;
         loop {
             // A waiter woken by a push takes from that key first, as Redis
             // serves a blocked client from the key that became ready, so it
             // does not take an element whose wake-up went to someone else.
+            // A key that no longer holds a list falls back to the scan.
             let mut found = None;
             if let Some(by) = &woken_by {
-                found = self.pop_first(&[by])?;
+                found = self.pop_first(&[by]).unwrap_or(None);
             }
             if found.is_none() {
                 found = self.pop_first(keys)?;
@@ -587,34 +647,24 @@ impl Store {
             }
 
             before_wait()?;
-            {
-                let mut waiters = self.list_waiters.borrow_mut();
-                if let Some(by) = woken_by.take() {
-                    // The element was gone by the time it ran. The wake-up
-                    // took it out of this key's queue, so it goes back in
-                    // its place, ahead of the waiters that came after it.
-                    let queue = waiters.entry(by).or_default();
-                    let at = queue.partition_point(|&(other, _)| other < id);
-                    queue.insert(at, (id, tx.clone()));
-                } else if !registered {
-                    for &key in keys {
-                        let queue = waiters.entry(key.to_owned()).or_default();
-                        // Waits that timed out leave closed senders behind.
-                        queue.retain(|(_, sender)| !sender.is_closed());
-                        queue.push_back((id, tx.clone()));
-                    }
-                    registered = true;
+            let wait = match (&mut wait, woken_by.take()) {
+                (Some(wait), Some(by)) => {
+                    // The element was gone by the time it ran.
+                    wait.requeue(by);
+                    wait
                 }
-            }
+                (Some(wait), None) => wait,
+                (None, _) => wait.insert(ListWait::register(self, keys)),
+            };
 
             woken_by = match deadline {
-                None => rx.recv().await,
+                None => wait.rx.recv().await,
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
                         return Ok(None);
                     }
-                    match time::timeout(deadline - now, rx.recv()).await {
+                    match time::timeout(deadline - now, wait.rx.recv()).await {
                         Ok(by) => by,
                         Err(_) => return Ok(None),
                     }
@@ -1407,6 +1457,21 @@ mod tests {
             .await;
     }
 
+    /// A waiter dropped after a wake-up it never ran for passes it on.
+    #[tokio::test]
+    async fn a_dropped_waiter_passes_its_wake_up_on() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a"]).unwrap();
+                first.abort();
+                assert_eq!(popped(second).await, ("k".to_owned(), "a".to_owned()));
+            })
+            .await;
+    }
+
     /// A wait that times out does not leave its registration behind.
     #[tokio::test]
     async fn timed_out_waits_do_not_pile_up() {
@@ -1414,7 +1479,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(store.blpop(&["k"], 0.001, || Ok(())).await.unwrap(), None);
         }
-        assert_eq!(store.list_waiters.borrow()["k"].len(), 1);
+        assert!(store.list_waiters.borrow().is_empty());
     }
 
     #[test]
