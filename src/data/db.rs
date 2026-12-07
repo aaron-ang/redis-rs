@@ -228,7 +228,57 @@ impl Store {
         for flag in self.watchers.borrow().values().flatten() {
             flag.set(true);
         }
+        self.wake_loaded_waiters();
         Ok(())
+    }
+
+    /// Serve readers blocked on keys a snapshot just loaded, as Redis'
+    /// `dbAdd` signals each key it loads as ready.
+    fn wake_loaded_waiters(&self) {
+        let lists: Vec<String> = self.list_waiters.borrow().keys().cloned().collect();
+        for key in lists {
+            let len = match self.live(&key).as_deref() {
+                Some(Entry {
+                    value: Value::List(list),
+                    ..
+                }) => list.len(),
+                _ => continue,
+            };
+            // One BLPOP per element, oldest first, as pushes wake them.
+            let mut waiters = self.list_waiters.borrow_mut();
+            let Some(queue) = waiters.get_mut(&key) else {
+                continue;
+            };
+            let mut woken = 0;
+            while woken < len {
+                let Some(sender) = queue.pop_front() else {
+                    break;
+                };
+                if sender.send(()).is_ok() {
+                    woken += 1;
+                }
+            }
+            if queue.is_empty() {
+                waiters.remove(&key);
+            }
+        }
+        self.stream_waiters.borrow_mut().retain(|key, list| {
+            let Some(entry) = self.live(key) else {
+                return true;
+            };
+            let Value::Stream(stream) = &entry.value else {
+                return true;
+            };
+            list.retain(|_, (after, tx)| {
+                let found = stream.xrange(*after, StreamEntryId::MAX, true);
+                if found.is_empty() {
+                    return true;
+                }
+                let _ = tx.try_send((key.clone(), found));
+                false
+            });
+            !list.is_empty()
+        });
     }
 
     /// The whole dataset as an RDB file, as a leader sends on a full
@@ -772,6 +822,11 @@ impl Store {
         let await_stream_entry = async {
             if let Some((stream_key, entry)) = rx.recv().await {
                 res.insert(stream_key, entry);
+                // Other keys served before this ran, as a snapshot load
+                // serves every key it holds, belong in the same reply.
+                while let Ok((stream_key, entry)) = rx.try_recv() {
+                    res.insert(stream_key, entry);
+                }
             }
             res
         };
@@ -1126,6 +1181,62 @@ mod tests {
         }
         let read = reader.await.unwrap();
         Some(read[key].iter().map(|(id, _)| id.to_string()).collect())
+    }
+
+    #[tokio::test]
+    async fn loading_a_snapshot_serves_blocked_readers() {
+        let leader = Store::default();
+        for id in ["1-1", "2-1"] {
+            leader
+                .add_stream_entry("s", id, vec![("f".into(), "v".into())])
+                .unwrap();
+        }
+        leader
+            .add_stream_entry("t", "1-1", vec![("f".into(), "v".into())])
+            .unwrap();
+        leader.rpush("l", &["a"]).unwrap();
+        let rdb = leader.to_rdb().unwrap();
+
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let popped = tokio::task::spawn_local({
+                    let store = Rc::clone(&store);
+                    async move { store.blpop(&["l"], 0.0, || Ok(())).await.unwrap() }
+                });
+                tokio::task::yield_now().await;
+                // A reader of two loaded streams gets both, with every
+                // entry after its start, not just the last.
+                let read = tokio::task::spawn_local({
+                    let store = Rc::clone(&store);
+                    async move {
+                        store
+                            .get_bulk_stream_entries(
+                                &[("s", "0"), ("t", "0")],
+                                XReadBlockType::WaitIndefinitely,
+                            )
+                            .await
+                            .unwrap()
+                    }
+                });
+                tokio::task::yield_now().await;
+                store.load_rdb(&rdb).unwrap();
+                let read = read.await.unwrap();
+                let ids = |key| {
+                    read[key]
+                        .iter()
+                        .map(|(id, _)| id.to_string())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(ids("s"), ["1-1", "2-1"]);
+                assert_eq!(ids("t"), ["1-1"]);
+                let popped = tokio::time::timeout(Duration::from_secs(1), popped)
+                    .await
+                    .expect("BLPOP still blocked")
+                    .unwrap();
+                assert_eq!(popped, Some(("l".to_owned(), "a".to_owned())));
+            })
+            .await;
     }
 
     #[tokio::test]

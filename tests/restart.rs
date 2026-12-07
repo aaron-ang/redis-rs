@@ -1,8 +1,10 @@
 //! Restarts the real binary from its AOF.
 
+use std::collections::BTreeSet;
 use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use resp::Value;
@@ -20,13 +22,28 @@ impl Drop for Server {
     }
 }
 
+/// Ports given to servers so far. The kernel can hand a port it just gave
+/// one test to another before the first test's server binds it; that
+/// server then fails to start, and its test talks to the other's server.
+static PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// A free port no other test in this process has been given.
+fn free_port() -> u16 {
+    loop {
+        let port = StdTcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if PORTS.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
+}
+
 /// Start the binary with an AOF in `dir` and connect to it.
 async fn start(dir: &Path) -> (Server, TcpStream) {
-    let port = StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
         .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
         .arg(dir)
