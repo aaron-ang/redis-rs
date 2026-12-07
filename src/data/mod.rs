@@ -1,4 +1,5 @@
 mod db;
+mod lazy_free;
 mod rdb;
 mod sorted_set;
 mod store_access;

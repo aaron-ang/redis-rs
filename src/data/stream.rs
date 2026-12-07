@@ -30,6 +30,10 @@ impl StreamRecord {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.value.0.len()
+    }
+
     pub fn last_entry_id(&self) -> StreamEntryId {
         self.last_entry_id
     }
