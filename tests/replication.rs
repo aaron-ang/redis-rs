@@ -210,3 +210,45 @@ async fn flushall_reaches_the_replica() {
     wait_for_key(&mut replica, "after").await;
     assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
 }
+
+/// A leader whose client flushed from database 1: the replica must still
+/// flush database 0.
+#[tokio::test]
+async fn flushall_from_another_database_reaches_the_replica() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replica_port = common::start_server(Some(leader_port));
+    let (mut conn, _) = leader.accept().await.unwrap();
+
+    let mut stream = encode(&["SET", "foo", "bar"]);
+    stream.extend(encode(&["SELECT", "1"]));
+    stream.extend(encode(&["FLUSHALL"]));
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
+    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    burst.extend(RDB);
+    burst.extend(&stream);
+    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.write_all(&burst).await.unwrap();
+
+    let expected_ack = encode(&["REPLCONF", "ACK", &(100 + stream.len()).to_string()]);
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf = vec![0; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !received
+        .windows(expected_ack.len())
+        .any(|window| window == expected_ack)
+    {
+        let n = timeout_at(deadline, conn.read(&mut buf))
+            .await
+            .expect("no ACK for the expected offset")
+            .unwrap();
+        assert_ne!(n, 0, "replica closed");
+        received.extend(&buf[..n]);
+    }
+
+    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
+        .await
+        .unwrap();
+    assert_eq!(request(&mut replica, &["GET", "foo"]).await, "$-1\r\n");
+    assert_eq!(request(&mut replica, &["DBSIZE"]).await, ":0\r\n");
+}
