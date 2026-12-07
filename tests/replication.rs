@@ -410,6 +410,37 @@ async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
     read_until(&mut replica, &encode(&["DEL", "x"])).await;
 }
 
+/// A blocked `BLPOP` that wakes to find its key expired sends the `DEL`
+/// before it waits again.
+#[tokio::test]
+async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut blocked = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    let mut writer = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+
+    request(&mut blocked, &["PING"]).await;
+    blocked
+        .write_all(&encode(&["BLPOP", "k", "0"]))
+        .await
+        .unwrap();
+    // Let the BLPOP block before the writer runs.
+    sleep(Duration::from_millis(50)).await;
+    // EXEC runs both writes before the blocked client resumes.
+    request(&mut writer, &["MULTI"]).await;
+    request(&mut writer, &["RPUSH", "k", "v"]).await;
+    request(&mut writer, &["SET", "k", "v", "PXAT", "1"]).await;
+    request(&mut writer, &["EXEC"]).await;
+
+    let mut expected = encode(&["SET", "k", "v", "PXAT", "1"]);
+    expected.extend(encode(&["DEL", "k"]));
+    read_until(&mut replica, &expected).await;
+}
+
 #[tokio::test]
 async fn del_removes_keys_and_reaches_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;

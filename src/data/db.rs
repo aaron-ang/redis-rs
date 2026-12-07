@@ -363,9 +363,19 @@ impl Store {
         Ok(len)
     }
 
+    /// Pop from the first non-empty list of `keys`, waiting up to `timeout`
+    /// seconds (0 waits forever). `before_wait` runs before each wait, so
+    /// the caller can propagate keys dropped on expiry by the lookup.
+    ///
     /// # Errors
-    /// Returns `WrongType` if any key holds a non-list value.
-    pub async fn blpop(&self, keys: &[&str], timeout: f64) -> Result<Option<(String, String)>> {
+    /// Returns `WrongType` if any key holds a non-list value, or the error
+    /// of `before_wait`.
+    pub async fn blpop(
+        &self,
+        keys: &[&str],
+        timeout: f64,
+        mut before_wait: impl FnMut() -> Result<()>,
+    ) -> Result<Option<(String, String)>> {
         let deadline = if timeout > 0.0 {
             Some(Instant::now() + Duration::from_secs_f64(timeout))
         } else {
@@ -386,6 +396,7 @@ impl Store {
                 }
             }
 
+            before_wait()?;
             let receivers: Vec<_> = {
                 let mut waiters = self.list_waiters.borrow_mut();
                 keys.iter()
@@ -863,6 +874,38 @@ mod tests {
         let stale = watch("stale");
         assert!(store.with_string("stale", |v| v.is_none()).unwrap());
         assert!(!stale.get());
+    }
+
+    #[tokio::test]
+    async fn blpop_runs_before_wait_again_after_a_wake_up() {
+        let store = Rc::new(Store::default());
+        let waits = Rc::new(Cell::new(0));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let blocked = tokio::task::spawn_local({
+                    let (store, waits) = (Rc::clone(&store), Rc::clone(&waits));
+                    async move {
+                        store
+                            .blpop(&["k"], 0.0, || {
+                                waits.set(waits.get() + 1);
+                                Ok(())
+                            })
+                            .await
+                    }
+                });
+                tokio::task::yield_now().await;
+                assert_eq!(waits.get(), 1);
+
+                // Wake the waiter, but leave it an expired key to find.
+                store.rpush("k", &["v"]).unwrap();
+                let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+                store.set("k", Arc::from(&b"v"[..]), past);
+                tokio::task::yield_now().await;
+                assert_eq!(waits.get(), 2);
+                assert_eq!(store.take_expired(), ["k"]);
+                blocked.abort();
+            })
+            .await;
     }
 
     #[test]

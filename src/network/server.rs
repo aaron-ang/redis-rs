@@ -285,12 +285,14 @@ impl Server {
                 Command::Auth => self.handle_auth(args)?.into(),
                 Command::BLPop => {
                     // Inside EXEC, as in Redis, it does not wait.
-                    let mut popped = self.blpop_now(args)?;
-                    if popped.is_none() && !self.in_exec {
-                        // Send the `DEL`s for keys found expired before waiting.
-                        self.propagate(None)?;
-                        popped = self.handle_blpop(args).await?;
-                    }
+                    let popped = if self.in_exec {
+                        self.blpop_now(args)?
+                    } else {
+                        let (keys, timeout) = blpop_args(args)?;
+                        let store = Rc::clone(&self.config.store);
+                        // Send the `DEL`s for keys found expired before each wait.
+                        store.blpop(&keys, timeout, || self.propagate(None)).await?
+                    };
                     // As in Redis, replicas see the pop that happened, or nothing.
                     propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
                     match popped {
@@ -1252,12 +1254,6 @@ pub(crate) trait StoreCommands {
     }
 
     // BLPOP key [key ...] timeout
-    /// Returns the key and element popped, or `None` on timeout.
-    async fn handle_blpop(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
-        let (keys, timeout) = blpop_args(args)?;
-        self.store().blpop(&keys, timeout).await
-    }
-
     /// `BLPOP` without waiting: pop from the first non-empty list, if any.
     fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
         let (keys, _) = blpop_args(args)?;
