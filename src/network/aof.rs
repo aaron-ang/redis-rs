@@ -187,7 +187,10 @@ impl AofReplayer {
     /// Returns an error if any command cannot be dispatched.
     pub fn replay(&self, commands: &[Request]) -> Result<()> {
         for cmd in commands {
-            self.dispatch_write(extract_command(cmd)?, cmd.args())?;
+            let result = self.dispatch_write(extract_command(cmd)?, cmd.args());
+            // The file already holds a `DEL` for each key that expired live.
+            self.store.take_expired();
+            result?;
         }
         Ok(())
     }

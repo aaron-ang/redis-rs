@@ -14,6 +14,7 @@ pub enum Command {
     Cmd,
     Config,
     DbSize,
+    Del,
     Discard,
     Echo,
     Exec,
@@ -61,6 +62,7 @@ impl Command {
         matches!(
             self,
             Command::BLPop
+                | Command::Del
                 | Command::FlushAll
                 | Command::GeoAdd
                 | Command::Incr

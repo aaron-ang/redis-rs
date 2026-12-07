@@ -68,7 +68,10 @@ impl Follower {
             // Writes to other databases are dropped, like their RDB data.
             // FLUSHALL clears every database, so it applies from any.
             command if command.is_write() && (self.db == 0 || command == Command::FlushAll) => {
-                self.dispatch_write(command, request.args())
+                let result = self.dispatch_write(command, request.args());
+                // The leader sends a `DEL` for each key that expired there.
+                self.store().take_expired();
+                result
             }
             // Reads and PINGs from the leader change nothing on a replica.
             _ => Ok(()),

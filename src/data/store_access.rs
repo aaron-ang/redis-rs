@@ -73,39 +73,33 @@ impl Store {
     /// Run `f` against the value at `key`, creating a default entry if it
     /// is absent or expired. If `f` fails, a created entry is removed again.
     /// The closure returns `(result, changed)`; watchers fire when `changed`
-    /// or when an expired entry was dropped.
+    /// or when an expired entry was dropped (see [`Store::take_expired`]).
     pub(super) fn with_value_mut<T: ValueVariant, R>(
         &self,
         key: &str,
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
-        let (result, changed) = {
-            let mut entries = self.entries.borrow_mut();
-            let (entry, created, expired) = match entries.entry(Key::from(key)) {
-                Slot::Occupied(slot) => {
-                    let entry = slot.into_mut();
-                    let expired = entry.is_expired();
-                    if expired {
-                        *entry = T::default_entry(key);
-                    }
-                    (entry, expired, expired)
+        let mut entries = self.entries.borrow_mut();
+        let (entry, created, expired) = match entries.entry(Key::from(key)) {
+            Slot::Occupied(slot) => {
+                let entry = slot.into_mut();
+                let expired = entry.is_expired();
+                if expired {
+                    *entry = T::default_entry(key);
                 }
-                Slot::Vacant(slot) => (slot.insert(T::default_entry(key)), true, false),
-            };
-            match T::from_value_mut(&mut entry.value).and_then(f) {
-                Ok((result, changed)) => (result, changed || expired),
-                Err(e) => {
-                    if created {
-                        entries.remove(key);
-                    }
-                    drop(entries);
-                    if expired {
-                        self.notify_watchers(key);
-                    }
-                    return Err(e);
-                }
+                (entry, expired, expired)
             }
+            Slot::Vacant(slot) => (slot.insert(T::default_entry(key)), true, false),
         };
+        let outcome = T::from_value_mut(&mut entry.value).and_then(f);
+        if outcome.is_err() && created {
+            entries.remove(key);
+        }
+        drop(entries);
+        if expired {
+            self.expired_dropped(key);
+        }
+        let (result, changed) = outcome?;
         if changed {
             self.notify_watchers(key);
         }
@@ -128,7 +122,7 @@ impl Store {
             if entry.is_expired() {
                 entries.remove(key);
                 drop(entries);
-                self.notify_watchers(key);
+                self.expired_dropped(key);
                 return Ok(R::default());
             }
             let target = T::from_value_mut(&mut entry.value)?;

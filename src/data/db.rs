@@ -106,6 +106,9 @@ pub struct Store {
     pub(super) entries: RefCell<Map<Key, Entry>>,
     list_waiters: RefCell<Map<String, VecDeque<oneshot::Sender<()>>>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
+    /// Keys dropped on access because they had expired, not yet taken by
+    /// [`Store::take_expired`].
+    expired: RefCell<Vec<String>>,
 }
 
 impl Store {
@@ -188,6 +191,35 @@ impl Store {
         }
     }
 
+    /// Record that `key` was dropped because it had expired.
+    pub(super) fn expired_dropped(&self, key: &str) {
+        self.notify_watchers(key);
+        self.expired.borrow_mut().push(key.to_owned());
+    }
+
+    /// The keys dropped on access because they had expired, since the last
+    /// call. As in Redis, a leader propagates a `DEL` for each, so that a
+    /// replica or a replayed AOF, whose clock differs, drops them too.
+    pub fn take_expired(&self) -> Vec<String> {
+        std::mem::take(&mut *self.expired.borrow_mut())
+    }
+
+    /// `DEL`: remove `keys`, and return how many existed and had not
+    /// expired.
+    pub fn del(&self, keys: &[&str]) -> usize {
+        let mut removed = 0;
+        for key in keys {
+            let entry = self.entries.borrow_mut().remove(*key);
+            if let Some(entry) = entry {
+                self.notify_watchers(key);
+                if !entry.is_expired() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     pub fn notify_watchers(&self, key: &str) {
         if let Some(list) = self.watchers.borrow().get(key) {
             for flag in list {
@@ -245,7 +277,7 @@ impl Store {
         if entry.is_expired() {
             entries.remove(key);
             drop(entries);
-            self.notify_watchers(key);
+            self.expired_dropped(key);
             return Ok(f(None));
         }
         match &entry.value {
@@ -418,7 +450,7 @@ impl Store {
         }
         drop(entries);
         for key in &expired {
-            self.notify_watchers(key);
+            self.expired_dropped(key);
         }
 
         Ok(matched)
