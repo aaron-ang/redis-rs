@@ -1,7 +1,7 @@
 use std::{
     borrow::ToOwned,
     cell::{Cell, Ref, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs, io,
     num::NonZeroU64,
     path::PathBuf,
@@ -99,6 +99,10 @@ pub(super) type Key = CompactString;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
 type StreamSender = mpsc::Sender<(String, StreamValue)>;
+/// One key's blocked `XREAD`s, by the ID of each read, so a read that ends
+/// removes its own without scanning the others. IDs increase, so the map
+/// keeps the order the reads blocked in.
+type StreamWaiters = BTreeMap<u64, (StreamEntryId, StreamSender)>;
 
 /// How expired keys are treated, as in Redis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,20 +124,22 @@ pub enum ExpiryMode {
 struct StreamWait<'a> {
     store: &'a Store,
     keys: Vec<String>,
-    tx: StreamSender,
+    id: u64,
 }
 
 impl<'a> StreamWait<'a> {
-    fn register(store: &'a Store, pending: &[(&str, StreamEntryId)], tx: StreamSender) -> Self {
+    fn register(store: &'a Store, pending: &[(&str, StreamEntryId)], tx: &StreamSender) -> Self {
+        let id = store.next_stream_wait.get();
+        store.next_stream_wait.set(id + 1);
         let mut waiters = store.stream_waiters.borrow_mut();
         for &(key, start) in pending {
             waiters
                 .entry(key.to_owned())
                 .or_default()
-                .push((start, tx.clone()));
+                .insert(id, (start, tx.clone()));
         }
         let keys = pending.iter().map(|&(key, _)| key.to_owned()).collect();
-        Self { store, keys, tx }
+        Self { store, keys, id }
     }
 }
 
@@ -142,7 +148,7 @@ impl Drop for StreamWait<'_> {
         let mut waiters = self.store.stream_waiters.borrow_mut();
         for key in &self.keys {
             if let Some(list) = waiters.get_mut(key) {
-                list.retain(|(_, tx)| !tx.same_channel(&self.tx));
+                list.remove(&self.id);
                 if list.is_empty() {
                     waiters.remove(key);
                 }
@@ -160,7 +166,9 @@ pub struct Store {
     /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting
     /// on a missing, deleted or expired stream wakes once it is created.
     /// Each waits for an entry after its ID.
-    stream_waiters: RefCell<Map<String, Vec<(StreamEntryId, StreamSender)>>>,
+    stream_waiters: RefCell<Map<String, StreamWaiters>>,
+    /// The ID of the next blocked `XREAD`.
+    next_stream_wait: Cell<u64>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     /// Keys dropped on access because they had expired, not yet taken by
     /// [`Store::take_expired`].
@@ -609,7 +617,7 @@ impl Store {
             return;
         };
         let message = (key.to_owned(), StreamValue::single(id, fields));
-        list.retain(|(after, tx)| {
+        list.retain(|_, (after, tx)| {
             if *after < id {
                 let _ = tx.try_send(message.clone());
                 false
@@ -683,7 +691,7 @@ impl Store {
             return Ok(res);
         }
         // Removed again however the read ends: woken, timed out, or dropped.
-        let _waiting = StreamWait::register(self, &pending, tx);
+        let _waiting = StreamWait::register(self, &pending, &tx);
 
         let await_stream_entry = async {
             if let Some((stream_key, entry)) = rx.recv().await {
