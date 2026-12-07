@@ -592,23 +592,26 @@ impl Store {
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
-        let waited = self.stream_waiters.borrow().contains_key(key);
-        // Copied only once the append succeeds, and only if someone waits.
-        let (id, entry) = self.with_value_mut(key, |stream: &mut StreamRecord| {
-            let id = stream.xadd(entry_id, values)?;
-            Ok(((id, waited.then(|| stream.xrange(id, id, false))), true))
-        })?;
         // A replica appends the leader's entry to a stream that expired
         // here but whose `DEL` has not arrived. Readers see that stream as
         // missing, so the entry wakes no one; they stay registered for the
-        // stream that may follow it.
-        let expired = || {
-            self.entries
-                .borrow()
-                .get(key)
-                .is_some_and(Entry::is_expired)
+        // stream that may follow it. A leader drops an expired stream
+        // before appending, so whatever it appends to is live.
+        let hidden = || {
+            self.expiry_mode.get() != ExpiryMode::Drop
+                && self
+                    .entries
+                    .borrow()
+                    .get(key)
+                    .is_some_and(Entry::is_expired)
         };
-        if let Some(entry) = entry.filter(|_| !expired()) {
+        let notify = self.stream_waiters.borrow().contains_key(key) && !hidden();
+        // Copied only once the append succeeds, and only if someone waits.
+        let (id, entry) = self.with_value_mut(key, |stream: &mut StreamRecord| {
+            let id = stream.xadd(entry_id, values)?;
+            Ok(((id, notify.then(|| stream.xrange(id, id, false))), true))
+        })?;
+        if let Some(entry) = entry {
             self.notify_stream_waiters(key, id, entry);
         }
         Ok(id)
