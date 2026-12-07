@@ -676,6 +676,14 @@ impl Store {
                         return Ok(None);
                     }
                     match time::timeout(deadline - now, wait.rx.recv()).await {
+                        // Woken, but run only after its deadline, possibly
+                        // ahead of an older waiter woken by the same push.
+                        // It times out and leaves the wake-up unread, so
+                        // the guard passes it on.
+                        Ok(Some(by)) if Instant::now() >= deadline => {
+                            let _ = wait.tx.try_send(by);
+                            return Ok(None);
+                        }
                         Ok(by) => by,
                         Err(_) => return Ok(None),
                     }
@@ -1515,6 +1523,39 @@ mod tests {
                 tokio::task::yield_now().await;
                 assert!(!second.is_finished());
                 second.abort();
+            })
+            .await;
+    }
+
+    /// A waiter woken but run only after its deadline times out, and the
+    /// next waiter gets the element.
+    #[tokio::test]
+    async fn a_waiter_run_after_its_deadline_passes_its_wake_up_on() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let waiting = Rc::new(Cell::new(false));
+                let timed = tokio::task::spawn_local({
+                    let (store, waiting) = (Rc::clone(&store), Rc::clone(&waiting));
+                    async move {
+                        store
+                            .blpop(&["k"], 0.05, || {
+                                waiting.set(true);
+                                Ok(())
+                            })
+                            .await
+                            .unwrap()
+                    }
+                });
+                while !waiting.get() {
+                    tokio::task::yield_now().await;
+                }
+                let other = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a"]).unwrap();
+                // Block the thread past the deadline before the waiter runs.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                assert_eq!(timed.await.unwrap(), None);
+                assert_eq!(popped(other).await, ("k".to_owned(), "a".to_owned()));
             })
             .await;
     }
