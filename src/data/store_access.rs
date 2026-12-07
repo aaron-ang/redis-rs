@@ -72,8 +72,8 @@ impl ValueVariant for StreamRecord {
 impl Store {
     /// Run `f` against the value at `key`, creating a default entry if it
     /// is absent or expired. If `f` fails, a created entry is removed again.
-    /// The closure returns `(result, changed)`; watchers fire only when
-    /// `changed`.
+    /// The closure returns `(result, changed)`; watchers fire when `changed`
+    /// or when an expired entry was dropped.
     pub(super) fn with_value_mut<T: ValueVariant, R>(
         &self,
         key: &str,
@@ -81,22 +81,26 @@ impl Store {
     ) -> Result<R> {
         let (result, changed) = {
             let mut entries = self.entries.borrow_mut();
-            let (entry, created) = match entries.entry(Key::from(key)) {
+            let (entry, created, expired) = match entries.entry(Key::from(key)) {
                 Slot::Occupied(slot) => {
                     let entry = slot.into_mut();
                     let expired = entry.is_expired();
                     if expired {
                         *entry = T::default_entry(key);
                     }
-                    (entry, expired)
+                    (entry, expired, expired)
                 }
-                Slot::Vacant(slot) => (slot.insert(T::default_entry(key)), true),
+                Slot::Vacant(slot) => (slot.insert(T::default_entry(key)), true, false),
             };
             match T::from_value_mut(&mut entry.value).and_then(f) {
-                Ok(done) => done,
+                Ok((result, changed)) => (result, changed || expired),
                 Err(e) => {
                     if created {
                         entries.remove(key);
+                    }
+                    drop(entries);
+                    if expired {
+                        self.notify_watchers(key);
                     }
                     return Err(e);
                 }
@@ -109,7 +113,8 @@ impl Store {
     }
 
     /// Run `f` against the value at `key` only if it exists and has not
-    /// expired, removing it if it has; return `R::default()` otherwise.
+    /// expired, removing it and notifying watchers if it has; return
+    /// `R::default()` otherwise.
     pub(super) fn with_value_get_mut<T: ValueVariant, R: Default>(
         &self,
         key: &str,
@@ -122,6 +127,8 @@ impl Store {
             };
             if entry.is_expired() {
                 entries.remove(key);
+                drop(entries);
+                self.notify_watchers(key);
                 return Ok(R::default());
             }
             let target = T::from_value_mut(&mut entry.value)?;

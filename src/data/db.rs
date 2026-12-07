@@ -244,6 +244,8 @@ impl Store {
         };
         if entry.is_expired() {
             entries.remove(key);
+            drop(entries);
+            self.notify_watchers(key);
             return Ok(f(None));
         }
         match &entry.value {
@@ -411,8 +413,12 @@ impl Store {
                 matched.push(key.to_string());
             }
         }
-        for key in expired {
-            entries.remove(&key);
+        for key in &expired {
+            entries.remove(key);
+        }
+        drop(entries);
+        for key in &expired {
+            self.notify_watchers(key);
         }
 
         Ok(matched)
@@ -736,6 +742,36 @@ mod tests {
 
         store.set("k", Arc::from(&b"v"[..]), past);
         assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn dropping_an_expired_key_notifies_watchers() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        let watch = |key| {
+            let flag = Rc::new(Cell::new(false));
+            store.add_watcher(key, Rc::clone(&flag));
+            flag
+        };
+
+        store.set("popped", Arc::from(&b"v"[..]), past);
+        let popped = watch("popped");
+        assert_eq!(store.lpop("popped", 1).unwrap(), Vec::<String>::new());
+        assert!(popped.get());
+
+        store.set("failed", Arc::from(&b"v"[..]), past);
+        let failed = watch("failed");
+        assert!(store.add_stream_entry("failed", "0-0", vec![]).is_err());
+        assert!(failed.get());
+
+        store.set("read", Arc::from(&b"v"[..]), past);
+        let read = watch("read");
+        assert!(store.with_string("read", |v| v.is_none()).unwrap());
+        assert!(read.get());
+
+        let missing = watch("missing");
+        assert_eq!(store.lpop("missing", 1).unwrap(), Vec::<String>::new());
+        assert!(!missing.get());
     }
 
     #[test]
