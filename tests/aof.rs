@@ -148,3 +148,30 @@ fn append_concatenates_multiple_commands() {
         b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$4\r\nINCR\r\n$1\r\na\r\n".to_vec()
     );
 }
+
+#[test]
+fn replay_pops_for_blpop_whatever_its_timeout() {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    let incr = "appendonly.aof.1.incr.aof";
+    fs::write(
+        aof_dir.join(incr),
+        b"*4\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n$1\r\na\r\n$1\r\nb\r\n\
+          *3\r\n$5\r\nBLPOP\r\n$1\r\nl\r\n$2\r\n-1\r\n",
+    )
+    .unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        format!("file {incr} seq 1 type i\n"),
+    )
+    .unwrap();
+
+    let (_writer, commands) =
+        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let store = std::rc::Rc::new(redis_rs::Store::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+        .replay(&commands)
+        .unwrap();
+    assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b"]);
+}

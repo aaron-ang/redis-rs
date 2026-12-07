@@ -417,3 +417,55 @@ async fn replies_before_a_blocking_command_are_not_held_back() {
     // PONG arrives while BLPOP is still waiting, well before its timeout.
     assert_eq!(read_exact_reply(&mut client, 7).await, b"+PONG\r\n");
 }
+
+#[tokio::test]
+async fn blocking_commands_do_not_block_inside_exec() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let commands = vec![
+        build_command(&["RPUSH", "l", "a"]),
+        build_command(&["MULTI"]),
+        build_command(&["BLPOP", "empty", "l", "0"]),
+        build_command(&["BLPOP", "empty", "0"]),
+        build_command(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"]),
+        build_command(&["WAIT", "1", "0"]),
+        build_command(&["EXEC"]),
+    ];
+    send_pipeline(&mut stream, &commands).await;
+    let response = read_response(&mut stream).await;
+
+    assert_eq!(
+        response,
+        ":1\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n\
+         *4\r\n*2\r\n$1\r\nl\r\n$1\r\na\r\n*-1\r\n*-1\r\n:0\r\n"
+    );
+}
+
+#[tokio::test]
+async fn nested_multi_and_negative_blpop_timeout_are_rejected() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let commands = vec![
+        build_command(&["BLPOP", "l", "-1"]),
+        build_command(&["BLPOP", "l", "-inf"]),
+        build_command(&["BLPOP", "l", "inf"]),
+        build_command(&["BLPOP", "l", "1e20"]),
+        build_command(&["MULTI"]),
+        build_command(&["MULTI"]),
+        build_command(&["DISCARD"]),
+    ];
+    send_pipeline(&mut stream, &commands).await;
+    let response = read_response(&mut stream).await;
+
+    assert_eq!(
+        response,
+        "-ERR timeout is negative\r\n-ERR timeout is negative\r\n\
+         -ERR timeout is out of range\r\n-ERR timeout is out of range\r\n+OK\r\n-ERR MULTI calls can not be nested\r\n+OK\r\n"
+    );
+}
