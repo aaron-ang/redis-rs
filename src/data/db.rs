@@ -355,7 +355,8 @@ impl Store {
     }
 
     /// Remove every key, freeing them before returning, as `FLUSHALL SYNC`
-    /// does. As in Redis, watchers of keys that existed count as modified.
+    /// does. It does not wait for values already queued for the background
+    /// thread. As in Redis, watchers of keys that existed count as modified.
     pub fn flushall(&self) {
         drop(self.empty());
     }

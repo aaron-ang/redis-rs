@@ -1174,8 +1174,10 @@ pub(crate) trait StoreCommands {
     // FLUSHALL [ASYNC | SYNC]
     fn handle_flushall(&self, args: &[Bytes]) -> Result<Value> {
         // Without an argument the flush is synchronous, matching Redis'
-        // default of `lazyfree-lazy-user-flush no`: a client that relies on
-        // the memory being free when OK arrives keeps that guarantee.
+        // default of `lazyfree-lazy-user-flush no`: the keys it removes are
+        // freed before OK is sent. Values handed to the background thread
+        // earlier, by an overwrite, DEL or FLUSHALL ASYNC, may still be
+        // being freed.
         match args {
             [] => self.store().flushall(),
             [mode] if mode.eq_ignore_ascii_case(b"sync") => self.store().flushall(),
