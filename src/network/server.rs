@@ -1077,10 +1077,16 @@ pub(crate) trait StoreCommands {
                         .map_err(|_| RedisError::InvalidInteger)?,
                     None => bail!(RedisError::SyntaxError),
                 };
+                // The absolute time must fit `PXAT`, as replicas parse it.
                 let expiry = u64::try_from(ms)
                     .ok()
                     .filter(|&ms| ms > 0)
-                    .and_then(|ms| start.checked_add(Duration::from_millis(ms)));
+                    .and_then(|ms| start.checked_add(Duration::from_millis(ms)))
+                    .filter(|expiry| {
+                        expiry
+                            .duration_since(UNIX_EPOCH)
+                            .is_ok_and(|since| i64::try_from(since.as_millis()).is_ok())
+                    });
                 match expiry {
                     Some(expiry) => Some(expiry),
                     None => bail!("ERR invalid expire time in 'set' command"),

@@ -308,7 +308,12 @@ async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
     let mut client = TcpStream::connect(("127.0.0.1", leader_port))
         .await
         .unwrap();
-    for ttl in [&["PX", "0"][..], &["PX", "-1"], &["PXAT", "0"]] {
+    for ttl in [
+        &["PX", "0"][..],
+        &["PX", "-1"],
+        &["PXAT", "0"],
+        &["PX", "9223372036854775807"],
+    ] {
         let command = [&["SET", "k", "v"][..], ttl].concat();
         assert_eq!(
             request(&mut client, &command).await,
