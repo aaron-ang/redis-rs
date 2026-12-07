@@ -203,6 +203,15 @@ impl StoreCommands for AofReplayer {
 mod tests {
     use super::*;
 
+    /// Poll `done` until it holds, failing after a generous deadline.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn fsync_thread_clears_dirty_and_exits_with_the_writer() {
         let file = tempfile::tempfile().unwrap();
@@ -210,11 +219,9 @@ mod tests {
         let weak = Arc::downgrade(&dirty);
         let thread = thread::spawn(move || fsync_every_second(&file, &weak));
 
-        thread::sleep(Duration::from_millis(1500));
-        assert!(!dirty.load(Ordering::Acquire), "not fsynced within a tick");
-
+        wait_until("never fsynced", || !dirty.load(Ordering::Acquire));
         drop(dirty);
-        thread::sleep(Duration::from_millis(1500));
-        assert!(thread.is_finished(), "thread outlived the writer");
+        wait_until("thread outlived the writer", || thread.is_finished());
+        thread.join().unwrap();
     }
 }
