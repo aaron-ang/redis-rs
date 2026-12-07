@@ -1472,6 +1472,22 @@ mod tests {
             .await;
     }
 
+    /// A waiter whose waking key no longer holds a list scans its keys in
+    /// order instead of failing on that key.
+    #[tokio::test]
+    async fn a_waking_key_of_another_type_falls_back_to_the_scan() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let waiter = blocked_pop(&store, &["x", "y"]).await;
+                store.rpush("y", &["1"]).unwrap();
+                store.set("y", Arc::from(&b"v"[..]), None);
+                store.rpush("x", &["2"]).unwrap();
+                assert_eq!(popped(waiter).await, ("x".to_owned(), "2".to_owned()));
+            })
+            .await;
+    }
+
     /// A wait that times out does not leave its registration behind.
     #[tokio::test]
     async fn timed_out_waits_do_not_pile_up() {
