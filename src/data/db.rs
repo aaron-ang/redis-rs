@@ -173,7 +173,11 @@ impl Drop for ListWait<'_> {
             let mut waiters = self.store.list_waiters.borrow_mut();
             for key in &self.keys {
                 if let Some(queue) = waiters.get_mut(key) {
-                    queue.retain(|&(id, _)| id != self.id);
+                    // Ordered by ID, so its entries (more than one if the key
+                    // was named twice) are found without a scan.
+                    let start = queue.partition_point(|&(id, _)| id < self.id);
+                    let end = queue.partition_point(|&(id, _)| id <= self.id);
+                    queue.drain(start..end);
                     if queue.is_empty() {
                         waiters.remove(key);
                     }
@@ -181,9 +185,11 @@ impl Drop for ListWait<'_> {
             }
         }
         // Dropped with a wake-up it never ran for: the next waiter on that
-        // key gets it instead.
+        // key gets it instead, if the key still holds an element.
         if let Ok(key) = self.rx.try_recv() {
-            self.store.wake_list_waiters(&key, 1);
+            if self.store.list_len(&key) > 0 {
+                self.store.wake_list_waiters(&key, 1);
+            }
         }
     }
 }
@@ -307,13 +313,7 @@ impl Store {
     fn wake_loaded_waiters(&self) {
         let lists: Vec<String> = self.list_waiters.borrow().keys().cloned().collect();
         for key in lists {
-            let len = match self.live(&key).as_deref() {
-                Some(Entry {
-                    value: Value::List(list),
-                    ..
-                }) => list.len(),
-                _ => continue,
-            };
+            let len = self.list_len(&key);
             self.wake_list_waiters(&key, len);
         }
         // The woken reader reads every key it waits on again, and drops its
@@ -356,6 +356,17 @@ impl Store {
     #[must_use]
     pub fn to_shared(self) -> Rc<Self> {
         Rc::new(self)
+    }
+
+    /// The length of the list at `key`, or 0 if it holds no list.
+    fn list_len(&self, key: &str) -> usize {
+        match self.live(key).as_deref() {
+            Some(Entry {
+                value: Value::List(list),
+                ..
+            }) => list.len(),
+            _ => 0,
+        }
     }
 
     /// Wake up to `count` `BLPOP`s waiting on `key`, oldest first: one per
@@ -1484,6 +1495,26 @@ mod tests {
                 store.set("y", Arc::from(&b"v"[..]), None);
                 store.rpush("x", &["2"]).unwrap();
                 assert_eq!(popped(waiter).await, ("x".to_owned(), "2".to_owned()));
+            })
+            .await;
+    }
+
+    /// A dropped waiter does not pass its wake-up on to a key that no
+    /// longer holds a list.
+    #[tokio::test]
+    async fn a_dropped_waiter_keeps_a_wake_up_for_a_replaced_key() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a"]).unwrap();
+                store.set("k", Arc::from(&b"v"[..]), None);
+                first.abort();
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                assert!(!second.is_finished());
+                second.abort();
             })
             .await;
     }
