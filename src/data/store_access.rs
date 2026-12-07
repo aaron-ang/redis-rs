@@ -19,6 +19,11 @@ use super::stream::StreamRecord;
 pub(super) trait ValueVariant: Sized {
     fn default_entry(key: &str) -> Entry;
     fn from_value_mut(r: &mut Value) -> Result<&mut Self>;
+    /// Whether the key should be deleted, as Redis deletes an emptied
+    /// list or sorted set. Streams and strings are never deleted this way.
+    fn is_empty(&self) -> bool {
+        false
+    }
 }
 
 impl ValueVariant for VecDeque<String> {
@@ -31,6 +36,9 @@ impl ValueVariant for VecDeque<String> {
             _ => bail!(RedisError::WrongType),
         }
     }
+    fn is_empty(&self) -> bool {
+        VecDeque::is_empty(self)
+    }
 }
 
 impl ValueVariant for SortedSetRecord {
@@ -42,6 +50,9 @@ impl ValueVariant for SortedSetRecord {
             Value::SortedSet(s) => Ok(s.as_mut()),
             _ => bail!(RedisError::WrongType),
         }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -107,7 +118,8 @@ impl Store {
     }
 
     /// Run `f` against the value at `key` only if it exists and has not
-    /// expired; return `R::default()` otherwise. In `ExpiryMode::Drop`, an
+    /// expired; return `R::default()` otherwise. A list or sorted set that
+    /// `f` empties is deleted. In `ExpiryMode::Drop`, an
     /// expired key is removed and its watchers notified.
     pub(super) fn with_value_get_mut<T: ValueVariant, R: Default>(
         &self,
@@ -129,7 +141,12 @@ impl Store {
                 return Ok(R::default());
             }
             let target = T::from_value_mut(&mut entry.value)?;
-            f(target)?
+            let (result, changed) = f(target)?;
+            let emptied = target.is_empty();
+            if emptied {
+                entries.remove(key);
+            }
+            (result, changed || emptied)
         };
         if changed {
             self.notify_watchers(key);
