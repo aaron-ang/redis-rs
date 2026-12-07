@@ -14,6 +14,7 @@ pub enum Command {
     Cmd,
     Config,
     DbSize,
+    Del,
     Discard,
     Echo,
     Exec,
@@ -61,6 +62,7 @@ impl Command {
         matches!(
             self,
             Command::BLPop
+                | Command::Del
                 | Command::FlushAll
                 | Command::GeoAdd
                 | Command::Incr
@@ -102,6 +104,10 @@ pub enum RedisError {
     UnknownCommand(String, QuotedArgs),
     #[error("ERR syntax error")]
     SyntaxError,
+    #[error("READONLY You can't write against a read only replica.")]
+    ReadOnlyReplica,
+    #[error("EXECABORT Transaction discarded because of previous errors.")]
+    ExecAbort,
     #[error("ERR wrong number of arguments for command")]
     InvalidArgument,
     #[error("ERR value is not an integer or out of range")]

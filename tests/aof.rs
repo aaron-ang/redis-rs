@@ -314,3 +314,37 @@ fn replay_keeps_an_absolute_expiry() {
     assert!(!get("past"));
     assert!(get("future"));
 }
+
+#[test]
+fn replay_applies_a_del() {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    let incr = "appendonly.aof.1.incr.aof";
+    // A leader sends DEL k before a write that dropped k on expiry.
+    fs::write(
+        aof_dir.join(incr),
+        b"*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n\
+          *2\r\n$3\r\nDEL\r\n$1\r\nk\r\n\
+          *3\r\n$5\r\nRPUSH\r\n$1\r\nk\r\n$1\r\na\r\n",
+    )
+    .unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        format!("file {incr} seq 1 type i\n"),
+    )
+    .unwrap();
+
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
+    let store = std::rc::Rc::new(redis_rs::Store::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+        .replay(&commands)
+        .unwrap();
+    assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
+}

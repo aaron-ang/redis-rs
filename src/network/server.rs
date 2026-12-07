@@ -38,6 +38,8 @@ enum ClientMode {
     Normal,
     Transaction {
         queued_commands: Vec<Request>,
+        /// A command was rejected while queuing, so `EXEC` must abort.
+        aborted: bool,
     },
     Subscribed {
         subscriptions: StreamMap<String, BroadcastStream<String>>,
@@ -269,93 +271,123 @@ impl Server {
             return self.process_transaction(command, request).await;
         }
 
+        self.check_writable(command)?;
+
         // What to send to replicas and the AOF: the request as received, by default.
         let mut propagate = command
             .is_write()
             .then(|| Cow::Borrowed(&request.raw()[..]));
-        let response = match command {
-            Command::Acl => self.handle_acl(args)?.into(),
-            Command::Auth => self.handle_auth(args)?.into(),
-            Command::BLPop => {
-                // Inside EXEC, as in Redis, it does not wait.
-                let popped = if self.in_exec {
-                    self.blpop_now(args)?
-                } else {
-                    self.handle_blpop(args).await?
-                };
-                // As in Redis, replicas see the pop that happened, or nothing.
-                propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
-                match popped {
-                    Some((key, value)) => {
-                        Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
+        // Run the command, keeping its error until expired keys it dropped
+        // are propagated: they must reach replicas even if it failed.
+        let response: Result<Response> = async {
+            Ok(match command {
+                Command::Acl => self.handle_acl(args)?.into(),
+                Command::Auth => self.handle_auth(args)?.into(),
+                Command::BLPop => {
+                    // Inside EXEC, as in Redis, it does not wait.
+                    let popped = if self.in_exec {
+                        self.blpop_now(args)?
+                    } else {
+                        let (keys, timeout) = blpop_args(args)?;
+                        let store = Rc::clone(&self.config.store);
+                        // Send the `DEL`s for keys found expired before each wait.
+                        store.blpop(&keys, timeout, || self.propagate(None)).await?
+                    };
+                    // As in Redis, replicas see the pop that happened, or nothing.
+                    propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
+                    match popped {
+                        Some((key, value)) => {
+                            Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
+                        }
+                        None => Value::NullArray.into(),
                     }
-                    None => Value::NullArray.into(),
                 }
-            }
-            Command::Cmd => Value::Array(vec![]).into(),
-            Command::Config => self.handle_config(args)?.into(),
-            Command::DbSize => self.handle_db_size().into(),
-            Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
-            Command::Echo => handle_echo(args)?.into(),
-            Command::FlushAll => self.handle_flushall(args)?.into(),
-            Command::GeoAdd => self.handle_geoadd(args)?.into(),
-            Command::GeoDist => self.handle_geodist(args)?.into(),
-            Command::GeoPos => self.handle_geopos(args)?.into(),
-            Command::GeoSearch => self.handle_geosearch(args)?.into(),
-            Command::Get => self.handle_get(args)?,
-            Command::Incr => self.handle_incr(args)?.into(),
-            Command::Info => self.handle_info().into(),
-            Command::Keys => self.handle_keys(args)?.into(),
-            Command::LLen => self.handle_llen(args)?.into(),
-            Command::LPop => self.handle_lpop(args)?.into(),
-            Command::LPush => self.handle_lpush(args)?.into(),
-            Command::LRange => self.handle_lrange(args)?.into(),
-            Command::Multi => self.handle_multi().into(),
-            Command::Ping => self.handle_ping(args).into(),
-            Command::Publish => self.handle_publish(args)?.into(),
-            Command::PSync => Response::Replicate,
-            Command::ReplConf => Value::String("OK".into()).into(),
-            Command::RPush => self.handle_rpush(args)?.into(),
-            Command::Select => handle_select(args)?.into(),
-            Command::Set => {
-                if let Some(expiry) = self.handle_set(args)? {
-                    // A relative TTL would restart when replayed.
-                    propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
+                Command::Cmd => Value::Array(vec![]).into(),
+                Command::Config => self.handle_config(args)?.into(),
+                Command::DbSize => self.handle_db_size().into(),
+                Command::Del => self.handle_del(args)?.into(),
+                Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
+                Command::Echo => handle_echo(args)?.into(),
+                Command::FlushAll => self.handle_flushall(args)?.into(),
+                Command::GeoAdd => self.handle_geoadd(args)?.into(),
+                Command::GeoDist => self.handle_geodist(args)?.into(),
+                Command::GeoPos => self.handle_geopos(args)?.into(),
+                Command::GeoSearch => self.handle_geosearch(args)?.into(),
+                Command::Get => self.handle_get(args)?,
+                Command::Incr => self.handle_incr(args)?.into(),
+                Command::Info => self.handle_info().into(),
+                Command::Keys => self.handle_keys(args)?.into(),
+                Command::LLen => self.handle_llen(args)?.into(),
+                Command::LPop => self.handle_lpop(args)?.into(),
+                Command::LPush => self.handle_lpush(args)?.into(),
+                Command::LRange => self.handle_lrange(args)?.into(),
+                Command::Multi => self.handle_multi().into(),
+                Command::Ping => self.handle_ping(args).into(),
+                Command::Publish => self.handle_publish(args)?.into(),
+                Command::PSync => Response::Replicate,
+                Command::ReplConf => Value::String("OK".into()).into(),
+                Command::RPush => self.handle_rpush(args)?.into(),
+                Command::Select => handle_select(args)?.into(),
+                Command::Set => {
+                    if let Some(expiry) = self.handle_set(args)? {
+                        // A relative TTL would restart when replayed.
+                        propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
+                    }
+                    Response::Static(b"+OK\r\n")
                 }
-                Response::Static(b"+OK\r\n")
-            }
-            Command::Subscribe => self.handle_subscribe(args)?,
-            Command::Type => self.handle_type(args)?.into(),
-            Command::Unsubscribe => self.handle_unsubscribe(args)?,
-            Command::Unwatch => self.handle_unwatch().into(),
-            Command::Wait => self.handle_wait(args).await?.into(),
-            Command::Watch => self.handle_watch(args)?.into(),
-            Command::XAdd => {
-                let id = self.handle_xadd(args)?;
-                // Replicas store the ID generated here, not their own.
-                propagate = Some(Cow::Owned(xadd_frame(args, &id)));
-                Value::Bulk(id).into()
-            }
-            Command::XRange => self.handle_xrange(args)?.into(),
-            Command::XRead => self.handle_xread(args).await?.into(),
-            Command::ZAdd => self.handle_zadd(args)?.into(),
-            Command::ZCard => self.handle_zcard(args)?.into(),
-            Command::ZRange => self.handle_zrange(args)?.into(),
-            Command::ZRank => self.handle_zrank(args)?.into(),
-            Command::ZRem => self.handle_zrem(args)?.into(),
-            Command::ZScore => self.handle_zscore(args)?.into(),
-        };
-
-        if let Some(raw) = propagate {
-            if self.config.role == ReplicaType::Leader {
-                self.config.replication.publish(&raw);
-                self.write_offset = self.config.replication.offset();
-            }
-            if let Some(aof) = &self.config.aof {
-                aof.append(&raw)?;
-            }
+                Command::Subscribe => self.handle_subscribe(args)?,
+                Command::Type => self.handle_type(args)?.into(),
+                Command::Unsubscribe => self.handle_unsubscribe(args)?,
+                Command::Unwatch => self.handle_unwatch().into(),
+                Command::Wait => self.handle_wait(args).await?.into(),
+                Command::Watch => self.handle_watch(args)?.into(),
+                Command::XAdd => {
+                    let id = self.handle_xadd(args)?;
+                    // Replicas store the ID generated here, not their own.
+                    propagate = Some(Cow::Owned(xadd_frame(args, &id)));
+                    Value::Bulk(id).into()
+                }
+                Command::XRange => self.handle_xrange(args)?.into(),
+                Command::XRead => self.handle_xread(args).await?.into(),
+                Command::ZAdd => self.handle_zadd(args)?.into(),
+                Command::ZCard => self.handle_zcard(args)?.into(),
+                Command::ZRange => self.handle_zrange(args)?.into(),
+                Command::ZRank => self.handle_zrank(args)?.into(),
+                Command::ZRem => self.handle_zrem(args)?.into(),
+                Command::ZScore => self.handle_zscore(args)?.into(),
+            })
         }
-        Ok(response)
+        .await;
+
+        self.propagate(propagate.filter(|_| response.is_ok()))?;
+        response
+    }
+
+    /// Send `frame` to replicas and the AOF, after a `DEL` for each key the
+    /// command dropped because it had expired. A replica's own drops are
+    /// not recorded: its leader sends the `DEL`s that count.
+    fn propagate(&mut self, frame: Option<Cow<'_, [u8]>>) -> Result<()> {
+        let mut expired = self.config.store.take_expired();
+        if self.config.role != ReplicaType::Leader {
+            expired.clear();
+        }
+        let frame = match frame {
+            _ if !expired.is_empty() => {
+                let mut dels = del_frame(&expired);
+                dels.extend_from_slice(frame.as_deref().unwrap_or_default());
+                Cow::Owned(dels)
+            }
+            Some(frame) => frame,
+            None => return Ok(()),
+        };
+        if self.config.role == ReplicaType::Leader {
+            self.config.replication.publish(&frame);
+            self.write_offset = self.config.replication.offset();
+        }
+        if let Some(aof) = &self.config.aof {
+            aof.append(&frame)?;
+        }
+        Ok(())
     }
 
     // GET key
@@ -375,14 +407,22 @@ impl Server {
     ) -> Result<Response> {
         match command {
             Command::Exec => {
-                let ClientMode::Transaction { queued_commands } = &mut self.mode else {
+                let ClientMode::Transaction {
+                    queued_commands,
+                    aborted,
+                } = &mut self.mode
+                else {
                     bail!("Expected transaction mode")
                 };
+                let aborted = *aborted;
                 let watch_violated = self.dirty.get();
                 let commands = std::mem::take(queued_commands);
                 self.mode = ClientMode::Normal;
                 self.clear_watches();
 
+                if aborted {
+                    bail!(RedisError::ExecAbort);
+                }
                 if watch_violated {
                     return Ok(Value::NullArray.into());
                 }
@@ -406,9 +446,19 @@ impl Server {
                 bail!("ERR Command not allowed inside a transaction")
             }
             _ => {
-                if let ClientMode::Transaction { queued_commands } = &mut self.mode {
-                    queued_commands.push(request.detach());
+                let writable = self.check_writable(command);
+                if let ClientMode::Transaction {
+                    queued_commands,
+                    aborted,
+                } = &mut self.mode
+                {
+                    if writable.is_err() {
+                        *aborted = true;
+                    } else {
+                        queued_commands.push(request.detach());
+                    }
                 }
+                writable?;
                 Ok(Value::String("QUEUED".into()).into())
             }
         }
@@ -690,9 +740,19 @@ impl Server {
         Ok(Response::Many(replies))
     }
 
+    /// As in Redis with `replica-read-only yes`: a replica's data comes
+    /// only from its leader.
+    fn check_writable(&self, command: Command) -> Result<()> {
+        if command.is_write() && self.config.role != ReplicaType::Leader {
+            bail!(RedisError::ReadOnlyReplica)
+        }
+        Ok(())
+    }
+
     fn handle_multi(&mut self) -> Value {
         self.mode = ClientMode::Transaction {
             queued_commands: Vec::new(),
+            aborted: false,
         };
         Value::String("OK".into())
     }
@@ -761,7 +821,7 @@ impl Server {
     }
 
     // XREAD [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
-    async fn handle_xread(&self, args: &[Bytes]) -> Result<Value> {
+    async fn handle_xread(&mut self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
 
         let mut args_iter = args.iter();
@@ -800,11 +860,18 @@ impl Server {
             .map(|(key, id)| Ok((arg_str(key)?, arg_str(id)?)))
             .collect::<Result<_>>()?;
 
-        let entries = self
-            .config
-            .store
-            .get_bulk_stream_entries(&streams, block_option)
+        let store = Rc::clone(&self.config.store);
+        let mut entries = store
+            .get_bulk_stream_entries(&streams, XReadBlockType::NoWait)
             .await?;
+        if entries.is_empty() && block_option != XReadBlockType::NoWait {
+            // Send the `DEL`s for streams found expired before waiting.
+            // Nothing yields between the two calls, so `$` means the same.
+            self.propagate(None)?;
+            entries = store
+                .get_bulk_stream_entries(&streams, block_option)
+                .await?;
+        }
 
         if entries.is_empty() {
             Ok(Value::NullArray)
@@ -1030,6 +1097,15 @@ fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
     frame
 }
 
+/// `DEL key [key ...]`, RESP-encoded.
+fn del_frame(keys: &[String]) -> Vec<u8> {
+    let parts = std::iter::once("DEL")
+        .chain(keys.iter().map(String::as_str))
+        .map(|part| Value::Bulk(part.to_owned()))
+        .collect();
+    Value::Array(parts).encode()
+}
+
 /// `LPOP key`, RESP-encoded.
 fn lpop_frame(key: &str) -> Vec<u8> {
     format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
@@ -1097,6 +1173,14 @@ pub(crate) trait StoreCommands {
 
         self.store().set(key, value.into(), expiry);
         Ok(expiry)
+    }
+
+    // DEL key [key ...]
+    fn handle_del(&self, args: &[Bytes]) -> Result<Value> {
+        args.min_len(1)?;
+        let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
+        let removed = self.store().del(&keys);
+        Ok(Value::Integer(i64::try_from(removed).unwrap_or(i64::MAX)))
     }
 
     // XADD key <* | id> field value [field value ...]
@@ -1170,12 +1254,6 @@ pub(crate) trait StoreCommands {
     }
 
     // BLPOP key [key ...] timeout
-    /// Returns the key and element popped, or `None` on timeout.
-    async fn handle_blpop(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
-        let (keys, timeout) = blpop_args(args)?;
-        self.store().blpop(&keys, timeout).await
-    }
-
     /// `BLPOP` without waiting: pop from the first non-empty list, if any.
     fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
         let (keys, _) = blpop_args(args)?;
@@ -1199,17 +1277,12 @@ pub(crate) trait StoreCommands {
             bail!(RedisError::InvalidArgument);
         }
         let key = args.bulk(0)?;
-        let mut added = 0;
-
-        for i in (1..args.len()).step_by(2) {
-            let score = args.bulk(i)?.parse::<f64>()?;
-            let member = args.bulk(i + 1)?;
-            if self.store().zadd(key, member, score)? {
-                added += 1;
-            }
-        }
-
-        Ok(Value::Integer(added))
+        // Parse every pair first, so bad input changes nothing.
+        let members = args[1..]
+            .chunks(2)
+            .map(|pair| Ok((arg_str(&pair[0])?.parse::<f64>()?, arg_str(&pair[1])?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Value::Integer(self.store().zadd(key, &members)?))
     }
 
     // ZREM key member [member ...]
@@ -1238,18 +1311,10 @@ pub(crate) trait StoreCommands {
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
-            parsed_entries.push((longitude, latitude, member));
+            parsed_entries.push((encode(latitude, longitude) as f64, member));
         }
 
-        let mut added = 0;
-        for (longitude, latitude, member) in parsed_entries {
-            let score = encode(latitude, longitude);
-            if self.store().zadd(key, member, score as f64)? {
-                added += 1;
-            }
-        }
-
-        Ok(Value::Integer(added))
+        Ok(Value::Integer(self.store().zadd(key, &parsed_entries)?))
     }
 
     /// Apply a write command from the AOF or the leader, without replying.
@@ -1297,6 +1362,9 @@ pub(crate) trait StoreCommands {
             }
             Command::GeoAdd => {
                 self.handle_geoadd(args)?;
+            }
+            Command::Del => {
+                self.handle_del(args)?;
             }
             Command::FlushAll => self.store().flushall(),
             _ => bail!("not a write command: {command}"),
