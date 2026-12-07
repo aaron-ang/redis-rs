@@ -179,6 +179,27 @@ async fn blpop_propagates_only_the_pop() {
 }
 
 #[tokio::test]
+async fn xadd_propagates_the_generated_id_and_not_failures() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+
+    let reply = request(&mut leader, &["XADD", "s", "*", "f", "v"]).await;
+    let id = reply.lines().nth(1).expect("generated ID").to_owned();
+    let before = repl_offset(&mut leader).await;
+    let failed = request(&mut leader, &["XADD", "s", "0-1", "f", "v"]).await;
+    assert!(failed.starts_with('-'), "{failed}");
+    assert_eq!(
+        repl_offset(&mut leader).await,
+        before,
+        "failed XADD propagated"
+    );
+
+    request(&mut leader, &["SET", "done", "1"]).await;
+    wait_for_key(&mut replica, "done").await;
+    let range = request(&mut replica, &["XRANGE", "s", "-", "+"]).await;
+    assert!(range.contains(&id), "replica has {range}, leader made {id}");
+}
+
+#[tokio::test]
 async fn a_long_pipeline_of_writes_keeps_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
 
