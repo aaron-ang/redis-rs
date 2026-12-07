@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
     str::FromStr,
@@ -17,6 +17,7 @@ use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 
 use crate::data::{ExpiryMode, Store};
+use crate::types::RedisError;
 
 use super::request::{split_requests, Request};
 use super::server::{extract_command, StoreCommands};
@@ -45,8 +46,31 @@ impl FromStr for AppendFsync {
     }
 }
 
+/// Where an [`AofWriter`] puts its bytes: the incr file, or a stand-in
+/// that fails on demand in tests.
+pub trait AofSink: Write {
+    /// Flush written bytes to the disk, as [`File::sync_data`].
+    ///
+    /// # Errors
+    /// Returns an error if the bytes could not be made durable.
+    fn sync_data(&mut self) -> io::Result<()>;
+}
+
+impl AofSink for File {
+    fn sync_data(&mut self) -> io::Result<()> {
+        File::sync_data(self)
+    }
+}
+
 pub struct AofWriter {
-    file: RefCell<File>,
+    file: RefCell<Box<dyn AofSink>>,
+    /// Bytes a failed write left unwritten, oldest first. As Redis keeps
+    /// `aof_buf`, they are retried, and later commands queue behind them,
+    /// so the file never loses one or gets them out of order.
+    pending: RefCell<Vec<u8>>,
+    /// Why the last write failed, while it keeps failing. Writes are
+    /// refused with `MISCONF` meanwhile, as Redis does.
+    error: RefCell<Option<String>>,
     fsync: AppendFsync,
     /// Set by each write and cleared by the `everysec` thread before it
     /// fsyncs. The thread exits once the writer drops this.
@@ -103,29 +127,140 @@ impl AofWriter {
                 .spawn(move || fsync_every_second(&file, &dirty))?;
         }
 
-        Ok((
-            AofWriter {
-                file: RefCell::new(file),
-                fsync,
-                dirty,
-            },
-            existing,
-        ))
+        Ok((Self::new(Box::new(file), fsync, dirty), existing))
+    }
+
+    /// A writer that appends to `sink`. With `everysec`, nothing fsyncs
+    /// it: only [`setup`](Self::setup) starts that thread.
+    #[must_use]
+    pub fn with_sink(sink: impl AofSink + 'static, fsync: AppendFsync) -> Self {
+        Self::new(Box::new(sink), fsync, Arc::default())
+    }
+
+    fn new(file: Box<dyn AofSink>, fsync: AppendFsync, dirty: Arc<AtomicBool>) -> Self {
+        AofWriter {
+            file: RefCell::new(file),
+            pending: RefCell::default(),
+            error: RefCell::default(),
+            fsync,
+            dirty,
+        }
     }
 
     /// Append an already RESP-encoded command, fsyncing when configured.
+    /// Bytes that cannot be written stay buffered, after any left by an
+    /// earlier failure, and are retried by later appends and by
+    /// [`check`](Self::check).
     ///
     /// # Errors
-    /// Returns an error if the write or fsync fails.
+    /// Returns a `MISCONF` error only with `appendfsync always`, when the
+    /// bytes could not be written and fsynced: the reply must not claim
+    /// they are on disk. Redis exits instead; here they stay buffered.
     pub fn append(&self, buf: &[u8]) -> Result<()> {
-        let mut file = self.file.borrow_mut();
-        file.write_all(buf)?;
-        match self.fsync {
-            AppendFsync::Always => file.sync_data()?,
-            AppendFsync::EverySec => self.dirty.store(true, Ordering::Release),
-            AppendFsync::No => {}
+        let mut pending = self.pending.borrow_mut();
+        let result = if pending.is_empty() {
+            // The usual case: write straight from `buf`, buffering only
+            // what is left after a failure.
+            let mut file = self.file.borrow_mut();
+            let (written, result) = write_from(&mut **file, buf);
+            if result.is_err() {
+                pending.extend_from_slice(&buf[written..]);
+            }
+            self.finish_write(&mut **file, written, result)
+        } else {
+            pending.extend_from_slice(buf);
+            drop(pending);
+            self.flush()
+        };
+        match result {
+            Err(e) if self.fsync == AppendFsync::Always => Err(e.into()),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Retry the buffered bytes if the last write failed, as Redis does on
+    /// each event loop turn.
+    ///
+    /// # Errors
+    /// Returns a `MISCONF` error while the AOF still cannot be written:
+    /// write commands must be refused until it can.
+    pub fn check(&self) -> Result<(), RedisError> {
+        if self.error.borrow().is_none() {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    /// Write the buffered bytes, dropping each one that is written. After a
+    /// short write the rest follows later, so the file still holds every
+    /// byte in order; if the server dies first, loading cuts the torn tail.
+    fn flush(&self) -> Result<(), RedisError> {
+        let mut pending = self.pending.borrow_mut();
+        let mut file = self.file.borrow_mut();
+        let (written, result) = write_from(&mut **file, &pending);
+        pending.drain(..written);
+        self.finish_write(&mut **file, written, result)
+    }
+
+    /// Fsync after a write as configured, and record whether the AOF is
+    /// writable.
+    fn finish_write(
+        &self,
+        file: &mut dyn AofSink,
+        written: usize,
+        result: io::Result<()>,
+    ) -> Result<(), RedisError> {
+        if written > 0 && self.fsync == AppendFsync::EverySec {
+            self.dirty.store(true, Ordering::Release);
+        }
+        // With `always`, an earlier failed fsync is retried even if
+        // nothing new was written.
+        let result = result.and_then(|()| match self.fsync {
+            AppendFsync::Always => file.sync_data(),
+            AppendFsync::EverySec | AppendFsync::No => Ok(()),
+        });
+        let mut error = self.error.borrow_mut();
+        match result {
+            Ok(()) => {
+                if error.take().is_some() {
+                    eprintln!("AOF write error looks solved, Redis can write again.");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let message = strerror(&e);
+                if error.is_none() {
+                    eprintln!("Error writing to the AOF file: {message}");
+                }
+                *error = Some(message.clone());
+                Err(RedisError::AofWrite(message))
+            }
+        }
+    }
+}
+
+/// Write as much of `buf` as `file` takes, returning how many bytes were
+/// written and why it stopped short, if it did.
+fn write_from(file: &mut dyn AofSink, buf: &[u8]) -> (usize, io::Result<()>) {
+    let mut written = 0;
+    while written < buf.len() {
+        match file.write(&buf[written..]) {
+            Ok(0) => return (written, Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return (written, Err(e)),
+        }
+    }
+    (written, Ok(()))
+}
+
+/// The error's description without Rust's ` (os error N)` suffix, as
+/// Redis' `strerror` reports it.
+fn strerror(e: &io::Error) -> String {
+    let message = e.to_string();
+    match message.rfind(" (os error ") {
+        Some(end) if e.raw_os_error().is_some() => message[..end].to_string(),
+        _ => message,
     }
 }
 

@@ -15,6 +15,10 @@ use super::server::{self, StoreCommands};
 /// second, and a Redis leader drops a replica that stays silent too long.
 const ACK_INTERVAL: time::Duration = time::Duration::from_secs(1);
 
+/// How long to wait before pinging a leader that refused the last PING,
+/// as Redis' replication cron retries a failed handshake every second.
+const PING_RETRY: time::Duration = time::Duration::from_secs(1);
+
 pub struct Follower {
     port: u16,
     store: Rc<Store>,
@@ -84,7 +88,7 @@ impl Follower {
     }
 
     async fn connect_to_leader(&mut self) -> Result<()> {
-        self.command(&["PING"], "PONG").await?;
+        self.ping_leader().await?;
         let port = self.port.to_string();
         self.command(&["REPLCONF", "listening-port", &port], "OK")
             .await?;
@@ -92,6 +96,25 @@ impl Follower {
         // rather than a diskless stream.
         self.command(&["REPLCONF", "capa", "psync2"], "OK").await?;
         self.full_resync().await
+    }
+
+    /// PING the leader until it answers PONG. An error reply, such as
+    /// `MISCONF` while its AOF cannot be written, is retried a second
+    /// later, for as long as it lasts, as a Redis replica retries its
+    /// handshake.
+    async fn ping_leader(&mut self) -> Result<()> {
+        loop {
+            self.send(&["PING"]).await?;
+            let reply = self.leader.read_line().await?;
+            if reply == "+PONG" {
+                return Ok(());
+            }
+            if !reply.starts_with('-') {
+                bail!("Unexpected reply to PING: {reply}");
+            }
+            eprintln!("Error reply to PING from leader: {reply}");
+            time::sleep(PING_RETRY).await;
+        }
     }
 
     /// Send a command and wait for the expected simple-string reply.

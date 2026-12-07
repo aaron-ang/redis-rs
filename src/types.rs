@@ -108,6 +108,8 @@ pub enum RedisError {
     ReadOnlyReplica,
     #[error("EXECABORT Transaction discarded because of previous errors.")]
     ExecAbort,
+    #[error("MISCONF Errors writing to the AOF file: {0}")]
+    AofWrite(String),
     #[error("ERR wrong number of arguments for command")]
     InvalidArgument,
     #[error("ERR value is not an integer or out of range")]
