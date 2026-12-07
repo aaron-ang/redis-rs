@@ -3,6 +3,14 @@ use bytes::Bytes;
 
 use crate::types::RedisError;
 
+/// A sorted set score. NaN is rejected, as Redis does, since it has no order.
+pub(crate) fn parse_score(arg: &Bytes) -> Result<f64> {
+    match arg_str(arg)?.parse::<f64>() {
+        Ok(score) if !score.is_nan() => Ok(score),
+        _ => bail!(RedisError::InvalidFloat),
+    }
+}
+
 pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
     match std::str::from_utf8(arg) {
         Ok(s) => Ok(s),

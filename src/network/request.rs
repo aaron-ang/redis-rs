@@ -102,8 +102,8 @@ const INLINE_FRAMES: usize = 16;
 
 impl RequestParser {
     /// Move every complete request at the front of `buf` into `out` and
-    /// return the number of bytes consumed. Empty arrays are skipped, as
-    /// Redis does, but still count as consumed; a partial frame stays in `buf`.
+    /// return the number of bytes consumed. Empty arrays and empty lines are
+    /// skipped, as Redis does, but still count as consumed; a partial frame stays in `buf`.
     ///
     /// # Errors
     /// Returns `ParseError` if the first frame is malformed. A malformed
@@ -177,6 +177,20 @@ fn parse_frame(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError>
     let count = if let Some(count) = p.count {
         count
     } else {
+        // An empty line, as Redis skips for any client. A replica sends a
+        // bare `\n` to keep its link alive while it loads a snapshot.
+        let blank = match buf {
+            [b'\n', ..] => Some(1),
+            [b'\r', b'\n', ..] => Some(2),
+            [b'\r'] => return Ok(None),
+            _ => None,
+        };
+        if let Some(len) = blank {
+            return Ok(Some(Frame {
+                len,
+                parts: SmallVec::new(),
+            }));
+        }
         let Some((count, pos)) = parse_header(buf, 0, b'*')? else {
             return Ok(None);
         };
@@ -302,6 +316,22 @@ mod tests {
         assert_eq!(out[0].name(), b"PING");
         assert_eq!(out[0].offset(), b"*0\r\n*-1\r\n".len());
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn skips_empty_lines() {
+        // A replica's keepalive newlines, and an empty inline line.
+        let input = b"\n\n\r\n*1\r\n$4\r\nPING\r\n\n";
+        let (result, out, rest) = split(input);
+        assert_eq!(result.unwrap(), input.len());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].offset(), 4);
+        assert!(rest.is_empty());
+        // A lone `\r` may be the start of a `\r\n`.
+        let (result, out, rest) = split(b"\r");
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(out, Vec::new());
+        assert_eq!(rest, &b"\r"[..]);
     }
 
     #[test]

@@ -49,6 +49,13 @@ pub struct ReplicaFeed {
     state: Rc<FeedState>,
 }
 
+impl ReplicaFeed {
+    /// Completes once the hub drops this replica for queueing too much.
+    pub async fn dropped(&self) {
+        self.state.dropped.notified().await;
+    }
+}
+
 #[derive(Default)]
 pub struct ReplicationHub {
     next_id: Cell<usize>,
