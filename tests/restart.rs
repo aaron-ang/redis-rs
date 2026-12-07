@@ -63,7 +63,7 @@ async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
 /// The length of the complete RESP frame at the start of `buf`, if any.
 fn frame_len(buf: &[u8]) -> Option<usize> {
     let line = buf.windows(2).position(|w| w == b"\r\n")?;
-    let header = std::str::from_utf8(&buf[1..line]).ok()?;
+    let header = std::str::from_utf8(buf.get(1..line)?).ok()?;
     let mut len = line + 2;
     match buf[0] {
         b'$' => match header.parse::<i64>().ok()? {
