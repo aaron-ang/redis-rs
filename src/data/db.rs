@@ -596,9 +596,14 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zadd(&self, key: &str, member: &str, score: f64) -> Result<bool> {
+    pub fn zadd(&self, key: &str, members: &[(f64, &str)]) -> Result<i64> {
+        // One lookup for every member, so the key cannot expire midway.
         self.with_value_mut(key, |s: &mut SortedSetRecord| {
-            Ok((s.add(member, score), true))
+            let added = members
+                .iter()
+                .filter(|&&(score, member)| s.add(member, score))
+                .count();
+            Ok((i64::try_from(added)?, true))
         })
     }
 

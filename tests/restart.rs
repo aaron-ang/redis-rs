@@ -46,12 +46,19 @@ async fn start(dir: &Path) -> (Server, TcpStream) {
 async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
     let command = Value::Array(parts.iter().map(|s| Value::Bulk((*s).into())).collect());
     conn.write_all(&command.encode()).await.unwrap();
-    let mut buf = vec![0; 4096];
-    let n = timeout(Duration::from_secs(5), conn.read(&mut buf))
-        .await
-        .expect("reply")
-        .unwrap();
-    String::from_utf8_lossy(&buf[..n]).into_owned()
+    // Every reply this test expects is a single line.
+    let mut reply = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        while !reply.ends_with(b"\r\n") {
+            let mut buf = [0; 4096];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0, "connection closed");
+            reply.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("reply");
+    String::from_utf8_lossy(&reply).into_owned()
 }
 
 /// A write that finds a key expired must give the same result after a

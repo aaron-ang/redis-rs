@@ -1241,17 +1241,12 @@ pub(crate) trait StoreCommands {
             bail!(RedisError::InvalidArgument);
         }
         let key = args.bulk(0)?;
-        let mut added = 0;
-
-        for i in (1..args.len()).step_by(2) {
-            let score = args.bulk(i)?.parse::<f64>()?;
-            let member = args.bulk(i + 1)?;
-            if self.store().zadd(key, member, score)? {
-                added += 1;
-            }
-        }
-
-        Ok(Value::Integer(added))
+        // Parse every pair first, so bad input changes nothing.
+        let members = args[1..]
+            .chunks(2)
+            .map(|pair| Ok((arg_str(&pair[0])?.parse::<f64>()?, arg_str(&pair[1])?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Value::Integer(self.store().zadd(key, &members)?))
     }
 
     // ZREM key member [member ...]
@@ -1280,18 +1275,10 @@ pub(crate) trait StoreCommands {
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
-            parsed_entries.push((longitude, latitude, member));
+            parsed_entries.push((encode(latitude, longitude) as f64, member));
         }
 
-        let mut added = 0;
-        for (longitude, latitude, member) in parsed_entries {
-            let score = encode(latitude, longitude);
-            if self.store().zadd(key, member, score as f64)? {
-                added += 1;
-            }
-        }
-
-        Ok(Value::Integer(added))
+        Ok(Value::Integer(self.store().zadd(key, &parsed_entries)?))
     }
 
     /// Apply a write command from the AOF or the leader, without replying.
