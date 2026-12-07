@@ -261,24 +261,25 @@ impl Store {
                 waiters.remove(&key);
             }
         }
-        self.stream_waiters.borrow_mut().retain(|key, list| {
+        // The woken reader reads every key it waits on again, and drops its
+        // registrations once it returns, as after `notify_stream_waiters`.
+        for (key, list) in self.stream_waiters.borrow().iter() {
             let Some(entry) = self.live(key) else {
-                return true;
+                continue;
             };
             let Value::Stream(stream) = &entry.value else {
-                return true;
+                continue;
             };
-            // The woken reader reads every key it waits on again.
             let last = stream.last_entry_id();
-            list.retain(|_, (after, tx)| {
-                if stream.len() == 0 || last <= *after {
-                    return true;
+            if stream.len() == 0 {
+                continue;
+            }
+            for (after, tx) in list.values() {
+                if *after < last {
+                    let _ = tx.try_send(());
                 }
-                let _ = tx.try_send(());
-                false
-            });
-            !list.is_empty()
-        });
+            }
+        }
     }
 
     /// The whole dataset as an RDB file, as a leader sends on a full
@@ -1295,6 +1296,50 @@ mod tests {
                     .expect("BLPOP still blocked")
                     .unwrap();
                 assert_eq!(popped, Some(("l".to_owned(), "a".to_owned())));
+            })
+            .await;
+    }
+
+    /// A reader woken by a snapshot that finds its stream gone by the time
+    /// it runs waits again, and a later `XADD` still wakes it.
+    #[tokio::test]
+    async fn a_reader_woken_by_a_snapshot_stays_registered() {
+        let leader = Store::default();
+        leader
+            .add_stream_entry("s", "1-1", vec![("f".into(), "v".into())])
+            .unwrap();
+        let rdb = leader.to_rdb().unwrap();
+
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let read = tokio::task::spawn_local({
+                    let store = Rc::clone(&store);
+                    async move {
+                        store
+                            .get_bulk_stream_entries(
+                                &[("s", "0")],
+                                XReadBlockType::WaitIndefinitely,
+                                || Ok(()),
+                            )
+                            .await
+                            .unwrap()
+                    }
+                });
+                tokio::task::yield_now().await;
+                store.load_rdb(&rdb).unwrap();
+                store.del(&["s"]);
+                tokio::task::yield_now().await;
+                assert!(!read.is_finished());
+                store
+                    .add_stream_entry("s", "2-1", vec![("f".into(), "v".into())])
+                    .unwrap();
+                let read = tokio::time::timeout(Duration::from_secs(1), read)
+                    .await
+                    .expect("XREAD still blocked")
+                    .unwrap();
+                let ids: Vec<_> = read["s"].iter().map(|(id, _)| id.to_string()).collect();
+                assert_eq!(ids, ["2-1"]);
             })
             .await;
     }
