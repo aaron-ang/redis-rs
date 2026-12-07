@@ -51,9 +51,9 @@ impl Entry {
         }
     }
 
-    pub(super) fn new_stream(key: &str) -> Self {
+    pub(super) fn new_stream() -> Self {
         Entry {
-            value: Value::Stream(Box::new(StreamRecord::new(key))),
+            value: Value::Stream(Box::new(StreamRecord::new())),
             expiry: None,
         }
     }
@@ -98,6 +98,7 @@ fn unix_millis(time: SystemTime) -> NonZeroU64 {
 pub(super) type Key = CompactString;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
+type StreamSender = mpsc::Sender<(String, StreamValue)>;
 
 /// How expired keys are treated, as in Redis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,12 +116,51 @@ pub enum ExpiryMode {
     Ignore,
 }
 
+/// The waiters one blocked `XREAD` registered, removed when it ends.
+struct StreamWait<'a> {
+    store: &'a Store,
+    keys: Vec<String>,
+    tx: StreamSender,
+}
+
+impl<'a> StreamWait<'a> {
+    fn register(store: &'a Store, pending: &[(&str, StreamEntryId)], tx: StreamSender) -> Self {
+        let mut waiters = store.stream_waiters.borrow_mut();
+        for &(key, start) in pending {
+            waiters
+                .entry(key.to_owned())
+                .or_default()
+                .push((start, tx.clone()));
+        }
+        let keys = pending.iter().map(|&(key, _)| key.to_owned()).collect();
+        Self { store, keys, tx }
+    }
+}
+
+impl Drop for StreamWait<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self.store.stream_waiters.borrow_mut();
+        for key in &self.keys {
+            if let Some(list) = waiters.get_mut(key) {
+                list.retain(|(_, tx)| !tx.same_channel(&self.tx));
+                if list.is_empty() {
+                    waiters.remove(key);
+                }
+            }
+        }
+    }
+}
+
 /// The keyspace. It is owned by one thread, so the maps need no locks; a
 /// borrow must never be held across an `.await`.
 #[derive(Default)]
 pub struct Store {
     pub(super) entries: RefCell<Map<Key, Entry>>,
     list_waiters: RefCell<Map<String, VecDeque<oneshot::Sender<()>>>>,
+    /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting
+    /// on a missing, deleted or expired stream wakes once it is created.
+    /// Each waits for an entry after its ID.
+    stream_waiters: RefCell<Map<String, Vec<(StreamEntryId, StreamSender)>>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     /// Keys dropped on access because they had expired, not yet taken by
     /// [`Store::take_expired`].
@@ -541,9 +581,35 @@ impl Store {
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
-        self.with_value_mut(key, |stream: &mut StreamRecord| {
+        let waited = self.stream_waiters.borrow().contains_key(key);
+        let fields = waited.then(|| values.clone());
+        let id = self.with_value_mut(key, |stream: &mut StreamRecord| {
             Ok((stream.xadd(entry_id, values)?, true))
-        })
+        })?;
+        if let Some(fields) = fields {
+            self.notify_stream_waiters(key, id, fields);
+        }
+        Ok(id)
+    }
+
+    /// Wake every `XREAD` on `key` waiting for an entry before `id`.
+    fn notify_stream_waiters(&self, key: &str, id: StreamEntryId, fields: StreamFields) {
+        let mut waiters = self.stream_waiters.borrow_mut();
+        let Some(list) = waiters.get_mut(key) else {
+            return;
+        };
+        let message = (key.to_owned(), StreamValue::single(id, fields));
+        list.retain(|(after, tx)| {
+            if *after < id {
+                let _ = tx.try_send(message.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if list.is_empty() {
+            waiters.remove(key);
+        }
     }
 
     /// # Errors
@@ -577,38 +643,37 @@ impl Store {
         let (tx, mut rx) = mpsc::channel(streams.len());
         let wait = block_option != XReadBlockType::NoWait;
 
-        // Scoped so the borrow ends before waiting.
-        {
-            for &(stream_key, start_id) in streams {
-                if self.expire_if_needed(stream_key) {
-                    continue;
+        let mut pending = Vec::new();
+        for &(key, start_id) in streams {
+            // An expired stream reads as missing, like one never created.
+            let expired = self.expire_if_needed(key);
+            let entries = self.entries.borrow();
+            let stream = match entries.get(key).filter(|_| !expired) {
+                Some(Entry {
+                    value: Value::Stream(stream),
+                    ..
+                }) => Some(stream),
+                Some(_) => bail!(RedisError::WrongType),
+                None => None,
+            };
+            let start = if start_id == "$" {
+                stream.map_or_else(StreamEntryId::default, |s| s.last_entry_id())
+            } else {
+                StreamEntryId::parse_start_range(start_id)?
+            };
+            match stream.map(|s| s.xrange(start, StreamEntryId::MAX, true)) {
+                Some(found) if !found.is_empty() => {
+                    res.insert(key.to_owned(), found);
                 }
-                let mut entries = self.entries.borrow_mut();
-                let Some(entry) = entries.get_mut(stream_key) else {
-                    continue;
-                };
-                let Value::Stream(stream) = &mut entry.value else {
-                    bail!(RedisError::WrongType);
-                };
-                if start_id == "$" {
-                    if wait {
-                        stream.subscribe(stream.last_entry_id(), tx.clone());
-                    }
-                } else {
-                    let start = StreamEntryId::parse_start_range(start_id)?;
-                    let range_entries = stream.xrange(start, StreamEntryId::MAX, true);
-                    if !range_entries.is_empty() {
-                        res.insert(stream_key.to_owned(), range_entries);
-                    } else if wait {
-                        stream.subscribe(start, tx.clone());
-                    }
-                }
+                _ => pending.push((key, start)),
             }
         }
 
         if !wait || !res.is_empty() {
             return Ok(res);
         }
+        // Removed again however the read ends: woken, timed out, or dropped.
+        let _waiting = StreamWait::register(self, &pending, tx);
 
         let await_stream_entry = async {
             if let Some((stream_key, entry)) = rx.recv().await {
@@ -939,6 +1004,75 @@ mod tests {
         assert_eq!(store.zrem("z", &["m"]).unwrap(), 1);
         assert_eq!(store.type_("z"), "none");
         assert_eq!(store.db_size(), 0);
+    }
+
+    /// Block an `XREAD` on `key` from `start`, then run `write`; return the
+    /// IDs it read, or `None` if it is still blocked.
+    async fn read_after(
+        store: &Rc<Store>,
+        key: &'static str,
+        start: &'static str,
+        write: impl FnOnce(),
+    ) -> Option<Vec<String>> {
+        let reader = tokio::task::spawn_local({
+            let store = Rc::clone(store);
+            async move {
+                store
+                    .get_bulk_stream_entries(&[(key, start)], XReadBlockType::WaitIndefinitely)
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::task::yield_now().await;
+        write();
+        tokio::task::yield_now().await;
+        if !reader.is_finished() {
+            reader.abort();
+            return None;
+        }
+        let read = reader.await.unwrap();
+        Some(read[key].iter().map(|(id, _)| id.to_string()).collect())
+    }
+
+    #[tokio::test]
+    async fn blocked_xread_wakes_once_its_stream_is_created() {
+        let store = Rc::new(Store::default());
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let add = |key, id| {
+            store.add_stream_entry(key, id, fields()).unwrap();
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // A stream that does not exist yet.
+                let read = read_after(&store, "new", "$", || add("new", "1-1")).await;
+                assert_eq!(read, Some(vec!["1-1".to_owned()]));
+
+                // A stream deleted, then created again.
+                add("del", "1-1");
+                let read = read_after(&store, "del", "$", || {
+                    store.del(&["del"]);
+                    add("del", "2-1");
+                })
+                .await;
+                assert_eq!(read, Some(vec!["2-1".to_owned()]));
+
+                // A stream that expired, then created again.
+                add("exp", "1-1");
+                let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+                store.entries.borrow_mut().get_mut("exp").unwrap().expiry =
+                    Entry::new(Value::List(VecDeque::new()), past).expiry;
+                let read = read_after(&store, "exp", "0", || add("exp", "1-1")).await;
+                assert_eq!(read, Some(vec!["1-1".to_owned()]));
+
+                // Only an entry after the start ID wakes the reader.
+                let read = read_after(&store, "strict", "5-0", || add("strict", "5-0")).await;
+                assert_eq!(read, None);
+                tokio::task::yield_now().await;
+
+                // Every read removed its waiters, woken or not.
+                assert!(store.stream_waiters.borrow().is_empty());
+            })
+            .await;
     }
 
     #[test]
