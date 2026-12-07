@@ -61,6 +61,7 @@ impl Command {
         matches!(
             self,
             Command::BLPop
+                | Command::FlushAll
                 | Command::GeoAdd
                 | Command::Incr
                 | Command::LPop

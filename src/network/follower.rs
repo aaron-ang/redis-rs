@@ -66,7 +66,8 @@ impl Follower {
                 Ok(())
             }
             // Writes to other databases are dropped, like their RDB data.
-            command if command.is_write() && self.db == 0 => {
+            // FLUSHALL clears every database, so it applies from any.
+            command if command.is_write() && (self.db == 0 || command == Command::FlushAll) => {
                 self.dispatch_write(command, request.args())
             }
             // Reads and PINGs from the leader change nothing on a replica.
