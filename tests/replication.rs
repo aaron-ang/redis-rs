@@ -272,6 +272,7 @@ async fn flushall_from_another_database_reaches_the_replica() {
         .unwrap();
     assert_eq!(request(&mut replica, &["GET", "foo"]).await, "$-1\r\n");
     assert_eq!(request(&mut replica, &["DBSIZE"]).await, ":0\r\n");
+}
 
 /// Read from `conn` until `needle` appears, and return everything read.
 async fn read_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
