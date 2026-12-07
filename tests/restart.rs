@@ -50,14 +50,30 @@ async fn start(dir: &Path) -> (Server, TcpStream) {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let server = Server(child);
+    let mut server = Server(child);
     for _ in 0..100 {
-        if let Ok(conn) = TcpStream::connect(("127.0.0.1", port)).await {
-            return (server, conn);
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+        // A connect made before the server listens can reach something
+        // else, such as the socket itself, so only a PONG proves it is ours.
+        if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", port)).await {
+            if ping(&mut conn).await {
+                return (server, conn);
+            }
         }
         sleep(Duration::from_millis(20)).await;
     }
-    panic!("server never listened on {port}");
+    panic!("server never answered on {port}");
+}
+
+/// Whether `conn` answers `PING` with `PONG`.
+async fn ping(conn: &mut TcpStream) -> bool {
+    let mut reply = [0; 7];
+    conn.write_all(b"*1\r\n$4\r\nPING\r\n").await.is_ok()
+        && matches!(
+            timeout(Duration::from_secs(5), conn.read_exact(&mut reply)).await,
+            Ok(Ok(_))
+        )
+        && &reply == b"+PONG\r\n"
 }
 
 async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
