@@ -269,6 +269,12 @@ impl Server {
             return self.process_transaction(command, request).await;
         }
 
+        // As in Redis with `replica-read-only yes`: a replica's data comes
+        // only from its leader.
+        if command.is_write() && self.config.role != ReplicaType::Leader {
+            bail!(RedisError::ReadOnlyReplica)
+        }
+
         // What to send to replicas and the AOF: the request as received, by default.
         let mut propagate = command
             .is_write()

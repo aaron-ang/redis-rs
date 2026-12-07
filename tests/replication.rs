@@ -232,6 +232,16 @@ async fn flushall_reaches_the_replica() {
     assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
 }
 
+#[tokio::test]
+async fn a_replica_rejects_client_writes() {
+    let (_leader, mut replica) = leader_and_replica().await;
+    assert_eq!(
+        request(&mut replica, &["SET", "k", "v"]).await,
+        "-READONLY You can't write against a read only replica.\r\n"
+    );
+    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+}
+
 /// A leader whose client flushed from database 1: the replica must still
 /// flush database 0.
 #[tokio::test]

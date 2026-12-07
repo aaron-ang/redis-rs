@@ -104,6 +104,8 @@ pub enum RedisError {
     UnknownCommand(String, QuotedArgs),
     #[error("ERR syntax error")]
     SyntaxError,
+    #[error("READONLY You can't write against a read only replica.")]
+    ReadOnlyReplica,
     #[error("ERR wrong number of arguments for command")]
     InvalidArgument,
     #[error("ERR value is not an integer or out of range")]
