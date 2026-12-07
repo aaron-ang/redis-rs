@@ -17,7 +17,7 @@ use super::stream::StreamRecord;
 
 /// Maps a `Value` variant to the inner value type it holds.
 pub(super) trait ValueVariant: Sized {
-    fn default_entry(key: &str) -> Entry;
+    fn default_entry() -> Entry;
     fn from_value_mut(r: &mut Value) -> Result<&mut Self>;
     /// Whether the key should be deleted, as Redis deletes an emptied
     /// list or sorted set. Streams and strings are never deleted this way.
@@ -27,7 +27,7 @@ pub(super) trait ValueVariant: Sized {
 }
 
 impl ValueVariant for VecDeque<String> {
-    fn default_entry(_key: &str) -> Entry {
+    fn default_entry() -> Entry {
         Entry::new(Value::List(VecDeque::new()), None)
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
@@ -42,7 +42,7 @@ impl ValueVariant for VecDeque<String> {
 }
 
 impl ValueVariant for SortedSetRecord {
-    fn default_entry(_key: &str) -> Entry {
+    fn default_entry() -> Entry {
         Entry::new_sorted_set()
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
@@ -57,7 +57,7 @@ impl ValueVariant for SortedSetRecord {
 }
 
 impl ValueVariant for Arc<[u8]> {
-    fn default_entry(_key: &str) -> Entry {
+    fn default_entry() -> Entry {
         Entry::new(Value::String(Arc::from(&b"0"[..])), None)
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
@@ -69,8 +69,8 @@ impl ValueVariant for Arc<[u8]> {
 }
 
 impl ValueVariant for StreamRecord {
-    fn default_entry(key: &str) -> Entry {
-        Entry::new_stream(key)
+    fn default_entry() -> Entry {
+        Entry::new_stream()
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
         match r {
@@ -96,11 +96,11 @@ impl Store {
                 let entry = slot.into_mut();
                 let expired = self.expired(entry);
                 if expired {
-                    *entry = T::default_entry(key);
+                    *entry = T::default_entry();
                 }
                 (entry, expired, expired)
             }
-            Slot::Vacant(slot) => (slot.insert(T::default_entry(key)), true, false),
+            Slot::Vacant(slot) => (slot.insert(T::default_entry()), true, false),
         };
         let outcome = T::from_value_mut(&mut entry.value).and_then(f);
         if outcome.is_err() && created {
