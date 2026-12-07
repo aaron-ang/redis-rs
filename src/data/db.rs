@@ -1,6 +1,6 @@
 use std::{
     borrow::ToOwned,
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::{HashMap, VecDeque},
     fs, io,
     num::NonZeroU64,
@@ -224,6 +224,30 @@ impl Store {
         self.expired.borrow_mut().push(key.to_owned());
     }
 
+    /// Whether `key` holds an entry that has expired. Only a leader
+    /// (`ExpiryMode::Drop`) removes it; a replica hides it until the
+    /// leader's `DEL`.
+    fn expire_if_needed(&self, key: &str) -> bool {
+        let expired = self
+            .entries
+            .borrow()
+            .get(key)
+            .is_some_and(|entry| self.expired(entry));
+        if expired && self.expiry_mode.get() == ExpiryMode::Drop {
+            self.entries.borrow_mut().remove(key);
+            self.expired_dropped(key);
+        }
+        expired
+    }
+
+    /// The entry at `key`, or `None` if it is absent or has expired.
+    fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
+        if self.expire_if_needed(key) {
+            return None;
+        }
+        Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()
+    }
+
     /// The keys dropped on access because they had expired, since the last
     /// call. As in Redis, a leader propagates a `DEL` for each, so that a
     /// replica or a replayed AOF, whose clock differs, drops them too.
@@ -297,18 +321,9 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
     pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
-        let mut entries = self.entries.borrow_mut();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(f(None));
         };
-        if self.expired(entry) {
-            if self.expiry_mode.get() == ExpiryMode::Drop {
-                entries.remove(key);
-                drop(entries);
-                self.expired_dropped(key);
-            }
-            return Ok(f(None));
-        }
         match &entry.value {
             Value::String(rec) => Ok(f(Some(rec))),
             _ => bail!(RedisError::WrongType),
@@ -424,8 +439,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::List(list) = &entry.value else {
@@ -449,8 +463,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn llen(&self, key: &str) -> Result<i64> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(0);
         };
         let Value::List(list) = &entry.value else {
@@ -490,8 +503,7 @@ impl Store {
 
     #[must_use]
     pub fn type_(&self, key: &str) -> String {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return "none".into();
         };
         let type_ = match &entry.value {
@@ -527,9 +539,8 @@ impl Store {
         let start = StreamEntryId::parse_start_range(start)?;
         let end = StreamEntryId::parse_end_range(end)?;
 
-        let entries = self.entries.borrow();
-        let entry = entries
-            .get(key)
+        let entry = self
+            .live(key)
             .ok_or_else(|| anyhow::anyhow!(RedisError::KeyNotFound))?;
         let Value::Stream(stream) = &entry.value else {
             bail!(RedisError::WrongType);
@@ -550,8 +561,11 @@ impl Store {
 
         // Scoped so the borrow ends before waiting.
         {
-            let mut entries = self.entries.borrow_mut();
             for &(stream_key, start_id) in streams {
+                if self.expire_if_needed(stream_key) {
+                    continue;
+                }
+                let mut entries = self.entries.borrow_mut();
                 let Some(entry) = entries.get_mut(stream_key) else {
                     continue;
                 };
@@ -610,8 +624,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zcard(&self, key: &str) -> Result<i64> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(0);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -623,8 +636,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -636,8 +648,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrank(&self, key: &str, member: &str) -> Result<Option<i64>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -658,8 +669,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zscore(&self, key: &str, member: &str) -> Result<Option<f64>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -673,8 +683,7 @@ impl Store {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geodist(&self, key: &str, member1: &str, member2: &str) -> Result<Option<f64>> {
         let (score1, score2) = {
-            let entries = self.entries.borrow();
-            let Some(entry) = entries.get(key) else {
+            let Some(entry) = self.live(key) else {
                 return Ok(None);
             };
             let Value::SortedSet(sorted_set) = &entry.value else {
@@ -697,8 +706,7 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(vec![None; members.len()]);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -726,8 +734,7 @@ impl Store {
         from_lat: f64,
         radius_m: f64,
     ) -> Result<Vec<String>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -855,6 +862,7 @@ mod tests {
         assert!(!read(&store));
         assert_eq!(store.db_size(), 1);
         assert_eq!(store.keys("*").unwrap(), Vec::<String>::new());
+        assert_eq!(store.type_("k"), "none");
         assert_eq!(store.db_size(), 1);
 
         // The leader's next write finds it, as the leader did.
@@ -866,6 +874,26 @@ mod tests {
         assert!(!read(&store));
         assert_eq!(store.db_size(), 0);
         assert_eq!(store.take_expired(), ["k"]);
+    }
+
+    #[test]
+    fn reads_treat_an_expired_key_as_missing() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.entries.borrow_mut().insert(
+            Key::from("l"),
+            Entry::new(Value::List(VecDeque::from(["a".to_owned()])), past),
+        );
+
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert_eq!(store.lrange("l", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(store.llen("l").unwrap(), 0);
+        assert_eq!(store.db_size(), 1);
+
+        store.set_expiry_mode(ExpiryMode::Drop);
+        assert_eq!(store.llen("l").unwrap(), 0);
+        assert_eq!(store.db_size(), 0);
+        assert_eq!(store.take_expired(), ["l"]);
     }
 
     #[test]
