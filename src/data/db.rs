@@ -925,6 +925,14 @@ mod tests {
         assert_eq!(popped, Some(("b".to_owned(), "v".to_owned())));
         assert_eq!(store.type_("b"), "none");
 
+        // Deleting an already-empty list notifies watchers, too.
+        store.rpush("e", &[]).unwrap();
+        let empty = Rc::new(Cell::new(false));
+        store.add_watcher("e", Rc::clone(&empty));
+        assert_eq!(store.lpop("e", 0).unwrap(), Vec::<String>::new());
+        assert_eq!(store.type_("e"), "none");
+        assert!(empty.get());
+
         store.zadd("z", &[(1.0, "m")]).unwrap();
         assert_eq!(store.zrem("z", &["other"]).unwrap(), 0);
         assert_eq!(store.type_("z"), "zset");

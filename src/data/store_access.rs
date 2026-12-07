@@ -141,11 +141,12 @@ impl Store {
                 return Ok(R::default());
             }
             let target = T::from_value_mut(&mut entry.value)?;
-            let outcome = f(target)?;
-            if target.is_empty() {
+            let (result, changed) = f(target)?;
+            let emptied = target.is_empty();
+            if emptied {
                 entries.remove(key);
             }
-            outcome
+            (result, changed || emptied)
         };
         if changed {
             self.notify_watchers(key);
