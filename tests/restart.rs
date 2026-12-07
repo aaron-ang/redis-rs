@@ -1,0 +1,78 @@
+//! Restarts the real binary from its AOF.
+
+use std::net::TcpListener as StdTcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use resp::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
+
+/// Kills the server when dropped, so a failed test leaves no process behind.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start the binary with an AOF in `dir` and connect to it.
+async fn start(dir: &Path) -> (Server, TcpStream) {
+    let port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+        .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
+        .arg(dir)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let server = Server(child);
+    for _ in 0..100 {
+        if let Ok(conn) = TcpStream::connect(("127.0.0.1", port)).await {
+            return (server, conn);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("server never listened on {port}");
+}
+
+async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
+    let command = Value::Array(parts.iter().map(|s| Value::Bulk((*s).into())).collect());
+    conn.write_all(&command.encode()).await.unwrap();
+    let mut buf = vec![0; 4096];
+    let n = timeout(Duration::from_secs(5), conn.read(&mut buf))
+        .await
+        .expect("reply")
+        .unwrap();
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// A write that finds a key expired must give the same result after a
+/// restart, even though the replayed `SET` has its own idea of expiry.
+#[tokio::test]
+async fn a_write_after_expiry_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut conn) = start(dir.path()).await;
+    assert_eq!(
+        request(&mut conn, &["SET", "k", "10", "PX", "200"]).await,
+        "+OK\r\n"
+    );
+    assert_eq!(request(&mut conn, &["INCR", "k"]).await, ":11\r\n");
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(request(&mut conn, &["RPUSH", "k", "a"]).await, ":1\r\n");
+    drop(server);
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(request(&mut conn, &["TYPE", "k"]).await, "+list\r\n");
+    assert_eq!(
+        request(&mut conn, &["LRANGE", "k", "0", "-1"]).await,
+        "*1\r\n$1\r\na\r\n"
+    );
+}
