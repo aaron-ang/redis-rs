@@ -1108,6 +1108,11 @@ pub(crate) trait StoreCommands {
     /// `BLPOP` without waiting: pop from the first non-empty list, if any.
     fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
         let (keys, _) = blpop_args(args)?;
+        self.pop_first(keys)
+    }
+
+    /// Pop from the first of `keys` that holds a non-empty list, if any.
+    fn pop_first(&self, keys: Vec<&str>) -> Result<Option<(String, String)>> {
         for key in keys {
             if let Some(value) = self.store().lpop(key, 1)?.pop() {
                 return Ok(Some((key.to_owned(), value)));
@@ -1196,8 +1201,10 @@ pub(crate) trait StoreCommands {
             }
             Command::BLPop => {
                 // Older files and leaders sent BLPOP itself. Replaying must
-                // not block.
-                self.blpop_now(args)?;
+                // not block, and must not reject a timeout they accepted.
+                args.min_len(2)?;
+                let keys = args[..args.len() - 1].iter().map(arg_str);
+                self.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
             }
             Command::XAdd => {
                 self.handle_xadd(args)?;
