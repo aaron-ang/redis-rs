@@ -1273,6 +1273,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "0"), ("t", "0")],
                                 XReadBlockType::WaitIndefinitely,
+                                || Ok(()),
                             )
                             .await
                             .unwrap()
