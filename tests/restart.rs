@@ -46,10 +46,9 @@ async fn start(dir: &Path) -> (Server, TcpStream) {
 async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
     let command = Value::Array(parts.iter().map(|s| Value::Bulk((*s).into())).collect());
     conn.write_all(&command.encode()).await.unwrap();
-    // Every reply this test expects is a single line.
     let mut reply = Vec::new();
     timeout(Duration::from_secs(5), async {
-        while !reply.ends_with(b"\r\n") {
+        while frame_len(&reply).is_none() {
             let mut buf = [0; 4096];
             let n = conn.read(&mut buf).await.unwrap();
             assert!(n > 0, "connection closed");
@@ -59,6 +58,26 @@ async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
     .await
     .expect("reply");
     String::from_utf8_lossy(&reply).into_owned()
+}
+
+/// The length of the complete RESP frame at the start of `buf`, if any.
+fn frame_len(buf: &[u8]) -> Option<usize> {
+    let line = buf.windows(2).position(|w| w == b"\r\n")?;
+    let header = std::str::from_utf8(&buf[1..line]).ok()?;
+    let mut len = line + 2;
+    match buf[0] {
+        b'$' => match header.parse::<i64>().ok()? {
+            n if n < 0 => {}
+            n => len += usize::try_from(n).ok()? + 2,
+        },
+        b'*' => {
+            for _ in 0..header.parse::<i64>().ok()?.max(0) {
+                len += frame_len(&buf[len..])?;
+            }
+        }
+        _ => {}
+    }
+    (buf.len() >= len).then_some(len)
 }
 
 /// A write that finds a key expired must give the same result after a
