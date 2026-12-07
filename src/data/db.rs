@@ -361,10 +361,16 @@ impl Store {
         };
 
         let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
-        let start = if start < 0 { len + start } else { start };
-        let end = if end < 0 { len + end } else { end };
-        let start = usize::try_from(start.max(0)).unwrap_or(0);
-        let end = usize::try_from(end.min(len - 1)).unwrap_or(0);
+        let start = if start < 0 { len + start } else { start }.max(0);
+        let end = if end < 0 { len + end } else { end }.min(len - 1);
+        if start > end {
+            return Ok(Vec::new());
+        }
+        // Both are now within `0..len`, so the conversions cannot fail.
+        let (start, end) = (
+            usize::try_from(start).unwrap_or_default(),
+            usize::try_from(end).unwrap_or_default(),
+        );
         Ok(list.range(start..=end).map(ToOwned::to_owned).collect())
     }
 
@@ -692,5 +698,26 @@ mod tests {
             "WRONGTYPE Operation against a key holding the wrong kind of value"
         );
         assert!(store.with_string("missing", |rec| rec.is_none()).unwrap());
+    }
+
+    #[test]
+    fn lrange_clamps_and_handles_empty_ranges() {
+        let store = Store::default();
+        store.rpush("l", &["a", "b", "c"]).unwrap();
+        let range = |start, end| store.lrange("l", start, end).unwrap();
+        let none: [&str; 0] = [];
+        assert_eq!(range(0, -1), ["a", "b", "c"]);
+        assert_eq!(range(-2, -1), ["b", "c"]);
+        assert_eq!(range(-100, 100), ["a", "b", "c"]);
+        assert_eq!(range(1, 1), ["b"]);
+        assert_eq!(range(2, 1), none);
+        assert_eq!(range(3, 10), none);
+        assert_eq!(range(-1, -2), none);
+        assert_eq!(range(0, -4), none);
+        assert_eq!(store.lrange("missing", 0, -1).unwrap(), none);
+
+        store.lpop("l", 3).unwrap();
+        assert_eq!(range(0, -1), none);
+        assert_eq!(range(0, 0), none);
     }
 }
