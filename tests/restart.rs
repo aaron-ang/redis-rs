@@ -101,3 +101,24 @@ async fn a_write_after_expiry_survives_a_restart() {
         "*1\r\n$1\r\na\r\n"
     );
 }
+
+/// A failed `XADD` on an expired key logs the `DEL` of that key, but not
+/// the `XADD`, and a restart replays to the same state.
+#[tokio::test]
+async fn a_failed_write_after_expiry_logs_only_the_del() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut conn) = start(dir.path()).await;
+    request(&mut conn, &["SET", "s", "v", "PXAT", "1"]).await;
+    assert!(request(&mut conn, &["XADD", "s", "0-0", "f", "v"])
+        .await
+        .starts_with('-'));
+    drop(server);
+
+    let aof = std::fs::read(dir.path().join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap();
+    let aof = String::from_utf8_lossy(&aof);
+    assert!(aof.ends_with("*2\r\n$3\r\nDEL\r\n$1\r\ns\r\n"), "{aof}");
+    assert!(!aof.contains("XADD"), "{aof}");
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(request(&mut conn, &["TYPE", "s"]).await, "+none\r\n");
+}
