@@ -201,8 +201,17 @@ impl Store {
         self.entries.borrow().len()
     }
 
+    /// Remove every key. As in Redis, watchers of keys that existed count
+    /// as modified.
     pub fn flushall(&self) {
-        self.entries.borrow_mut().clear();
+        let emptied = std::mem::take(&mut *self.entries.borrow_mut());
+        for (key, flags) in self.watchers.borrow().iter() {
+            if emptied.contains_key(key.as_str()) {
+                for flag in flags {
+                    flag.set(true);
+                }
+            }
+        }
     }
 
     /// Bring the entries for `keys`, and the counters of the strings they

@@ -282,7 +282,7 @@ impl Server {
             Command::DbSize => self.handle_db_size().into(),
             Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
             Command::Echo => handle_echo(args)?.into(),
-            Command::FlushAll => self.handle_flushall().into(),
+            Command::FlushAll => self.handle_flushall(args)?.into(),
             Command::GeoAdd => self.handle_geoadd(args)?.into(),
             Command::GeoDist => self.handle_geodist(args)?.into(),
             Command::GeoPos => self.handle_geopos(args)?.into(),
@@ -500,9 +500,16 @@ impl Server {
         Value::Integer(i64::try_from(self.config.store.db_size()).unwrap_or(i64::MAX))
     }
 
-    fn handle_flushall(&self) -> Value {
+    // FLUSHALL [ASYNC | SYNC]
+    fn handle_flushall(&self, args: &[Bytes]) -> Result<Value> {
+        match args {
+            [] => {}
+            [mode] if mode.eq_ignore_ascii_case(b"async") || mode.eq_ignore_ascii_case(b"sync") => {
+            }
+            _ => bail!(RedisError::SyntaxError),
+        }
         self.config.store.flushall();
-        Value::String("OK".into())
+        Ok(Value::String("OK".into()))
     }
 
     fn handle_info(&self) -> Value {
@@ -1172,6 +1179,7 @@ pub(crate) trait StoreCommands {
             Command::GeoAdd => {
                 self.handle_geoadd(args)?;
             }
+            Command::FlushAll => self.store().flushall(),
             _ => bail!("not a write command: {command}"),
         }
         Ok(())

@@ -119,3 +119,31 @@ async fn exec_aborts_when_watched_key_is_modified_by_blpop() {
         "expected null array after blpop mutation, got {resp:?}"
     );
 }
+
+#[tokio::test]
+async fn flushall_aborts_exec_only_for_keys_that_existed() {
+    let port = common::start_server(None);
+    let mut a = connect(port).await;
+    let mut b = connect(port).await;
+
+    send(&mut a, &cmd(&["SET", "k", "1"])).await;
+    send(&mut a, &cmd(&["WATCH", "k"])).await;
+    send(&mut a, &cmd(&["MULTI"])).await;
+    send(&mut a, &cmd(&["SET", "k", "2"])).await;
+    let _ = read_all(&mut a).await;
+    send(&mut b, &cmd(&["FLUSHALL", "FOO"])).await;
+    assert_eq!(read_all(&mut b).await, "-ERR syntax error\r\n");
+    send(&mut b, &cmd(&["FLUSHALL", "SYNC"])).await;
+    assert_eq!(read_all(&mut b).await, "+OK\r\n");
+    send(&mut a, &cmd(&["EXEC"])).await;
+    assert_eq!(read_all(&mut a).await, "*-1\r\n");
+
+    send(&mut a, &cmd(&["WATCH", "missing"])).await;
+    send(&mut a, &cmd(&["MULTI"])).await;
+    send(&mut a, &cmd(&["SET", "missing", "1"])).await;
+    let _ = read_all(&mut a).await;
+    send(&mut b, &cmd(&["FLUSHALL"])).await;
+    let _ = read_all(&mut b).await;
+    send(&mut a, &cmd(&["EXEC"])).await;
+    assert_eq!(read_all(&mut a).await, "*1\r\n+OK\r\n");
+}

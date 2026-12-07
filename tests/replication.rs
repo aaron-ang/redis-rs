@@ -198,3 +198,15 @@ async fn a_long_pipeline_of_writes_keeps_the_replica() {
     request(&mut leader, &["SET", "after", "1"]).await;
     assert_eq!(wait_for_key(&mut replica, "after").await, "$1\r\n1\r\n");
 }
+
+#[tokio::test]
+async fn flushall_reaches_the_replica() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    request(&mut leader, &["SET", "k", "v"]).await;
+    wait_for_key(&mut replica, "k").await;
+
+    assert_eq!(request(&mut leader, &["FLUSHALL"]).await, "+OK\r\n");
+    request(&mut leader, &["SET", "after", "1"]).await;
+    wait_for_key(&mut replica, "after").await;
+    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+}
