@@ -103,6 +103,15 @@ pub struct Server {
     in_exec: bool,
 }
 
+/// Aborts a task once dropped, so it ends with the scope that started it.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Accept connections until the listener fails, running every command on
 /// this thread. With `io_threads` above 1, sockets are read and written by
 /// `io_threads - 1` extra threads, as in Redis. Must run inside a
@@ -116,6 +125,21 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     } else {
         None
     };
+    // As Redis' serverCron: buffered AOF bytes land once the file can be
+    // written again, even if no command comes to retry them. Stopped when
+    // this returns or is dropped, so it writes nothing for a server gone.
+    let _aof_retry = config.aof.clone().map(|aof| {
+        AbortOnDrop(
+            tokio::task::spawn_local(async move {
+                let mut ticks = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    ticks.tick().await;
+                    let _ = aof.check();
+                }
+            })
+            .abort_handle(),
+        )
+    });
     loop {
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
@@ -369,6 +393,7 @@ impl Server {
         if self.config.role != ReplicaType::Leader {
             expired.clear();
         }
+        let is_write = frame.is_some();
         let frame = match frame {
             _ if !expired.is_empty() => {
                 let mut dels = del_frame(&expired);
@@ -383,7 +408,12 @@ impl Server {
             self.write_offset = self.config.replication.offset();
         }
         if let Some(aof) = &self.config.aof {
-            aof.append(&frame)?;
+            let appended = aof.append(&frame);
+            // A read that only dropped expired keys still gets its reply:
+            // the `DEL`s stay buffered for the AOF.
+            if is_write {
+                appended?;
+            }
         }
         Ok(())
     }
@@ -423,6 +453,18 @@ impl Server {
                 }
                 if watch_violated {
                     return Ok(Value::NullArray.into());
+                }
+                // As in Redis, a transaction that writes is discarded while
+                // the AOF cannot be written, even if it was queued before.
+                if let Some(aof) = &self.config.aof {
+                    if commands
+                        .iter()
+                        .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write))
+                    {
+                        if let Err(e) = aof.check() {
+                            bail!("EXECABORT Transaction discarded because of: {e}");
+                        }
+                    }
                 }
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
@@ -745,8 +787,16 @@ impl Server {
     }
 
     /// As in Redis with `replica-read-only yes`: a replica's data comes
-    /// only from its leader.
+    /// only from its leader. Also, as Redis' `writeCommandsDeniedByDiskError`,
+    /// writes and `PING` are refused while the AOF cannot be written, so
+    /// none is applied that the file might never hold. Commands run by
+    /// EXEC were checked when it started, so it is not cut short.
     fn check_writable(&self, command: Command) -> Result<()> {
+        if let Some(aof) = &self.config.aof {
+            if (command.is_write() || command == Command::Ping) && !self.in_exec {
+                aof.check()?;
+            }
+        }
         if command.is_write() && self.config.role != ReplicaType::Leader {
             bail!(RedisError::ReadOnlyReplica)
         }

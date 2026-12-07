@@ -10,7 +10,7 @@ pub(crate) mod request;
 pub(crate) mod resp;
 mod server;
 
-pub use aof::{AofReplayer, AofWriter, AppendFsync};
+pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
 pub use follower::Follower;
 pub use io_threads::command_runtime;
 pub use pubsub::PubSub;
