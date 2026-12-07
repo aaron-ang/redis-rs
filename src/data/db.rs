@@ -131,17 +131,17 @@ struct StreamWait<'a> {
 }
 
 impl<'a> StreamWait<'a> {
-    fn register(store: &'a Store, pending: &[(&str, StreamEntryId)], tx: &StreamSender) -> Self {
+    fn register(store: &'a Store, pending: &Map<&str, StreamEntryId>, tx: &StreamSender) -> Self {
         let id = store.next_stream_wait.get();
         store.next_stream_wait.set(id + 1);
         let mut waiters = store.stream_waiters.borrow_mut();
-        for &(key, start) in pending {
+        for (&key, &start) in pending {
             waiters
                 .entry(key.to_owned())
                 .or_default()
                 .insert(id, (start, tx.clone()));
         }
-        let keys = pending.iter().map(|&(key, _)| key.to_owned()).collect();
+        let keys = pending.keys().map(|&key| key.to_owned()).collect();
         Self { store, keys, id }
     }
 }
@@ -774,17 +774,22 @@ impl Store {
         Ok(stream.xrange(start, end, false))
     }
 
+    /// `before_wait` runs each time the read is about to block, so the
+    /// caller can propagate keys found expired meanwhile.
+    ///
     /// # Errors
-    /// Returns `WrongType` if a key holds a non-stream value, or an invalid entry ID error.
+    /// Returns `WrongType` if a key holds a non-stream value, an invalid
+    /// entry ID error, or what `before_wait` returns.
     pub async fn get_bulk_stream_entries(
         &self,
         streams: &[(&str, &str)],
         block_option: XReadBlockType,
+        mut before_wait: impl FnMut() -> Result<()>,
     ) -> Result<HashMap<String, StreamValue>> {
         let mut res = HashMap::new();
         let wait = block_option != XReadBlockType::NoWait;
 
-        let mut pending: Vec<(&str, StreamEntryId)> = Vec::new();
+        let mut pending: Map<&str, StreamEntryId> = Map::default();
         for &(key, start_id) in streams {
             // An expired stream reads as missing, like one never created.
             let start = if start_id == "$" {
@@ -804,10 +809,13 @@ impl Store {
                     res.insert(key.to_owned(), found);
                 }
                 // A key named twice waits for an entry after the lower start.
-                _ => match pending.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, after)) => *after = (*after).min(start),
-                    None => pending.push((key, start)),
-                },
+                _ if wait => {
+                    pending
+                        .entry(key)
+                        .and_modify(|after| *after = (*after).min(start))
+                        .or_insert(start);
+                }
+                _ => {}
             }
         }
 
@@ -823,8 +831,9 @@ impl Store {
         // expired, been deleted, or grown. If nothing is visible, it waits
         // again, for what is left of its timeout.
         let serve = async {
+            before_wait()?;
             while rx.recv().await.is_some() {
-                for &(key, start) in &pending {
+                for (&key, &start) in &pending {
                     // A key that no longer holds a stream does not serve
                     // the reader, which stays blocked, as in Redis.
                     if let Ok(Some(found)) = self.stream_entries_after(key, start) {
@@ -836,15 +845,16 @@ impl Store {
                 if !res.is_empty() {
                     break;
                 }
+                before_wait()?;
             }
-            res
+            Ok(res)
         };
 
         match block_option {
-            XReadBlockType::Wait(duration) => {
-                Ok(time::timeout(duration, serve).await.unwrap_or_default())
-            }
-            XReadBlockType::WaitIndefinitely => Ok(serve.await),
+            XReadBlockType::Wait(duration) => time::timeout(duration, serve)
+                .await
+                .unwrap_or_else(|_| Ok(HashMap::new())),
+            XReadBlockType::WaitIndefinitely => serve.await,
             XReadBlockType::NoWait => unreachable!(),
         }
     }
@@ -1131,6 +1141,42 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn xread_runs_before_wait_again_after_a_wake_up() {
+        let store = Rc::new(Store::default());
+        let waits = Rc::new(Cell::new(0));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let blocked = tokio::task::spawn_local({
+                    let (store, waits) = (Rc::clone(&store), Rc::clone(&waits));
+                    async move {
+                        store
+                            .get_bulk_stream_entries(
+                                &[("s", "$")],
+                                XReadBlockType::WaitIndefinitely,
+                                || {
+                                    waits.set(waits.get() + 1);
+                                    Ok(())
+                                },
+                            )
+                            .await
+                    }
+                });
+                tokio::task::yield_now().await;
+                assert_eq!(waits.get(), 1);
+
+                // Wake the reader, but leave it an expired key to find.
+                store.add_stream_entry("s", "1-1", vec![]).unwrap();
+                let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+                store.set("s", Arc::from(&b"v"[..]), past);
+                tokio::task::yield_now().await;
+                assert_eq!(waits.get(), 2);
+                assert_eq!(store.take_expired(), ["s"]);
+                blocked.abort();
+            })
+            .await;
+    }
+
     #[test]
     fn emptying_a_list_or_sorted_set_deletes_the_key() {
         let store = Store::default();
@@ -1176,7 +1222,11 @@ mod tests {
             let store = Rc::clone(store);
             async move {
                 store
-                    .get_bulk_stream_entries(&[(key, start)], XReadBlockType::WaitIndefinitely)
+                    .get_bulk_stream_entries(
+                        &[(key, start)],
+                        XReadBlockType::WaitIndefinitely,
+                        || Ok(()),
+                    )
                     .await
                     .unwrap()
             }
@@ -1291,6 +1341,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("hidden", "0")],
                                 XReadBlockType::WaitIndefinitely,
+                                || Ok(()),
                             )
                             .await
                             .unwrap()
@@ -1326,6 +1377,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("dup", "0-0"), ("dup", "100-0")],
                                 XReadBlockType::WaitIndefinitely,
+                                || Ok(()),
                             )
                             .await
                             .unwrap()
@@ -1372,6 +1424,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "$")],
                                 XReadBlockType::WaitIndefinitely,
+                                || Ok(()),
                             )
                             .await
                             .unwrap()
@@ -1423,6 +1476,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("gone", "$")],
                                 XReadBlockType::Wait(Duration::from_millis(50)),
+                                || Ok(()),
                             )
                             .await
                             .unwrap()

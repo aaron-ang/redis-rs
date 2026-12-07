@@ -915,17 +915,10 @@ impl Server {
             .collect::<Result<_>>()?;
 
         let store = Rc::clone(&self.config.store);
-        let mut entries = store
-            .get_bulk_stream_entries(&streams, XReadBlockType::NoWait)
+        // Send the `DEL`s for streams found expired before each wait.
+        let entries = store
+            .get_bulk_stream_entries(&streams, block_option, || self.propagate(None))
             .await?;
-        if entries.is_empty() && block_option != XReadBlockType::NoWait {
-            // Send the `DEL`s for streams found expired before waiting.
-            // Nothing yields between the two calls, so `$` means the same.
-            self.propagate(None)?;
-            entries = store
-                .get_bulk_stream_entries(&streams, block_option)
-                .await?;
-        }
 
         if entries.is_empty() {
             Ok(Value::NullArray)
