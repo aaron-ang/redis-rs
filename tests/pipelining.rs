@@ -469,3 +469,21 @@ async fn nested_multi_and_negative_blpop_timeout_are_rejected() {
          -ERR timeout is out of range\r\n-ERR timeout is out of range\r\n+OK\r\n-ERR MULTI calls can not be nested\r\n+OK\r\n"
     );
 }
+
+#[tokio::test]
+async fn zadd_with_a_bad_score_changes_nothing() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    let commands = vec![
+        build_command(&["ZADD", "z", "1", "a", "bad", "b"]),
+        build_command(&["TYPE", "z"]),
+    ];
+    send_pipeline(&mut stream, &commands).await;
+    let response = read_response(&mut stream).await;
+
+    assert!(response.starts_with('-'), "{response}");
+    assert!(response.ends_with("\r\n+none\r\n"), "{response}");
+}

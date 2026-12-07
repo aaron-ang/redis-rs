@@ -232,6 +232,27 @@ async fn flushall_reaches_the_replica() {
     assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
 }
 
+#[tokio::test]
+async fn a_replica_rejects_client_writes() {
+    let (_leader, mut replica) = leader_and_replica().await;
+    assert_eq!(
+        request(&mut replica, &["SET", "k", "v"]).await,
+        "-READONLY You can't write against a read only replica.\r\n"
+    );
+    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+
+    // Inside MULTI the write is rejected as it is queued, and EXEC aborts.
+    assert_eq!(request(&mut replica, &["MULTI"]).await, "+OK\r\n");
+    assert!(request(&mut replica, &["SET", "k", "v"])
+        .await
+        .starts_with("-READONLY"));
+    assert_eq!(request(&mut replica, &["GET", "k"]).await, "+QUEUED\r\n");
+    assert_eq!(
+        request(&mut replica, &["EXEC"]).await,
+        "-EXECABORT Transaction discarded because of previous errors.\r\n"
+    );
+}
+
 /// A leader whose client flushed from database 1: the replica must still
 /// flush database 0.
 #[tokio::test]
@@ -293,19 +314,7 @@ async fn read_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
     let leader_port = common::start_server(None);
-    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    for command in [
-        &["PING"][..],
-        &["REPLCONF", "listening-port", "1"],
-        &["REPLCONF", "capa", "psync2"],
-        &["PSYNC", "?", "-1"],
-    ] {
-        replica.write_all(&encode(command)).await.unwrap();
-    }
-    read_until(&mut replica, b"FULLRESYNC").await;
-
+    let mut replica = fake_replica(leader_port).await;
     let mut client = TcpStream::connect(("127.0.0.1", leader_port))
         .await
         .unwrap();
@@ -330,4 +339,119 @@ async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
         b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$13\r\n",
     )
     .await;
+}
+
+/// Connect to `leader_port` as a replica and return the connection once the
+/// leader has accepted it.
+async fn fake_replica(leader_port: u16) -> TcpStream {
+    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    for command in [
+        &["PING"][..],
+        &["REPLCONF", "listening-port", "1"],
+        &["REPLCONF", "capa", "psync2"],
+        &["PSYNC", "?", "-1"],
+    ] {
+        replica.write_all(&encode(command)).await.unwrap();
+    }
+    read_until(&mut replica, b"FULLRESYNC").await;
+    replica
+}
+
+#[tokio::test]
+async fn a_key_dropped_on_expiry_propagates_a_del_first() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+
+    request(&mut client, &["SET", "k", "10", "PX", "50"]).await;
+    request(&mut client, &["SET", "g", "1", "PX", "50"]).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(request(&mut client, &["RPUSH", "k", "a"]).await, ":1\r\n");
+    let mut expected = encode(&["DEL", "k"]);
+    expected.extend(encode(&["RPUSH", "k", "a"]));
+    read_until(&mut replica, &expected).await;
+
+    // A read that drops an expired key propagates its DEL too.
+    assert_eq!(request(&mut client, &["GET", "g"]).await, "$-1\r\n");
+    read_until(&mut replica, &encode(&["DEL", "g"])).await;
+}
+
+/// The `DEL` goes out even when the command that dropped the key fails,
+/// and before a blocking command waits.
+#[tokio::test]
+async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+
+    request(&mut client, &["SET", "s", "v", "PXAT", "1"]).await;
+    assert!(request(&mut client, &["XADD", "s", "0-0", "f", "v"])
+        .await
+        .starts_with('-'));
+    read_until(&mut replica, &encode(&["DEL", "s"])).await;
+
+    request(&mut client, &["SET", "l", "v", "PXAT", "1"]).await;
+    let command = encode(&["BLPOP", "l", "0"]);
+    client.write_all(&command).await.unwrap();
+    read_until(&mut replica, &encode(&["DEL", "l"])).await;
+
+    let mut reader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    request(&mut reader, &["SET", "x", "v", "PXAT", "1"]).await;
+    let command = encode(&["XREAD", "BLOCK", "0", "STREAMS", "x", "0"]);
+    reader.write_all(&command).await.unwrap();
+    read_until(&mut replica, &encode(&["DEL", "x"])).await;
+}
+
+/// A blocked `BLPOP` that wakes to find its key expired sends the `DEL`
+/// before it waits again.
+#[tokio::test]
+async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut blocked = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    let mut writer = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+
+    request(&mut blocked, &["PING"]).await;
+    blocked
+        .write_all(&encode(&["BLPOP", "k", "0"]))
+        .await
+        .unwrap();
+    // Let the BLPOP block before the writer runs.
+    sleep(Duration::from_millis(50)).await;
+    // EXEC runs both writes before the blocked client resumes.
+    request(&mut writer, &["MULTI"]).await;
+    request(&mut writer, &["RPUSH", "k", "v"]).await;
+    request(&mut writer, &["SET", "k", "v", "PXAT", "1"]).await;
+    request(&mut writer, &["EXEC"]).await;
+
+    let mut expected = encode(&["SET", "k", "v", "PXAT", "1"]);
+    expected.extend(encode(&["DEL", "k"]));
+    read_until(&mut replica, &expected).await;
+}
+
+#[tokio::test]
+async fn del_removes_keys_and_reaches_the_replica() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    request(&mut leader, &["SET", "a", "1"]).await;
+    request(&mut leader, &["RPUSH", "b", "x"]).await;
+    assert_eq!(
+        request(&mut leader, &["DEL", "a", "b", "missing"]).await,
+        ":2\r\n"
+    );
+    request(&mut leader, &["SET", "after", "1"]).await;
+    wait_for_key(&mut replica, "after").await;
+    assert_eq!(request(&mut replica, &["GET", "a"]).await, "$-1\r\n");
+    assert_eq!(request(&mut replica, &["TYPE", "b"]).await, "+none\r\n");
 }

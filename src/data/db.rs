@@ -1,6 +1,6 @@
 use std::{
     borrow::ToOwned,
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::{HashMap, VecDeque},
     fs, io,
     num::NonZeroU64,
@@ -99,6 +99,22 @@ pub(super) type Key = CompactString;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
 
+/// How expired keys are treated, as in Redis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExpiryMode {
+    /// A leader: an expired key is dropped when accessed, and the leader
+    /// propagates a `DEL` for it (see [`Store::take_expired`]).
+    #[default]
+    Drop,
+    /// A replica serving clients: an expired key reads as missing, but
+    /// stays until the leader's `DEL`, so later writes from the leader
+    /// find it as the leader did.
+    Hide,
+    /// Applying the leader's stream or loading the AOF: keys never expire,
+    /// so writes apply as they did on the leader.
+    Ignore,
+}
+
 /// The keyspace. It is owned by one thread, so the maps need no locks; a
 /// borrow must never be held across an `.await`.
 #[derive(Default)]
@@ -106,6 +122,10 @@ pub struct Store {
     pub(super) entries: RefCell<Map<Key, Entry>>,
     list_waiters: RefCell<Map<String, VecDeque<oneshot::Sender<()>>>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
+    /// Keys dropped on access because they had expired, not yet taken by
+    /// [`Store::take_expired`].
+    expired: RefCell<Vec<String>>,
+    expiry_mode: Cell<ExpiryMode>,
 }
 
 impl Store {
@@ -170,6 +190,9 @@ impl Store {
     }
 
     pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
+        // A key that had already expired cannot change under the watch by
+        // being dropped, so drop it first, as Redis does.
+        self.expire_if_needed(key);
         self.watchers
             .borrow_mut()
             .entry(key.to_string())
@@ -186,6 +209,73 @@ impl Store {
         if list.is_empty() {
             watchers.remove(key);
         }
+    }
+
+    /// Set how expired keys are treated, and return the previous mode.
+    pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
+        self.expiry_mode.replace(mode)
+    }
+
+    pub(super) fn expiry_mode(&self) -> ExpiryMode {
+        self.expiry_mode.get()
+    }
+
+    /// Whether `entry` counts as expired in the current mode.
+    pub(super) fn expired(&self, entry: &Entry) -> bool {
+        self.expiry_mode.get() != ExpiryMode::Ignore && entry.is_expired()
+    }
+
+    /// Record that `key` was dropped because it had expired.
+    pub(super) fn expired_dropped(&self, key: &str) {
+        self.notify_watchers(key);
+        self.expired.borrow_mut().push(key.to_owned());
+    }
+
+    /// Whether `key` holds an entry that has expired. Only a leader
+    /// (`ExpiryMode::Drop`) removes it; a replica hides it until the
+    /// leader's `DEL`.
+    fn expire_if_needed(&self, key: &str) -> bool {
+        let expired = self
+            .entries
+            .borrow()
+            .get(key)
+            .is_some_and(|entry| self.expired(entry));
+        if expired && self.expiry_mode.get() == ExpiryMode::Drop {
+            self.entries.borrow_mut().remove(key);
+            self.expired_dropped(key);
+        }
+        expired
+    }
+
+    /// The entry at `key`, or `None` if it is absent or has expired.
+    fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
+        if self.expire_if_needed(key) {
+            return None;
+        }
+        Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()
+    }
+
+    /// The keys dropped on access because they had expired, since the last
+    /// call. As in Redis, a leader propagates a `DEL` for each, so that a
+    /// replica or a replayed AOF, whose clock differs, drops them too.
+    pub fn take_expired(&self) -> Vec<String> {
+        std::mem::take(&mut *self.expired.borrow_mut())
+    }
+
+    /// `DEL`: remove `keys`, and return how many existed and had not
+    /// expired.
+    pub fn del(&self, keys: &[&str]) -> usize {
+        let mut removed = 0;
+        for key in keys {
+            let entry = self.entries.borrow_mut().remove(*key);
+            if let Some(entry) = entry {
+                self.notify_watchers(key);
+                if !self.expired(&entry) {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     pub fn notify_watchers(&self, key: &str) {
@@ -238,14 +328,9 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
     pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
-        let mut entries = self.entries.borrow_mut();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(f(None));
         };
-        if entry.is_expired() {
-            entries.remove(key);
-            return Ok(f(None));
-        }
         match &entry.value {
             Value::String(rec) => Ok(f(Some(rec))),
             _ => bail!(RedisError::WrongType),
@@ -278,9 +363,19 @@ impl Store {
         Ok(len)
     }
 
+    /// Pop from the first non-empty list of `keys`, waiting up to `timeout`
+    /// seconds (0 waits forever). `before_wait` runs before each wait, so
+    /// the caller can propagate keys dropped on expiry by the lookup.
+    ///
     /// # Errors
-    /// Returns `WrongType` if any key holds a non-list value.
-    pub async fn blpop(&self, keys: &[&str], timeout: f64) -> Result<Option<(String, String)>> {
+    /// Returns `WrongType` if any key holds a non-list value, or the error
+    /// of `before_wait`.
+    pub async fn blpop(
+        &self,
+        keys: &[&str],
+        timeout: f64,
+        mut before_wait: impl FnMut() -> Result<()>,
+    ) -> Result<Option<(String, String)>> {
         let deadline = if timeout > 0.0 {
             Some(Instant::now() + Duration::from_secs_f64(timeout))
         } else {
@@ -301,6 +396,7 @@ impl Store {
                 }
             }
 
+            before_wait()?;
             let receivers: Vec<_> = {
                 let mut waiters = self.list_waiters.borrow_mut();
                 keys.iter()
@@ -361,8 +457,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::List(list) = &entry.value else {
@@ -386,8 +481,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn llen(&self, key: &str) -> Result<i64> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(0);
         };
         let Value::List(list) = &entry.value else {
@@ -404,15 +498,22 @@ impl Store {
         let mut matched = Vec::new();
 
         let mut entries = self.entries.borrow_mut();
+        let drop_expired = self.expiry_mode.get() == ExpiryMode::Drop;
         for (key, data) in entries.iter() {
-            if data.is_expired() {
-                expired.push(key.clone());
+            if self.expired(data) {
+                if drop_expired {
+                    expired.push(key.clone());
+                }
             } else if pattern.matches(key) {
                 matched.push(key.to_string());
             }
         }
-        for key in expired {
-            entries.remove(&key);
+        for key in &expired {
+            entries.remove(key);
+        }
+        drop(entries);
+        for key in &expired {
+            self.expired_dropped(key);
         }
 
         Ok(matched)
@@ -420,8 +521,7 @@ impl Store {
 
     #[must_use]
     pub fn type_(&self, key: &str) -> String {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return "none".into();
         };
         let type_ = match &entry.value {
@@ -441,7 +541,9 @@ impl Store {
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
-        self.with_stream_mut(key, |stream| Ok((stream.xadd(entry_id, values)?, true)))
+        self.with_value_mut(key, |stream: &mut StreamRecord| {
+            Ok((stream.xadd(entry_id, values)?, true))
+        })
     }
 
     /// # Errors
@@ -455,9 +557,8 @@ impl Store {
         let start = StreamEntryId::parse_start_range(start)?;
         let end = StreamEntryId::parse_end_range(end)?;
 
-        let entries = self.entries.borrow();
-        let entry = entries
-            .get(key)
+        let entry = self
+            .live(key)
             .ok_or_else(|| anyhow::anyhow!(RedisError::KeyNotFound))?;
         let Value::Stream(stream) = &entry.value else {
             bail!(RedisError::WrongType);
@@ -478,8 +579,11 @@ impl Store {
 
         // Scoped so the borrow ends before waiting.
         {
-            let mut entries = self.entries.borrow_mut();
             for &(stream_key, start_id) in streams {
+                if self.expire_if_needed(stream_key) {
+                    continue;
+                }
+                let mut entries = self.entries.borrow_mut();
                 let Some(entry) = entries.get_mut(stream_key) else {
                     continue;
                 };
@@ -524,17 +628,21 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zadd(&self, key: &str, member: &str, score: f64) -> Result<bool> {
+    pub fn zadd(&self, key: &str, members: &[(f64, &str)]) -> Result<i64> {
+        // One lookup for every member, so the key cannot expire midway.
         self.with_value_mut(key, |s: &mut SortedSetRecord| {
-            Ok((s.add(member, score), true))
+            let added = members
+                .iter()
+                .filter(|&&(score, member)| s.add(member, score))
+                .count();
+            Ok((i64::try_from(added)?, true))
         })
     }
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zcard(&self, key: &str) -> Result<i64> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(0);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -546,8 +654,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -559,8 +666,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrank(&self, key: &str, member: &str) -> Result<Option<i64>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -572,7 +678,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
-        self.with_value_mut(key, |s: &mut SortedSetRecord| {
+        self.with_value_get_mut(key, |s: &mut SortedSetRecord| {
             let removed = s.remove(members);
             Ok((removed, removed > 0))
         })
@@ -581,8 +687,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zscore(&self, key: &str, member: &str) -> Result<Option<f64>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -596,8 +701,7 @@ impl Store {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geodist(&self, key: &str, member1: &str, member2: &str) -> Result<Option<f64>> {
         let (score1, score2) = {
-            let entries = self.entries.borrow();
-            let Some(entry) = entries.get(key) else {
+            let Some(entry) = self.live(key) else {
                 return Ok(None);
             };
             let Value::SortedSet(sorted_set) = &entry.value else {
@@ -620,8 +724,7 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(vec![None; members.len()]);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -649,8 +752,7 @@ impl Store {
         from_lat: f64,
         radius_m: f64,
     ) -> Result<Vec<String>> {
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -699,6 +801,172 @@ fn prefetch_for_write(data: *const u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xadd_rejects_other_types() {
+        let store = Store::default();
+        store.set("s", Arc::from(&b"v"[..]), None);
+        let err = store.add_stream_entry("s", "1-1", vec![("f".into(), "v".into())]);
+        assert!(err.unwrap_err().to_string().starts_with("WRONGTYPE"));
+        assert_eq!(store.type_("s"), "string");
+    }
+
+    #[test]
+    fn failed_xadd_does_not_create_the_key() {
+        let store = Store::default();
+        let err = store.add_stream_entry("s", "0-0", vec![("f".into(), "v".into())]);
+        assert!(err.is_err());
+        assert_eq!(store.type_("s"), "none");
+    }
+
+    #[test]
+    fn zrem_on_a_missing_key_does_not_create_it() {
+        let store = Store::default();
+        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        assert_eq!(store.type_("z"), "none");
+    }
+
+    #[test]
+    fn writes_treat_expired_keys_as_missing() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.set("k", Arc::from(&b"v"[..]), past);
+        assert_eq!(store.rpush("k", &["a"]).unwrap(), 1);
+        assert_eq!(store.type_("k"), "list");
+
+        store.set("k", Arc::from(&b"v"[..]), past);
+        assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn dropping_an_expired_key_notifies_watchers() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        let watch = |key| {
+            let flag = Rc::new(Cell::new(false));
+            store.add_watcher(key, Rc::clone(&flag));
+            flag
+        };
+
+        // Each key expires after its watch starts.
+        for key in ["popped", "failed", "read"] {
+            store.set(key, Arc::from(&b"v"[..]), None);
+        }
+        let (popped, failed, read) = (watch("popped"), watch("failed"), watch("read"));
+        for key in ["popped", "failed", "read"] {
+            store.entries.borrow_mut().get_mut(key).unwrap().expiry =
+                Entry::new(Value::List(VecDeque::new()), past).expiry;
+        }
+
+        assert_eq!(store.lpop("popped", 1).unwrap(), Vec::<String>::new());
+        assert!(popped.get());
+        assert!(store.add_stream_entry("failed", "0-0", vec![]).is_err());
+        assert!(failed.get());
+        assert!(store.with_string("read", |v| v.is_none()).unwrap());
+        assert!(read.get());
+
+        let missing = watch("missing");
+        assert_eq!(store.lpop("missing", 1).unwrap(), Vec::<String>::new());
+        assert!(!missing.get());
+
+        // A key that had expired before the watch changes nothing when dropped.
+        store.set("stale", Arc::from(&b"v"[..]), past);
+        let stale = watch("stale");
+        assert!(store.with_string("stale", |v| v.is_none()).unwrap());
+        assert!(!stale.get());
+    }
+
+    #[tokio::test]
+    async fn blpop_runs_before_wait_again_after_a_wake_up() {
+        let store = Rc::new(Store::default());
+        let waits = Rc::new(Cell::new(0));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let blocked = tokio::task::spawn_local({
+                    let (store, waits) = (Rc::clone(&store), Rc::clone(&waits));
+                    async move {
+                        store
+                            .blpop(&["k"], 0.0, || {
+                                waits.set(waits.get() + 1);
+                                Ok(())
+                            })
+                            .await
+                    }
+                });
+                tokio::task::yield_now().await;
+                assert_eq!(waits.get(), 1);
+
+                // Wake the waiter, but leave it an expired key to find.
+                store.rpush("k", &["v"]).unwrap();
+                let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+                store.set("k", Arc::from(&b"v"[..]), past);
+                tokio::task::yield_now().await;
+                assert_eq!(waits.get(), 2);
+                assert_eq!(store.take_expired(), ["k"]);
+                blocked.abort();
+            })
+            .await;
+    }
+
+    #[test]
+    fn hide_mode_writes_leave_an_expired_key() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.zadd("z", &[(1.0, "m")]).unwrap();
+        store.entries.borrow_mut().get_mut("z").unwrap().expiry =
+            Entry::new(Value::List(VecDeque::new()), past).expiry;
+
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        assert_eq!(store.zcard("z").unwrap(), 1);
+    }
+
+    #[test]
+    fn expiry_modes_follow_redis() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        let read = |store: &Store| store.with_string("k", |v| v.is_some()).unwrap();
+
+        // A replica hides an expired key from clients but keeps it.
+        store.set("k", Arc::from(&b"10"[..]), past);
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert!(!read(&store));
+        assert_eq!(store.db_size(), 1);
+        assert_eq!(store.keys("*").unwrap(), Vec::<String>::new());
+        assert_eq!(store.type_("k"), "none");
+        assert_eq!(store.db_size(), 1);
+
+        // The leader's next write finds it, as the leader did.
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        assert_eq!(store.incr("k").unwrap(), 11);
+
+        // A leader drops it and records the drop.
+        store.set_expiry_mode(ExpiryMode::Drop);
+        assert!(!read(&store));
+        assert_eq!(store.db_size(), 0);
+        assert_eq!(store.take_expired(), ["k"]);
+    }
+
+    #[test]
+    fn reads_treat_an_expired_key_as_missing() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.entries.borrow_mut().insert(
+            Key::from("l"),
+            Entry::new(Value::List(VecDeque::from(["a".to_owned()])), past),
+        );
+
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert_eq!(store.lrange("l", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(store.llen("l").unwrap(), 0);
+        assert_eq!(store.db_size(), 1);
+
+        store.set_expiry_mode(ExpiryMode::Drop);
+        assert_eq!(store.llen("l").unwrap(), 0);
+        assert_eq!(store.db_size(), 0);
+        assert_eq!(store.take_expired(), ["l"]);
+    }
 
     #[test]
     fn with_string_rejects_other_types() {

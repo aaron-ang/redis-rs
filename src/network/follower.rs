@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use resp::Value;
 use tokio::{net::TcpStream, time};
 
-use crate::data::Store;
+use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
 use super::connection::Connection;
@@ -27,6 +27,9 @@ pub struct Follower {
 
 impl Follower {
     pub fn new(port: u16, store: Rc<Store>, leader_stream: TcpStream) -> Self {
+        // Expired keys stay until the leader's `DEL`, as in Redis. Set here,
+        // before any client runs, rather than once the task starts.
+        store.set_expiry_mode(ExpiryMode::Hide);
         Self {
             port,
             store,
@@ -68,7 +71,12 @@ impl Follower {
             // Writes to other databases are dropped, like their RDB data.
             // FLUSHALL clears every database, so it applies from any.
             command if command.is_write() && (self.db == 0 || command == Command::FlushAll) => {
-                self.dispatch_write(command, request.args())
+                // Writes from the leader find keys as the leader did; it
+                // sends a `DEL` for each key that expired there.
+                let mode = self.store().set_expiry_mode(ExpiryMode::Ignore);
+                let result = self.dispatch_write(command, request.args());
+                self.store().set_expiry_mode(mode);
+                result
             }
             // Reads and PINGs from the leader change nothing on a replica.
             _ => Ok(()),
