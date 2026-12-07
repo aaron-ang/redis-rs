@@ -267,8 +267,13 @@ fn replay_skips_a_command_that_fails() {
     )
     .unwrap();
 
-    let (_writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     let store = std::rc::Rc::new(redis_rs::Store::default());
     redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
         .replay(&commands)
@@ -294,8 +299,13 @@ fn replay_keeps_an_absolute_expiry() {
     )
     .unwrap();
 
-    let (_writer, commands) =
-        AofWriter::setup(tmp.path(), "appendonlydir", "appendonly.aof", false).unwrap();
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
     let store = std::rc::Rc::new(redis_rs::Store::default());
     redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
         .replay(&commands)
