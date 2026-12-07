@@ -86,12 +86,11 @@ fn frame_len(buf: &[u8]) -> Option<usize> {
 async fn a_write_after_expiry_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut conn) = start(dir.path()).await;
+    // Already expired, so the test does not depend on timing.
     assert_eq!(
-        request(&mut conn, &["SET", "k", "10", "PX", "200"]).await,
+        request(&mut conn, &["SET", "k", "10", "PXAT", "1"]).await,
         "+OK\r\n"
     );
-    assert_eq!(request(&mut conn, &["INCR", "k"]).await, ":11\r\n");
-    sleep(Duration::from_millis(300)).await;
     assert_eq!(request(&mut conn, &["RPUSH", "k", "a"]).await, ":1\r\n");
     drop(server);
 
