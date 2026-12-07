@@ -233,6 +233,21 @@ async fn flushall_reaches_the_replica() {
 }
 
 #[tokio::test]
+async fn flushall_async_reaches_the_replica() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    request(&mut leader, &["SET", "k", "v"]).await;
+    wait_for_key(&mut replica, "k").await;
+
+    assert_eq!(
+        request(&mut leader, &["FLUSHALL", "ASYNC"]).await,
+        "+OK\r\n"
+    );
+    request(&mut leader, &["SET", "after", "1"]).await;
+    wait_for_key(&mut replica, "after").await;
+    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+}
+
+#[tokio::test]
 async fn a_replica_rejects_client_writes() {
     let (_leader, mut replica) = leader_and_replica().await;
     assert_eq!(
