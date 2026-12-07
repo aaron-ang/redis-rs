@@ -190,6 +190,9 @@ impl Store {
     }
 
     pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
+        // A key that had already expired cannot change under the watch by
+        // being dropped, so drop it first, as Redis does.
+        self.expire_if_needed(key);
         self.watchers
             .borrow_mut()
             .entry(key.to_string())
@@ -211,6 +214,10 @@ impl Store {
     /// Set how expired keys are treated, and return the previous mode.
     pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
         self.expiry_mode.replace(mode)
+    }
+
+    pub(super) fn expiry_mode(&self) -> ExpiryMode {
+        self.expiry_mode.get()
     }
 
     /// Whether `entry` counts as expired in the current mode.
@@ -830,24 +837,46 @@ mod tests {
             flag
         };
 
-        store.set("popped", Arc::from(&b"v"[..]), past);
-        let popped = watch("popped");
+        // Each key expires after its watch starts.
+        for key in ["popped", "failed", "read"] {
+            store.set(key, Arc::from(&b"v"[..]), None);
+        }
+        let (popped, failed, read) = (watch("popped"), watch("failed"), watch("read"));
+        for key in ["popped", "failed", "read"] {
+            store.entries.borrow_mut().get_mut(key).unwrap().expiry =
+                Entry::new(Value::List(VecDeque::new()), past).expiry;
+        }
+
         assert_eq!(store.lpop("popped", 1).unwrap(), Vec::<String>::new());
         assert!(popped.get());
-
-        store.set("failed", Arc::from(&b"v"[..]), past);
-        let failed = watch("failed");
         assert!(store.add_stream_entry("failed", "0-0", vec![]).is_err());
         assert!(failed.get());
-
-        store.set("read", Arc::from(&b"v"[..]), past);
-        let read = watch("read");
         assert!(store.with_string("read", |v| v.is_none()).unwrap());
         assert!(read.get());
 
         let missing = watch("missing");
         assert_eq!(store.lpop("missing", 1).unwrap(), Vec::<String>::new());
         assert!(!missing.get());
+
+        // A key that had expired before the watch changes nothing when dropped.
+        store.set("stale", Arc::from(&b"v"[..]), past);
+        let stale = watch("stale");
+        assert!(store.with_string("stale", |v| v.is_none()).unwrap());
+        assert!(!stale.get());
+    }
+
+    #[test]
+    fn hide_mode_writes_leave_an_expired_key() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.zadd("z", &[(1.0, "m")]).unwrap();
+        store.entries.borrow_mut().get_mut("z").unwrap().expiry =
+            Entry::new(Value::List(VecDeque::new()), past).expiry;
+
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        assert_eq!(store.zcard("z").unwrap(), 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use anyhow::{bail, Result};
 
 use crate::types::RedisError;
 
-use super::db::{Entry, Key, Store, Value};
+use super::db::{Entry, ExpiryMode, Key, Store, Value};
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
 
@@ -107,8 +107,8 @@ impl Store {
     }
 
     /// Run `f` against the value at `key` only if it exists and has not
-    /// expired, removing it and notifying watchers if it has; return
-    /// `R::default()` otherwise.
+    /// expired; return `R::default()` otherwise. In `ExpiryMode::Drop`, an
+    /// expired key is removed and its watchers notified.
     pub(super) fn with_value_get_mut<T: ValueVariant, R: Default>(
         &self,
         key: &str,
@@ -120,9 +120,12 @@ impl Store {
                 return Ok(R::default());
             };
             if self.expired(entry) {
-                entries.remove(key);
-                drop(entries);
-                self.expired_dropped(key);
+                // Only a leader removes it; a replica waits for its `DEL`.
+                if self.expiry_mode() == ExpiryMode::Drop {
+                    entries.remove(key);
+                    drop(entries);
+                    self.expired_dropped(key);
+                }
                 return Ok(R::default());
             }
             let target = T::from_value_mut(&mut entry.value)?;
