@@ -645,9 +645,16 @@ impl Server {
         };
         if let Err(e) = sent {
             hub.unregister(id);
+            // A replica too slow to take its snapshot would hold it on the
+            // I/O thread until it did.
+            self.conn.abort();
             return Err(e);
         }
-        hub.run_replica(&mut self.conn, id, feed).await
+        let result = hub.run_replica(&mut self.conn, id, feed).await;
+        // It returns once the replica closes, fails, or is dropped by the
+        // hub, which ends its feed without an error: none needs the rest.
+        self.conn.abort();
+        result
     }
 
     async fn send_snapshot(&mut self, offset: usize, rdb: Vec<u8>) -> Result<()> {
