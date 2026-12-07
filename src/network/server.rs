@@ -1,4 +1,11 @@
-use std::{borrow::Cow, cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::SystemTime};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    rc::Rc,
+    str::FromStr,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{bail, Result};
 use base64::prelude::*;
@@ -22,7 +29,7 @@ use super::io_threads::{ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::ParseError;
+use super::resp::{encode_into, ParseError};
 
 pub const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 pub const EMPTY_RDB_B64: &str = "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJpdHPAQPoFY3RpbWXCbQi8ZfoIdXNlZC1tZW3CsMQQAPoIYW9mLWJhc2XAAP/wbjv+wP9aog==";
@@ -311,7 +318,10 @@ impl Server {
             Command::RPush => self.handle_rpush(args)?.into(),
             Command::Select => handle_select(args)?.into(),
             Command::Set => {
-                self.handle_set(args)?;
+                if let Some(expiry) = self.handle_set(args)? {
+                    // A relative TTL would restart when replayed.
+                    propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
+                }
                 Response::Static(b"+OK\r\n")
             }
             Command::Subscribe => self.handle_subscribe(args)?,
@@ -320,7 +330,12 @@ impl Server {
             Command::Unwatch => self.handle_unwatch().into(),
             Command::Wait => self.handle_wait(args).await?.into(),
             Command::Watch => self.handle_watch(args)?.into(),
-            Command::XAdd => self.handle_xadd(args)?.into(),
+            Command::XAdd => {
+                let id = self.handle_xadd(args)?;
+                // Replicas store the ID generated here, not their own.
+                propagate = Some(Cow::Owned(xadd_frame(args, &id)));
+                Value::Bulk(id).into()
+            }
             Command::XRange => self.handle_xrange(args)?.into(),
             Command::XRead => self.handle_xread(args).await?.into(),
             Command::ZAdd => self.handle_zadd(args)?.into(),
@@ -984,6 +999,37 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
     Ok((keys, timeout))
 }
 
+/// `XADD` as received, with the entry ID replaced by `id`.
+fn xadd_frame(args: &[Bytes], id: &str) -> Vec<u8> {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(Value::BufBulk(b"XADD".to_vec()));
+    parts.push(Value::BufBulk(args[0].to_vec()));
+    parts.push(Value::BufBulk(id.as_bytes().to_vec()));
+    parts.extend(args[2..].iter().map(|arg| Value::BufBulk(arg.to_vec())));
+    let mut frame = Vec::new();
+    encode_into(&Value::Array(parts), &mut frame);
+    frame
+}
+
+/// `SET key value PXAT unix-time-milliseconds`, RESP-encoded.
+fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
+    let ms = expiry
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let parts = [
+        b"SET",
+        &args[0][..],
+        &args[1][..],
+        b"PXAT",
+        ms.to_string().as_bytes(),
+    ]
+    .map(|part| Value::BufBulk(part.to_vec()));
+    let mut frame = Vec::new();
+    encode_into(&Value::Array(parts.into()), &mut frame);
+    frame
+}
+
 /// `LPOP key`, RESP-encoded.
 fn lpop_frame(key: &str) -> Vec<u8> {
     format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
@@ -1009,32 +1055,52 @@ fn handle_select(args: &[Bytes]) -> Result<Value> {
 pub(crate) trait StoreCommands {
     fn store(&self) -> &Store;
 
-    // SET key value [PX milliseconds]
-    fn handle_set(&self, args: &[Bytes]) -> Result<()> {
+    /// `SET key value [PX milliseconds | PXAT unix-time-milliseconds]`.
+    /// Returns the expiry, if any.
+    fn handle_set(&self, args: &[Bytes]) -> Result<Option<SystemTime>> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let value: &[u8] = &args[1];
 
         let expiry = match args.get(2) {
-            Some(option) if option.eq_ignore_ascii_case(b"px") => {
+            Some(option) => {
+                let start = if option.eq_ignore_ascii_case(b"px") {
+                    SystemTime::now()
+                } else if option.eq_ignore_ascii_case(b"pxat") {
+                    UNIX_EPOCH
+                } else {
+                    bail!(RedisError::SyntaxError)
+                };
                 let ms = match args.get(3) {
                     Some(arg) => arg_str(arg)?
-                        .parse::<u64>()
+                        .parse::<i64>()
                         .map_err(|_| RedisError::InvalidInteger)?,
                     None => bail!(RedisError::SyntaxError),
                 };
-                Some(SystemTime::now() + Duration::from_millis(ms))
+                // The absolute time must fit `PXAT`, as replicas parse it.
+                let expiry = u64::try_from(ms)
+                    .ok()
+                    .filter(|&ms| ms > 0)
+                    .and_then(|ms| start.checked_add(Duration::from_millis(ms)))
+                    .filter(|expiry| {
+                        expiry
+                            .duration_since(UNIX_EPOCH)
+                            .is_ok_and(|since| i64::try_from(since.as_millis()).is_ok())
+                    });
+                match expiry {
+                    Some(expiry) => Some(expiry),
+                    None => bail!("ERR invalid expire time in 'set' command"),
+                }
             }
-            Some(_) => bail!(RedisError::SyntaxError),
             None => None,
         };
 
         self.store().set(key, value.into(), expiry);
-        Ok(())
+        Ok(expiry)
     }
 
     // XADD key <* | id> field value [field value ...]
-    fn handle_xadd(&self, args: &[Bytes]) -> Result<Value> {
+    fn handle_xadd(&self, args: &[Bytes]) -> Result<String> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
         let entry_id = args.bulk(1)?;
@@ -1050,10 +1116,8 @@ pub(crate) trait StoreCommands {
             bail!(RedisError::InvalidArgument)
         }
 
-        match self.store().add_stream_entry(key, entry_id, values) {
-            Ok(stream_entry_id) => Ok(Value::Bulk(stream_entry_id.to_string())),
-            Err(e) => Ok(Value::Error(e.to_string())),
-        }
+        let id = self.store().add_stream_entry(key, entry_id, values)?;
+        Ok(id.to_string())
     }
 
     // INCR key
@@ -1189,7 +1253,16 @@ pub(crate) trait StoreCommands {
     }
 
     /// Apply a write command from the AOF or the leader, without replying.
+    /// A command that fails is logged and skipped, as Redis ignores the error
+    /// reply, so one bad command stops neither the load nor the link.
     fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
+        if let Err(e) = self.apply_write(command, args) {
+            eprintln!("Skipped {command}: {e}");
+        }
+        Ok(())
+    }
+
+    fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
         match command {
             Command::Set => {
                 self.handle_set(args)?;

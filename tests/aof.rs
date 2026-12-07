@@ -247,3 +247,70 @@ fn everysec_appends_through_the_writer() {
     let incr = tmp.path().join("appendonlydir/appendonly.aof.1.incr.aof");
     assert_eq!(fs::read(incr).unwrap(), b"*1\r\n$4\r\nPING\r\n");
 }
+
+#[test]
+fn replay_skips_a_command_that_fails() {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    let incr = "appendonly.aof.1.incr.aof";
+    fs::write(
+        aof_dir.join(incr),
+        b"*5\r\n$4\r\nXADD\r\n$1\r\ns\r\n$3\r\n1-1\r\n$1\r\nf\r\n$1\r\nv\r\n\
+          *5\r\n$4\r\nXADD\r\n$1\r\ns\r\n$3\r\n0-1\r\n$1\r\nf\r\n$1\r\nv\r\n\
+          *3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n",
+    )
+    .unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        format!("file {incr} seq 1 type i\n"),
+    )
+    .unwrap();
+
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
+    let store = std::rc::Rc::new(redis_rs::Store::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+        .replay(&commands)
+        .unwrap();
+    assert_eq!(store.type_("k"), "string");
+}
+
+#[test]
+fn replay_keeps_an_absolute_expiry() {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    let incr = "appendonly.aof.1.incr.aof";
+    fs::write(
+        aof_dir.join(incr),
+        b"*5\r\n$3\r\nSET\r\n$4\r\npast\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$1\r\n1\r\n\
+          *5\r\n$3\r\nSET\r\n$6\r\nfuture\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$13\r\n9999999999999\r\n",
+    )
+    .unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        format!("file {incr} seq 1 type i\n"),
+    )
+    .unwrap();
+
+    let (_writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
+    let store = std::rc::Rc::new(redis_rs::Store::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+        .replay(&commands)
+        .unwrap();
+    let get = |key| store.with_string(key, |v| v.is_some()).unwrap();
+    assert!(!get("past"));
+    assert!(get("future"));
+}
