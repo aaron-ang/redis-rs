@@ -8,5 +8,5 @@ pub use config::{AofOptions, Config};
 pub use data::{ExpiryMode, Store};
 pub use network::{
     command_runtime, serve, AofReplayer, AofSink, AofWriter, AppendFsync, Follower, PubSub,
-    ReplicaType, Request, Server,
+    ReplicaType, ReplicationHub, Request, Server,
 };

@@ -1,12 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use strum::Display;
 use tokio::sync::{mpsc, Notify};
+use tokio::time::{sleep_until, timeout, Instant};
 
 use super::io_threads::ClientConn;
 use super::request::Request;
@@ -22,6 +24,11 @@ pub enum ReplicaType {
 /// Bytes queued for one replica beyond which it is dropped, like Redis'
 /// default `client-output-buffer-limit replica` hard limit.
 const MAX_QUEUED: usize = 256 * 1024 * 1024;
+
+/// How long a replica may go without taking any of what is written to it,
+/// or once online without sending anything, before it is dropped: Redis'
+/// default `repl-timeout`.
+pub const REPL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A connected replica, as the leader sees it.
 struct Replica {
@@ -56,8 +63,9 @@ impl ReplicaFeed {
     }
 }
 
-#[derive(Default)]
 pub struct ReplicationHub {
+    /// Like `REPL_TIMEOUT`, which it is unless set for tests.
+    timeout: Duration,
     next_id: Cell<usize>,
     replicas: RefCell<HashMap<usize, Replica, RandomState>>,
     /// Bytes of the replication stream so far: `master_repl_offset`.
@@ -66,7 +74,44 @@ pub struct ReplicationHub {
     acked: Notify,
 }
 
+impl Default for ReplicationHub {
+    fn default() -> Self {
+        Self::new(REPL_TIMEOUT)
+    }
+}
+
 impl ReplicationHub {
+    /// A hub that drops replicas after `timeout` without progress.
+    #[must_use]
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            next_id: Cell::default(),
+            replicas: RefCell::default(),
+            offset: Cell::default(),
+            acked: Notify::default(),
+        }
+    }
+
+    /// Write `bytes` to a replica, failing if it takes none of them for
+    /// the replica timeout. Large writes go in pieces, so a slow replica
+    /// that keeps reading is not dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the write fails or stalls.
+    pub async fn write_to_replica(&self, conn: &mut ClientConn, bytes: &[u8]) -> Result<()> {
+        /// Small enough that a reading replica finishes each piece well
+        /// within the timeout.
+        const PIECE: usize = 64 * 1024;
+        for piece in bytes.chunks(PIECE) {
+            let Ok(written) = timeout(self.timeout, conn.write_all(piece)).await else {
+                bail!("Replica timed out: it took nothing for {:?}", self.timeout);
+            };
+            written?;
+        }
+        Ok(())
+    }
+
     /// Append an already RESP-encoded command to the replication stream and
     /// forward it to every replica.
     pub fn publish(&self, msg: &[u8]) {
@@ -157,24 +202,35 @@ impl ReplicationHub {
 
     async fn forward(&self, conn: &mut ClientConn, id: usize, mut feed: ReplicaFeed) -> Result<()> {
         let mut acks = Vec::new();
+        // Replicas acknowledge every second, as in Redis, where anything a
+        // replica sends counts as a sign of life.
+        let mut deadline = Instant::now() + self.timeout;
         loop {
             tokio::select! {
+                // What arrived during a long write is read before the
+                // deadline is checked, and the deadline before more writes,
+                // so a steady stream cannot hide a silent replica.
+                biased;
+                read = conn.read_requests(&mut acks) => {
+                    if let Err(e) = read {
+                        eprintln!("Error reading ACK: {e}");
+                        return Ok(());
+                    }
+                    deadline = Instant::now() + self.timeout;
+                    self.record_acks(id, &acks);
+                }
+                () = sleep_until(deadline) => {
+                    bail!("Replica timed out: nothing received for {:?}", self.timeout);
+                }
                 maybe_msg = feed.rx.recv() => {
                     let Some(msg) = maybe_msg else {
                         return Ok(());
                     };
                     feed.state.queued.set(feed.state.queued.get() - msg.len());
                     tokio::select! {
-                        written = conn.write_all(&msg) => written?,
+                        written = self.write_to_replica(conn, &msg) => written?,
                         () = feed.state.dropped.notified() => bail!("Replica dropped: too much queued"),
                     }
-                }
-                read = conn.read_requests(&mut acks) => {
-                    if let Err(e) = read {
-                        eprintln!("Error reading ACK: {e}");
-                        return Ok(());
-                    }
-                    self.record_acks(id, &acks);
                 }
             }
         }
