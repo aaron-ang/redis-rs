@@ -500,3 +500,37 @@ async fn zadd_rejects_a_nan_score() {
         "-ERR value is not a valid float\r\n"
     );
 }
+
+#[tokio::test]
+async fn test_xread_answers_each_stream_argument() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+
+    send_pipeline(
+        &mut stream,
+        &[
+            build_command(&["XADD", "s", "1-1", "f", "v"]),
+            build_command(&["XADD", "s", "2-1", "f", "v"]),
+            build_command(&["XREAD", "STREAMS", "s", "s", "0-0", "1-1"]),
+        ],
+    )
+    .await;
+    let entry = |id: &str| {
+        format!(
+            "*2\r\n${}\r\n{id}\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n",
+            id.len()
+        )
+    };
+    let expected = format!(
+        "$3\r\n1-1\r\n$3\r\n2-1\r\n*2\r\n*2\r\n$1\r\ns\r\n*2\r\n{}{}*2\r\n$1\r\ns\r\n*1\r\n{}",
+        entry("1-1"),
+        entry("2-1"),
+        entry("2-1")
+    );
+    assert_eq!(
+        String::from_utf8(read_exact_reply(&mut stream, expected.len()).await).unwrap(),
+        expected
+    );
+}
