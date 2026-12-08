@@ -520,3 +520,80 @@ async fn del_removes_keys_and_reaches_the_replica() {
     assert_eq!(request(&mut replica, &["GET", "a"]).await, "$-1\r\n");
     assert_eq!(request(&mut replica, &["TYPE", "b"]).await, "+none\r\n");
 }
+
+/// Read from `conn` until the leader closes it, failing after 10 seconds,
+/// and return how many bytes arrived.
+async fn read_to_close(conn: &mut TcpStream) -> usize {
+    let mut received = 0;
+    let mut buf = vec![0; 64 * 1024];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match timeout_at(deadline, conn.read(&mut buf))
+            .await
+            .expect("the leader kept the replica")
+        {
+            Ok(0) | Err(_) => return received,
+            Ok(n) => received += n,
+        }
+    }
+}
+
+const SHORT_REPL_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
+    let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
+    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    // Far more than the leader's I/O queue and the kernel's buffers hold.
+    let value = "x".repeat(4 * 1024 * 1024);
+    let keys = 16;
+    for i in 0..keys {
+        assert_eq!(
+            request(&mut leader, &["SET", &format!("k{i}"), &value]).await,
+            "+OK\r\n"
+        );
+    }
+
+    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    replica
+        .write_all(&encode(&["PSYNC", "?", "-1"]))
+        .await
+        .unwrap();
+    sleep(SHORT_REPL_TIMEOUT * 4).await;
+    // Only what was already on its way arrives before the close.
+    assert!(read_to_close(&mut replica).await < keys * value.len());
+}
+
+#[tokio::test]
+async fn a_replica_that_never_acknowledges_is_dropped() {
+    let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
+    let mut replica = fake_replica(leader_port).await;
+    let start = Instant::now();
+    read_to_close(&mut replica).await;
+    // Closed by the timeout, not at once.
+    assert!(start.elapsed() >= SHORT_REPL_TIMEOUT / 2);
+}
+
+#[tokio::test]
+async fn a_replica_that_acknowledges_is_kept() {
+    // Well over the second between acknowledgements.
+    let repl_timeout = Duration::from_secs(3);
+    let leader_port = common::start_server_with_repl_timeout(repl_timeout);
+    let replica_port = common::start_server(Some(leader_port));
+    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
+        .await
+        .unwrap();
+    assert_eq!(request(&mut leader, &["SET", "a", "1"]).await, "+OK\r\n");
+    wait_for_key(&mut replica, "a").await;
+    // Longer than the timeout: its acknowledgements keep it.
+    sleep(repl_timeout * 2).await;
+    assert_eq!(request(&mut leader, &["SET", "b", "2"]).await, "+OK\r\n");
+    assert_eq!(wait_for_key(&mut replica, "b").await, "$1\r\n2\r\n");
+}

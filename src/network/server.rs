@@ -700,11 +700,17 @@ impl Server {
     }
 
     async fn send_snapshot(&mut self, offset: usize, rdb: Vec<u8>) -> Result<()> {
-        let msg = Value::String(format!("FULLRESYNC {REPL_ID} {offset}"));
-        let rdb_msg = format!("${}\r\n", rdb.len());
-        self.conn.write_value(&msg).await?;
-        self.conn.write_all(rdb_msg.as_bytes()).await?;
-        self.conn.write_all(&rdb).await
+        let hub = Rc::clone(&self.config.replication);
+        let mut msg = Vec::new();
+        encode_into(
+            &Value::String(format!("FULLRESYNC {REPL_ID} {offset}")),
+            &mut msg,
+        );
+        msg.extend_from_slice(format!("${}\r\n", rdb.len()).as_bytes());
+        // A replica that stops reading is dropped, so its snapshot does not
+        // stay buffered here.
+        hub.write_to_replica(&mut self.conn, &msg).await?;
+        hub.write_to_replica(&mut self.conn, &rdb).await
     }
 
     // SUBSCRIBE channel [channel ...]
