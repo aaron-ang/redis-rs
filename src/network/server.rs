@@ -923,16 +923,13 @@ impl Server {
         if entries.is_empty() {
             Ok(Value::NullArray)
         } else {
-            // Follow same stream order as input
-            let values = streams
-                .into_iter()
-                .filter_map(|(key, _)| {
-                    entries.get(key).map(|stream| {
-                        Value::Array(vec![
-                            Value::Bulk(key.to_string()),
-                            Value::Array(build_stream_entry_list(stream)),
-                        ])
-                    })
+            let values = entries
+                .iter()
+                .map(|(key, stream)| {
+                    Value::Array(vec![
+                        Value::Bulk((*key).to_string()),
+                        Value::Array(build_stream_entry_list(stream)),
+                    ])
                 })
                 .collect();
             Ok(Value::Array(values))
