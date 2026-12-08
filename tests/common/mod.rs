@@ -3,26 +3,36 @@
 // Each test crate uses only some of these helpers.
 #![allow(dead_code)]
 
-use std::{net::TcpListener as StdTcpListener, rc::Rc};
+use std::{net::TcpListener as StdTcpListener, rc::Rc, time::Duration};
 
 use tokio::{net::TcpListener, task::LocalSet};
 
-use redis_rs::{serve, AofOptions, AofWriter, Config, Follower, ReplicaType, Store};
+use redis_rs::{
+    serve, AofOptions, AofWriter, Config, Follower, ReplicaType, ReplicationHub, Store,
+};
 
 /// Start a server on its own thread and return its port: a replica of the
 /// server on `leader_port` if given, otherwise a leader. Like the real
 /// binary, it runs every connection on one single-threaded runtime.
 pub fn start_server(leader_port: Option<u16>) -> u16 {
-    start(leader_port, None)
+    start(leader_port, |_| {})
 }
 
 /// Start a leader whose AOF is the writer `aof` makes on the server's
 /// thread, which the writer cannot leave.
 pub fn start_server_with_aof(aof: impl FnOnce() -> AofWriter + Send + 'static) -> u16 {
-    start(None, Some(Box::new(aof)))
+    start(None, |config| config.aof = Some(Rc::new(aof())))
 }
 
-fn start(leader_port: Option<u16>, aof: Option<Box<dyn FnOnce() -> AofWriter + Send>>) -> u16 {
+/// Start a leader that drops a replica after `timeout` without progress.
+pub fn start_server_with_repl_timeout(timeout: Duration) -> u16 {
+    start(None, move |config| {
+        config.replication = Rc::new(ReplicationHub::new(timeout));
+    })
+}
+
+/// Start a server, letting `setup` change its config on the server's thread.
+fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -45,7 +55,7 @@ fn start(leader_port: Option<u16>, aof: Option<Box<dyn FnOnce() -> AofWriter + S
                 role,
                 leader_port.map(|p| format!("127.0.0.1 {p}")),
             );
-            config.aof = aof.map(|make| Rc::new(make()));
+            setup(&mut config);
             if let Some(leader_port) = leader_port {
                 let leader = tokio::net::TcpStream::connect(("127.0.0.1", leader_port))
                     .await
