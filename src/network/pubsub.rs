@@ -132,13 +132,9 @@ impl Outbox {
     }
 
     /// Take every message waiting, encoded.
-    fn drain(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.queued.get());
-        for message in self.queue.borrow_mut().drain(..) {
-            bytes.extend_from_slice(&message);
-        }
+    fn drain(&self) -> Vec<Bytes> {
         self.queued.set(0);
-        bytes
+        self.queue.borrow_mut().drain(..).collect()
     }
 
     fn push(&self, message: Bytes, now: Instant) {
@@ -266,8 +262,7 @@ impl Subscriber {
     }
 
     /// Complete once the subscriber is closed. Cancel-safe.
-    #[cfg(test)]
-    async fn closed(&self) {
+    pub async fn closed(&self) {
         while !self.outbox.closed.get() {
             self.outbox.changed().await;
         }
@@ -276,7 +271,7 @@ impl Subscriber {
     /// Take every message waiting, encoded, to be handed to the
     /// connection at once, which counts them until its socket takes them.
     #[must_use]
-    pub fn take(&self) -> Vec<u8> {
+    pub fn take(&self) -> Vec<Bytes> {
         self.outbox.drain()
     }
 
@@ -285,7 +280,7 @@ impl Subscriber {
     /// [`Subscriber::replies_written`].
     #[must_use]
     pub fn take_all(&self) -> Vec<u8> {
-        let bytes = self.outbox.drain();
+        let bytes = self.outbox.drain().concat();
         let held = &self.outbox.held;
         held.set(held.get() + bytes.len());
         bytes
@@ -393,7 +388,7 @@ mod tests {
         assert!(subscriber.is_closed());
         // Counted until its connection drops it, but sent nothing.
         assert_eq!(pubsub.publish("ch", "c"), 1);
-        assert_eq!(subscriber.take(), Vec::<u8>::new());
+        assert_eq!(subscriber.take(), Vec::<bytes::Bytes>::new());
         drop(subscriber);
         assert_eq!(pubsub.publish("ch", "d"), 0);
     }

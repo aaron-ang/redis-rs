@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
+use bytes::Bytes;
 use resp::Value;
 use tokio::{
     net::TcpStream,
@@ -539,15 +540,15 @@ impl ClientConn {
         }
     }
 
-    /// Write `bytes` without waiting, behind what is queued, for a client
+    /// Write `parts` without waiting, behind what is queued, for a client
     /// whose output is limited: see [`ClientState::output_limited`].
     ///
     /// # Errors
     /// Returns an error if the connection fails.
-    pub fn write_now(&mut self, bytes: &[u8]) -> Result<()> {
+    pub fn write_now(&mut self, parts: &[Bytes]) -> Result<()> {
         match self {
-            ClientConn::Direct(conn) => conn.write_now(bytes),
-            ClientConn::Threaded(conn) => conn.push_now(bytes.to_vec()),
+            ClientConn::Direct(conn) => conn.write_now(parts),
+            ClientConn::Threaded(conn) => conn.push_now(parts.concat()),
         }
     }
 
@@ -1160,9 +1161,6 @@ async fn write_queued(
                 written_out(unwritten, reply.len());
                 replies.set(replies.get() - 1);
                 reply_written.notify_one();
-                // Out of the write, so other sockets on this thread still
-                // get their turn while this one takes reply after reply.
-                tokio::task::consume_budget().await;
                 written
             }
             // A subscriber's messages, among others: a stalled write
@@ -1178,6 +1176,9 @@ async fn write_queued(
         if written.is_err() {
             return;
         }
+        // Out of the write, so other sockets on this thread still get
+        // their turn while this one takes write after write.
+        tokio::task::consume_budget().await;
     }
 }
 

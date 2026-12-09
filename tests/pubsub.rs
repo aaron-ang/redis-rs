@@ -133,8 +133,8 @@ async fn a_subscriber_that_does_not_read_is_still_served() {
     // As Redis keeps reading a client whose output waits: its requests
     // are run, and an UNSUBSCRIBE stops later messages, while what was
     // published before it waits for the socket. Below the soft limit, so
-    // it is not closed.
-    const COUNT: usize = 4;
+    // it is not closed, and more than the sockets hold.
+    const COUNT: usize = 6;
     let port = common::start_server(None);
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();

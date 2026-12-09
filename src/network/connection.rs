@@ -353,20 +353,24 @@ impl Connection {
         self.input.read_requests(&mut self.stream, out).await
     }
 
-    /// Write the replies the socket did not take before.
+    /// Write the replies the socket did not take before. For a client
+    /// whose output is no longer limited, such as one that has left
+    /// subscribed mode, this waits as long as the client does not read,
+    /// as Redis sets no limit for a normal client.
     async fn flush_unsent(&mut self) -> Result<()> {
         self.stream.write_all_buf(&mut self.unsent).await?;
         self.unsent_len.store(0, Ordering::Release);
         Ok(())
     }
 
-    /// Write `bytes` without waiting, keeping what the socket does not
+    /// Write `parts` without waiting, keeping what the socket does not
     /// take in `unsent`, behind what is already there.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
-    pub fn write_now(&mut self, bytes: &[u8]) -> Result<()> {
-        self.write_slices_now(&mut [IoSlice::new(bytes)])
+    pub fn write_now(&mut self, parts: &[Bytes]) -> Result<()> {
+        let mut slices: Vec<IoSlice<'_>> = parts.iter().map(|part| IoSlice::new(part)).collect();
+        self.write_slices_now(&mut slices)
     }
 
     /// Write `reply` without waiting, keeping what the socket does not take

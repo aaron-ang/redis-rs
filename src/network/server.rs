@@ -271,7 +271,15 @@ impl Server {
         eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let reply = Value::Error(format!("ERR {parse_error}"));
-            let _ = self.conn.write_value(&reply).await;
+            if let ClientMode::Subscribed { subscriber } = &self.mode {
+                // Its limit still closes a subscriber that does not read.
+                tokio::select! {
+                    _ = self.conn.write_value(&reply) => {}
+                    () = subscriber.closed() => self.conn.abort(),
+                }
+            } else {
+                let _ = self.conn.write_value(&reply).await;
+            }
         }
     }
 
