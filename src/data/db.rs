@@ -1149,6 +1149,8 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<String>> {
         self.with_value_get_mut(key, |list: &mut ListRecord| {
+            // The count is the client's, so it must not size the buffer.
+            let count = count.min(list.len());
             let mut result = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(val) = list.pop_front() {

@@ -92,8 +92,10 @@ async fn ping(conn: &mut TcpStream) -> bool {
 async fn a_write_after_expiry_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut conn) = start(dir.path()).await;
-    // Already expired, so the test does not depend on timing.
-    assert_eq!(conn.call(&["SET", "k", "10", "PXAT", "1"]).await, ok());
+    // A `SET` with an expiry already past would store nothing, so let
+    // this one expire before the write.
+    assert_eq!(conn.call(&["SET", "k", "10", "PX", "1"]).await, ok());
+    tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(conn.call(&["RPUSH", "k", "a"]).await, int(1));
     drop(server);
 
@@ -111,7 +113,8 @@ async fn a_write_after_expiry_survives_a_restart() {
 async fn a_failed_write_after_expiry_logs_only_the_del() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut conn) = start(dir.path()).await;
-    assert_eq!(conn.call(&["SET", "s", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(conn.call(&["SET", "s", "v", "PX", "1"]).await, ok());
+    tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(conn.call(&["SET", "t", "v"]).await, ok());
     // As in Redis, BLPOP looks up `s`, dropping it, before it fails on `t`.
     let failed = conn.call(&["BLPOP", "s", "t", "0"]).await;

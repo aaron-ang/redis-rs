@@ -67,6 +67,13 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
         ),
         (&["ZREM", "z", "a", "nope"], int(1)),
         (&["DEL", "z", "nokey"], int(1)),
+        (&["RPUSH", "l", "a"], int(1)),
+        (&["LPOP", "l", "0"], array(vec![])),
+        (&["LPOP", "nokey", "1"], Value::NullArray),
+        // An expiry already past deletes the key instead, propagated as
+        // the `DEL` only if the key existed.
+        (&["SET", "nokey", "v", "PXAT", "1"], ok()),
+        (&["SET", "l", "v", "PXAT", "1"], ok()),
         (&["SET", "end", "1"], ok()),
     ];
     for (command, reply) in commands {
@@ -86,6 +93,8 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
         &["zadd", "g", "XX", "CH", "3479101030759983", "Palermo"],
         &["ZREM", "z", "a", "nope"],
         &["DEL", "z", "nokey"],
+        &["RPUSH", "l", "a"],
+        &["DEL", "l"],
         &["SET", "end", "1"],
     ] {
         expected.extend(encode(frame));
@@ -112,13 +121,26 @@ async fn writes_that_change_nothing_are_not_sent_to_replicas() {
         &["ZREM", "z", "nope"],
         &["DEL", "nokey"],
         &["LPOP", "nokey"],
+        &["SET", "nokey", "v", "PXAT", "1"],
     ] {
         assert_eq!(c.call(command).await, common::simple("QUEUED"));
     }
     assert_eq!(
         c.call(&["EXEC"]).await,
-        array(vec![int(0), int(0), int(0), Value::Null])
+        array(vec![int(0), int(0), int(0), Value::Null, ok()])
     );
+
+    // One that deletes a key is wrapped with the write before it.
+    assert_eq!(c.call(&["MULTI"]).await, ok());
+    for command in [&["SET", "m", "v"][..], &["SET", "m", "v", "PXAT", "1"]] {
+        assert_eq!(c.call(command).await, common::simple("QUEUED"));
+    }
+    assert_eq!(c.call(&["EXEC"]).await, array(vec![ok(), ok()]));
+    let mut expected = encode(&["MULTI"]);
+    for frame in [&["SET", "m", "v"][..], &["DEL", "m"], &["EXEC"]] {
+        expected.extend(encode(frame));
+    }
+    replica.expect_raw(&expected).await;
     assert_eq!(c.call(&["SET", "end", "2"]).await, ok());
     replica.expect_raw(encode(&["SET", "end", "2"])).await;
     c.finish().await;
