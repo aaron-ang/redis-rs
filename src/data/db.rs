@@ -925,7 +925,7 @@ impl Store {
                     // As Redis expires the key first: its `DEL` reaches
                     // replicas and the AOF even when this `DEL` removed
                     // nothing live, and so is not propagated itself.
-                    self.expired.borrow_mut().push((*key).to_owned());
+                    self.expired_dropped(key);
                 }
                 self.free_value(entry.value);
             }

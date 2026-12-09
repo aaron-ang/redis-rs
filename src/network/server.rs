@@ -36,7 +36,7 @@ use super::io_threads::{clock, ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encode_into, ParseError};
+use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
 
 /// How often a replica waiting for its snapshot is sent a newline, as
 /// Redis' replication cron does while it prepares one. More often under a
@@ -2058,14 +2058,24 @@ pub(crate) trait StoreCommands {
         let frame = (done.added + done.updated > 0 && !obey).then(|| {
             // `zadd key [options] hash member ...`, in lower case as Redis
             // writes it, with the options as received.
-            let mut parts = vec![Value::BufBulk(b"zadd".to_vec())];
-            parts.extend(args[..first].iter().map(|arg| Value::BufBulk(arg.to_vec())));
-            for &(hash, member) in &hashes {
-                parts.push(Value::Bulk(hash.to_string()));
-                parts.push(Value::Bulk(member.to_owned()));
+            // Written straight from the request's bytes, without copies.
+            let size = 16
+                + args[..first]
+                    .iter()
+                    .map(|arg| arg.len() + 16)
+                    .sum::<usize>()
+                + hashes.iter().map(|(_, m)| m.len() + 48).sum::<usize>();
+            let mut frame = Vec::with_capacity(size);
+            encode_header(b'*', 1 + first + 2 * hashes.len(), &mut frame);
+            encode_bulk_bytes(b"zadd", &mut frame);
+            for arg in &args[..first] {
+                encode_bulk_bytes(arg, &mut frame);
             }
-            let mut frame = Vec::new();
-            encode_into(&Value::Array(parts), &mut frame);
+            let mut digits = itoa::Buffer::new();
+            for &(hash, member) in &hashes {
+                encode_bulk_bytes(digits.format(hash).as_bytes(), &mut frame);
+                encode_bulk_bytes(member.as_bytes(), &mut frame);
+            }
             frame
         });
         Ok((reply, frame))
