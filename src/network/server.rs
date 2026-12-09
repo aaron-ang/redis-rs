@@ -1341,7 +1341,9 @@ impl Server {
         let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), gone);
         // Dropping the wait before it takes its element puts the element
         // back for other clients.
-        let Some(popped) = unless_closed(&mut self.conn, &mut self.hung_up, popped).await?? else {
+        let popped = unless_closed(&mut self.conn, &mut self.hung_up, popped).await??;
+        self.log.settle_wait(&self.config);
+        let Some(popped) = popped else {
             return Ok((None, false));
         };
         if popped.served {
@@ -1545,6 +1547,7 @@ impl Server {
             self.log.before_wait(&self.config),
         );
         let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await??;
+        self.log.settle_wait(&self.config);
 
         if entries.is_empty() {
             Ok(Value::NullArray)
@@ -2625,6 +2628,23 @@ impl Log {
             self.aof_owed = aof.appended();
         }
         start
+    }
+
+    /// Once a blocking command's wait ends, release its reply from the
+    /// `DEL`s it sent before waiting if they are written by now, perhaps
+    /// by another client's flush or the retry timer, so a later write in
+    /// its batch that fails does not turn this reply into the error.
+    fn settle_wait(&mut self, config: &Config) {
+        // Inside `EXEC` nothing waits, and `aof_owed` does not yet cover
+        // the block, which is appended when it ends.
+        if self.exec.is_some() {
+            return;
+        }
+        if let Some(aof) = &config.aof {
+            if self.logged && aof.flush_to(self.aof_owed).is_ok() {
+                self.logged = false;
+            }
+        }
     }
 
     /// What a blocking command runs before each wait: send the `DEL`s for
