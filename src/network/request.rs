@@ -73,7 +73,7 @@ impl Request {
 /// Byte layout of one frame, relative to its start.
 struct Frame {
     len: usize,
-    /// `(start, end)` of each bulk string's data. Empty for `*0` / `*-1`.
+    /// `(start, end)` of each bulk string's data. Empty for `*0` and negative counts.
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
 }
 
@@ -236,7 +236,8 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
             return Ok(None);
         };
         let Some(count) = count else {
-            // Null array: nothing to run.
+            // A null array, or any negative count: nothing to run, as
+            // Redis skips it.
             return Ok(Some(Frame {
                 len: pos,
                 parts: SmallVec::new(),
@@ -277,7 +278,7 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
 const INVALID_BULK_LEN: &str = "invalid bulk length";
 
 /// Parse a `<prefix><len>\r\n` header at `buf[start]`. Returns the length
-/// (`None` for `-1`) and the offset just past the header. A length above
+/// (`None` if negative) and the offset just past the header. A length above
 /// `max` is rejected, with Redis' error.
 fn parse_header(
     buf: &[u8],
@@ -487,6 +488,32 @@ mod tests {
         assert_eq!(result, Err(ParseError("invalid multibulk length")));
         let (result, _, _) = split(b"*2147483647\r\n");
         assert_eq!(result, Ok(0));
+    }
+
+    #[test]
+    fn negative_counts_are_skipped_by_both_parsers() {
+        let input = b"*-5\r\n*-9223372036854775808\r\n*1\r\n$4\r\nPING\r\n";
+        for mut parser in [RequestParser::default(), RequestParser::new(usize::MAX)] {
+            let mut buf = BytesMut::from(&input[..]);
+            let mut out = Vec::new();
+            assert_eq!(parser.split(&mut buf, &mut out), Ok(input.len()));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].name(), b"PING");
+            assert_eq!(out[0].offset(), input.len() - b"*1\r\n$4\r\nPING\r\n".len());
+        }
+        // A negative bulk length other than `-1` is still an error.
+        let (result, _, _) = split(b"*1\r\n$-5\r\n");
+        assert_eq!(result, Err(ParseError("invalid bulk length")));
+    }
+
+    #[test]
+    fn a_header_for_the_lowest_count_waits_for_its_crlf() {
+        let input = b"*-9223372036854775808\r\n";
+        for end in 0..input.len() {
+            let (result, _, rest) = split(&input[..end]);
+            assert_eq!(result, Ok(0), "prefix {end}");
+            assert_eq!(rest.as_ref(), &input[..end]);
+        }
     }
 
     #[test]
