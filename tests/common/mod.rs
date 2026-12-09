@@ -3,7 +3,13 @@
 // Each test crate uses only some of these helpers.
 #![allow(dead_code)]
 
-use std::{io::BufReader, net::TcpListener as StdTcpListener, rc::Rc, time::Duration};
+use std::{
+    io::BufReader,
+    net::TcpListener as StdTcpListener,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub use resp::Value;
 use tokio::{
@@ -34,6 +40,13 @@ pub fn start_server_with_aof(aof: impl FnOnce() -> AofWriter + Send + 'static) -
 pub fn start_server_with_repl_timeout(timeout: Duration) -> u16 {
     start(None, move |config| {
         config.replication = Rc::new(ReplicationHub::new(timeout));
+    })
+}
+
+/// Start a leader whose snapshot encodings each wait until `hold` is free.
+pub fn start_server_with_encoding_held(hold: Arc<Mutex<()>>) -> u16 {
+    start(None, move |config| {
+        config.replication = Rc::new(ReplicationHub::default().with_encoding_held(hold));
     })
 }
 

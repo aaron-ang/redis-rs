@@ -1,5 +1,6 @@
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
@@ -551,53 +552,62 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
     );
 }
 
+/// Read `field` from the leader's INFO.
+async fn info_field(leader: &mut TcpStream, field: &str) -> String {
+    let info = request(leader, &["INFO"]).await;
+    let prefix = format!("{field}:");
+    let line = info.lines().find_map(|l| l.strip_prefix(&prefix));
+    line.unwrap_or_else(|| panic!("{field} in INFO: {info}"))
+        .to_owned()
+}
+
 /// Replicas that ask for a full resync while a snapshot is being encoded
 /// share it, as Redis shares one `BGSAVE`, and each still gets every write
 /// made after the snapshot was taken.
 #[tokio::test]
+// The lock is what holds up the leader's encoding, on another thread.
+#[allow(clippy::await_holding_lock)]
 async fn replicas_syncing_at_once_share_one_snapshot() {
-    let leader_port = common::start_server(None);
+    let hold = Arc::new(Mutex::new(()));
+    let encoding_held = hold.lock().unwrap();
+    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
     let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
         .await
         .unwrap();
-    // Enough elements that encoding them outlasts the replicas' handshakes.
-    let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
-    let push: Vec<&str> = ["RPUSH", "big"]
-        .into_iter()
-        .chain(items.iter().map(String::as_str))
-        .collect();
-    for _ in 0..200 {
-        assert!(request(&mut leader, &push).await.starts_with(':'));
-    }
+    request(&mut leader, &["RPUSH", "l", "a", "b"]).await;
 
     let count = 3;
     let mut ports = Vec::new();
     for i in 0..count {
         ports.push(common::start_server(Some(leader_port)));
-        // Some writes land before a replica joins, some after.
-        sleep(Duration::from_millis(5)).await;
+        // Wait until the leader has the replica, so each write below lands
+        // after some replicas joined the snapshot and before others did.
+        for attempt in 0.. {
+            assert!(attempt < 250, "replica {i} never asked for a resync");
+            if info_field(&mut leader, "connected_slaves").await == (i + 1).to_string() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
         let key = format!("k{i}");
         assert_eq!(request(&mut leader, &["SET", &key, "v"]).await, "+OK\r\n");
     }
+    drop(encoding_held);
+
     for port in ports {
         let mut replica = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         for i in 0..count {
-            let key = format!("k{i}");
-            for _ in 0..500 {
-                if request(&mut replica, &["GET", &key]).await != "$-1\r\n" {
-                    break;
-                }
-                sleep(Duration::from_millis(20)).await;
-            }
-            assert_eq!(request(&mut replica, &["GET", &key]).await, "$1\r\nv\r\n");
+            assert_eq!(
+                wait_for_key(&mut replica, &format!("k{i}")).await,
+                "$1\r\nv\r\n"
+            );
         }
         assert_eq!(
-            request(&mut replica, &["LLEN", "big"]).await,
-            ":2000000\r\n"
+            request(&mut replica, &["LRANGE", "l", "0", "-1"]).await,
+            "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
         );
     }
-    let info = request(&mut leader, &["INFO"]).await;
-    assert!(info.contains("rdb_saves:1\r\n"), "{info}");
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
     // Each acknowledges the leader's offset, so each counted from the
     // snapshot's offset and missed no write.
     request(&mut leader, &["SET", "last", "v"]).await;

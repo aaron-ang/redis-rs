@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ahash::RandomState;
@@ -147,12 +147,43 @@ impl Drop for SharedSnapshot {
 /// taken, which a replica that joins it must apply after it.
 struct PendingSync {
     snapshot: Weak<SharedSnapshot>,
-    backlog: Vec<Bytes>,
-    /// Bytes in `backlog`.
+    /// The writes, in chunks of about `BACKLOG_CHUNK` bytes, so a replica
+    /// that joins takes a few chunks rather than one message per write.
+    chunks: Vec<Bytes>,
+    /// The writes after the last chunk.
+    tail: Vec<u8>,
+    /// Bytes in `chunks` and `tail`.
     len: usize,
 }
 
+/// Bytes per chunk of a pending snapshot's backlog.
+const BACKLOG_CHUNK: usize = 64 * 1024;
+
 impl PendingSync {
+    fn new(snapshot: &Rc<SharedSnapshot>) -> Self {
+        Self {
+            snapshot: Rc::downgrade(snapshot),
+            chunks: Vec::new(),
+            tail: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, msg: &[u8]) {
+        self.len += msg.len();
+        self.tail.extend_from_slice(msg);
+        if self.tail.len() >= BACKLOG_CHUNK {
+            self.chunks
+                .push(Bytes::from(std::mem::take(&mut self.tail)));
+        }
+    }
+
+    /// The writes since the snapshot, for a replica that joins it.
+    fn backlog(&self) -> impl Iterator<Item = Bytes> + '_ {
+        let tail = (!self.tail.is_empty()).then(|| Bytes::copy_from_slice(&self.tail));
+        self.chunks.iter().cloned().chain(tail)
+    }
+
     /// The snapshot, if a replica may still join it: while some replica
     /// waits for it and it is still being encoded.
     fn joinable(&self) -> Option<Rc<SharedSnapshot>> {
@@ -175,6 +206,8 @@ pub struct ReplicationHub {
     pending: RefCell<Option<PendingSync>>,
     /// Snapshots encoded so far: `rdb_saves`.
     rdb_saves: Cell<usize>,
+    /// Held by a test to hold up every snapshot encoding until it lets go.
+    encoding_hold: Option<Arc<Mutex<()>>>,
 }
 
 impl Default for ReplicationHub {
@@ -195,7 +228,17 @@ impl ReplicationHub {
             acked: Notify::default(),
             pending: RefCell::default(),
             rdb_saves: Cell::default(),
+            encoding_hold: None,
         }
+    }
+
+    /// This hub, with each snapshot encoding waiting until `hold` is free,
+    /// so a test can have several replicas share one encoding.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_encoding_held(mut self, hold: Arc<Mutex<()>>) -> Self {
+        self.encoding_hold = Some(hold);
+        self
     }
 
     /// Write `bytes` to a replica, failing if it takes none of them for
@@ -237,8 +280,7 @@ impl ReplicationHub {
         // A copy, so queued messages do not pin the sender's read buffer.
         let msg = Bytes::copy_from_slice(msg);
         if let Some(pending) = pending.as_mut() {
-            pending.len += msg.len();
-            pending.backlog.push(msg.clone());
+            pending.push(&msg);
         }
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
@@ -277,6 +319,13 @@ impl ReplicationHub {
         self.rdb_saves.get()
     }
 
+    /// Replicas connected, whether or not their snapshot has been sent:
+    /// `connected_slaves`.
+    #[must_use]
+    pub fn num_replicas(&self) -> usize {
+        self.replicas.borrow().len()
+    }
+
     /// Add a replica that asks for a full resync, and return its ID, its
     /// feed and the snapshot to send it. If a snapshot is being encoded,
     /// the replica shares it and its feed starts with the writes published
@@ -288,9 +337,15 @@ impl ReplicationHub {
         &self,
         snapshot: impl FnOnce() -> Snapshot,
     ) -> (usize, ReplicaFeed, Rc<SharedSnapshot>) {
+        let hold = self.encoding_hold.clone();
         self.full_sync_with(|| {
             let snapshot = snapshot();
-            move |cancelled: &AtomicBool| snapshot.into_rdb(cancelled)
+            move |cancelled: &AtomicBool| {
+                if let Some(hold) = hold {
+                    drop(hold.lock());
+                }
+                snapshot.into_rdb(cancelled)
+            }
         })
     }
 
@@ -305,31 +360,31 @@ impl ReplicationHub {
     {
         let pending = self.pending.borrow();
         if let Some((shared, pending)) = pending.as_ref().and_then(|p| Some((p.joinable()?, p))) {
-            let (id, feed) = self.register(&pending.backlog, pending.len);
+            let (id, feed) = self.register(pending.backlog(), pending.len);
             return (id, feed, shared);
         }
         drop(pending);
-        let (id, feed) = self.register(&[], 0);
+        let (id, feed) = self.register([], 0);
         // Taken before anything yields, so it holds every write up to the
         // offset and none after it.
         let shared = SharedSnapshot::encode(encoder(), self.offset.get());
         self.rdb_saves.set(self.rdb_saves.get() + 1);
-        *self.pending.borrow_mut() = Some(PendingSync {
-            snapshot: Rc::downgrade(&shared),
-            backlog: Vec::new(),
-            len: 0,
-        });
+        *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
         (id, feed, shared)
     }
 
     /// Add a replica whose feed starts with `backlog`, of `len` bytes.
-    fn register(&self, backlog: &[Bytes], len: usize) -> (usize, ReplicaFeed) {
+    fn register(
+        &self,
+        backlog: impl IntoIterator<Item = Bytes>,
+        len: usize,
+    ) -> (usize, ReplicaFeed) {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let (sender, rx) = mpsc::unbounded_channel();
         for msg in backlog {
             // Cannot fail: `rx` is still here.
-            let _ = sender.send(msg.clone());
+            let _ = sender.send(msg);
         }
         let state = Rc::new(FeedState {
             queued: Cell::new(len),
@@ -506,6 +561,28 @@ mod tests {
         gate.send(()).unwrap();
         assert_eq!(&first_snapshot.rdb().await.unwrap()[..], b"rdb");
         assert_eq!(&second_snapshot.rdb().await.unwrap()[..], b"rdb");
+    }
+
+    /// A backlog of many writes reaches a joining replica whole and in
+    /// order, in a few chunks rather than one message per write.
+    #[tokio::test]
+    async fn a_long_backlog_reaches_a_joining_replica_in_chunks() {
+        let hub = ReplicationHub::default();
+        let (gate, encoder) = gated(b"rdb");
+        let (_, mut first, _snapshot) = hub.full_sync_with(|| encoder);
+        let writes: Vec<String> = (0..20_000).map(|i| format!("write{i};")).collect();
+        for write in &writes {
+            hub.publish(write.as_bytes());
+        }
+        let (_, mut second, _) = hub.full_sync_with(|| -> Encoder { panic!("not shared") });
+        hub.publish(b"after");
+        gate.send(()).unwrap();
+
+        let expected = writes.concat() + "after";
+        assert!(second.rx.len() < writes.len() / 100);
+        assert_eq!(second.state.queued.get(), expected.len());
+        assert_eq!(queued(&mut second), expected.as_bytes());
+        assert_eq!(queued(&mut first), expected.as_bytes());
     }
 
     /// Once a snapshot is encoded, a replica asking for a full resync gets

@@ -641,9 +641,11 @@ impl Server {
 
     fn handle_info(&self) -> Value {
         let value = format!(
-            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}\r\nrdb_saves:{}",
+            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}\r\n\
+             connected_slaves:{}\r\nrdb_saves:{}",
             self.config.role,
             self.config.replication.offset(),
+            self.config.replication.num_replicas(),
             self.config.replication.rdb_saves()
         );
         Value::Bulk(value)
