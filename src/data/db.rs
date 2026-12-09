@@ -26,6 +26,7 @@ use crate::geo::{decode, get_distance};
 use crate::types::{RedisError, XReadBlockType};
 
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
+use super::list::ListRecord;
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
@@ -33,14 +34,16 @@ use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
 /// A stored value. Every variant is behind an `Arc`, so a snapshot (see
 /// [`Store::snapshot`]) copies a pointer per key instead of the data. The
 /// containers are copy-on-write: a write to one that a snapshot still
-/// shares clones it first (see `ValueVariant::from_value_mut`). The `Arc`s
-/// also keep map buckets, which mostly hold strings, one cache line.
+/// shares clones it first (see `ValueVariant::from_value_mut`). A list is
+/// chunked, so its clone shares all but the chunks written; a sorted set or
+/// stream is cloned whole. The `Arc`s also keep map buckets, which mostly
+/// hold strings, one cache line.
 #[derive(Clone)]
 pub enum Value {
     /// Shared so replies can send it without copying.
     String(Arc<[u8]>),
     Stream(Arc<StreamRecord>),
-    List(Arc<VecDeque<String>>),
+    List(Arc<ListRecord>),
     SortedSet(Arc<SortedSetRecord>),
 }
 
@@ -646,7 +649,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn rpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
-        let len = self.with_value_mut(key, |list: &mut VecDeque<String>| {
+        let len = self.with_value_mut(key, |list: &mut ListRecord| {
             for element in elements {
                 list.push_back(element.to_string());
             }
@@ -734,7 +737,7 @@ impl Store {
     /// Pop from the first non-empty list of `keys`, in order.
     fn pop_first(&self, keys: &[&str]) -> Result<Option<(String, String)>> {
         for &key in keys {
-            let popped = self.with_value_get_mut(key, |list: &mut VecDeque<String>| {
+            let popped = self.with_value_get_mut(key, |list: &mut ListRecord| {
                 let popped = list.pop_front();
                 let changed = popped.is_some();
                 Ok((popped, changed))
@@ -749,7 +752,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<String>> {
-        self.with_value_get_mut(key, |list: &mut VecDeque<String>| {
+        self.with_value_get_mut(key, |list: &mut ListRecord| {
             let mut result = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(val) = list.pop_front() {
@@ -766,7 +769,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
-        let len = self.with_value_mut(key, |list: &mut VecDeque<String>| {
+        let len = self.with_value_mut(key, |list: &mut ListRecord| {
             for element in elements {
                 list.push_front(element.to_string());
             }
@@ -797,7 +800,7 @@ impl Store {
             usize::try_from(start).unwrap_or_default(),
             usize::try_from(end).unwrap_or_default(),
         );
-        Ok(list.range(start..=end).map(ToOwned::to_owned).collect())
+        Ok(list.range(start, end))
     }
 
     /// # Errors
@@ -2101,7 +2104,7 @@ mod tests {
         store.entries.borrow_mut().insert(
             Key::from("l"),
             Entry::new(
-                Value::List(Arc::new(VecDeque::from(["a".to_owned()]))),
+                Value::List(Arc::new(ListRecord::from(["a".to_owned()]))),
                 past,
             ),
         );
@@ -2329,6 +2332,29 @@ mod tests {
     }
 
     #[test]
+    fn a_write_to_a_shared_list_copies_only_the_ends_it_touches() {
+        let store = Store::default();
+        let items: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+        store.rpush("l", &refs).unwrap();
+        let snapshot = store.snapshot();
+        store.rpush("l", &["back"]).unwrap();
+        store.lpush("l", &["front"]).unwrap();
+        assert_eq!(store.lpop("l", 2).unwrap(), ["front", "0"]);
+        let entries = store.entries.borrow();
+        let (Value::List(stored), Value::List(taken)) =
+            (&entries["l"].value, &snapshot.0[0].1.value)
+        else {
+            panic!("l is not a list")
+        };
+        // At most the first and last chunks differ from the snapshot's.
+        assert!(stored.chunks_not_shared_with(taken) <= 2);
+        assert!(taken.chunks_not_shared_with(stored) <= 2);
+        assert_eq!(taken.len(), 10_000);
+        assert!(taken.iter().eq(items.iter()));
+    }
+
+    #[test]
     fn removing_nothing_does_not_copy_a_shared_set() {
         let store = Store::default();
         store.zadd("z", &[(1.0, "m")]).unwrap();
@@ -2372,6 +2398,12 @@ mod tests {
         store.rpush("list", &refs).unwrap();
         let members: Vec<(f64, &str)> = (0..).map(f64::from).zip(refs.iter().copied()).collect();
         store.zadd("zset", &members).unwrap();
+        for i in 1..=1_000_000 {
+            let fields = vec![("field".to_owned(), "value".to_owned())];
+            store
+                .add_stream_entry("stream", &format!("{i}-1"), fields)
+                .unwrap();
+        }
 
         let start = Instant::now();
         let snapshot = store.snapshot();
@@ -2380,11 +2412,70 @@ mod tests {
         store.rpush("list", &["x"]).unwrap();
         eprintln!("first write to a shared list: {:?}", start.elapsed());
         let start = Instant::now();
+        store.zadd("zset", &[(0.5, "x")]).unwrap();
+        eprintln!("first write to a shared sorted set: {:?}", start.elapsed());
+        let start = Instant::now();
+        store
+            .add_stream_entry("stream", "*", vec![("f".to_owned(), "v".to_owned())])
+            .unwrap();
+        eprintln!("first write to a shared stream: {:?}", start.elapsed());
+        let start = Instant::now();
         let rdb = snapshot.into_rdb(&AtomicBool::new(false)).unwrap();
         eprintln!(
             "encoding, off it: {:?} for {} bytes",
             start.elapsed(),
             rdb.len()
         );
+    }
+
+    /// Prints what list commands cost with no snapshot holding the list.
+    /// Run it with
+    /// `cargo test --release --lib -- --ignored --nocapture list_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn list_cost() {
+        const N: u32 = 2_000_000;
+        fn time(what: &str, ops: u32, f: impl FnOnce()) {
+            let start = Instant::now();
+            f();
+            eprintln!("{what}: {:?} per call", start.elapsed() / ops);
+        }
+        let store = Store::default();
+        time("RPUSH of one element", N, || {
+            for _ in 0..N {
+                store.rpush("l", &["element"]).unwrap();
+            }
+        });
+        time("LPUSH of one element", N, || {
+            for _ in 0..N {
+                store.lpush("l", &["element"]).unwrap();
+            }
+        });
+        time("LRANGE of 100 elements", N / 10, || {
+            for _ in 0..N / 10 {
+                store.lrange("l", 0, 99).unwrap();
+            }
+        });
+        time("LRANGE of 100 elements from the middle", N / 10, || {
+            for _ in 0..N / 10 {
+                store.lrange("l", 2_000_000, 2_000_099).unwrap();
+            }
+        });
+        time("LPOP until empty", 2 * N, || {
+            for _ in 0..2 * N {
+                store.lpop("l", 1).unwrap();
+            }
+        });
+        // A list whose length is a multiple of any chunk size up to 1024,
+        // so each LPUSH may start a chunk and each LPOP drop it.
+        let items: Vec<String> = (0..1024).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+        store.rpush("l", &refs).unwrap();
+        time("LPUSH then LPOP at a chunk boundary", N, || {
+            for _ in 0..N {
+                store.lpush("l", &["element"]).unwrap();
+                store.lpop("l", 1).unwrap();
+            }
+        });
     }
 }

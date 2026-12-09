@@ -12,7 +12,7 @@ mod save;
 
 pub(super) use save::save;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -22,6 +22,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 
 use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64, read_utf8};
 use self::packed::{listpack, ziplist, Element};
+use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord};
 use super::{Entry, Value};
@@ -147,18 +148,20 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
         )),
         TYPE_LIST_ZIPLIST => Value::List(Arc::new(utf8_all(ziplist(&read_bytes(r)?)?)?)),
         TYPE_LIST_QUICKLIST => {
-            let mut list = VecDeque::new();
+            let mut list = ListRecord::default();
             for _ in 0..read_len(r)? {
-                list.extend(utf8_all(ziplist(&read_bytes(r)?)?)?);
+                list.extend(utf8_all::<Vec<_>>(ziplist(&read_bytes(r)?)?)?);
             }
             Value::List(Arc::new(list))
         }
         TYPE_LIST_QUICKLIST_2 => {
-            let mut list = VecDeque::new();
+            let mut list = ListRecord::default();
             for _ in 0..read_len(r)? {
                 match read_len(r)? {
                     QUICKLIST_NODE_PLAIN => list.push_back(read_utf8(r)?),
-                    QUICKLIST_NODE_PACKED => list.extend(utf8_all(listpack(&read_bytes(r)?)?)?),
+                    QUICKLIST_NODE_PACKED => {
+                        list.extend(utf8_all::<Vec<_>>(listpack(&read_bytes(r)?)?)?);
+                    }
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
             }
@@ -190,7 +193,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
     })
 }
 
-fn utf8_all(elements: Vec<Element>) -> Result<VecDeque<String>> {
+fn utf8_all<C: FromIterator<String>>(elements: Vec<Element>) -> Result<C> {
     elements.into_iter().map(Element::into_utf8).collect()
 }
 
