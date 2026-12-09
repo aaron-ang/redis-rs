@@ -1676,6 +1676,13 @@ impl Log {
                 // gone in either order.
                 let mut prefix = if expired.is_empty() {
                     Vec::new()
+                } else if self.exec.is_some() {
+                    // One `DEL` per key, as Redis sends inside a
+                    // transaction, so each counts toward its wrap.
+                    expired
+                        .iter()
+                        .flat_map(|key| del_frame(std::slice::from_ref(key)))
+                        .collect()
                 } else {
                     del_frame(&expired)
                 };
@@ -1699,7 +1706,7 @@ impl Log {
             // runs during `EXEC`, so no cancelled `BLPOP` puts one back.
             debug_assert!(lists.effects.is_empty(), "list effects inside EXEC");
             block.extend_from_slice(&frame);
-            // Redis sends a `DEL` per expired key, so each counts.
+            // A `DEL` frame per expired key, then the write's.
             *ops += expired.len() + usize::from(is_write);
             return;
         }

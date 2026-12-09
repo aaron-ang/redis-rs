@@ -574,6 +574,41 @@ async fn exec_propagates_its_writes_inside_multi_and_exec() {
     client.finish().await;
 }
 
+/// A command in a transaction that drops several expired keys sends a
+/// `DEL` for each, inside `MULTI` and `EXEC`, as Redis does.
+#[tokio::test]
+async fn expired_keys_dropped_in_exec_send_a_del_each_inside_the_wrap() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = Client::connect(leader_port).await;
+
+    assert_eq!(client.call(&["SET", "e1", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "e2", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
+    replica.read_until(&encode(&["SET", "sync", "1"])).await;
+
+    let replies = transaction(&mut client, &[&["KEYS", "e*"]]).await;
+    assert_eq!(replies, array(vec![array(vec![])]));
+    // The keys are dropped in no set order.
+    let wrapped = |first: &str, second: &str| {
+        [
+            encode(&["MULTI"]),
+            encode(&["DEL", first]),
+            encode(&["DEL", second]),
+            encode(&["EXEC"]),
+        ]
+        .concat()
+    };
+    let (one, other) = (wrapped("e1", "e2"), wrapped("e2", "e1"));
+    let sent = replica.read_exact(one.len()).await;
+    assert!(
+        sent == one || sent == other,
+        "{:?}",
+        String::from_utf8_lossy(&sent)
+    );
+    client.finish().await;
+}
+
 /// A real replica applies a transaction the leader sends inside `MULTI`
 /// and `EXEC`, and acknowledges the offset after it, wrap included.
 #[tokio::test]
