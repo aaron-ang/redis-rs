@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::types::RedisError;
+use crate::types::{quotable, Command, RedisError};
 
 /// A sorted set score. NaN is rejected, as Redis does, since it has no order.
 pub(crate) fn parse_score(arg: &Bytes) -> Result<f64> {
@@ -15,6 +15,51 @@ pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
     match std::str::from_utf8(arg) {
         Ok(s) => Ok(s),
         Err(_) => bail!("ERR invalid UTF-8 in argument"),
+    }
+}
+
+/// The command's name as Redis quotes it in errors: lowercase, and with
+/// its subcommand after a `|`, as `config|get`.
+pub(crate) fn command_name(command: Command, args: &[Bytes]) -> String {
+    let sub = args.first().and_then(|name| command.subcommand(name));
+    match sub {
+        Some((name, _)) if command.has_subcommands() => name.to_owned(),
+        _ => command.to_string().to_ascii_lowercase(),
+    }
+}
+
+/// Check the number of arguments against the command's arity, as Redis
+/// does before running any command, and that its subcommand exists.
+pub(crate) fn check_arity(command: Command, args: &[Bytes]) -> Result<()> {
+    let arity = match args.first() {
+        Some(name) if command.has_subcommands() => match command.subcommand(name) {
+            Some((_, arity)) => arity,
+            None => bail!(RedisError::UnknownSubcommand(quotable(name), command)),
+        },
+        _ => command.arity(),
+    };
+    // Counting the name, as Redis does.
+    let words = i64::try_from(args.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(1);
+    let arity = i64::from(arity);
+    if (arity > 0 && words != arity) || words < -arity {
+        bail!(RedisError::WrongArity(command_name(command, args)))
+    }
+    Ok(())
+}
+
+/// Name the command in an arity error a handler raised.
+pub(crate) fn name_arity_error(
+    error: anyhow::Error,
+    command: Command,
+    args: &[Bytes],
+) -> anyhow::Error {
+    match error.downcast_ref::<RedisError>() {
+        Some(RedisError::InvalidArgument) => {
+            RedisError::WrongArity(command_name(command, args)).into()
+        }
+        _ => error,
     }
 }
 
@@ -60,6 +105,69 @@ mod tests {
 
     fn bulk(s: &'static str) -> Bytes {
         Bytes::from_static(s.as_bytes())
+    }
+
+    fn arity_error(command: Command, args: &[Bytes]) -> String {
+        check_arity(command, args).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn arity_errors_name_the_command_in_lowercase() {
+        assert_eq!(
+            arity_error(Command::XAdd, &[bulk("s")]),
+            "ERR wrong number of arguments for 'xadd' command"
+        );
+        assert_eq!(
+            arity_error(Command::Get, &[bulk("a"), bulk("b")]),
+            "ERR wrong number of arguments for 'get' command"
+        );
+        assert_eq!(
+            arity_error(Command::BLPop, &[bulk("a")]),
+            "ERR wrong number of arguments for 'blpop' command"
+        );
+        assert!(check_arity(Command::Get, &[bulk("a")]).is_ok());
+        assert!(check_arity(Command::Del, &[bulk("a"), bulk("b"), bulk("c")]).is_ok());
+    }
+
+    #[test]
+    fn arity_errors_name_the_subcommand() {
+        assert_eq!(
+            arity_error(Command::Config, &[bulk("GET")]),
+            "ERR wrong number of arguments for 'config|get' command"
+        );
+        assert_eq!(
+            arity_error(Command::Acl, &[bulk("whoami"), bulk("x")]),
+            "ERR wrong number of arguments for 'acl|whoami' command"
+        );
+        // Without a subcommand, the command itself is short.
+        assert_eq!(
+            arity_error(Command::Config, &[]),
+            "ERR wrong number of arguments for 'config' command"
+        );
+        assert!(check_arity(Command::Config, &[bulk("get"), bulk("dir")]).is_ok());
+    }
+
+    #[test]
+    fn unknown_subcommand_is_reported_before_arity() {
+        assert_eq!(
+            arity_error(Command::Config, &[bulk("foo")]),
+            "ERR unknown subcommand 'foo'. Try CONFIG HELP."
+        );
+    }
+
+    #[test]
+    fn handler_arity_errors_get_the_command_name() {
+        let named = name_arity_error(
+            RedisError::InvalidArgument.into(),
+            Command::Config,
+            &[bulk("get")],
+        );
+        assert_eq!(
+            named.to_string(),
+            "ERR wrong number of arguments for 'config|get' command"
+        );
+        let other = name_arity_error(RedisError::SyntaxError.into(), Command::Get, &[]);
+        assert_eq!(other.to_string(), "ERR syntax error");
     }
 
     #[test]

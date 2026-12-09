@@ -77,6 +77,81 @@ impl Command {
         )
     }
 
+    /// Redis' arity: the exact number of words, counting the name, or, if
+    /// negative, the least number. For a command with subcommands, see
+    /// [`Command::subcommand`].
+    #[must_use]
+    pub fn arity(self) -> i32 {
+        match self {
+            Command::DbSize
+            | Command::Discard
+            | Command::Exec
+            | Command::Multi
+            | Command::Unwatch => 1,
+            Command::Echo
+            | Command::Get
+            | Command::Incr
+            | Command::Keys
+            | Command::LLen
+            | Command::Select
+            | Command::Type
+            | Command::ZCard => 2,
+            Command::Publish | Command::Wait | Command::ZScore => 3,
+            Command::LRange => 4,
+            Command::Cmd
+            | Command::FlushAll
+            | Command::Info
+            | Command::Ping
+            | Command::ReplConf
+            | Command::Unsubscribe => -1,
+            Command::Acl
+            | Command::Auth
+            | Command::Config
+            | Command::Del
+            | Command::GeoPos
+            | Command::LPop
+            | Command::Subscribe
+            | Command::Watch => -2,
+            Command::BLPop
+            | Command::LPush
+            | Command::PSync
+            | Command::RPush
+            | Command::Set
+            | Command::ZRank
+            | Command::ZRem => -3,
+            Command::GeoDist
+            | Command::XRange
+            | Command::XRead
+            | Command::XRevRange
+            | Command::ZAdd
+            | Command::ZRange => -4,
+            Command::GeoAdd | Command::XAdd => -5,
+            Command::GeoSearch => -7,
+        }
+    }
+
+    /// Whether the first argument names a subcommand.
+    #[must_use]
+    pub fn has_subcommands(self) -> bool {
+        matches!(self, Command::Acl | Command::Config)
+    }
+
+    /// The full name and arity of a subcommand, as Redis has them. Every
+    /// subcommand Redis has is listed, so one not implemented here passes
+    /// the arity check and reaches the handler, which reports it.
+    #[must_use]
+    pub fn subcommand(self, name: &[u8]) -> Option<(&'static str, i32)> {
+        let prefix = match self {
+            Command::Acl => "acl|",
+            Command::Config => "config|",
+            _ => return None,
+        };
+        SUBCOMMANDS.iter().copied().find(|(full, _)| {
+            full.strip_prefix(prefix)
+                .is_some_and(|sub| sub.as_bytes().eq_ignore_ascii_case(name))
+        })
+    }
+
     /// Whether the command can wait for other clients or replicas.
     #[must_use]
     pub fn may_block(self) -> bool {
@@ -84,25 +159,81 @@ impl Command {
     }
 }
 
+/// The arguments an unknown command is quoted with, formatted as Redis
+/// does: each in quotes and followed by a space, stopping once 128 bytes
+/// are written. Empty when there are none.
+/// Redis' subcommands of [`Command::has_subcommands`] commands, with
+/// their arities.
+const SUBCOMMANDS: &[(&str, i32)] = &[
+    ("acl|cat", -2),
+    ("acl|deluser", -3),
+    ("acl|dryrun", -4),
+    ("acl|genpass", -2),
+    ("acl|getuser", 3),
+    ("acl|help", 2),
+    ("acl|list", 2),
+    ("acl|load", 2),
+    ("acl|log", -2),
+    ("acl|save", 2),
+    ("acl|setuser", -3),
+    ("acl|users", 2),
+    ("acl|whoami", 2),
+    ("config|get", -3),
+    ("config|help", 2),
+    ("config|resetstat", 2),
+    ("config|rewrite", 2),
+    ("config|set", -4),
+];
+
 #[derive(Debug)]
 pub struct QuotedArgs(pub Vec<String>);
 
+/// How much of a name or argument Redis quotes in an error.
+const QUOTED_MAX: usize = 128;
+
 impl fmt::Display for QuotedArgs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let formatted: String = self
-            .0
-            .iter()
-            .map(|s| format!("'{s}'"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        write!(f, "{formatted}")
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut quoted = String::new();
+        for arg in &self.0 {
+            if quoted.len() >= QUOTED_MAX {
+                break;
+            }
+            let arg = truncate(arg, QUOTED_MAX - quoted.len());
+            quoted.push('\'');
+            quoted.push_str(arg);
+            quoted.push_str("' ");
+        }
+        write!(f, ", with args beginning with: {quoted}")
     }
+}
+
+/// Text from a client, made safe to quote in an error reply: at most 128
+/// bytes, as Redis' `%.128s`, with line breaks turned into spaces.
+#[must_use]
+pub fn quotable(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    truncate(&text, QUOTED_MAX).replace(['\r', '\n'], " ")
+}
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a character.
+fn truncate(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[derive(Error, Debug)]
 pub enum RedisError {
-    #[error("ERR unknown command '{0}', with args beginning with: {1}")]
+    #[error("ERR unknown command '{0}'{1}")]
     UnknownCommand(String, QuotedArgs),
+    /// The subcommand, then the command in uppercase.
+    #[error("ERR unknown subcommand '{0}'. Try {1} HELP.")]
+    UnknownSubcommand(String, Command),
     #[error("ERR syntax error")]
     SyntaxError,
     #[error("READONLY You can't write against a read only replica.")]
@@ -111,8 +242,13 @@ pub enum RedisError {
     ExecAbort,
     #[error("MISCONF Errors writing to the AOF file: {0}")]
     AofWrite(String),
-    #[error("ERR wrong number of arguments for command")]
+    /// Raised by a handler, which does not know its command's name.
+    /// `Server::execute` turns it into `WrongArity`.
+    #[error("ERR wrong number of arguments")]
     InvalidArgument,
+    /// The command's name as Redis spells it, such as `xadd` or `config|get`.
+    #[error("ERR wrong number of arguments for '{0}' command")]
+    WrongArity(String),
     #[error("ERR value is not an integer or out of range")]
     InvalidInteger,
     #[error("ERR value is not a valid float")]
