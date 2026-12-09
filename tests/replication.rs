@@ -843,41 +843,27 @@ async fn a_replica_retries_a_leader_that_stalls() {
 /// A replica waiting for its snapshot is sent newlines while it encodes,
 /// so it does not mistake a slow snapshot for a stalled leader.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn a_replica_waiting_for_its_snapshot_hears_newlines() {
-    // So short that the keepalive, a quarter of it, comes many times over
-    // before a snapshot this size is encoded.
-    let leader_port = common::start_server_with_repl_timeout(Duration::from_millis(20));
-    let mut client = Client::connect(leader_port).await;
-    // Enough elements that encoding them takes many keepalive periods.
-    let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
-    let push: Vec<&str> = ["RPUSH", "big"]
-        .into_iter()
-        .chain(items.iter().map(String::as_str))
-        .collect();
-    for i in 1..=200 {
-        assert_eq!(client.call(&push).await, int(i * 10_000));
-    }
-
-    let mut replica = Client::connect(leader_port).await;
-    replica.send(&["PSYNC", "?", "-1"]).await;
-    replica.read_until(b"FULLRESYNC").await;
+    let hold = Arc::new(Mutex::new(()));
+    let encoding_held = hold.lock().unwrap();
+    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let mut replica = fake_replica(leader_port).await;
     replica.read_until(b"\r\n").await;
-    let start = Instant::now();
+    // The snapshot cannot be encoded yet, so the first byte to come is a
+    // keepalive newline, a second after the FULLRESYNC.
+    assert_eq!(replica.read_until(b"\n").await, b"\n");
+    drop(encoding_held);
+
     let before_rdb = replica.read_until(b"$").await;
-    let waited = start.elapsed();
-    let newlines = &before_rdb[..before_rdb.len() - 1];
     assert!(
-        newlines.iter().all(|&b| b == b'\n'),
+        before_rdb[..before_rdb.len() - 1]
+            .iter()
+            .all(|&b| b == b'\n'),
         "only newlines may come before the snapshot: {:?}",
         String::from_utf8_lossy(&before_rdb)
     );
-    // A machine fast enough to encode within a few keepalive periods may
-    // see none; one that waited ten periods must have had some.
-    assert!(
-        !newlines.is_empty() || waited < Duration::from_millis(50),
-        "no newlines in the {waited:?} before the snapshot"
-    );
-    client.finish().await;
+    Client::connect(leader_port).await.finish().await;
 }
 
 /// A command from the leader that fails on the replica is skipped, as in
