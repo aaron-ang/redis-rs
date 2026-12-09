@@ -1796,21 +1796,36 @@ fn set_args(args: &[Bytes]) -> Result<(&str, &[u8], Option<SystemTime>)> {
     let key = args.bulk(0)?;
     let value: &[u8] = &args[1];
 
-    let expiry = match args.get(2) {
-        Some(option) => {
-            let start = if option.eq_ignore_ascii_case(b"px") {
-                SystemTime::now()
-            } else if option.eq_ignore_ascii_case(b"pxat") {
+    // As in Redis, every option is read before the expiry is: a repeated
+    // `PX` or `PXAT` replaces the one before, and mixing them is an error.
+    let mut option = None;
+    for pair in args[2..].chunks(2) {
+        let absolute = if pair[0].eq_ignore_ascii_case(b"px") {
+            false
+        } else if pair[0].eq_ignore_ascii_case(b"pxat") {
+            true
+        } else {
+            bail!(RedisError::SyntaxError)
+        };
+        match (pair.get(1), option) {
+            (Some(value), None) => option = Some((absolute, value)),
+            (Some(value), Some((before, _))) if before == absolute => {
+                option = Some((absolute, value));
+            }
+            _ => bail!(RedisError::SyntaxError),
+        }
+    }
+
+    let expiry = match option {
+        Some((absolute, value)) => {
+            let start = if absolute {
                 UNIX_EPOCH
             } else {
-                bail!(RedisError::SyntaxError)
+                SystemTime::now()
             };
-            let ms = match args.get(3) {
-                Some(arg) => arg_str(arg)?
-                    .parse::<i64>()
-                    .map_err(|_| RedisError::InvalidInteger)?,
-                None => bail!(RedisError::SyntaxError),
-            };
+            let ms = arg_str(value)?
+                .parse::<i64>()
+                .map_err(|_| RedisError::InvalidInteger)?;
             // The absolute time must fit `PXAT`, as replicas parse it.
             let expiry = u64::try_from(ms)
                 .ok()

@@ -307,3 +307,33 @@ async fn command_takes_redis_subcommands() {
     }
     c.finish().await;
 }
+
+/// `SET` reads every argument after the value as an option, as Redis does:
+/// anything else is a syntax error, found before a bad expiry, and a
+/// repeated `PX` or `PXAT` replaces the one before.
+#[tokio::test]
+async fn set_checks_every_option_as_redis() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for command in [
+        &["SET", "k", "v", "PX", "100", "junk"][..],
+        &["SET", "k", "v", "PXAT", "0", "junk"],
+        &["SET", "k", "v", "PX", "x", "junk"],
+        &["SET", "k", "v", "PX", "100", "PXAT", "9999999999999"],
+        &["SET", "k", "v", "PX", "100", "PX"],
+    ] {
+        assert_eq!(c.call(command).await, syntax_error(), "{command:?}");
+    }
+    assert_eq!(c.call(&["EXISTS", "k"]).await, int(0));
+
+    // Only the last expiry is read, so neither the bad first one nor the
+    // future first one counts.
+    assert_eq!(
+        c.call(&["SET", "b", "v", "PX", "x", "PX", "100000"]).await,
+        ok()
+    );
+    let past = ["SET", "p", "v", "PXAT", "9999999999999", "PXAT", "1"];
+    assert_eq!(c.call(&past).await, ok());
+    assert_eq!(c.call(&["EXISTS", "b", "p"]).await, int(1));
+    c.finish().await;
+}
