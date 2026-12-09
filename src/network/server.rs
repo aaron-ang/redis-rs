@@ -897,18 +897,22 @@ impl Server {
         };
         if popped.served {
             // Sent by the client whose push served it; a later `WAIT` from
-            // this client must cover it. Unknown only while the pop is not
-            // sent yet, as when a waiter that ended passed its element on:
-            // this client's own `propagate` sends it before the reply goes
-            // out, moving `write_offset` and `aof_owed` past it.
+            // this client must cover it. The client that served it sends it
+            // before this one runs, so it is unknown only if nothing was
+            // sent to replicas.
             self.log.write_offset = popped
                 .sent
                 .unwrap_or_else(|| self.config.replication.offset());
             if let Some(aof) = &self.config.aof {
-                // As when it pops at once, the reply waits on the flush of
-                // its pop, and is the error if that fails.
-                self.log.aof_owed = aof.appended();
-                self.log.logged = true;
+                // As when it pops at once, the reply needs its pop written,
+                // and is the error if that fails. Written now if it is not
+                // yet, so a later write in this batch that fails does not
+                // turn an element already logged into an error.
+                let mark = popped.logged.unwrap_or_else(|| aof.appended());
+                if aof.flush_to(mark).is_err() {
+                    self.log.aof_owed = self.log.aof_owed.max(mark);
+                    self.log.logged = true;
+                }
             }
         }
         Ok((Some((popped.key, popped.value)), popped.served))
@@ -1582,8 +1586,9 @@ impl Log {
         // Pops for blocked clients, and elements put back by those that
         // ended before taking theirs: made before the command's own write.
         let lists = config.store.take_list_effects();
-        // Where each list change ends in the frame.
+        // Where each list change ends in the frame, and where the `DEL`s do.
         let mut ends = Vec::with_capacity(lists.effects.len());
+        let mut dels_end = 0;
         let is_write = frame.is_some();
         let frame = match frame {
             _ if !expired.is_empty() || !lists.effects.is_empty() => {
@@ -1597,6 +1602,7 @@ impl Log {
                 } else {
                     del_frame(&expired)
                 };
+                dels_end = prefix.len();
                 for effect in &lists.effects {
                     prefix.extend(list_effect_frame(effect));
                     ends.push(prefix.len());
@@ -1610,12 +1616,20 @@ impl Log {
         if config.role == ReplicaType::Leader {
             let start = config.replication.offset();
             config.replication.publish(&frame);
-            self.write_offset = config.replication.offset();
             lists.sent_at(|index| start + ends[index]);
+            // This client's `WAIT` covers its own write and the `DEL`s it
+            // caused, not pops made for blocked clients after its write,
+            // which count for those clients.
+            if is_write {
+                self.write_offset = config.replication.offset();
+            } else if dels_end > 0 {
+                self.write_offset = start + dels_end;
+            }
         }
         if let Some(aof) = &config.aof {
             aof.append(&frame);
             self.aof_owed = aof.appended();
+            lists.logged_at(self.aof_owed);
             // Only a write's reply waits on the flush: a read that only
             // dropped expired keys still gets its reply if the flush fails.
             self.logged |= is_write;

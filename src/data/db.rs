@@ -197,6 +197,14 @@ impl ListEffects {
             waiter.sent.set(Some(end(*index)));
         }
     }
+
+    /// Tell each waiter served by these changes the AOF mark that covers
+    /// its pop, which its reply must wait for.
+    pub fn logged_at(&self, mark: u64) {
+        for (_, waiter) in &self.served {
+            waiter.logged.set(Some(mark));
+        }
+    }
 }
 
 /// An element `BLPOP` popped.
@@ -210,6 +218,9 @@ pub struct Popped {
     /// For a served element, the replication offset at the end of its
     /// pop, once known (see [`ListEffects::sent_at`]).
     pub sent: Option<usize>,
+    /// For a served element, the AOF mark that covers its pop, once known
+    /// (see [`ListEffects::logged_at`]).
+    pub logged: Option<u64>,
 }
 
 /// One blocked `BLPOP`, queued on every key it waits on. An element popped
@@ -222,6 +233,11 @@ struct ListWaiter {
     tx: mpsc::Sender<(String, String)>,
     /// Where the pop made for it ends (see [`Popped::sent`]).
     sent: Cell<Option<usize>>,
+    /// The AOF mark that covers that pop (see [`Popped::logged`]).
+    logged: Cell<Option<u64>>,
+    /// Once served: whether the key popped for it had an expiry, and the
+    /// store's [`Store::changes`] count at the end of the serve.
+    served_at: Cell<Option<(bool, u64)>>,
 }
 
 /// The registration of one blocked `BLPOP`, removed when it ends.
@@ -243,6 +259,8 @@ impl<'a> ListWait<'a> {
             deadline,
             tx,
             sent: Cell::new(None),
+            logged: Cell::new(None),
+            served_at: Cell::new(None),
         });
         let mut waiters = store.list_waiters.borrow_mut();
         for &key in keys {
@@ -262,8 +280,16 @@ impl Drop for ListWait<'_> {
         // Cancelled with an element popped for it, before taking it: the
         // element goes back to the head of its list for the next waiter.
         // The changes wait in the store until the caller next propagates.
+        // If any key changed since, by a write, a `DEL` or a `FLUSHALL`,
+        // the pop stays final, as in Redis, where the client was served at
+        // once: putting the element back could revive a key cleared after
+        // it.
         if let Ok((key, value)) = self.rx.try_recv() {
-            self.store.return_list_element(&key, value);
+            if let Some((had_expiry, changes)) = self.waiter.served_at.get() {
+                if changes == self.store.changes.get() {
+                    self.store.return_list_element(&key, value, had_expiry);
+                }
+            }
         }
     }
 }
@@ -323,6 +349,11 @@ pub struct Store {
     list_effects: RefCell<ListEffects>,
     /// The ID of the next blocked `BLPOP`.
     next_list_wait: Cell<u64>,
+    /// Counts changes to the keyspace, except those made in serving
+    /// blocked `BLPOP`s, while `serving` is set: an element popped for a
+    /// waiter is put back only if nothing changed since.
+    changes: Cell<u64>,
+    serving: Cell<bool>,
     /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting
     /// on a missing, deleted or expired stream wakes once it is created.
     /// Each waits for an entry after its ID.
@@ -381,6 +412,7 @@ impl Store {
                 .collect(),
         );
         self.free_entries(old);
+        self.changed();
         for flag in self.watchers.borrow().values().flatten() {
             flag.set(true);
         }
@@ -456,7 +488,7 @@ impl Store {
     /// waiter now, so no later command can take it or give it to another
     /// waiter. Each pop is recorded for [`Store::take_list_effects`].
     pub fn serve_blocked_lists(&self) {
-        loop {
+        self.while_serving(|| loop {
             let ready = std::mem::take(&mut *self.ready_lists.borrow_mut());
             if ready.is_empty() {
                 return;
@@ -465,28 +497,16 @@ impl Store {
             for key in ready {
                 self.serve_list(&key);
             }
-        }
+        });
     }
 
     /// Give the elements of `key` to the `BLPOP`s waiting on it, oldest
-    /// first, until either runs out. Waiters past their deadline are first
-    /// removed unserved, as Redis times them out before serving; their own
-    /// timers then end their waits. A key that no longer holds a list
-    /// serves no one.
+    /// first, until either runs out. A waiter past its deadline when its
+    /// turn comes is removed unserved, as Redis times it out first; its own
+    /// timer then ends its wait. A key that no longer holds a list serves
+    /// no one.
     fn serve_list(&self, key: &str) {
-        let now = Instant::now();
-        let expired: Vec<Rc<ListWaiter>> = self
-            .list_waiters
-            .borrow()
-            .get(key)
-            .into_iter()
-            .flatten()
-            .filter(|w| w.deadline.is_some_and(|deadline| deadline <= now))
-            .cloned()
-            .collect();
-        for waiter in &expired {
-            self.remove_list_waiter(waiter);
-        }
+        let mut served = Vec::new();
         loop {
             let Some(waiter) = self
                 .list_waiters
@@ -495,10 +515,22 @@ impl Store {
                 .and_then(VecDeque::front)
                 .cloned()
             else {
-                return;
+                break;
             };
+            if waiter
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                self.remove_list_waiter(&waiter);
+                continue;
+            }
+            let had_expiry = self
+                .entries
+                .borrow()
+                .get(key)
+                .is_some_and(|entry| entry.expiry.is_some());
             let Ok(Some((_, value))) = self.pop_first(&[key]) else {
-                return;
+                break;
             };
             self.remove_list_waiter(&waiter);
             // Its first and only element: it is in no queue now.
@@ -507,14 +539,20 @@ impl Store {
                     let mut lists = self.list_effects.borrow_mut();
                     let index = lists.effects.len();
                     lists.effects.push(ListEffect::Popped(key.to_owned()));
-                    lists.served.push((index, waiter));
+                    lists.served.push((index, Rc::clone(&waiter)));
+                    drop(lists);
+                    served.push((waiter, had_expiry));
                 }
                 // A wait that ended without removing itself.
                 Err(err) => {
                     let (_, value) = err.into_inner();
-                    self.push_front(key, value);
+                    self.push_front(key, value, !had_expiry);
                 }
             }
+        }
+        let changes = self.changes.get();
+        for (waiter, had_expiry) in served {
+            waiter.served_at.set(Some((had_expiry, changes)));
         }
     }
 
@@ -538,28 +576,54 @@ impl Store {
     /// Put back an element popped for a `BLPOP` that ended before taking
     /// it, at the head of its list, and serve that list again. The element
     /// is dropped if the key now holds another type, as Redis would have
-    /// lost it in the reply to a client that is gone.
-    fn return_list_element(&self, key: &str, value: String) {
-        if self.push_front(key, value.clone()) {
-            self.list_effects
-                .borrow_mut()
-                .effects
-                .push(ListEffect::Returned {
-                    key: key.to_owned(),
-                    value,
-                });
-            self.serve_list(key);
+    /// lost it in the reply to a client that is gone. A key that had an
+    /// expiry and is gone, as when the pop emptied it, is not created
+    /// again: it would lack that expiry.
+    fn return_list_element(&self, key: &str, value: String, had_expiry: bool) {
+        self.while_serving(|| {
+            if self.push_front(key, value.clone(), !had_expiry) {
+                self.list_effects
+                    .borrow_mut()
+                    .effects
+                    .push(ListEffect::Returned {
+                        key: key.to_owned(),
+                        value,
+                    });
+                self.serve_list(key);
+            }
+        });
+    }
+
+    /// Run `f` without counting its changes in [`Store::changes`]: those
+    /// made in serving `BLPOP`s and putting their elements back do not
+    /// stop other served elements from going back.
+    fn while_serving(&self, f: impl FnOnce()) {
+        let outer = self.serving.replace(true);
+        f();
+        self.serving.set(outer);
+    }
+
+    /// Count a change to the keyspace (see [`Store::changes`]).
+    fn changed(&self) {
+        if !self.serving.get() {
+            self.changes.set(self.changes.get() + 1);
         }
     }
 
     /// Push `value` at the head of the list at `key`, unless the key holds
-    /// another type. Returns whether it did.
-    fn push_front(&self, key: &str, value: String) -> bool {
-        self.with_value_mut(key, |list: &mut ListRecord| {
+    /// another type, or is absent and `create` is false. Returns whether it
+    /// did.
+    fn push_front(&self, key: &str, value: String, create: bool) -> bool {
+        let push = |list: &mut ListRecord| {
             list.push_front(value);
-            Ok(((), true))
-        })
-        .is_ok()
+            Ok((true, true))
+        };
+        let pushed = if create {
+            self.with_value_mut(key, push)
+        } else {
+            self.with_value_get_mut(key, push)
+        };
+        pushed.unwrap_or(false)
     }
 
     /// The list changes made for blocked `BLPOP`s since the last call, for
@@ -647,6 +711,9 @@ impl Store {
     /// `DEL`: remove `keys`, and return how many existed and had not
     /// expired.
     pub fn del(&self, keys: &[&str]) -> usize {
+        // Even for absent keys: a key a served pop emptied must not come
+        // back after a `DEL` of it.
+        self.changed();
         let mut removed = 0;
         for key in keys {
             let entry = self.entries.borrow_mut().remove(*key);
@@ -662,6 +729,7 @@ impl Store {
     }
 
     pub fn notify_watchers(&self, key: &str) {
+        self.changed();
         if let Some(list) = self.watchers.borrow().get(key) {
             for flag in list {
                 flag.set(true);
@@ -692,6 +760,7 @@ impl Store {
     /// modified, and return the old keyspace for the caller to free.
     fn empty(&self) -> Map<Key, Entry> {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
+        self.changed();
         for (key, flags) in self.watchers.borrow().iter() {
             if emptied.contains_key(key.as_str()) {
                 for flag in flags {
@@ -812,6 +881,7 @@ impl Store {
                 value,
                 served: false,
                 sent: None,
+                logged: None,
             }));
         }
 
@@ -832,6 +902,7 @@ impl Store {
             value,
             served: true,
             sent: wait.waiter.sent.take(),
+            logged: wait.waiter.logged.take(),
         }))
     }
 
@@ -1699,11 +1770,13 @@ mod tests {
                 let pop = || ListEffect::Popped("k".into());
                 assert_eq!(lists.effects, [pop(), pop()]);
                 lists.sent_at(|index| 10 * (index + 1));
+                lists.logged_at(5);
                 let served = |value: &str, offset| Popped {
                     key: "k".into(),
                     value: value.into(),
                     served: true,
                     sent: Some(offset),
+                    logged: Some(5),
                 };
                 assert_eq!(first.await.unwrap(), Some(served("a", 10)));
                 assert_eq!(second.await.unwrap(), Some(served("b", 20)));
@@ -1713,6 +1786,7 @@ mod tests {
                     value: "c".into(),
                     served: false,
                     sent: None,
+                    logged: None,
                 };
                 assert_eq!(now, Some(found));
                 assert_eq!(store.take_list_effects().effects, []);
@@ -1797,11 +1871,107 @@ mod tests {
                 let waiter = blocked_pop(&store, &["k"]).await;
                 store.rpush("k", &["a"]).unwrap();
                 store.serve_blocked_lists();
-                store.rpush("k", &["b"]).unwrap();
                 waiter.abort();
                 assert!(waiter.await.unwrap_err().is_cancelled());
-                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
+                assert_eq!(
+                    store.take_list_effects().effects,
+                    [
+                        ListEffect::Popped("k".into()),
+                        ListEffect::Returned {
+                            key: "k".into(),
+                            value: "a".into()
+                        }
+                    ]
+                );
                 assert!(store.list_waiters.borrow().is_empty());
+            })
+            .await;
+    }
+
+    /// A dropped waiter does not put its element back once its key has
+    /// changed since the pop: the pop stays final, as in Redis, so a key
+    /// cleared or rewritten after it is not revived.
+    #[tokio::test]
+    async fn a_dropped_waiter_does_not_return_its_element_to_a_changed_key() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                // A list the pop emptied, too: the change cannot be seen on
+                // the key, which is gone.
+                for pushed in [&["a", "b"][..], &["a"]] {
+                    for change in ["push", "del", "flushall"] {
+                        let waiter = blocked_pop(&store, &["k"]).await;
+                        store.rpush("k", pushed).unwrap();
+                        store.serve_blocked_lists();
+                        match change {
+                            "push" => drop(store.rpush("k", &["c"]).unwrap()),
+                            "del" => drop(store.del(&["k"])),
+                            _ => store.flushall(),
+                        }
+                        store.take_list_effects();
+                        waiter.abort();
+                        assert!(waiter.await.unwrap_err().is_cancelled());
+                        let mut expected = pushed[1..].to_vec();
+                        if change == "push" {
+                            expected.push("c");
+                        } else {
+                            expected.clear();
+                        }
+                        let what = format!("{pushed:?} {change}");
+                        assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{what}");
+                        assert_eq!(store.take_list_effects().effects, [], "{what}");
+                        store.del(&["k"]);
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// Waiters served by one push and dropped before taking their elements
+    /// all put them back: one putting its element back does not stop the
+    /// other.
+    #[tokio::test]
+    async fn waiters_served_together_and_dropped_all_return_their_elements() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let first = blocked_pop(&store, &["k"]).await;
+                let second = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &["a", "b"]).unwrap();
+                store.serve_blocked_lists();
+                second.abort();
+                first.abort();
+                assert!(second.await.unwrap_err().is_cancelled());
+                assert!(first.await.unwrap_err().is_cancelled());
+                let mut list = store.lrange("k", 0, -1).unwrap();
+                list.sort();
+                assert_eq!(list, ["a", "b"]);
+            })
+            .await;
+    }
+
+    /// A dropped waiter does not create again a key with an expiry that
+    /// its pop emptied, which would lack that expiry, but puts its element
+    /// back into such a key that still holds others.
+    #[tokio::test]
+    async fn a_dropped_waiter_does_not_revive_an_expiring_key() {
+        let store = Rc::new(Store::default());
+        let expire = |store: &Store| {
+            store.entries.borrow_mut().get_mut("k").unwrap().expiry = NonZeroU64::new(u64::MAX);
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for (pushed, expected) in [(&["a"][..], &[][..]), (&["a", "b"], &["a", "b"])] {
+                    let waiter = blocked_pop(&store, &["k"]).await;
+                    store.rpush("k", pushed).unwrap();
+                    expire(&store);
+                    store.serve_blocked_lists();
+                    waiter.abort();
+                    assert!(waiter.await.unwrap_err().is_cancelled());
+                    assert_eq!(store.lrange("k", 0, -1).unwrap(), expected);
+                    store.del(&["k"]);
+                }
             })
             .await;
     }

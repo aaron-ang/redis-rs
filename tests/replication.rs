@@ -421,6 +421,35 @@ async fn wait_after_a_served_blpop_covers_its_pop() {
     writer.finish().await;
 }
 
+/// The client whose push served a blocked `BLPOP` waits in `WAIT` for its
+/// own write only, not for the pop sent after it for the other client.
+#[tokio::test]
+async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut blocked = Client::connect(leader_port).await;
+    let mut writer = Client::connect(leader_port).await;
+
+    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    blocked.send(&["BLPOP", "k", "0"]).await;
+    sleep(Duration::from_millis(50)).await;
+    let before = repl_offset(&mut writer).await;
+    let before: usize = before["master_repl_offset:".len()..].parse().unwrap();
+    let push = encode(&["RPUSH", "k", "a"]);
+    assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
+    assert_eq!(blocked.reply().await, array(vec![bulk("k"), bulk("a")]));
+
+    // Acknowledges the push, not the pop after it.
+    let acked = (before + push.len()).to_string();
+    replica
+        .raw_write(&encode(&["REPLCONF", "ACK", &acked]))
+        .await;
+    assert_eq!(writer.call(&["WAIT", "1", "2000"]).await, int(1));
+    assert_eq!(blocked.call(&["WAIT", "1", "100"]).await, int(0));
+    blocked.finish().await;
+    writer.finish().await;
+}
+
 /// Blocked `BLPOP`s are served once a transaction ends, oldest first, with
 /// what their keys hold then, as in Redis: `B`, woken by `x` mid-way, does
 /// not take the element meant for `A`. Each pop reaches the replica as an
