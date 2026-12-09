@@ -114,9 +114,10 @@ pub(super) fn free_effort(value: &Value) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, sync::Arc, thread::ThreadId};
+    use std::{sync::Arc, thread::ThreadId};
 
     use super::*;
+    use crate::data::list::ListRecord;
     use crate::data::sorted_set::SortedSetRecord;
     use crate::data::stream::StreamRecord;
 
@@ -161,7 +162,7 @@ mod tests {
     #[test]
     fn small_values_drop_inline() {
         let lazy_free = LazyFree::default();
-        let list: VecDeque<String> = (0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect();
+        let list: ListRecord = (0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect();
         lazy_free.free_value(Value::List(Arc::new(list)));
         lazy_free.free_value(Value::String(Arc::from(vec![0u8; 1 << 20])));
         assert!(!lazy_free.is_started());
@@ -169,7 +170,7 @@ mod tests {
 
     #[test]
     fn large_values_drop_on_the_helper_thread() {
-        let list: VecDeque<String> = (0..=LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect();
+        let list: ListRecord = (0..=LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect();
         let mut set = SortedSetRecord::new();
         let mut stream = StreamRecord::new();
         for i in 0..=LAZYFREE_THRESHOLD {
