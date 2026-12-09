@@ -6,7 +6,7 @@ use std::time::Duration;
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
 const RDB: &[u8] = include_bytes!(concat!(
@@ -890,20 +890,23 @@ async fn a_replica_skips_a_command_that_fails() {
     replica.finish().await;
 }
 
-/// Forward connections on a new port to `target`. Notifying `cut` closes
-/// every connection open so far; new ones are still accepted.
-async fn proxy(target: u16, cut: Arc<Notify>) -> u16 {
+/// Forward connections on a new port to `target`, each once it takes a
+/// permit from `gate`. Notifying `cut` closes every connection open so far;
+/// new ones are still accepted.
+async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         loop {
             let (mut inbound, _) = listener.accept().await.unwrap();
-            let mut outbound = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
-            let cut = Arc::clone(&cut);
+            let (cut, gate) = (Arc::clone(&cut), Arc::clone(&gate));
             tokio::spawn(async move {
+                let notified = cut.notified();
+                gate.acquire().await.unwrap().forget();
+                let mut outbound = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
                 tokio::select! {
                     _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
-                    () = cut.notified() => {}
+                    () = notified => {}
                 }
             });
         }
@@ -918,7 +921,8 @@ async fn proxy(target: u16, cut: Arc<Notify>) -> u16 {
 async fn a_replica_resyncs_after_its_link_breaks() {
     let leader_port = common::start_server(None);
     let cut = Arc::new(Notify::new());
-    let proxy_port = proxy(leader_port, Arc::clone(&cut)).await;
+    let open = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), open).await;
     let replica_port = common::start_server(Some(proxy_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
@@ -962,7 +966,9 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
     let mut leader = Client::connect(leader_port).await;
     let cut = Arc::new(Notify::new());
-    let proxy_port = proxy(leader_port, Arc::clone(&cut)).await;
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
     let mut first = Client::connect(common::start_server(Some(proxy_port))).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(wait_for_key(&mut first, "before").await, bulk("1"));
@@ -972,10 +978,11 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     wait_for_replicas(&mut leader, 2).await;
     cut.notify_waiters();
     wait_for_link_status(&mut first, "master_link_status:down").await;
-    // The leader notices the first replica has gone before it comes back,
-    // a second later, so it comes back while the second's snapshot encodes.
+    // Once the leader has dropped the first replica, let it back in while
+    // the second's snapshot encodes.
     wait_for_replicas(&mut leader, 1).await;
     assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    gate.add_permits(1);
     wait_for_replicas(&mut leader, 2).await;
     assert_eq!(first.call(&["GET", "before"]).await, bulk("1"));
     assert_eq!(link_status(&mut first).await, "master_link_status:down");
