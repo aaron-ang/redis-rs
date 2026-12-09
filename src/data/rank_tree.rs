@@ -21,9 +21,9 @@ enum Node<T> {
     Branch(Branch<T>),
 }
 
-/// The items of `children[i]` are all below `keys[i]`, and those of
-/// `children[i + 1]` are all at or above it. A key need not be an item
-/// still in the tree: removing an item leaves the keys as they were.
+/// `keys[i]` is the first item under `children[i + 1]`, so the items of
+/// `children[i]` are all below it. Removing that item replaces the key,
+/// so the tree keeps no copy of an item it no longer holds.
 #[derive(Clone)]
 struct Branch<T> {
     keys: Vec<T>,
@@ -37,6 +37,18 @@ impl<T: Ord + Clone> Node<T> {
         match self {
             Node::Leaf(items) => items.len(),
             Node::Branch(branch) => branch.counts.iter().sum(),
+        }
+    }
+
+    /// The first item. Only the root may be empty, and it has no parent
+    /// to ask for its first item.
+    fn first(&self) -> &T {
+        let mut node = self;
+        loop {
+            match node {
+                Node::Leaf(items) => return &items[0],
+                Node::Branch(branch) => node = &branch.children[0],
+            }
         }
     }
 
@@ -86,6 +98,9 @@ impl<T: Ord + Clone> Node<T> {
                     return false;
                 }
                 branch.counts[i] -= 1;
+                if i > 0 && branch.keys[i - 1] == *item {
+                    branch.keys[i - 1] = child.first().clone();
+                }
                 if child.width() < MIN {
                     branch.rebalance(i);
                 }
@@ -325,6 +340,7 @@ impl<T: Ord + Clone> RankTree<T> {
                         let high = branch.keys.get(i).or(high);
                         let (len, depth) = walk(child, false, low, high);
                         assert_eq!(len, branch.counts[i]);
+                        assert!(i == 0 || *child.first() == branch.keys[i - 1]);
                         depths.push(depth);
                     }
                     assert!(depths.windows(2).all(|w| w[0] == w[1]));
@@ -410,6 +426,22 @@ mod tests {
         tree.check();
         assert_eq!(tree.depth(), 1);
         assert_eq!(tree.iter_from(0).count(), 0);
+    }
+
+    #[test]
+    fn a_removed_item_leaves_no_copy_behind() {
+        let items: Vec<Arc<str>> = (0..5_000).map(|i| Arc::from(format!("{i:05}"))).collect();
+        let mut tree = RankTree::default();
+        for item in &items {
+            tree.insert(Arc::clone(item));
+        }
+        // Remove in a scattered order, so many removed items were keys.
+        for i in (0..5_000).map(|i| (i * 7_919) % 5_000) {
+            assert!(tree.remove(&items[i]));
+            assert_eq!(Arc::strong_count(&items[i]), 1);
+        }
+        tree.check();
+        assert_eq!(tree.len(), 0);
     }
 
     #[test]

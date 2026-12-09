@@ -1,6 +1,10 @@
-//! A hash map from strings, split into shared shards so a clone costs a
-//! pointer per group of shards and a write to it copies only one group's
-//! pointers and the shard written.
+//! A hash map from shared strings, split into shared shards so a clone
+//! costs a pointer per group of shards and a write to it copies only one
+//! group's pointers and the shard written. Copying a shard copies pointers
+//! to its keys, not their bytes.
+//!
+//! The pointers per group make a clone grow with the map, but slowly: a
+//! group covers thousands of entries.
 //!
 //! The map grows and shrinks one shard at a time by linear hashing, so no
 //! single write rehashes the whole map.
@@ -18,7 +22,7 @@ const SHARD: usize = 128;
 /// short for any map that fits in memory.
 const GROUP: usize = 64;
 
-type Shard<V> = HashMap<String, V, RandomState>;
+type Shard<V> = HashMap<Arc<str>, V, RandomState>;
 
 /// The hash that picks a key's shard. It takes the upper half of the
 /// shards' own hash, whose lower bits pick a bucket within the shard, so
@@ -80,7 +84,13 @@ impl<V: Clone> ShardMap<V> {
         self.shard(self.shard_of(key)).get(key)
     }
 
-    pub fn insert(&mut self, key: String, value: V) -> Option<V> {
+    pub fn get_key_value(&self, key: &str) -> Option<(&Arc<str>, &V)> {
+        self.shard(self.shard_of(key)).get_key_value(key)
+    }
+
+    /// Inserts `value` under `key`. A key already present keeps its
+    /// original pointer.
+    pub fn insert(&mut self, key: Arc<str>, value: V) -> Option<V> {
         let i = self.shard_of(&key);
         let old = self.shard_mut(i).insert(key, value);
         if old.is_none() {
@@ -92,12 +102,12 @@ impl<V: Clone> ShardMap<V> {
         old
     }
 
-    pub fn remove(&mut self, key: &str) -> Option<V> {
+    pub fn remove_entry(&mut self, key: &str) -> Option<(Arc<str>, V)> {
         let i = self.shard_of(key);
         if !self.shard(i).contains_key(key) {
             return None;
         }
-        let old = self.shard_mut(i).remove(key);
+        let old = self.shard_mut(i).remove_entry(key);
         self.len -= 1;
         if self.shards > 1 && self.len < self.shards * SHARD / 4 {
             self.shrink();
@@ -187,9 +197,12 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             let key = ((seed >> 8) % 30_000).to_string();
             if step < 60_000 {
-                assert_eq!(map.insert(key.clone(), step), model.insert(key, step));
+                assert_eq!(
+                    map.insert(key.as_str().into(), step),
+                    model.insert(key, step)
+                );
             } else {
-                assert_eq!(map.remove(&key), model.remove(&key));
+                assert_eq!(map.remove_entry(&key).map(|(_, v)| v), model.remove(&key));
             }
             if step % 5_000 == 0 {
                 check(&map);
@@ -197,7 +210,7 @@ mod tests {
             }
         }
         for key in model.keys().cloned().collect::<Vec<_>>() {
-            assert_eq!(map.remove(&key), model.remove(&key));
+            assert_eq!(map.remove_entry(&key).map(|(_, v)| v), model.remove(&key));
         }
         check(&map);
         assert_eq!(map.shards, 1);
@@ -209,11 +222,11 @@ mod tests {
     fn a_write_copies_one_shard_of_a_shared_map() {
         let mut map = ShardMap::default();
         for i in 0..100_000u32 {
-            map.insert(i.to_string(), i);
+            map.insert(i.to_string().into(), i);
         }
         let shared = map.clone();
         map.insert("new".into(), 0);
-        map.remove("5");
+        map.remove_entry("5");
         map.insert("6".into(), 1);
         // Three shards and their groups at most, plus a shard that an
         // insert split off.

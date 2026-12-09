@@ -3,6 +3,8 @@
 //! write to a set that a snapshot holds copies a path in each, not the
 //! whole set.
 
+use std::sync::Arc;
+
 use ordered_float::OrderedFloat;
 
 use super::{rank_tree::RankTree, shard_map::ShardMap};
@@ -10,7 +12,8 @@ use super::{rank_tree::RankTree, shard_map::ShardMap};
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Entry {
     score: OrderedFloat<f64>,
-    member: String,
+    /// Shared with the member map, so neither index copies its bytes.
+    member: Arc<str>,
 }
 
 #[derive(Clone, Default)]
@@ -30,19 +33,19 @@ impl SortedSetRecord {
 
     pub fn add(&mut self, member: &str, score: f64) -> bool {
         let score = OrderedFloat(score);
-        let old = self.by_member.get(member).copied();
-        if old == Some(score) {
-            return false;
-        }
-        let member = member.to_string();
-        let mut entry = Entry { score, member };
+        let (member, old) = match self.by_member.get_key_value(member) {
+            Some((_, &old)) if old == score => return false,
+            Some((key, &old)) => (Arc::clone(key), Some(old)),
+            None => (Arc::from(member), None),
+        };
         if let Some(old) = old {
-            let new = std::mem::replace(&mut entry.score, old);
-            self.by_score.remove(&entry);
-            entry.score = new;
+            self.by_score.remove(&Entry {
+                score: old,
+                member: Arc::clone(&member),
+            });
         }
-        self.by_member.insert(entry.member.clone(), score);
-        self.by_score.insert(entry);
+        self.by_member.insert(Arc::clone(&member), score);
+        self.by_score.insert(Entry { score, member });
         old.is_none()
     }
 
@@ -50,12 +53,9 @@ impl SortedSetRecord {
         members
             .iter()
             .filter_map(|&member| {
-                self.by_member.remove(member).map(|score| {
-                    self.by_score.remove(&Entry {
-                        score,
-                        member: member.to_string(),
-                    });
-                })
+                let (member, score) = self.by_member.remove_entry(member)?;
+                self.by_score.remove(&Entry { score, member });
+                Some(())
             })
             .count()
             .try_into()
@@ -86,7 +86,7 @@ impl SortedSetRecord {
         self.by_score
             .iter_from(start)
             .take(count)
-            .map(|e| e.member.clone())
+            .map(|e| String::from(&*e.member))
             .collect()
     }
 
@@ -94,7 +94,7 @@ impl SortedSetRecord {
         let score = *self.by_member.get(member)?;
         let rank = self
             .by_score
-            .count_below(|e| (e.score, e.member.as_str()) < (score, member));
+            .count_below(|e| (e.score, &*e.member) < (score, member));
         i64::try_from(rank).ok()
     }
 
@@ -106,7 +106,7 @@ impl SortedSetRecord {
     pub fn entries(&self) -> impl Iterator<Item = (&str, f64)> {
         self.by_score
             .iter_from(0)
-            .map(|e| (e.member.as_str(), e.score.into_inner()))
+            .map(|e| (&*e.member, e.score.into_inner()))
     }
 }
 
@@ -159,7 +159,7 @@ mod tests {
         set.by_score
             .iter_from(start)
             .take(end.saturating_sub(start))
-            .map(|e| e.member.clone())
+            .map(|e| String::from(&*e.member))
             .collect()
     }
 
