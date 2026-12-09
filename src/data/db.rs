@@ -1476,6 +1476,10 @@ impl Store {
         if members.iter().any(|(score, _)| score.is_nan()) {
             bail!(RedisError::NanScore)
         }
+        // Nothing to add must not leave an empty set behind.
+        if members.is_empty() {
+            return Ok(ZAdded::default());
+        }
         // One lookup for every member, so the key cannot expire midway.
         let add = |s: &mut SortedSetRecord| {
             let mut done = ZAdded::default();
