@@ -516,6 +516,7 @@ impl Server {
                 }
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
+                self.log.begin_exec(&self.config);
                 for cmd in &commands {
                     self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
@@ -528,6 +529,7 @@ impl Server {
                     });
                 }
                 self.log.logged = false;
+                self.log.end_exec(&self.config);
                 self.in_exec = false;
                 Ok(Response::Array(replies))
             }
@@ -1623,6 +1625,9 @@ impl StoreCommands for Server {
     }
 }
 
+/// `MULTI`, RESP-encoded.
+const MULTI_FRAME: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
+
 /// What a client has sent to replicas and the AOF. Apart from the rest
 /// of [`Server`], so a blocked command can propagate while it also
 /// watches its connection.
@@ -1638,6 +1643,9 @@ struct Log {
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.
     write_offset: usize,
+    /// While `EXEC` runs, what its commands propagate, and how many
+    /// commands that is, sent as one block when it ends.
+    exec: Option<(Vec<u8>, usize)>,
 }
 
 impl Log {
@@ -1668,6 +1676,13 @@ impl Log {
                 // gone in either order.
                 let mut prefix = if expired.is_empty() {
                     Vec::new()
+                } else if self.exec.is_some() {
+                    // One `DEL` per key, as Redis sends inside a
+                    // transaction, so each counts toward its wrap.
+                    expired
+                        .iter()
+                        .flat_map(|key| del_frame(std::slice::from_ref(key)))
+                        .collect()
                 } else {
                     del_frame(&expired)
                 };
@@ -1682,9 +1697,21 @@ impl Log {
             Some(frame) => frame,
             None => return,
         };
+        // Only a write's reply waits on the flush: a read that only
+        // dropped expired keys still gets its reply if the flush fails.
+        self.logged |= is_write && config.aof.is_some();
+        if let Some((block, ops)) = &mut self.exec {
+            // Blocked clients are served once `EXEC` ends, as in Redis, so
+            // their pops follow the block rather than join it. Nothing else
+            // runs during `EXEC`, so no cancelled `BLPOP` puts one back.
+            debug_assert!(lists.effects.is_empty(), "list effects inside EXEC");
+            block.extend_from_slice(&frame);
+            // A `DEL` frame per expired key, then the write's.
+            *ops += expired.len() + usize::from(is_write);
+            return;
+        }
+        let start = self.send(config, &frame);
         if config.role == ReplicaType::Leader {
-            let start = config.replication.offset();
-            config.replication.publish(&frame);
             lists.sent_at(|index| start + ends[index]);
             // This client's `WAIT` covers its own write and the `DEL`s it
             // caused, not pops made for blocked clients after its write,
@@ -1695,14 +1722,57 @@ impl Log {
                 self.write_offset = start + dels_end;
             }
         }
-        if let Some(aof) = &config.aof {
-            aof.append(&frame);
-            self.aof_owed = aof.appended();
+        if config.aof.is_some() {
             lists.logged_at(self.aof_owed);
-            // Only a write's reply waits on the flush: a read that only
-            // dropped expired keys still gets its reply if the flush fails.
-            self.logged |= is_write;
         }
+    }
+
+    /// Collect what the commands of an `EXEC` propagate, until
+    /// [`end_exec`](Self::end_exec) sends it. The block starts with the
+    /// `MULTI` it may need, so wrapping it copies nothing. What earlier
+    /// work left to propagate, such as an element a cancelled `BLPOP` put
+    /// back, is sent first, outside the block.
+    fn begin_exec(&mut self, config: &Config) {
+        self.propagate(config, None);
+        self.exec = Some((MULTI_FRAME.to_vec(), 0));
+    }
+
+    /// Send what the `EXEC` propagated. More than one command goes inside
+    /// `MULTI` and `EXEC`, so a crash cannot leave part of the transaction
+    /// in the AOF or on a replica. As in Redis, the `DEL`s of keys found
+    /// expired count and fall inside, one command goes alone, and a
+    /// transaction that propagated nothing sends nothing.
+    fn end_exec(&mut self, config: &Config) {
+        let Some((mut block, ops)) = self.exec.take() else {
+            return;
+        };
+        match ops {
+            0 => {}
+            1 => {
+                self.send(config, &block[MULTI_FRAME.len()..]);
+            }
+            _ => {
+                block.extend_from_slice(b"*1\r\n$4\r\nEXEC\r\n");
+                self.send(config, &block);
+            }
+        }
+        if ops > 0 && config.role == ReplicaType::Leader {
+            self.write_offset = config.replication.offset();
+        }
+    }
+
+    /// Send `frame` to replicas and buffer it for the AOF. Returns the
+    /// replication offset `frame` starts at.
+    fn send(&mut self, config: &Config, frame: &[u8]) -> usize {
+        let start = config.replication.offset();
+        if config.role == ReplicaType::Leader {
+            config.replication.publish(frame);
+        }
+        if let Some(aof) = &config.aof {
+            aof.append(frame);
+            self.aof_owed = aof.appended();
+        }
+        start
     }
 
     /// What a blocking command runs before each wait: send the `DEL`s for
