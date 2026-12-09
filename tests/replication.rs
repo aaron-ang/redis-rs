@@ -1275,8 +1275,10 @@ async fn a_replica_skips_a_command_that_fails() {
 }
 
 /// A replica whose link to a real leader breaks, as when the leader drops
-/// it for queueing too much, reconnects and resyncs, so writes made during
-/// the outage reach it.
+/// it for queueing too much, reconnects and catches up, so writes made
+/// during the outage reach it. It continues from the leader's backlog;
+/// `a_replica_beyond_the_leaders_backlog_resyncs_in_full` covers a full
+/// resync.
 #[tokio::test]
 async fn a_replica_resyncs_after_its_link_breaks() {
     let leader_port = common::start_server(None);

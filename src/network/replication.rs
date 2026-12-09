@@ -1077,7 +1077,8 @@ mod tests {
     /// only once the last replica has gone.
     #[tokio::test]
     async fn a_leader_frees_its_backlog_after_the_ttl_without_replicas() {
-        let ttl = Duration::from_millis(50);
+        // Long enough for the steps within it to run in time.
+        let ttl = Duration::from_millis(500);
         let hub = ReplicationHub::default().with_backlog(0, ttl);
         assert_eq!(hub.backlog_size(), MIN_BACKLOG_SIZE);
         let (gate, encoder) = gated(b"rdb");

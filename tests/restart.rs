@@ -460,6 +460,14 @@ async fn a_replica_that_continues_from_the_leaders_backlog_keeps_its_aof() {
     wait_for(&mut replica, "old", "1").await;
 
     cut.notify_waiters();
+    // Down first, so the writes below come from the backlog.
+    for attempt in 0.. {
+        assert!(attempt < 250, "the replica never reported its link down");
+        if info_field(&mut replica, "master_link_status").await == "down" {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(leader.call(&["SET", "new", "1"]).await, ok());
     assert_eq!(leader.call(&["DEL", "old"]).await, int(1));
     gate.add_permits(1);
