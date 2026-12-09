@@ -96,7 +96,8 @@ impl From<Value> for Response {
 
 impl Response {
     /// Encode the reply. With `aof_error`, the AOF bytes of the commands
-    /// in EXEC that wrote could not be made durable, so they get the error.
+    /// in EXEC that appended to it could not be made durable, so they get
+    /// the error.
     fn encode(self, out: &mut Reply, aof_error: Option<&Value>) {
         match self {
             Response::Logged(reply) => match aof_error {
@@ -444,6 +445,7 @@ impl Server {
     /// Run one command, turning a failure into an error reply.
     async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
         let args = request.args();
+        let is_exec = matches!(command, Ok(Command::Exec));
         let response = match command {
             Ok(command) => match check_arity(command, args) {
                 Ok(()) => self
@@ -458,7 +460,15 @@ impl Server {
         // whole transaction, has run, with what their keys hold then.
         if !self.in_exec {
             self.config.store.serve_blocked_lists();
+            let logged = self.log.logged;
             self.propagate(None);
+            if is_exec {
+                // An `EXEC` reply holds its commands' replies, each marked
+                // on its own. What follows the block, such as an element
+                // a `BLPOP` that ended put back, must not turn them all
+                // into the error.
+                self.log.logged = logged;
+            }
         }
         response.unwrap_or_else(|e| {
             eprintln!("Error processing command: {e}");
@@ -757,12 +767,14 @@ impl Server {
                 }
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
+                // What `begin_exec` sends for others, before the block,
+                // marks no reply: none of the commands below made it.
                 self.log.begin_exec(&self.config);
                 for cmd in &commands {
                     self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
                     // Marked per command, so a failed AOF flush errors only
-                    // the replies of the commands that wrote.
+                    // the replies of the commands that appended to it.
                     replies.push(if self.log.logged {
                         Response::Logged(Box::new(reply))
                     } else {
@@ -2469,7 +2481,10 @@ pub(super) const EXEC_FRAME: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
 /// watches its connection.
 #[derive(Default)]
 struct Log {
-    /// The running command appended a write to the AOF.
+    /// The running command appended to the AOF, so its reply is held on
+    /// the flush: its write, the `DEL`s of keys it found expired, or
+    /// elements put back that it sent. Pops for blocked clients do not
+    /// count: their own replies wait on them.
     logged: bool,
     /// The AOF mark just after this client's last appended frame, which
     /// must be flushed before the replies that follow it go out. Zero once
@@ -2509,9 +2524,18 @@ impl Log {
         if prefix.is_empty() && frame.is_none() {
             return;
         }
-        // Only a write's reply waits on the flush: a read that only
-        // dropped expired keys still gets its reply if the flush fails.
-        self.logged |= is_write && config.aof.is_some();
+        // The reply is the error if the flush fails for whatever this
+        // command propagated, as for its own write: a client that saw a key
+        // gone must not be told so while the AOF may never hold the `DEL`.
+        // Elements put back count too, whichever client sends them, except
+        // after an `EXEC` (see `Server::execute`). Redis exits instead, so
+        // it sends no reply at all. Pops for blocked clients are left to
+        // their own replies (see `Server::handle_blpop`).
+        let returned = lists
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, ListEffect::Returned { .. }));
+        self.logged |= (is_write || !expired.is_empty() || returned) && config.aof.is_some();
         if let Some((block, ops)) = &mut self.exec {
             // Blocked clients are served once `EXEC` ends, as in Redis, so
             // their pops follow the block rather than join it. Nothing else
@@ -2600,14 +2624,18 @@ impl Log {
     }
 
     /// What a blocking command runs before each wait: send the `DEL`s for
-    /// keys found expired. No reply follows them, so they are flushed to
-    /// the AOF now, not with the batch's replies.
+    /// keys found expired. No reply follows them yet, so they are flushed
+    /// to the AOF now, not with the batch's replies. If that fails, they
+    /// stay owed, so the reply waits on them, and is the error if they
+    /// still cannot be written then.
     fn before_wait<'a>(&'a mut self, config: &'a Config) -> impl FnMut() -> Result<()> + 'a {
         move || {
             self.propagate(config, None);
             if let Some(aof) = &config.aof {
-                // Only a write's reply reports a failure; these stay buffered.
-                let _ = aof.flush_to(std::mem::take(&mut self.aof_owed));
+                let owed = std::mem::take(&mut self.aof_owed);
+                if aof.flush_to(owed).is_err() {
+                    self.aof_owed = owed;
+                }
             }
             Ok(())
         }
