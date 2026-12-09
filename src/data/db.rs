@@ -544,6 +544,11 @@ impl Store {
     /// turn comes is removed unserved, as Redis times it out first; its own
     /// timer then ends its wait. A key that no longer holds a list serves
     /// no one.
+    ///
+    /// The elements are sent once all are popped, the last popped first.
+    /// The waiters then run in that order, so those whose clients are gone
+    /// put their elements back last first, each one at the head of the
+    /// list, which costs no more than the element itself.
     fn serve_list(&self, key: &str) {
         let mut served = Vec::new();
         loop {
@@ -574,36 +579,29 @@ impl Store {
                 break;
             };
             let pop = self.take_returned(key);
-            self.remove_list_waiter(&waiter);
             // Its first and only element: it is in no queue now.
-            match waiter.tx.try_send((key.to_owned(), value)) {
-                Ok(()) => {
-                    let mut lists = self.list_effects.borrow_mut();
-                    let index = lists.effects.len();
-                    lists.effects.push(ListEffect::Popped(key.to_owned()));
-                    lists.served.push((index, Rc::clone(&waiter)));
-                    drop(lists);
-                    served.push((waiter, had_expiry, pop));
-                }
-                // A wait that ended without removing itself.
-                Err(err) => {
-                    let (_, value) = err.into_inner();
-                    if self.push_front(key, value, !had_expiry) {
-                        self.returned_runs()
-                            .entry(key.to_owned())
-                            .or_default()
-                            .push_front(pop);
-                    }
-                }
-            }
+            self.remove_list_waiter(&waiter);
+            let mut lists = self.list_effects.borrow_mut();
+            let index = lists.effects.len();
+            lists.effects.push(ListEffect::Popped(key.to_owned()));
+            lists.served.push((index, Rc::clone(&waiter)));
+            drop(lists);
+            served.push((waiter, value, had_expiry, pop));
         }
         let changes = self.changes.get();
-        for (waiter, had_expiry, pop) in served {
-            waiter.served_at.set(Some(Served {
+        for (waiter, value, had_expiry, pop) in served.into_iter().rev() {
+            let served = Served {
                 had_expiry,
                 changes,
                 pop,
-            }));
+            };
+            waiter.served_at.set(Some(served));
+            // A wait that ended without removing itself: the element goes
+            // back as if its waiter had dropped.
+            if let Err(err) = waiter.tx.try_send((key.to_owned(), value)) {
+                let (_, value) = err.into_inner();
+                self.return_list_element(key, value, served);
+            }
         }
     }
 
@@ -2086,21 +2084,43 @@ mod tests {
 
     /// Waiters served by one push and dropped before taking their elements
     /// all put them back: one putting its element back does not stop the
-    /// other.
+    /// others. They run, and so drop, the last served first, so each
+    /// element goes back to the head of the list on its own.
     #[tokio::test]
     async fn waiters_served_together_and_dropped_all_return_their_elements() {
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
             .run_until(async {
-                let first = blocked_pop(&store, &["k"]).await;
-                let second = blocked_pop(&store, &["k"]).await;
-                store.rpush("k", &["a", "b"]).unwrap();
+                let mut waiters = Vec::new();
+                for _ in 0..3 {
+                    waiters.push(blocked_pop(&store, &["k"]).await);
+                }
+                store.rpush("k", &["a", "b", "c"]).unwrap();
                 store.serve_blocked_lists();
-                second.abort();
-                first.abort();
-                assert!(second.await.unwrap_err().is_cancelled());
-                assert!(first.await.unwrap_err().is_cancelled());
-                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+                for waiter in &waiters {
+                    waiter.abort();
+                }
+                for waiter in waiters {
+                    assert!(waiter.await.unwrap_err().is_cancelled());
+                }
+                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b", "c"]);
+                let returned = |value: &str| ListEffect::Returned {
+                    key: "k".into(),
+                    ahead: vec![],
+                    value: value.into(),
+                };
+                let popped = || ListEffect::Popped("k".into());
+                assert_eq!(
+                    store.take_list_effects().effects,
+                    [
+                        popped(),
+                        popped(),
+                        popped(),
+                        returned("c"),
+                        returned("b"),
+                        returned("a"),
+                    ]
+                );
             })
             .await;
     }
