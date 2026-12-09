@@ -13,7 +13,8 @@ use clap::Parser;
 use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{
-    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, ReplicaType, Store,
+    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, InputLimits,
+    ReplicaType, Store,
 };
 
 const PORT: u16 = 6379;
@@ -45,6 +46,15 @@ struct Args {
     #[arg(long)]
     appendfsync: Option<String>,
 
+    /// Longest argument a request may have, such as `512mb`.
+    #[arg(long, value_parser = parse_limit)]
+    proto_max_bulk_len: Option<usize>,
+
+    /// Most bytes a client may have buffered unparsed or queued in MULTI
+    /// before it is disconnected, such as `1gb`.
+    #[arg(long, value_parser = parse_limit)]
+    client_query_buffer_limit: Option<usize>,
+
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
     io_threads: u16,
@@ -56,6 +66,34 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
         "no" => Ok(false),
         other => Err(format!("expected 'yes' or 'no', got '{other}'")),
     }
+}
+
+/// Parse an amount of memory as Redis does, such as `1048576`, `64kb` or
+/// `1gb` (`k`, `m` and `g` are powers of 1000), allowing at least 1 MiB,
+/// as Redis does for its input limits.
+fn parse_limit(s: &str) -> Result<usize, String> {
+    const MIN: usize = 1024 * 1024;
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = s.split_at(digits);
+    let unit: usize = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" => 1000,
+        "kb" => 1024,
+        "m" => 1000 * 1000,
+        "mb" => 1024 * 1024,
+        "g" => 1000 * 1000 * 1000,
+        "gb" => 1024 * 1024 * 1024,
+        _ => return Err(format!("invalid memory amount '{s}'")),
+    };
+    let bytes = number
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("invalid memory amount '{s}'"))?;
+    if bytes < MIN {
+        return Err(format!("must be at least {MIN} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// Like Redis, one thread runs every command, so the keyspace needs no locks.
@@ -105,6 +143,14 @@ fn setup_config(args: Args) -> Result<Config> {
     let store = Store::from_path(&args.dir, &args.dbfilename)?;
     let role = determine_role(&args);
 
+    let defaults = InputLimits::default();
+    let input_limits = InputLimits {
+        max_bulk_len: args.proto_max_bulk_len.unwrap_or(defaults.max_bulk_len),
+        query_buffer: args
+            .client_query_buffer_limit
+            .unwrap_or(defaults.query_buffer),
+    };
+
     let aof = AofOptions {
         appendonly: args.appendonly,
         appenddirname: args.appenddirname,
@@ -112,7 +158,7 @@ fn setup_config(args: Args) -> Result<Config> {
         appendfsync: args.appendfsync,
     };
 
-    Ok(Config::new(
+    let mut config = Config::new(
         args.port,
         args.dir,
         args.dbfilename,
@@ -120,7 +166,9 @@ fn setup_config(args: Args) -> Result<Config> {
         store,
         role,
         args.replicaof,
-    ))
+    );
+    config.input_limits = input_limits;
+    Ok(config)
 }
 
 fn determine_role(args: &Args) -> ReplicaType {
@@ -128,5 +176,25 @@ fn determine_role(args: &Args) -> ReplicaType {
         ReplicaType::Follower
     } else {
         ReplicaType::Leader
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_limit;
+
+    #[test]
+    fn parses_memory_amounts_as_redis_does() {
+        assert_eq!(parse_limit("1048576"), Ok(1024 * 1024));
+        assert_eq!(parse_limit("1mb"), Ok(1024 * 1024));
+        assert_eq!(parse_limit("2M"), Ok(2_000_000));
+        assert_eq!(parse_limit("1GB"), Ok(1024 * 1024 * 1024));
+        assert_eq!(parse_limit("1024kb"), Ok(1024 * 1024));
+        assert!(parse_limit("1048575").is_err());
+        assert!(parse_limit("1k").is_err());
+        assert!(parse_limit("-1mb").is_err());
+        assert!(parse_limit("mb").is_err());
+        assert!(parse_limit("1tb").is_err());
+        assert!(parse_limit("99999999999999999999gb").is_err());
     }
 }

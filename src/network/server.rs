@@ -43,6 +43,9 @@ enum ClientMode {
     Normal,
     Transaction {
         queued_commands: Vec<Request>,
+        /// Bytes of the queued commands' arguments, which count against
+        /// the query buffer limit, as Redis' `multi-mem`.
+        queued_bytes: usize,
         /// A command was rejected while queuing, so `EXEC` must abort.
         aborted: bool,
     },
@@ -118,7 +121,9 @@ pub struct Server {
     log: Log,
     /// `EXEC` is running the queued commands, so none may block.
     in_exec: bool,
-    /// The client closed the connection while a command waited.
+    /// The connection is to close without another reply: the client closed
+    /// it while a command waited, or it queued more than the query buffer
+    /// limit in `MULTI`.
     hung_up: bool,
 }
 
@@ -167,14 +172,18 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
             eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
         }
         let conn = match &threads {
-            Some(threads) => match threads.assign(stream) {
+            Some(threads) => match threads.assign(stream, config.input_limits) {
                 Ok(conn) => conn,
                 Err(e) => {
                     eprintln!("Dropping connection from {addr}: {e:?}");
                     continue;
                 }
             },
-            None => ClientConn::Direct(Connection::new(stream)),
+            None => ClientConn::Direct(Connection::with_limits(
+                stream,
+                config.input_limits,
+                Arc::default(),
+            )),
         };
         let config = config.clone();
         tokio::task::spawn_local(async move {
@@ -269,8 +278,9 @@ impl Server {
                 self.log.logged = false;
                 let response = self.execute(command, request).await;
                 if self.hung_up {
-                    // As in Redis, a client that is gone gets no replies,
-                    // and the requests it sent after are not run. Replies
+                    // As in Redis, a client that is gone, or is dropped
+                    // for its query buffer, gets no replies, and the
+                    // requests it sent after are not run. Replies
                     // before a blocking command are sent before it runs.
                     if let Some(aof) = &self.config.aof {
                         // An element it put back, already visible to other
@@ -474,6 +484,7 @@ impl Server {
                 let ClientMode::Transaction {
                     queued_commands,
                     aborted,
+                    ..
                 } = &mut self.mode
                 else {
                     bail!("Expected transaction mode")
@@ -482,6 +493,7 @@ impl Server {
                 let watch_violated = self.dirty.get();
                 let commands = std::mem::take(queued_commands);
                 self.mode = ClientMode::Normal;
+                self.conn.set_queued(0);
                 self.clear_watches();
 
                 if aborted {
@@ -521,6 +533,7 @@ impl Server {
             }
             Command::Discard => {
                 self.mode = ClientMode::Normal;
+                self.conn.set_queued(0);
                 self.clear_watches();
                 Ok(Value::String("OK".into()).into())
             }
@@ -534,13 +547,25 @@ impl Server {
                 let writable = self.check_writable(command);
                 if let ClientMode::Transaction {
                     queued_commands,
+                    queued_bytes,
                     aborted,
                 } = &mut self.mode
                 {
                     if writable.is_err() {
                         *aborted = true;
-                    } else {
+                    } else if !*aborted && !self.dirty.get() {
+                        // As in Redis, a transaction that cannot run keeps nothing.
                         queued_commands.push(request.detach());
+                        *queued_bytes += request.name().len()
+                            + request.args().iter().map(Bytes::len).sum::<usize>();
+                        self.conn.set_queued(*queued_bytes);
+                        // The connection checks the queue with its buffer on
+                        // each read, as Redis does; this also catches requests
+                        // already read, so the queue never passes the limit.
+                        if *queued_bytes > self.config.input_limits.query_buffer {
+                            eprintln!("Closing client that reached max query buffer length");
+                            self.hung_up = true;
+                        }
                     }
                 }
                 writable?;
@@ -645,6 +670,12 @@ impl Server {
                     "appenddirname" => Some(Value::Bulk(self.config.appenddirname.clone())),
                     "appendfilename" => Some(Value::Bulk(self.config.appendfilename.clone())),
                     "appendfsync" => Some(Value::Bulk(self.config.appendfsync.clone())),
+                    "client-query-buffer-limit" => Some(Value::Bulk(
+                        self.config.input_limits.query_buffer.to_string(),
+                    )),
+                    "proto-max-bulk-len" => Some(Value::Bulk(
+                        self.config.input_limits.max_bulk_len.to_string(),
+                    )),
                     _ => None,
                 };
                 match value {
@@ -890,6 +921,7 @@ impl Server {
     fn handle_multi(&mut self) -> Value {
         self.mode = ClientMode::Transaction {
             queued_commands: Vec::new(),
+            queued_bytes: 0,
             aborted: false,
         };
         Value::String("OK".into())

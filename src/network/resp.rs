@@ -43,9 +43,8 @@ pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// Largest bulk string or array length accepted: Redis' default `proto-max-bulk-len`.
-const MAX_LEN: usize = 512 * 1024 * 1024;
-const MAX_LEN_DIGITS: usize = MAX_LEN.ilog10() as usize + 1;
+/// Most digits a length may have: enough for any limit a server could set.
+const MAX_LEN_DIGITS: usize = 18;
 /// Longest valid `*<len>\r\n` / `$<len>\r\n` line. Longer input without a
 /// CRLF can never parse.
 pub(super) const MAX_HEADER_LEN: usize = 1 + MAX_LEN_DIGITS + 2;
@@ -68,27 +67,29 @@ pub(super) fn find_crlf(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Parse a bulk/array length. `-1` means null and returns `None`.
-pub(super) fn parse_len(bytes: &[u8]) -> Result<Option<usize>, ParseError> {
-    const ERR: ParseError = ParseError("invalid length");
+/// Parse a bulk/array length. `-1` means null and returns `Ok(None)`.
+/// Fails for anything else that is not a decimal number up to `max`.
+pub(super) fn parse_len(bytes: &[u8], max: usize) -> Result<Option<usize>, ()> {
     if bytes == b"-1" {
         return Ok(None);
     }
-    // Bounding the digit count first means the sum below cannot overflow.
     if bytes.is_empty() || bytes.len() > MAX_LEN_DIGITS {
-        return Err(ERR);
+        return Err(());
     }
     let mut n = 0usize;
     for &b in bytes {
         if !b.is_ascii_digit() {
-            return Err(ERR);
+            return Err(());
         }
-        n = n * 10 + usize::from(b - b'0');
+        n = n
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(usize::from(b - b'0')))
+            .ok_or(())?;
     }
-    if n <= MAX_LEN {
+    if n <= max {
         Ok(Some(n))
     } else {
-        Err(ERR)
+        Err(())
     }
 }
 
@@ -105,14 +106,18 @@ mod tests {
 
     #[test]
     fn parse_len_accepts_null_and_rejects_bad_lengths() {
-        assert_eq!(parse_len(b"5"), Ok(Some(5)));
-        assert_eq!(parse_len(b"-1"), Ok(None));
-        assert!(parse_len(b"-2").is_err());
-        assert!(parse_len(b"").is_err());
-        assert!(parse_len(b"1x").is_err());
-        assert!(parse_len(b"99999999999999999999").is_err());
-        assert!(parse_len(b"536870913").is_err());
-        assert!(parse_len(b"+5").is_err());
-        assert_eq!(parse_len(b"536870912"), Ok(Some(MAX_LEN)));
+        assert_eq!(parse_len(b"5", 10), Ok(Some(5)));
+        assert_eq!(parse_len(b"10", 10), Ok(Some(10)));
+        assert_eq!(parse_len(b"-1", 10), Ok(None));
+        assert!(parse_len(b"11", 10).is_err());
+        assert!(parse_len(b"-2", 10).is_err());
+        assert!(parse_len(b"", 10).is_err());
+        assert!(parse_len(b"1x", 10).is_err());
+        assert!(parse_len(b"+5", 10).is_err());
+        assert!(parse_len(b"9999999999999999999", usize::MAX).is_err());
+        assert_eq!(
+            parse_len(b"999999999999999999", usize::MAX),
+            Ok(Some(999_999_999_999_999_999))
+        );
     }
 }

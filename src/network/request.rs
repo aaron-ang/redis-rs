@@ -15,6 +15,8 @@ const INLINE_ARGS: usize = 4;
 /// Smallest encoded argument, `$0\r\n\r\n`. Bounds how many arguments the
 /// buffered bytes can hold, whatever count the client declares.
 const MIN_BULK_LEN: usize = b"$0\r\n\r\n".len();
+/// Most arguments a request may declare: Redis' `INT_MAX`.
+const MAX_ARGS: usize = 2_147_483_647;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -92,15 +94,34 @@ struct Partial {
 
 /// Splits requests off a connection's read buffer, remembering how far it
 /// got through an incomplete frame.
-#[derive(Default)]
 pub struct RequestParser {
     partial: Partial,
+    /// Longest argument accepted, as Redis' `proto-max-bulk-len`.
+    max_bulk_len: usize,
+}
+
+impl Default for RequestParser {
+    /// A parser that accepts arguments of any length, for input the server
+    /// trusts, such as its own AOF.
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
 }
 
 /// Most frames expected in one read; larger pipelines spill to the heap.
 const INLINE_FRAMES: usize = 16;
 
 impl RequestParser {
+    /// A parser that rejects an argument longer than `max_bulk_len` as soon
+    /// as its header arrives, before buffering it.
+    #[must_use]
+    pub fn new(max_bulk_len: usize) -> Self {
+        Self {
+            partial: Partial::default(),
+            max_bulk_len,
+        }
+    }
+
     /// Move every complete request at the front of `buf` into `out` and
     /// return the number of bytes consumed. Empty arrays and empty lines are
     /// skipped, as Redis does, but still count as consumed; a partial frame stays in `buf`.
@@ -118,7 +139,7 @@ impl RequestParser {
         let mut consumed = 0;
         let mut has_request = false;
         loop {
-            match parse_frame(&buf[consumed..], &mut self.partial) {
+            match parse_frame(&buf[consumed..], &mut self.partial, self.max_bulk_len) {
                 Ok(Some(frame)) => {
                     consumed += frame.len;
                     has_request |= !frame.parts.is_empty();
@@ -170,7 +191,11 @@ pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<usiz
 
 /// Continue parsing the request frame at the front of `buf` from `p`.
 /// Returns `Ok(None)` if the frame is not complete yet, with `p` updated.
-fn parse_frame(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError> {
+fn parse_frame(
+    buf: &[u8],
+    p: &mut Partial,
+    max_bulk_len: usize,
+) -> Result<Option<Frame>, ParseError> {
     if buf.len() < p.need {
         return Ok(None);
     }
@@ -191,7 +216,7 @@ fn parse_frame(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError>
                 parts: SmallVec::new(),
             }));
         }
-        let Some((count, pos)) = parse_header(buf, 0, b'*')? else {
+        let Some((count, pos)) = parse_header(buf, 0, b'*', MAX_ARGS)? else {
             return Ok(None);
         };
         let Some(count) = count else {
@@ -208,10 +233,10 @@ fn parse_frame(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError>
     };
 
     while p.parts.len() < count {
-        let Some((len, data)) = parse_header(buf, p.pos, b'$')? else {
+        let Some((len, data)) = parse_header(buf, p.pos, b'$', max_bulk_len)? else {
             return Ok(None);
         };
-        let len = len.ok_or(ParseError("null bulk string in request"))?;
+        let len = len.ok_or(ParseError(INVALID_BULK_LEN))?;
         let end = data + len;
         if buf.len() < end + 2 {
             p.need = end + 2;
@@ -231,12 +256,16 @@ fn parse_frame(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError>
     Ok(Some(frame))
 }
 
+const INVALID_BULK_LEN: &str = "invalid bulk length";
+
 /// Parse a `<prefix><len>\r\n` header at `buf[start]`. Returns the length
-/// (`None` for `-1`) and the offset just past the header.
+/// (`None` for `-1`) and the offset just past the header. A length above
+/// `max` is rejected, with Redis' error.
 fn parse_header(
     buf: &[u8],
     start: usize,
     prefix: u8,
+    max: usize,
 ) -> Result<Option<(Option<usize>, usize)>, ParseError> {
     let rest = &buf[start..];
     match rest.first() {
@@ -256,7 +285,13 @@ fn parse_header(
         }
         return Ok(None);
     };
-    let len = parse_len(&rest[1..=line_end])?;
+    let len = parse_len(&rest[1..=line_end], max).map_err(|()| {
+        ParseError(if prefix == b'*' {
+            "invalid multibulk length"
+        } else {
+            INVALID_BULK_LEN
+        })
+    })?;
     Ok(Some((len, start + line_end + 3)))
 }
 
@@ -409,6 +444,30 @@ mod tests {
         buf.extend_from_slice(b"\r\n");
         parser.split(&mut buf, &mut out).unwrap();
         assert_eq!(out[0].args()[0].len(), 100);
+    }
+
+    #[test]
+    fn rejects_an_argument_over_the_limit_before_it_arrives() {
+        let mut parser = RequestParser::new(10);
+        let mut out = Vec::new();
+        let mut buf = BytesMut::from(&b"*2\r\n$4\r\nECHO\r\n$10\r\n0123456789\r\n"[..]);
+        parser.split(&mut buf, &mut out).unwrap();
+        assert_eq!(out[0].args()[0].len(), 10);
+        let mut buf = BytesMut::from(&b"*2\r\n$4\r\nECHO\r\n$11\r\n"[..]);
+        assert_eq!(
+            parser.split(&mut buf, &mut out),
+            Err(ParseError("invalid bulk length"))
+        );
+    }
+
+    #[test]
+    fn length_errors_match_redis() {
+        let (result, _, _) = split(b"*1\r\n$-1\r\n");
+        assert_eq!(result, Err(ParseError("invalid bulk length")));
+        let (result, _, _) = split(b"*2147483648\r\n");
+        assert_eq!(result, Err(ParseError("invalid multibulk length")));
+        let (result, _, _) = split(b"*2147483647\r\n");
+        assert_eq!(result, Ok(0));
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub(crate) mod resp;
 mod server;
 
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
+pub use connection::InputLimits;
 pub use follower::Follower;
 pub use io_threads::command_runtime;
 pub use pubsub::PubSub;

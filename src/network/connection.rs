@@ -1,10 +1,10 @@
 //! A client or replica TCP connection: buffered request reads and reply writes.
 
 use std::io::IoSlice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use resp::Value;
 use tokio::{
@@ -29,6 +29,38 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// close behind those bytes could not be seen.
 pub const MAX_READ_AHEAD: usize = 16 * 1024 * 1024;
 
+/// Caps on what a peer may make the server buffer, as Redis'
+/// `proto-max-bulk-len` and `client-query-buffer-limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputLimits {
+    /// Longest argument a request may declare. A longer one is a protocol
+    /// error, reported before its bytes arrive.
+    pub max_bulk_len: usize,
+    /// Most bytes a connection may hold unparsed, plus the arguments of
+    /// the commands it has queued in `MULTI`. The connection is closed,
+    /// without a reply, once a read takes it past this.
+    pub query_buffer: usize,
+}
+
+impl InputLimits {
+    /// No limits, for a link the server trusts, such as a replica's link
+    /// to its leader. Redis exempts that link too.
+    pub const UNLIMITED: Self = Self {
+        max_bulk_len: usize::MAX,
+        query_buffer: usize::MAX,
+    };
+}
+
+impl Default for InputLimits {
+    /// Redis' defaults.
+    fn default() -> Self {
+        Self {
+            max_bulk_len: 512 * 1024 * 1024,
+            query_buffer: 1024 * 1024 * 1024,
+        }
+    }
+}
+
 pub struct Connection {
     stream: TcpStream,
     input: Input,
@@ -43,6 +75,18 @@ struct Input {
     skipped: usize,
     /// Set to [`clock`] whenever bytes arrive, once tracked.
     heard: Option<Arc<AtomicU64>>,
+    /// See [`InputLimits::query_buffer`].
+    query_buffer: usize,
+    /// Bytes of the arguments the connection has queued in `MULTI`, set
+    /// by the command thread. They count against `query_buffer`.
+    queued: Arc<AtomicUsize>,
+    /// A read went past `query_buffer`, so no more requests are returned.
+    over_limit: bool,
+    /// Batches an I/O thread has handed to the command thread that have
+    /// not finished running. While any are out, `queued` may be about to
+    /// drop (for `EXEC`), so only the buffer is checked; the command
+    /// thread checks the queue itself as it grows.
+    batches_out: usize,
 }
 
 /// The reading end of a [`Connection`], which can read while its
@@ -58,16 +102,33 @@ pub struct Writer<'a> {
 }
 
 impl Connection {
+    /// A connection without input limits, such as a replica's link to its leader.
     pub fn new(stream: TcpStream) -> Self {
+        Self::with_limits(stream, InputLimits::UNLIMITED, Arc::default())
+    }
+
+    /// A connection that enforces `limits`, counting the bytes in `queued`
+    /// against its query buffer limit.
+    pub fn with_limits(stream: TcpStream, limits: InputLimits, queued: Arc<AtomicUsize>) -> Self {
         Connection {
             stream,
             input: Input {
                 buffer: BytesMut::with_capacity(READ_BUFFER_SIZE),
-                parser: RequestParser::default(),
+                parser: RequestParser::new(limits.max_bulk_len),
                 skipped: 0,
                 heard: None,
+                query_buffer: limits.query_buffer,
+                queued,
+                over_limit: false,
+                batches_out: 0,
             },
         }
+    }
+
+    /// Set the bytes of the arguments queued in `MULTI`, which count
+    /// against the query buffer limit.
+    pub fn set_queued(&self, bytes: usize) {
+        self.input.queued.store(bytes, Ordering::Relaxed);
     }
 
     /// Split into ends that can read and write at the same time.
@@ -187,7 +248,12 @@ impl Connection {
 
 impl Input {
     /// Cancel-safe.
+    ///
+    /// # Errors
+    /// Fails, as every later call does, once the bytes held pass the query
+    /// buffer limit, as Redis checks after each read.
     async fn fill(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+        self.check_limit()?;
         // Reclaims consumed space at the front before growing, once the
         // previous batch's requests (which share that memory) are dropped.
         self.buffer.reserve(READ_BUFFER_SIZE);
@@ -196,6 +262,26 @@ impl Input {
         }
         if let Some(heard) = &self.heard {
             heard.store(clock(), Ordering::Relaxed);
+        }
+        self.update_limit();
+        self.check_limit()
+    }
+
+    /// Set `over_limit` if the bytes held pass the query buffer limit.
+    fn update_limit(&mut self) {
+        let queued = if self.batches_out == 0 {
+            self.queued.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        self.over_limit |= self.buffer.len().saturating_add(queued) > self.query_buffer;
+    }
+
+    fn check_limit(&self) -> Result<()> {
+        if self.over_limit {
+            return Err(anyhow!(
+                "Closing client that reached max query buffer length"
+            ));
         }
         Ok(())
     }
@@ -220,6 +306,8 @@ impl Input {
     ) -> Result<usize> {
         // Drop the previous batch first so its buffer memory can be reused.
         out.clear();
+        // Requests buffered before the limit was passed are not run either.
+        self.check_limit()?;
         loop {
             let consumed = self.parser.split(&mut self.buffer, out)?;
             if !out.is_empty() {
@@ -260,6 +348,21 @@ impl Reader<'_> {
         self.input.full()
     }
 
+    /// Note that a batch went to the command thread, which may change the
+    /// bytes queued in `MULTI` while it runs.
+    pub fn batch_sent(&mut self) {
+        self.input.batches_out += 1;
+    }
+
+    /// Note that the command thread finished a batch, so the bytes queued
+    /// in `MULTI` it set are current once no other batch is out. Checks
+    /// them with the buffer again then: a later read fails if they pass
+    /// the query buffer limit.
+    pub fn batch_finished(&mut self) {
+        self.input.batches_out = self.input.batches_out.saturating_sub(1);
+        self.input.update_limit();
+    }
+
     /// From now on, set `heard` to [`clock`] whenever bytes arrive, even
     /// ones that make no request, such as a keepalive newline.
     pub fn track_reads(&mut self, heard: Arc<AtomicU64>) {
@@ -297,4 +400,71 @@ async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> R
         IoSlice::advance_slices(&mut remaining, n);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{Connection, InputLimits};
+
+    const LIMIT: usize = 1024 * 1024;
+
+    /// A limited connection, the peer writing to it, and its queued count.
+    async fn limited() -> (Connection, TcpStream, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let limits = InputLimits {
+            max_bulk_len: 4 * LIMIT,
+            query_buffer: LIMIT,
+        };
+        let queued = Arc::new(AtomicUsize::new(0));
+        let conn = Connection::with_limits(stream, limits, Arc::clone(&queued));
+        (conn, peer, queued)
+    }
+
+    /// Read ahead until `len` bytes are buffered, or a read fails.
+    async fn buffer(conn: &mut Connection, len: usize) -> anyhow::Result<()> {
+        while conn.input.buffer.len() < len {
+            conn.split().0.read_ahead().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_bytes_count_only_once_the_batches_finish() {
+        let (mut conn, mut peer, queued) = limited().await;
+        conn.set_queued(LIMIT - 1000);
+        conn.split().0.batch_sent();
+        // The batch out may run EXEC, so the stale queue does not count.
+        let partial = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$400000\r\n";
+        peer.write_all(partial).await.unwrap();
+        peer.write_all(&[b'x'; 2000]).await.unwrap();
+        buffer(&mut conn, partial.len() + 2000).await.unwrap();
+        // It did: the queue is empty once the batch finishes.
+        queued.store(0, Ordering::Relaxed);
+        conn.split().0.batch_finished();
+        peer.write_all(&[b'x'; 1000]).await.unwrap();
+        buffer(&mut conn, partial.len() + 3000).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_finished_batch_checks_the_queue_with_the_buffer() {
+        let (mut conn, mut peer, queued) = limited().await;
+        conn.split().0.batch_sent();
+        peer.write_all(&[b'*'; 2000]).await.unwrap();
+        buffer(&mut conn, 2000).await.unwrap();
+        // The batch queued commands that, with the buffer, pass the limit.
+        queued.store(LIMIT - 1000, Ordering::Relaxed);
+        conn.split().0.batch_finished();
+        let mut out = Vec::new();
+        assert!(conn.read_requests(&mut out).await.is_err());
+    }
 }

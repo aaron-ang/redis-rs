@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use redis_rs::{
-    serve, AofOptions, AofWriter, Config, Follower, ReplicaType, ReplicationHub, Store,
+    serve, AofOptions, AofWriter, Config, Follower, InputLimits, ReplicaType, ReplicationHub, Store,
 };
 
 /// Start a server on its own thread and return its port: a replica of the
@@ -56,6 +56,11 @@ pub fn start_replica_with_repl_timeout(leader_port: u16, timeout: Duration) -> u
     start(Some(leader_port), move |config| {
         config.replication = Rc::new(ReplicationHub::new(timeout));
     })
+}
+
+/// Start a leader that limits client input to `limits`.
+pub fn start_server_with_input_limits(limits: InputLimits) -> u16 {
+    start(None, move |config| config.input_limits = limits)
 }
 
 /// Start a server, letting `setup` change its config on the server's thread.
