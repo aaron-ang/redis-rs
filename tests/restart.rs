@@ -388,3 +388,63 @@ async fn a_partial_resync_after_a_reconnect_keeps_the_aof() {
     assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
     conn.finish().await;
 }
+
+/// A transaction is logged inside `MULTI` and `EXEC`, so one that a crash
+/// cut short before its `EXEC` reached the file is dropped on restart.
+#[tokio::test]
+async fn a_transaction_is_logged_inside_multi_and_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["SET", "a", "1"]).await, ok());
+    assert_eq!(conn.call(&["MULTI"]).await, ok());
+    for command in [&["SET", "b", "1"][..], &["GET", "a"], &["RPUSH", "l", "x"]] {
+        assert_eq!(conn.call(command).await, simple("QUEUED"));
+    }
+    assert_eq!(
+        conn.call(&["EXEC"]).await,
+        array(vec![ok(), bulk("1"), int(1)])
+    );
+    conn.finish().await;
+    drop(server);
+
+    let path = dir.path().join("appendonlydir/appendonly.aof.1.incr.aof");
+    let block = [
+        encode(&["MULTI"]),
+        encode(&["SET", "b", "1"]),
+        encode(&["RPUSH", "l", "x"]),
+        encode(&["EXEC"]),
+    ]
+    .concat();
+    let aof = std::fs::read(&path).unwrap();
+    assert_eq!(aof, [encode(&["SET", "a", "1"]), block].concat());
+
+    // A crash just before `EXEC` was written.
+    std::fs::write(&path, &aof[..aof.len() - encode(&["EXEC"]).len()]).unwrap();
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "a"]).await, bulk("1"));
+    assert_eq!(conn.call(&["TYPE", "b"]).await, simple("none"));
+    assert_eq!(conn.call(&["TYPE", "l"]).await, simple("none"));
+    conn.finish().await;
+}
+
+/// A replica applies and logs a wrapped transaction its leader sends
+/// after a partial resync, and keeps it after a restart.
+#[tokio::test]
+async fn a_replica_applies_a_wrapped_transaction_after_a_partial_resync() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stream = b"+CONTINUE 0123\r\n".to_vec();
+    stream.extend(encode(&["MULTI"]));
+    stream.extend(encode(&["SET", "t1", "x"]));
+    stream.extend(encode(&["RPUSH", "t2", "y"]));
+    stream.extend(encode(&["EXEC"]));
+    drop(resync_after_reconnect(dir.path(), &stream).await);
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "t1"]).await, bulk("x"));
+    assert_eq!(
+        conn.call(&["LRANGE", "t2", "0", "-1"]).await,
+        array(vec![bulk("y")])
+    );
+    assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
+    conn.finish().await;
+}
