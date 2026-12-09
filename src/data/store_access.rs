@@ -84,7 +84,7 @@ impl Store {
     /// Run `f` against the value at `key`, creating a default entry if it
     /// is absent or expired. If `f` fails, a created entry is removed again.
     /// The closure returns `(result, changed)`; watchers fire when `changed`
-    /// or when an expired entry was dropped (see [`Store::take_expired`]).
+    /// or when an expired entry was dropped (see [`Store::take_list_effects`]).
     pub(super) fn with_value_mut<T: ValueVariant, R>(
         &self,
         key: &str,

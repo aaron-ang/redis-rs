@@ -814,6 +814,7 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
         move || AofWriter::with_sink(sink, AppendFsync::No)
     });
     let replica_port = common::start_server(Some(leader_port));
+    let mut stream = fake_replica(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(writer.call(&["SET", "warmup", "1"]).await, ok());
@@ -862,22 +863,18 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     if io_threads <= 1 {
         assert_eq!(elements, &in_order.collect::<Vec<_>>());
         // They went back in the order they were served, each one behind
-        // those before it, in a block the AOF loader keeps or drops whole.
-        let mut returns = encode(&["LPUSH", "k", "a"]);
-        returns.extend(encode(&["MULTI"]));
-        returns.extend(encode(&["LPOP", "k", "1"]));
-        returns.extend(encode(&["LPUSH", "k", "b", "a"]));
-        returns.extend(encode(&["EXEC"]));
-        returns.extend(encode(&["MULTI"]));
-        returns.extend(encode(&["LPOP", "k", "2"]));
+        // those before it, and joined one change, so each is sent once,
+        // to the AOF as to the replica.
+        let mut returns = encode(&["LPOP", "k"]).repeat(3);
         returns.extend(encode(&["LPUSH", "k", "c", "b", "a"]));
-        returns.extend(encode(&["EXEC"]));
+        returns.extend(encode(&["SET", "after", "1"]));
         let aof = sink.bytes.lock().unwrap().clone();
         assert!(
             aof.windows(returns.len()).any(|w| w == returns),
             "{}",
             String::from_utf8_lossy(&aof)
         );
+        stream.read_until(&returns).await;
     } else {
         // News of a close crosses from an I/O thread, so a client may take
         // its element before the server knows it is gone; the reply is
