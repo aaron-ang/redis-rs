@@ -1,7 +1,9 @@
 //! An ordered set kept as a B+tree of shared nodes that count their
 //! subtrees, so a clone costs one pointer and a write to it copies only the
 //! nodes on the path to the item written, while rank queries and walks
-//! from an index stay logarithmic.
+//! from an index stay logarithmic. A removal that leaves a node too small
+//! also copies the neighbour it merges with, so it copies at most two
+//! nodes per level.
 
 use std::sync::Arc;
 

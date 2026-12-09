@@ -7,7 +7,9 @@
 //! group covers thousands of entries.
 //!
 //! The map grows and shrinks one shard at a time by linear hashing, so no
-//! single write rehashes the whole map.
+//! single write rehashes the whole map. A write that grows or shrinks it
+//! also copies the shard split or merged and its group, so it copies at
+//! most two shards and two groups.
 
 use std::{collections::HashMap, sync::Arc};
 
