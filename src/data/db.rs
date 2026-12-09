@@ -1395,45 +1395,31 @@ impl Store {
         }
     }
 
-    /// The entries of the stream at `key` after `start`, within what is
-    /// left of `budget`, or `None` if the key is absent or has expired or
-    /// no entry is after `start`.
-    ///
-    /// # Errors
-    /// Returns `WrongType` if the key holds a non-stream value.
-    fn stream_entries_after(
-        &self,
-        key: &str,
-        start: StreamEntryId,
-        budget: &mut XReadBudget,
-    ) -> Result<Option<StreamValue>> {
-        let Some(entry) = self.live(key) else {
-            return Ok(None);
-        };
-        let Value::Stream(stream) = &entry.value else {
-            bail!(RedisError::WrongType);
-        };
-        Ok(stream.entries_after(key, start, budget))
+    /// The stream at `key`, or `None` if the key is absent, has expired, or
+    /// holds another type.
+    fn live_stream(&self, key: &str) -> Option<Arc<StreamRecord>> {
+        match &self.live(key)?.value {
+            Value::Stream(stream) => Some(Arc::clone(stream)),
+            _ => None,
+        }
     }
 
-    /// The entries of each `(key, start)` in `starts` after its start, in
-    /// order, within `limits`, leaving out streams with none. Once the
-    /// reply is full, no further stream is read.
-    ///
-    /// A key that no longer holds a stream is left out too: it does not
-    /// serve a woken reader, which stays blocked, as in Redis.
+    /// The entries of each `(key, start, stream)` in `streams` after its
+    /// start, in order, within `limits`, leaving out streams that are
+    /// missing or have no entry after their start. Once the reply is full,
+    /// no further stream is taken from `streams`.
     fn read_streams_after<'k>(
-        &self,
-        starts: &[(&'k str, StreamEntryId)],
+        streams: impl IntoIterator<Item = (&'k str, StreamEntryId, Option<Arc<StreamRecord>>)>,
         limits: XReadLimits,
     ) -> Vec<(&'k str, StreamValue)> {
         let mut budget = XReadBudget::new(limits);
         let mut res = Vec::new();
-        for &(key, start) in starts {
-            if budget.is_spent() {
+        let mut streams = streams.into_iter();
+        while !budget.is_spent() {
+            let Some((key, start, stream)) = streams.next() else {
                 break;
-            }
-            if let Ok(Some(found)) = self.stream_entries_after(key, start, &mut budget) {
+            };
+            if let Some(found) = stream.and_then(|s| s.entries_after(key, start, &mut budget)) {
                 res.push((key, found));
             }
         }
@@ -1522,24 +1508,33 @@ impl Store {
         // `$` resolves once, at the call, so a woken read starts from the IDs
         // the call saw. As in Redis, every key's type and ID are checked
         // before any stream is read, so a reply that ends in an error is
-        // never built.
+        // never built. The first read uses the streams found here, so it
+        // sees each key as live or expired just as its start did.
         let mut starts = Vec::with_capacity(streams.len());
+        let mut found = Vec::with_capacity(streams.len());
         for &(key, start_id) in streams {
             // An expired stream reads as missing, like one never created.
             // As in Redis, the key's type is checked before its ID is
             // parsed.
-            let start = match self.live(key).as_deref() {
+            let (start, stream) = match self.live(key).as_deref() {
                 Some(Entry {
                     value: Value::Stream(stream),
                     ..
-                }) => Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?,
+                }) => (
+                    Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?,
+                    Some(Arc::clone(stream)),
+                ),
                 Some(_) => bail!(RedisError::WrongType),
-                None => Self::stream_start(start_id, StreamEntryId::default(), None)?,
+                None => (
+                    Self::stream_start(start_id, StreamEntryId::default(), None)?,
+                    None,
+                ),
             };
             starts.push((key, start));
+            found.push((key, start, stream));
         }
 
-        let mut res = self.read_streams_after(&starts, limits);
+        let mut res = Self::read_streams_after(found, limits);
         if block_option == XReadBlockType::NoWait || !res.is_empty() {
             return Ok(res);
         }
@@ -1564,8 +1559,13 @@ impl Store {
             before_wait()?;
             while rx.recv().await.is_some() {
                 // As in Redis, which runs the whole command again, the
-                // limits apply afresh to each read.
-                res = self.read_streams_after(&starts, limits);
+                // limits apply afresh to each read. A key that no longer
+                // holds a stream does not serve the reader, which stays
+                // blocked, as in Redis.
+                let streams = starts
+                    .iter()
+                    .map(|&(key, start)| (key, start, self.live_stream(key)));
+                res = Self::read_streams_after(streams, limits);
                 if !res.is_empty() {
                     break;
                 }
