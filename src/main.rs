@@ -2,6 +2,7 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use std::{
+    fs,
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     rc::Rc,
@@ -79,6 +80,10 @@ async fn run() -> Result<()> {
             &config.appendfilename,
             fsync,
         )?;
+        // As in Redis, the AOF, not the RDB file, holds the dataset.
+        if let Some(base) = writer.base_path()? {
+            config.store.load_rdb(&fs::read(base)?)?;
+        }
         if !existing.is_empty() {
             AofReplayer::new(config.store.clone()).replay(&existing)?;
         }
@@ -132,7 +137,7 @@ fn determine_role(args: &Args) -> ReplicaType {
 async fn spawn_follower_connection(replicaof: &str, config: Config) -> Result<()> {
     let (host, leader_port) = parse_replica_string(replicaof)?;
     let leader_stream = TcpStream::connect(format!("{host}:{leader_port}")).await?;
-    let mut follower = Follower::new(config.port, config.store, leader_stream);
+    let mut follower = Follower::new(config.port, config.store, leader_stream).with_aof(config.aof);
 
     tokio::task::spawn_local(async move {
         if let Err(e) = follower.handle_conn().await {
