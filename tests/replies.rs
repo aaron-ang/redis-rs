@@ -216,6 +216,11 @@ async fn lpop_with_a_count_replies_as_redis_does() {
     c.expect_raw(b"*0\r\n").await;
     c.send(&["LPOP", "missing", "1"]).await;
     c.expect_raw(b"*-1\r\n").await;
+    // A huge count pops what there is.
+    assert_eq!(
+        c.call(&["LPOP", "l", "9223372036854775807"]).await,
+        array(vec![bulk("a")])
+    );
     c.finish().await;
 }
 
