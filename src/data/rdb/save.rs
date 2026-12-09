@@ -95,10 +95,7 @@ fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
 
 fn write_sorted_set(w: &mut impl Write, set: &SortedSetRecord) -> Result<()> {
     write_len(w, usize::try_from(set.len())?)?;
-    for member in set.members() {
-        let score = set
-            .score(member)
-            .context("Sorted set member without a score")?;
+    for (member, score) in set.entries() {
         write_string(w, member.as_bytes())?;
         w.write_all(&score.to_le_bytes())?;
     }

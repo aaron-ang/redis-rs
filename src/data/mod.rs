@@ -1,7 +1,9 @@
 mod db;
 mod lazy_free;
 mod list;
+mod rank_tree;
 mod rdb;
+mod shard_map;
 mod sorted_set;
 mod store_access;
 mod stream;

@@ -1168,17 +1168,11 @@ impl Store {
         };
 
         let results = sorted_set
-            .members()
-            .filter_map(|member| {
-                sorted_set.score(member).and_then(|score| {
-                    let (lat, lon) = decode(score as u64);
-                    let distance = get_distance(from_lon, from_lat, lon, lat);
-                    if distance <= radius_m {
-                        Some(member.to_owned())
-                    } else {
-                        None
-                    }
-                })
+            .entries()
+            .filter_map(|(member, score)| {
+                let (lat, lon) = decode(score as u64);
+                let distance = get_distance(from_lon, from_lat, lon, lat);
+                (distance <= radius_m).then(|| member.to_owned())
             })
             .collect();
 
@@ -2355,6 +2349,33 @@ mod tests {
     }
 
     #[test]
+    fn a_write_to_a_shared_set_leaves_the_snapshot_as_it_was() {
+        let store = Store::default();
+        let members: Vec<String> = (0..10_000).map(|i| format!("m{i}")).collect();
+        let scored: Vec<(f64, &str)> = (0..)
+            .map(f64::from)
+            .zip(members.iter().map(String::as_str))
+            .collect();
+        store.zadd("z", &scored).unwrap();
+        let snapshot = store.snapshot();
+        store.zadd("z", &[(-1.0, "m5000"), (0.5, "new")]).unwrap();
+        store.zrem("z", &["m0"]).unwrap();
+        assert_eq!(store.zrange("z", 0, 2).unwrap(), ["m5000", "new", "m1"]);
+        let entries = store.entries.borrow();
+        let Value::SortedSet(taken) = &snapshot.0[0].1.value else {
+            panic!("z is not a sorted set")
+        };
+        assert_eq!(taken.len(), 10_000);
+        assert_eq!(taken.rank("m5000"), Some(5000));
+        assert_eq!(taken.score("new"), None);
+        assert!(taken
+            .entries()
+            .map(|(m, _)| m)
+            .eq(members.iter().map(String::as_str)));
+        assert!(matches!(&entries["z"].value, Value::SortedSet(s) if s.len() == 10_000));
+    }
+
+    #[test]
     fn removing_nothing_does_not_copy_a_shared_set() {
         let store = Store::default();
         store.zadd("z", &[(1.0, "m")]).unwrap();
@@ -2426,6 +2447,65 @@ mod tests {
             start.elapsed(),
             rdb.len()
         );
+    }
+
+    /// Prints what sorted set commands cost with no snapshot holding the
+    /// set. Run it with
+    /// `cargo test --release --lib -- --ignored --nocapture zset_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn zset_cost() {
+        const N: u32 = 1_000_000;
+        fn time(what: &str, ops: u32, f: impl FnOnce()) {
+            let start = Instant::now();
+            f();
+            eprintln!("{what}: {:?} per call", start.elapsed() / ops);
+        }
+        // Scores in a fixed pseudo-random order, so inserts land all over
+        // the set rather than at one end.
+        let mut seed: u32 = 1;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            f64::from(seed >> 8)
+        };
+        let members: Vec<String> = (0..N).map(|i| format!("member:{i}")).collect();
+        let scores: Vec<f64> = (0..N).map(|_| next()).collect();
+        let store = Store::default();
+        time("ZADD of a new member", N, || {
+            for (member, &score) in members.iter().zip(&scores) {
+                store.zadd("z", &[(score, member)]).unwrap();
+            }
+        });
+        time("ZADD that changes a score", N, || {
+            for member in &members {
+                store.zadd("z", &[(next(), member)]).unwrap();
+            }
+        });
+        time("ZSCORE", N, || {
+            for member in &members {
+                store.zscore("z", member).unwrap();
+            }
+        });
+        time("ZRANK", N, || {
+            for member in &members {
+                store.zrank("z", member).unwrap();
+            }
+        });
+        time("ZRANGE of 100 members", N / 10, || {
+            for _ in 0..N / 10 {
+                store.zrange("z", 0, 99).unwrap();
+            }
+        });
+        time("ZRANGE of 100 members from the middle", N / 10, || {
+            for _ in 0..N / 10 {
+                store.zrange("z", 500_000, 500_099).unwrap();
+            }
+        });
+        time("ZREM until empty", N, || {
+            for member in &members {
+                store.zrem("z", &[member]).unwrap();
+            }
+        });
     }
 
     /// Prints what list commands cost with no snapshot holding the list.
