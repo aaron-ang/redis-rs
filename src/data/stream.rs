@@ -161,6 +161,15 @@ impl StreamRecord {
         StreamValue(self.range(start, end).cloned().collect())
     }
 
+    /// Copies of the entries after `start`, oldest first, and at most
+    /// `count` of them, as `XREAD` returns them.
+    pub fn entries_after(&self, start: StreamEntryId, count: Option<usize>) -> StreamValue {
+        match start.next() {
+            Some(start) => self.range_count(start, StreamEntryId::MAX, false, count),
+            None => StreamValue::default(),
+        }
+    }
+
     /// Copies of the entries from `start` to `end`, inclusive, newest first
     /// if `rev`, and at most `count` of them, as `XRANGE` and `XREVRANGE`
     /// return them. Only the entries returned are copied.
