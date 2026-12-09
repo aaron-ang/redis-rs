@@ -553,8 +553,10 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
 }
 
 /// Read `field` from the leader's INFO.
-async fn info_field(leader: &mut TcpStream, field: &str) -> String {
-    let info = request(leader, &["INFO"]).await;
+async fn info_field(leader: &mut Client, field: &str) -> String {
+    let Value::Bulk(info) = leader.call(&["INFO"]).await else {
+        panic!("INFO is not a bulk string");
+    };
     let prefix = format!("{field}:");
     let line = info.lines().find_map(|l| l.strip_prefix(&prefix));
     line.unwrap_or_else(|| panic!("{field} in INFO: {info}"))
@@ -571,12 +573,10 @@ async fn replicas_syncing_at_once_share_one_snapshot() {
     let hold = Arc::new(Mutex::new(()));
     let encoding_held = hold.lock().unwrap();
     let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
-    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    request(&mut leader, &["RPUSH", "l", "a", "b"]).await;
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
 
-    let count = 3;
+    let count: i64 = 3;
     let mut ports = Vec::new();
     for i in 0..count {
         ports.push(common::start_server(Some(leader_port)));
@@ -589,30 +589,31 @@ async fn replicas_syncing_at_once_share_one_snapshot() {
             }
             sleep(Duration::from_millis(20)).await;
         }
-        let key = format!("k{i}");
-        assert_eq!(request(&mut leader, &["SET", &key, "v"]).await, "+OK\r\n");
+        assert_eq!(leader.call(&["SET", &format!("k{i}"), "v"]).await, ok());
     }
     drop(encoding_held);
 
     for port in ports {
-        let mut replica = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut replica = Client::connect(port).await;
         for i in 0..count {
             assert_eq!(
                 wait_for_key(&mut replica, &format!("k{i}")).await,
-                "$1\r\nv\r\n"
+                bulk("v")
             );
         }
         assert_eq!(
-            request(&mut replica, &["LRANGE", "l", "0", "-1"]).await,
-            "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+            replica.call(&["LRANGE", "l", "0", "-1"]).await,
+            array(vec![bulk("a"), bulk("b")])
         );
+        replica.finish().await;
     }
     assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
     // Each acknowledges the leader's offset, so each counted from the
     // snapshot's offset and missed no write.
-    request(&mut leader, &["SET", "last", "v"]).await;
+    assert_eq!(leader.call(&["SET", "last", "v"]).await, ok());
     assert_eq!(
-        request(&mut leader, &["WAIT", &count.to_string(), "5000"]).await,
-        format!(":{count}\r\n")
+        leader.call(&["WAIT", &count.to_string(), "5000"]).await,
+        int(count)
     );
+    leader.finish().await;
 }
