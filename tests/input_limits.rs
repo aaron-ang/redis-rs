@@ -5,70 +5,12 @@ mod common;
 
 use std::time::Duration;
 
+use common::{array, bulk, err, ok, simple, Client, Value};
 use redis_rs::InputLimits;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MIB: usize = 1024 * 1024;
-
-async fn connect(port: u16) -> TcpStream {
-    TcpStream::connect(("127.0.0.1", port)).await.unwrap()
-}
-
-/// Encode a request whose arguments may be large.
-fn request(parts: &[&[u8]]) -> Vec<u8> {
-    let mut out = format!("*{}\r\n", parts.len()).into_bytes();
-    for part in parts {
-        out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
-        out.extend_from_slice(part);
-        out.extend_from_slice(b"\r\n");
-    }
-    out
-}
-
-/// Write `bytes`, ignoring a failure: the server may close the connection
-/// before it has read them all.
-async fn send(stream: &mut TcpStream, bytes: &[u8]) {
-    let _ = stream.write_all(bytes).await;
-}
-
-/// Read until the server closes the connection, failing after 5s.
-async fn read_to_close(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
-    let mut out = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut buf = [0u8; 4096];
-        loop {
-            match stream.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    read.await.expect("the server should close the connection");
-    out
-}
-
-/// Read exactly `len` reply bytes, failing after 5s.
-async fn read_reply(stream: &mut TcpStream, len: usize) -> Vec<u8> {
-    let mut reply = vec![0u8; len];
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
-        .await
-        .unwrap()
-        .unwrap();
-    reply
-}
-
-/// Whether `key` is set, asked on a new connection: a missing key is `$-1`.
-async fn exists(port: u16, key: &str) -> bool {
-    let mut stream = connect(port).await;
-    send(&mut stream, &request(&[b"GET", key.as_bytes()])).await;
-    let mut buf = [0u8; 5];
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    &buf != b"$-1\r\n"
-}
 
 fn limits(max_bulk_len: usize, query_buffer: usize) -> InputLimits {
     InputLimits {
@@ -77,155 +19,171 @@ fn limits(max_bulk_len: usize, query_buffer: usize) -> InputLimits {
     }
 }
 
+/// A value of `len` bytes, sent as one argument.
+fn value(len: usize) -> String {
+    "x".repeat(len)
+}
+
+/// Connect and write `bytes` in one go, ignoring a failure: the server may
+/// close the connection before it has read them all.
+async fn send_lossy(port: u16, bytes: &[u8]) -> Client {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = stream.write_all(bytes).await;
+    stream.into()
+}
+
+/// Check that the server closed `client` without sending anything more.
+async fn expect_silent_close(client: &mut Client) {
+    let (bytes, _) = client.read_to_close().await;
+    assert_eq!(String::from_utf8_lossy(&bytes), "");
+}
+
+/// Check, on a new connection, that `key` was never set.
+async fn expect_unset(port: u16, key: &str) {
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["GET", key]).await, Value::Null);
+    client.finish().await;
+}
+
+/// Open a transaction and queue two SETs of 400 KiB.
+async fn queue_two_sets(client: &mut Client, value: &str) {
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    for _ in 0..2 {
+        assert_eq!(client.call(&["SET", "k", value]).await, simple("QUEUED"));
+    }
+}
+
 #[tokio::test]
 async fn a_bulk_over_the_limit_is_a_protocol_error() {
     let port = common::start_server_with_input_limits(limits(MIB, 4 * MIB));
-    let mut stream = connect(port).await;
+    let mut client = Client::connect(port).await;
     // Rejected from the header alone, before the data arrives.
-    send(
-        &mut stream,
-        format!("*2\r\n$4\r\nECHO\r\n${}\r\n", MIB + 1).as_bytes(),
-    )
-    .await;
+    let header = format!("*2\r\n$4\r\nECHO\r\n${}\r\n", MIB + 1);
+    client.raw_write(header.as_bytes()).await;
     assert_eq!(
-        read_to_close(&mut stream).await,
-        b"-ERR Protocol error: invalid bulk length\r\n"
+        client.reply().await,
+        err("ERR Protocol error: invalid bulk length")
     );
+    expect_silent_close(&mut client).await;
 }
 
 #[tokio::test]
 async fn a_bulk_at_the_limit_is_accepted() {
     let port = common::start_server_with_input_limits(limits(MIB, 4 * MIB));
-    let mut stream = connect(port).await;
-    let value = vec![b'x'; MIB];
-    send(&mut stream, &request(&[b"ECHO", &value])).await;
-    let header = format!("${MIB}\r\n");
-    let reply = read_reply(&mut stream, header.len() + MIB + 2).await;
-    assert!(reply.starts_with(header.as_bytes()));
+    let mut client = Client::connect(port).await;
+    let value = value(MIB);
+    assert_eq!(client.call(&["ECHO", &value]).await, bulk(&value));
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn an_unfinished_bulk_past_the_query_buffer_limit_closes_the_connection() {
     let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
-    let mut stream = connect(port).await;
-    send(&mut stream, b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3000000\r\n").await;
-    send(&mut stream, &vec![b'x'; MIB + 1]).await;
+    let mut bytes = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3000000\r\n".to_vec();
+    bytes.resize(bytes.len() + MIB + 1, b'x');
+    let mut client = send_lossy(port, &bytes).await;
     // As in Redis, the client gets no reply.
-    assert_eq!(read_to_close(&mut stream).await, b"");
-    assert!(!exists(port, "k").await);
+    expect_silent_close(&mut client).await;
+    expect_unset(port, "k").await;
 }
 
 #[tokio::test]
 async fn commands_queued_in_multi_count_against_the_query_buffer_limit() {
     let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
-    let value = vec![b'x'; 400 * 1024];
-    let set = request(&[b"SET", b"k", &value]);
-    let mut stream = connect(port).await;
-    send(&mut stream, &request(&[b"MULTI"])).await;
-    assert_eq!(read_reply(&mut stream, 5).await, b"+OK\r\n");
-    for _ in 0..2 {
-        send(&mut stream, &set).await;
-        assert_eq!(read_reply(&mut stream, 9).await, b"+QUEUED\r\n");
-    }
+    let value = value(400 * 1024);
+    let mut client = Client::connect(port).await;
+    queue_two_sets(&mut client, &value).await;
     // The third would take the queue past the limit.
-    send(&mut stream, &set).await;
-    send(&mut stream, &request(&[b"EXEC"])).await;
-    assert_eq!(read_to_close(&mut stream).await, b"");
-    assert!(!exists(port, "k").await);
+    client.send(&["SET", "k", &value]).await;
+    expect_silent_close(&mut client).await;
+    expect_unset(port, "k").await;
 }
 
 #[tokio::test]
 async fn an_unfinished_bulk_counts_with_the_queued_commands() {
     let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
-    let value = vec![b'x'; 400 * 1024];
-    let mut stream = connect(port).await;
-    send(&mut stream, &request(&[b"MULTI"])).await;
-    assert_eq!(read_reply(&mut stream, 5).await, b"+OK\r\n");
-    for _ in 0..2 {
-        send(&mut stream, &request(&[b"SET", b"k", &value])).await;
-        assert_eq!(read_reply(&mut stream, 9).await, b"+QUEUED\r\n");
-    }
-    // Under the limit alone, but not with the queue.
-    send(&mut stream, b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$400000\r\n").await;
-    send(&mut stream, &value[..300 * 1024]).await;
-    assert_eq!(read_to_close(&mut stream).await, b"");
+    let value = value(400 * 1024);
+    let mut client = Client::connect(port).await;
+    queue_two_sets(&mut client, &value).await;
+    // Under the limit alone, but one byte past it with the queue (the
+    // arguments of two `SET k <value>`), so it is all sent before the
+    // server can close.
+    let queued = 2 * ("SET".len() + "k".len() + value.len());
+    let mut partial = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$400000\r\n".to_vec();
+    partial.resize(MIB - queued + 1, b'x');
+    client.raw_write(&partial).await;
+    expect_silent_close(&mut client).await;
 }
 
 #[tokio::test]
 async fn a_pipelined_transaction_past_the_limit_never_runs() {
     let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
-    let value = vec![b'x'; 400 * 1024];
-    let mut pipeline = request(&[b"MULTI"]);
+    let value = value(400 * 1024);
+    let set: &[&str] = &["SET", "k", &value];
+    let mut pipeline = common::encode(&["MULTI"]);
     for _ in 0..3 {
-        pipeline.extend_from_slice(&request(&[b"SET", b"k", &value]));
+        pipeline.extend(common::encode(set));
     }
-    pipeline.extend_from_slice(&request(&[b"EXEC"]));
-    let mut stream = connect(port).await;
-    send(&mut stream, &pipeline).await;
-    let replies = read_to_close(&mut stream).await;
+    pipeline.extend(common::encode(&["EXEC"]));
+    let mut client = send_lossy(port, &pipeline).await;
+    let (replies, _) = client.read_to_close().await;
     assert!(!replies.windows(2).any(|w| w == b"*3"), "{replies:?}");
-    assert!(!exists(port, "k").await);
+    expect_unset(port, "k").await;
 }
 
 #[tokio::test]
 async fn exec_and_discard_empty_the_queue() {
     let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
-    let value = vec![b'x'; 400 * 1024];
-    let set = request(&[b"SET", b"k", &value]);
-    let mut stream = connect(port).await;
-    for end in [&b"EXEC"[..], b"DISCARD", b"EXEC"] {
-        send(&mut stream, &request(&[b"MULTI"])).await;
-        assert_eq!(read_reply(&mut stream, 5).await, b"+OK\r\n");
-        for _ in 0..2 {
-            send(&mut stream, &set).await;
-            assert_eq!(read_reply(&mut stream, 9).await, b"+QUEUED\r\n");
-        }
-        send(&mut stream, &request(&[end])).await;
-        let expected: &[u8] = if end == b"EXEC" {
-            b"*2\r\n+OK\r\n+OK\r\n"
+    let value = value(400 * 1024);
+    let mut client = Client::connect(port).await;
+    for end in ["EXEC", "DISCARD", "EXEC"] {
+        queue_two_sets(&mut client, &value).await;
+        let expected = if end == "EXEC" {
+            array(vec![ok(), ok()])
         } else {
-            b"+OK\r\n"
+            ok()
         };
-        assert_eq!(read_reply(&mut stream, expected.len()).await, expected);
+        assert_eq!(client.call(&[end]).await, expected);
     }
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn config_get_reports_the_limits() {
     let port = common::start_server(None);
-    let mut stream = connect(port).await;
+    let mut client = Client::connect(port).await;
     for (name, value) in [
         ("proto-max-bulk-len", "536870912"),
         ("client-query-buffer-limit", "1073741824"),
     ] {
-        send(&mut stream, &request(&[b"CONFIG", b"GET", name.as_bytes()])).await;
-        let expected = format!(
-            "*2\r\n${}\r\n{name}\r\n${}\r\n{value}\r\n",
-            name.len(),
-            value.len()
-        );
         assert_eq!(
-            read_reply(&mut stream, expected.len()).await,
-            expected.as_bytes()
+            client.call(&["CONFIG", "GET", name]).await,
+            array(vec![bulk(name), bulk(value)])
         );
     }
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn a_client_that_does_not_read_is_closed_at_the_limit() {
     const GETS: usize = 64;
     let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
-    let value = vec![b'x'; 900 * 1024];
-    let mut stream = connect(port).await;
-    send(&mut stream, &request(&[b"SET", b"k", &value])).await;
-    assert_eq!(read_reply(&mut stream, 5).await, b"+OK\r\n");
+    let value = value(900 * 1024);
+    // A raw stream, as the test writes on one task while it reads on another.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(&common::encode(&["SET", "k", &value]))
+        .await
+        .unwrap();
+    let mut reply = [0; 5];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"+OK\r\n");
     // Far more replies than the socket buffers hold, left unread.
     let reply_len = format!("${}\r\n", value.len()).len() + value.len() + 2;
-    let mut gets = Vec::new();
-    for _ in 0..GETS {
-        gets.extend_from_slice(&request(&[b"GET", b"k"]));
-    }
-    send(&mut stream, &gets).await;
+    let gets: Vec<u8> = (0..GETS)
+        .flat_map(|_| common::encode(&["GET", "k"]))
+        .collect();
+    stream.write_all(&gets).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     // Sent on its own task: without I/O threads the server reads it only
     // once the replies are read.
@@ -238,7 +196,14 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
         writer
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let received = read_to_close(&mut reader).await.len();
+    let mut received = 0;
+    let read = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buf).await {
+            received += n;
+        }
+    });
+    read.await.expect("the server should close the connection");
     drop(sent.await.unwrap());
     if std::env::var("REDIS_RS_TEST_IO_THREADS").is_ok_and(|n| n != "1") {
         // The I/O thread reads while replies wait, so it sees the limit
@@ -248,4 +213,5 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
         // The command thread reads nothing until the replies are written.
         assert_eq!(received, GETS * reply_len);
     }
+    expect_unset(port, "j").await;
 }
