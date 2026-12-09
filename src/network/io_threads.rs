@@ -29,7 +29,7 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
-use super::connection::{self, Connection, InputLimits, QueryBufferLimit};
+use super::connection::{self, ClientState, Connection, InputLimits, QueryBufferLimit};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
@@ -72,7 +72,7 @@ impl Drop for SocketEnd {
 /// How a new socket's input is limited: see [`Connection::with_limits`].
 struct Input {
     limits: InputLimits,
-    queued: Arc<AtomicUsize>,
+    state: Arc<ClientState>,
 }
 
 /// From the command thread to an I/O thread.
@@ -461,8 +461,8 @@ pub struct ThreadedConn {
     batches: Rc<Queue<Batch>>,
     link: Rc<Link>,
     unwritten: Arc<Unwritten>,
-    /// See [`Connection::set_queued`].
-    queued: Arc<AtomicUsize>,
+    /// See [`Connection::state`].
+    state: Arc<ClientState>,
 }
 
 impl ClientConn {
@@ -558,11 +558,16 @@ impl ClientConn {
         }
     }
 
-    /// See [`Connection::set_queued`].
+    /// See [`ClientState::set_queued`].
     pub fn set_queued(&self, bytes: usize) {
+        self.state().set_queued(bytes);
+    }
+
+    /// See [`Connection::state`].
+    pub fn state(&self) -> &ClientState {
         match self {
-            ClientConn::Direct(conn) => conn.set_queued(bytes),
-            ClientConn::Threaded(conn) => conn.queued.store(bytes, Ordering::Relaxed),
+            ClientConn::Direct(conn) => conn.state(),
+            ClientConn::Threaded(conn) => &conn.state,
         }
     }
 
@@ -796,11 +801,17 @@ impl IoThreads {
     }
 
     /// Move `stream` to the next I/O thread, which reads it within
-    /// `limits`, and return the command thread's end of it.
+    /// `limits` and what `state` says, and return the command thread's end
+    /// of it.
     ///
     /// # Errors
     /// Returns an error if the socket cannot be moved or the thread is gone.
-    pub fn assign(&self, stream: TcpStream, limits: InputLimits) -> Result<ClientConn> {
+    pub fn assign(
+        &self,
+        stream: TcpStream,
+        limits: InputLimits,
+        state: Arc<ClientState>,
+    ) -> Result<ClientConn> {
         let i = self.next.get();
         self.next.set((i + 1) % self.links.len());
         let link = &self.links[i];
@@ -813,10 +824,9 @@ impl IoThreads {
         let batches = Rc::new(Queue::default());
         link.conns.borrow_mut().insert(id, Rc::clone(&batches));
         let unwritten = Arc::new(Unwritten::default());
-        let queued = Arc::new(AtomicUsize::new(0));
         let input = Input {
             limits,
-            queued: Arc::clone(&queued),
+            state: Arc::clone(&state),
         };
         link.outbox.push(ToIo::Open(
             id,
@@ -829,7 +839,7 @@ impl IoThreads {
             batches,
             link: Rc::clone(link),
             unwritten,
-            queued,
+            state,
         }))
     }
 }
@@ -960,7 +970,7 @@ async fn run_socket(
     let Ok(stream) = TcpStream::from_std(stream) else {
         return;
     };
-    let mut conn = Connection::with_limits(stream, input.limits, input.queued);
+    let mut conn = Connection::with_limits(stream, input.limits, input.state);
     let (mut reader, mut writer) = conn.split();
     // Writes wait here, so the socket is still read while one is under way:
     // a replica's acknowledgements are not held up by a long write to it.
@@ -982,8 +992,10 @@ async fn run_socket(
             // Parse the next batch only once the command thread can take it
             // and replies have drained. Otherwise only buffer what arrives,
             // so a close is still seen: while a command blocks, behind a
-            // reply the client does not read, or after a read error.
-            let parse = reading && credit && replies.get() == 0;
+            // reply the client does not read, or after a read error. A
+            // client that has not authenticated is read one batch at a
+            // time: see `may_parse`.
+            let parse = reading && credit && replies.get() == 0 && reader.may_parse();
             tokio::select! {
                 // One future, as both reads need the reader.
                 read = async {
@@ -1099,13 +1111,16 @@ async fn write_queued(
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::LocalSet;
 
-    use super::{average, command_runtime, is_busy, InputLimits, IoThreads, MAX_UNWRITTEN};
+    use super::{
+        average, command_runtime, is_busy, ClientState, InputLimits, IoThreads, MAX_UNWRITTEN,
+    };
 
     /// Bytes a peer that stops reading during a large write receives once
     /// it reads again, after the connection is dropped, aborted first if
@@ -1120,7 +1135,13 @@ mod tests {
                 .await
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
-            let mut conn = pool.assign(stream, InputLimits::default()).unwrap();
+            let mut conn = pool
+                .assign(
+                    stream,
+                    InputLimits::default(),
+                    Arc::new(ClientState::new(true)),
+                )
+                .unwrap();
             let bytes = vec![0; LEN];
             let write = tokio::time::timeout(Duration::from_millis(200), conn.write_all(&bytes));
             assert!(write.await.is_err(), "the write finished with no reader");
