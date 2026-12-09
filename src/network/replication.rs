@@ -333,12 +333,17 @@ impl ReplicationHub {
     /// copies it the first replica's output buffer. Otherwise `snapshot`
     /// takes one now. Either way the feed holds every write after the
     /// snapshot's offset, even before the snapshot has been sent.
+    ///
+    /// Only a hub that publishes every write to the store may `share`: a
+    /// replica serving its own replicas applies its leader's writes without
+    /// publishing them, so a replica joining its snapshot would miss them.
     pub fn full_sync(
         &self,
+        share: bool,
         snapshot: impl FnOnce() -> Snapshot,
     ) -> (usize, ReplicaFeed, Rc<SharedSnapshot>) {
         let hold = self.encoding_hold.clone();
-        self.full_sync_with(|| {
+        self.full_sync_with(share, || {
             let snapshot = snapshot();
             move |cancelled: &AtomicBool| {
                 if let Some(hold) = hold {
@@ -353,13 +358,18 @@ impl ReplicationHub {
     /// encodes the snapshot on the blocking pool, so tests can hold it up.
     fn full_sync_with<E>(
         &self,
+        share: bool,
         encoder: impl FnOnce() -> E,
     ) -> (usize, ReplicaFeed, Rc<SharedSnapshot>)
     where
         E: FnOnce(&AtomicBool) -> Result<Vec<u8>> + Send + 'static,
     {
         let pending = self.pending.borrow();
-        if let Some((shared, pending)) = pending.as_ref().and_then(|p| Some((p.joinable()?, p))) {
+        if let Some((shared, pending)) = pending
+            .as_ref()
+            .filter(|_| share)
+            .and_then(|p| Some((p.joinable()?, p)))
+        {
             let (id, feed) = self.register(pending.backlog(), pending.len);
             return (id, feed, shared);
         }
@@ -369,7 +379,9 @@ impl ReplicationHub {
         // offset and none after it.
         let shared = SharedSnapshot::encode(encoder(), self.offset.get());
         self.rdb_saves.set(self.rdb_saves.get() + 1);
-        *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
+        if share {
+            *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
+        }
         (id, feed, shared)
     }
 
@@ -545,10 +557,11 @@ mod tests {
         let hub = ReplicationHub::default();
         hub.publish(b"before");
         let (gate, encoder) = gated(b"rdb");
-        let (_, mut first, first_snapshot) = hub.full_sync_with(|| encoder);
+        let (_, mut first, first_snapshot) = hub.full_sync_with(true, || encoder);
         hub.publish(b"one");
-        let (_, mut second, second_snapshot) =
-            hub.full_sync_with(|| -> Encoder { panic!("a second snapshot was taken") });
+        let (_, mut second, second_snapshot) = hub.full_sync_with(true, || -> Encoder {
+            panic!("a second snapshot was taken")
+        });
         hub.publish(b"two");
 
         assert_eq!(hub.rdb_saves(), 1);
@@ -569,12 +582,12 @@ mod tests {
     async fn a_long_backlog_reaches_a_joining_replica_in_chunks() {
         let hub = ReplicationHub::default();
         let (gate, encoder) = gated(b"rdb");
-        let (_, mut first, _snapshot) = hub.full_sync_with(|| encoder);
+        let (_, mut first, _snapshot) = hub.full_sync_with(true, || encoder);
         let writes: Vec<String> = (0..20_000).map(|i| format!("write{i};")).collect();
         for write in &writes {
             hub.publish(write.as_bytes());
         }
-        let (_, mut second, _) = hub.full_sync_with(|| -> Encoder { panic!("not shared") });
+        let (_, mut second, _) = hub.full_sync_with(true, || -> Encoder { panic!("not shared") });
         hub.publish(b"after");
         gate.send(()).unwrap();
 
@@ -585,19 +598,39 @@ mod tests {
         assert_eq!(queued(&mut first), expected.as_bytes());
     }
 
+    /// A hub that may not share takes a snapshot per replica, each at the
+    /// offset of the moment it was asked for.
+    #[tokio::test]
+    async fn a_hub_that_may_not_share_takes_a_snapshot_each() {
+        let hub = ReplicationHub::default();
+        let (first_gate, encoder) = gated(b"first");
+        let (_, _first, first_snapshot) = hub.full_sync_with(false, || encoder);
+        hub.publish(b"write");
+        let (second_gate, encoder) = gated(b"second");
+        let (_, mut second, second_snapshot) = hub.full_sync_with(false, || encoder);
+        first_gate.send(()).unwrap();
+        second_gate.send(()).unwrap();
+
+        assert_eq!(hub.rdb_saves(), 2);
+        assert_eq!(first_snapshot.offset(), 0);
+        assert_eq!(second_snapshot.offset(), b"write".len());
+        assert_eq!(queued(&mut second), b"");
+        assert_eq!(&second_snapshot.rdb().await.unwrap()[..], b"second");
+    }
+
     /// Once a snapshot is encoded, a replica asking for a full resync gets
     /// a new one, at the current offset.
     #[tokio::test]
     async fn a_replica_after_the_encoding_gets_a_new_snapshot() {
         let hub = ReplicationHub::default();
         let (gate, encoder) = gated(b"old");
-        let (_, _first, first_snapshot) = hub.full_sync_with(|| encoder);
+        let (_, _first, first_snapshot) = hub.full_sync_with(true, || encoder);
         gate.send(()).unwrap();
         first_snapshot.rdb().await.unwrap();
         hub.publish(b"write");
 
         let (gate, encoder) = gated(b"new");
-        let (_, mut second, second_snapshot) = hub.full_sync_with(|| encoder);
+        let (_, mut second, second_snapshot) = hub.full_sync_with(true, || encoder);
         gate.send(()).unwrap();
         assert_eq!(hub.rdb_saves(), 2);
         assert_eq!(second_snapshot.offset(), b"write".len());
@@ -617,7 +650,7 @@ mod tests {
             cancelled.send(flag.load(Ordering::Relaxed)).unwrap();
             Ok(Vec::new())
         });
-        let (id, _feed, snapshot) = hub.full_sync_with(|| encoder);
+        let (id, _feed, snapshot) = hub.full_sync_with(true, || encoder);
         hub.unregister(id);
         drop(snapshot);
         gate.send(()).unwrap();
@@ -626,7 +659,7 @@ mod tests {
 
         hub.publish(b"write");
         let (gate, encoder) = gated(b"rdb");
-        let (_, _feed, snapshot) = hub.full_sync_with(|| encoder);
+        let (_, _feed, snapshot) = hub.full_sync_with(true, || encoder);
         gate.send(()).unwrap();
         assert_eq!(hub.rdb_saves(), 2);
         assert_eq!(snapshot.offset(), b"write".len());

@@ -698,7 +698,10 @@ impl Server {
     /// connection, which is now a replica, until it closes.
     async fn start_replication(&mut self) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        let (id, feed, snapshot) = hub.full_sync(|| self.config.store.snapshot());
+        // A leader publishes every write; a replica applies its leader's
+        // writes without publishing them, so its replicas cannot share.
+        let share = self.config.role == ReplicaType::Leader;
+        let (id, feed, snapshot) = hub.full_sync(share, || self.config.store.snapshot());
         // Stop if the hub drops the replica meanwhile, so the writes queued
         // behind the snapshot are freed, and encoding stops unless another
         // replica waits for it.
