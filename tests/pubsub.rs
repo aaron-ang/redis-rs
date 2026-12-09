@@ -3,7 +3,10 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{array, bulk, int, Client};
+use tokio::time::Instant;
 
 const MIB: usize = 1024 * 1024;
 
@@ -122,5 +125,59 @@ async fn a_subscriber_that_reads_is_not_closed() {
         assert_eq!(sub.reply().await, message("ch", &payload));
     }
     finish_subscriber(sub, "ch").await;
+    publisher.finish().await;
+}
+
+#[tokio::test]
+async fn a_subscriber_that_does_not_read_is_still_served() {
+    // As Redis keeps reading a client whose output waits: its requests
+    // are run, and an UNSUBSCRIBE stops later messages, while what was
+    // published before it waits for the socket. Below the soft limit, so
+    // it is not closed, and more than the sockets hold.
+    const COUNT: usize = 6;
+    let port = common::start_server(None);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut sub = subscribe(stream.into(), "ch").await;
+    let mut publisher = Client::connect(port).await;
+    let payload = "z".repeat(MIB);
+    for _ in 0..COUNT {
+        assert_eq!(publisher.call(&["PUBLISH", "ch", &payload]).await, int(1));
+    }
+    sub.send(&["PING"]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sub.send(&["UNSUBSCRIBE", "ch"]).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut late = 0;
+    loop {
+        match publisher.call(&["PUBLISH", "ch", "late"]).await {
+            common::Value::Integer(0) => break,
+            common::Value::Integer(1) => late += 1,
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "UNSUBSCRIBE never ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for i in 0..COUNT {
+        assert!(sub.reply().await == message("ch", &payload), "message {i}");
+    }
+    let mut pong = false;
+    loop {
+        let reply = sub.reply().await;
+        if reply == array(vec![bulk("unsubscribe"), bulk("ch"), int(0)]) {
+            break;
+        }
+        if reply == array(vec![bulk("pong"), bulk("")]) {
+            assert!(!pong);
+            pong = true;
+        } else {
+            assert!(reply == message("ch", "late"), "{reply:?}");
+            late -= 1;
+        }
+    }
+    assert!(pong);
+    assert_eq!(late, 0);
+    sub.finish().await;
     publisher.finish().await;
 }
