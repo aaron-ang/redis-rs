@@ -331,8 +331,9 @@ struct PreviousId {
     end: usize,
 }
 
-/// The most a replica joining a snapshot may start with queued, so it has
-/// room for the writes made while its snapshot is sent.
+/// The most a replica may start with queued, joining a snapshot or
+/// continuing from the backlog, so it has room for the writes made while
+/// it catches up.
 const MAX_JOIN_BACKLOG: usize = MAX_QUEUED / 2;
 
 impl PendingSync {
@@ -699,6 +700,10 @@ impl ReplicationHub {
     /// still holds the stream from there, as Redis'
     /// `masterTryPartialResynchronization`. Return its ID and its feed,
     /// which starts with the rest of the stream, as `run_replica` takes.
+    ///
+    /// Unlike Redis, a replica further behind than `MAX_JOIN_BACKLOG`
+    /// resyncs in full: it would soon be dropped for queueing too much, and
+    /// would only ask to continue from the same point again.
     #[must_use]
     pub fn partial_sync(&self, replid: &str, psync_offset: i64) -> Option<(usize, ReplicaFeed)> {
         // It has every byte before the one it asks for.
@@ -715,6 +720,9 @@ impl ReplicationHub {
         self.expire_backlog();
         let backlog = self.backlog.borrow();
         let (rest, len) = backlog.as_ref()?.after(has)?;
+        if len > MAX_JOIN_BACKLOG {
+            return None;
+        }
         Some(self.register(rest, len))
     }
 
@@ -1115,6 +1123,26 @@ mod tests {
         assert!(leader.backlog_status().active);
         assert!(replica.backlog_status().active);
         assert!(replica.partial_sync("id", 1).is_some());
+    }
+
+    /// A replica so far behind a large backlog that it would start with
+    /// more than `MAX_JOIN_BACKLOG` queued resyncs in full rather than
+    /// continuing only to be dropped for queueing too much.
+    #[test]
+    fn a_replica_too_far_behind_a_large_backlog_resyncs_in_full() {
+        let hub = ReplicationHub::default().with_backlog(2 * MAX_JOIN_BACKLOG, BACKLOG_TTL);
+        hub.adopt("id", 0);
+        let write = vec![b'x'; BACKLOG_CHUNK * 16];
+        while hub.offset() <= MAX_JOIN_BACKLOG + write.len() {
+            hub.publish(&write);
+        }
+        let end = hub.offset();
+        assert!(hub.partial_sync("id", 1).is_none());
+        let from = end - MAX_JOIN_BACKLOG;
+        let (_, feed) = hub
+            .partial_sync("id", i64::try_from(from + 1).unwrap())
+            .unwrap();
+        assert_eq!(feed.state.queued.get(), MAX_JOIN_BACKLOG);
     }
 
     /// A smaller backlog keeps less, so a replica resyncs in full sooner.
