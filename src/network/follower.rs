@@ -279,6 +279,33 @@ impl Follower {
         // Logged by name only, as Redis does: the arguments may hold data.
         let name = String::from_utf8_lossy(request.name());
         let command = server::extract_command(request);
+        // Checked before queueing, as Redis' `processCommand` does: every
+        // command inside a block, and the transaction commands anywhere.
+        let rejected = match &command {
+            Ok(command @ (Command::Multi | Command::Exec | Command::Discard)) => {
+                check_arity(*command, request.args()).err()
+            }
+            Ok(command) if self.transaction.is_some() => {
+                check_arity(*command, request.args()).err()
+            }
+            _ => None,
+        };
+        if let Some(e) = rejected {
+            eprintln!("Error queueing {name} from the leader: {e}");
+            match (&command, &mut self.transaction) {
+                // As Redis' `execCommandAbort`: the block ends, unapplied.
+                (Ok(Command::Exec), Some(_)) => {
+                    let mut transaction = self.transaction.take().expect("matched Some");
+                    transaction.bytes.extend_from_slice(request.raw());
+                    self.hub.publish(&transaction.bytes);
+                    return Ok(());
+                }
+                (_, Some(transaction)) => transaction.aborted = true,
+                (_, None) => {}
+            }
+            self.relay(request.raw());
+            return Ok(());
+        }
         match (command, &mut self.transaction) {
             // The acknowledged offset excludes the GETACK itself, as in
             // Redis, and the open block, which is not applied yet. Passed
@@ -302,11 +329,8 @@ impl Follower {
             (Ok(command @ (Command::Exec | Command::Discard)), None) => {
                 eprintln!("{command} from the leader without MULTI: ignored");
             }
-            (Ok(command), Some(transaction)) => {
-                if let Err(e) = check_arity(command, request.args()) {
-                    eprintln!("Error queueing {name} from the leader: {e}");
-                    transaction.aborted = true;
-                } else if !transaction.aborted {
+            (Ok(_), Some(transaction)) => {
+                if !transaction.aborted {
                     // Copied, so the block holds none of the read buffers.
                     transaction.queued.push(request.detach());
                 }

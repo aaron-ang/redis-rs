@@ -2083,6 +2083,13 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
         &["MULTI"],
         &["SET", "t4", "w"],
         &["DISCARD"],
+        // A malformed `EXEC` ends its block unapplied, and a malformed
+        // `MULTI` opens none.
+        &["MULTI"],
+        &["SET", "t5", "v"],
+        &["EXEC", "extra"],
+        &["MULTI", "extra"],
+        &["SET", "t6", "v"],
         &["SET", "after", "1"],
     ] {
         rest.extend(encode(parts));
@@ -2093,7 +2100,8 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
         assert_eq!(wait_for_key(server, "after").await, bulk("1"));
         assert_eq!(server.call(&["GET", "t1"]).await, bulk("x"));
         assert_eq!(server.call(&["GET", "t2"]).await, bulk("y"));
-        for key in ["in1", "t3", "t4"] {
+        assert_eq!(server.call(&["GET", "t6"]).await, bulk("v"));
+        for key in ["in1", "t3", "t4", "t5"] {
             assert_eq!(server.call(&["TYPE", key]).await, simple("none"), "{key}");
         }
         wait_for_info(server, "master_repl_offset", &end).await;
