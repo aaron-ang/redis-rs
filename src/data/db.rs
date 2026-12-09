@@ -134,10 +134,29 @@ type ListWaiters = VecDeque<Rc<ListWaiter>>;
 
 /// One key's blocked `XREAD`s, by the ID of each read, so a read that ends
 /// removes its own without scanning the others. IDs increase, so the map
-/// keeps the order the reads blocked in. With each sender is a flag set
-/// when the key is signalled, as it gets an entry or a snapshot loads,
-/// so the reader knows which keys woke it.
-type StreamWaiters = BTreeMap<u64, (Rc<Cell<bool>>, StreamSender)>;
+/// keeps the order the reads blocked in. With each sender is the signal
+/// set when the key gets an entry or a snapshot loads, so the reader
+/// knows which keys woke it.
+type StreamWaiters = BTreeMap<u64, (Rc<Cell<StreamSignal>>, StreamSender)>;
+
+/// How a key a blocked `XREAD` waits on was signalled since the reader
+/// last ran, and so how it is checked for a stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StreamSignal {
+    /// A client signalled the key, so it is looked up as clients see it
+    /// when the reader runs.
+    client: bool,
+    /// The leader's writes (`ExpiryMode::Ignore`) signalled the key, and
+    /// the command has not ended yet (see [`Store::end_leader_command`]).
+    /// Loading the AOF writes in that mode too, but only at startup, when
+    /// no reader waits.
+    leader_pending: bool,
+    /// The key held a stream when a leader's command that signalled it
+    /// ended. As Redis looks the key up then as the leader's client, where
+    /// keys never expire, a stream that expired here but whose `DEL` has
+    /// not arrived counts.
+    leader_woke: bool,
+}
 
 /// The keyspace at one moment (see [`Store::snapshot`]). It shares its
 /// values with the store, and is `Send`, so it can be encoded on another
@@ -368,8 +387,8 @@ impl Drop for ListWait<'_> {
 /// The waiters one blocked `XREAD` registered, removed when it ends.
 struct StreamWait<'a> {
     store: &'a Store,
-    /// Each key waited on, once, with the flag set when it gets an entry.
-    keys: Vec<(String, Rc<Cell<bool>>)>,
+    /// Each key waited on, once, with the signal set when it gets an entry.
+    keys: Vec<(String, Rc<Cell<StreamSignal>>)>,
     id: u64,
 }
 
@@ -382,7 +401,7 @@ impl<'a> StreamWait<'a> {
         let keys = keys
             .iter()
             .map(|&key| {
-                let ready = Rc::new(Cell::new(false));
+                let ready = Rc::new(Cell::default());
                 waiters
                     .entry(key.to_owned())
                     .or_default()
@@ -396,14 +415,23 @@ impl<'a> StreamWait<'a> {
     /// Whether a key signalled since the last call still holds a stream,
     /// so the read is to run again. As in Redis'
     /// `handleClientsBlockedOnKey`, a key that holds another type, or is
-    /// missing, by the time the reader runs does not serve it. Clears
-    /// every flag.
+    /// missing, by the time the reader runs does not serve it. A key the
+    /// leader signalled was looked up as the leader's client when its
+    /// command ended, so a stream that expired here but whose `DEL` has
+    /// not arrived still serves it: the read runs again, which hides that
+    /// stream but can fail on another key of another type. Clears every
+    /// signal.
     fn woken_by_stream(&self) -> bool {
         let mut woken = false;
         for (key, ready) in &self.keys {
-            if ready.take() && self.store.live_stream(key).is_some() {
-                woken = true;
-            }
+            let signal = ready.take();
+            // A leader's command still running is not expected here, as
+            // the follower ends each before it yields, but is checked as
+            // the leader would see the key now.
+            let holds_stream = signal.leader_woke
+                || (signal.leader_pending && self.store.holds_stream(key))
+                || (signal.client && self.store.live_stream(key).is_some());
+            woken |= holds_stream;
         }
         woken
     }
@@ -467,6 +495,9 @@ pub struct Store {
     stream_waiters: RefCell<Map<String, StreamWaiters>>,
     /// The ID of the next blocked `XREAD`.
     next_stream_wait: Cell<u64>,
+    /// Keys the leader's writes signalled for blocked `XREAD`s since its
+    /// command began (see [`Store::end_leader_command`]).
+    leader_signalled: RefCell<Vec<String>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     expiry_mode: Cell<ExpiryMode>,
     /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
@@ -1383,10 +1414,13 @@ impl Store {
             }
             // A replica may append the leader's entry to a stream that
             // expired here but whose `DEL` has not arrived, or the stream
-            // may expire before a woken reader runs. Either way the reader
-            // sees the stream missing, does not read again, and keeps
-            // waiting. Redis on a replica would still see the stream there,
-            // since it looks the key up as the leader's client.
+            // may expire before a woken reader runs. As in Redis, which
+            // looks the key up as the leader's client once the leader's
+            // command ends, the stream still counts and the read runs
+            // again: it finds the stream missing, and keeps waiting unless
+            // another key fails it. A client's entry is checked only when
+            // the reader runs, so a stream that expires before then does
+            // not serve it.
             self.notify_stream_waiters(key);
         }
         Ok(added)
@@ -1465,8 +1499,24 @@ impl Store {
         let Some(list) = waiters.get(key) else {
             return;
         };
+        let by_leader = self.expiry_mode.get() == ExpiryMode::Ignore;
+        // Each of the key's waiters is signalled at once, so the first
+        // tells whether the key is already listed for this command.
+        let listed = list
+            .values()
+            .next()
+            .is_some_and(|(ready, _)| ready.get().leader_pending);
+        if by_leader && !listed {
+            self.leader_signalled.borrow_mut().push(key.to_owned());
+        }
         for (ready, tx) in list.values() {
-            ready.set(true);
+            let mut signal = ready.get();
+            if by_leader {
+                signal.leader_pending = true;
+            } else {
+                signal.client = true;
+            }
+            ready.set(signal);
             // A full channel holds a wake-up the reader has not run for
             // yet, and one read serves both.
             let _ = tx.try_send(());
@@ -1480,6 +1530,45 @@ impl Store {
             Value::Stream(stream) => Some(Arc::clone(stream)),
             _ => None,
         }
+    }
+
+    /// The leader's command, or block, that the follower applied has
+    /// ended. As Redis' `handleClientsBlockedOnKeys` does then for the
+    /// leader's client, each key it signalled is looked up while expired
+    /// keys still count, and a reader on a key that holds a stream now
+    /// is to run its read again. Returns whether any is, so the follower
+    /// lets those readers run before it applies the next command, against
+    /// the keyspace this one left.
+    #[must_use]
+    pub fn end_leader_command(&self) -> bool {
+        let keys = self.leader_signalled.take();
+        let waiters = self.stream_waiters.borrow();
+        let mut woke = false;
+        for key in keys {
+            let Some(list) = waiters.get(&key) else {
+                continue;
+            };
+            let holds_stream = self.holds_stream(&key);
+            for (ready, _) in list.values() {
+                let mut signal = ready.get();
+                if signal.leader_pending {
+                    signal.leader_pending = false;
+                    signal.leader_woke |= holds_stream;
+                    woke |= holds_stream;
+                    ready.set(signal);
+                }
+            }
+        }
+        woke
+    }
+
+    /// Whether `key` holds a stream, expired or not, as the leader's client
+    /// sees it. Nothing is dropped, so only the leader's signals use it.
+    fn holds_stream(&self, key: &str) -> bool {
+        self.entries
+            .borrow()
+            .get(key)
+            .is_some_and(|entry| matches!(entry.value, Value::Stream(_)))
     }
 
     /// The stream at `key` for `XREAD` to read, or `None` if the key is
@@ -3271,7 +3360,9 @@ mod tests {
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
 
                 // An entry appended to an expired stream, as a replica does
-                // before the leader's `DEL`, wakes no one. Its recreation does.
+                // before the leader's `DEL`, runs the read again, which finds
+                // the stream hidden and keeps waiting. Its recreation serves
+                // the reader.
                 add("hidden", "1-1");
                 store.entries.borrow_mut().get_mut("hidden").unwrap().expiry =
                     Entry::new(Value::List(Arc::default()), past).expiry;
@@ -3427,6 +3518,199 @@ mod tests {
                 add("gone", "1-1");
                 store.del(&["gone"]);
                 assert!(reader.await.unwrap().is_empty());
+
+                tokio::task::yield_now().await;
+                assert!(store.stream_waiters.borrow().is_empty());
+            })
+            .await;
+    }
+
+    fn add_entry(store: &Store, key: &str, id: &str) {
+        store
+            .add_stream_entry(key, id, vec![("f".to_owned(), "v".to_owned())])
+            .unwrap();
+    }
+
+    /// Make `key` expired, as on a replica the leader's `DEL` is due for.
+    fn expire_now(store: &Store, key: &str) {
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.entries.borrow_mut().get_mut(key).unwrap().expiry =
+            Entry::new(Value::List(Arc::default()), past).expiry;
+    }
+
+    fn set_string(store: &Store, key: &str) {
+        store.set(key, Arc::from(&b"v"[..]), None);
+    }
+
+    /// Apply one command, or block, from the leader on a replica, as the
+    /// follower does, and let the readers it woke run.
+    async fn leader_writes(store: &Store, write: impl FnOnce()) {
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        write();
+        store.set_expiry_mode(ExpiryMode::Hide);
+        if store.end_leader_command() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn block_xread(
+        store: &Rc<Store>,
+        keys: &'static [(&'static str, &'static str)],
+    ) -> tokio::task::JoinHandle<Result<Vec<(&'static str, StreamValue)>>> {
+        let store = Rc::clone(store);
+        tokio::task::spawn_local(async move {
+            store
+                .get_bulk_stream_entries(
+                    keys,
+                    XReadBlockType::WaitIndefinitely,
+                    XReadLimits::default(),
+                    || Ok(()),
+                )
+                .await
+        })
+    }
+
+    fn assert_wrongtype<T>(read: Result<T>) {
+        let Err(err) = read else {
+            panic!("the read did not fail");
+        };
+        assert!(
+            matches!(err.downcast_ref(), Some(RedisError::WrongType)),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replica_xread_reruns_for_a_stream_expired_before_its_del() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                store.set_expiry_mode(ExpiryMode::Hide);
+
+                // A replica's reader waits on a stream that expired here
+                // but whose `DEL` has not arrived, and on a missing key.
+                // The leader sets the other key to a string, then appends
+                // to the stream. As in Redis, which looks the stream up as
+                // the leader's client, the read runs again and fails.
+                add_entry(&store, "s", "1-1");
+                expire_now(&store, "s");
+                let reader = block_xread(&store, &[("s", "0"), ("str", "0")]);
+                tokio::task::yield_now().await;
+                leader_writes(&store, || set_string(&store, "str")).await;
+                leader_writes(&store, || add_entry(&store, "s", "2-1")).await;
+                tokio::task::yield_now().await;
+                assert!(reader.is_finished());
+                assert_wrongtype(reader.await.unwrap());
+
+                // The same when the leader's `DEL` of the stream arrives in
+                // the same batch, before the reader runs: Redis serves the
+                // reader after each of the leader's commands.
+                add_entry(&store, "b", "1-1");
+                expire_now(&store, "b");
+                let reader = block_xread(&store, &[("b", "0"), ("bstr", "0")]);
+                tokio::task::yield_now().await;
+                leader_writes(&store, || set_string(&store, "bstr")).await;
+                leader_writes(&store, || add_entry(&store, "b", "2-1")).await;
+                leader_writes(&store, || {
+                    store.del(&["b"]);
+                })
+                .await;
+                tokio::task::yield_now().await;
+                assert!(reader.is_finished());
+                assert_wrongtype(reader.await.unwrap());
+
+                // The read runs right after the leader's append, as in
+                // Redis, so a key the leader sets to a string later does
+                // not fail it, and does not wake it either.
+                add_entry(&store, "o", "1-1");
+                expire_now(&store, "o");
+                let reader = block_xread(&store, &[("o", "0"), ("ostr", "0")]);
+                tokio::task::yield_now().await;
+                leader_writes(&store, || add_entry(&store, "o", "2-1")).await;
+                leader_writes(&store, || set_string(&store, "ostr")).await;
+                tokio::task::yield_now().await;
+                assert!(!reader.is_finished());
+                leader_writes(&store, || {
+                    store.del(&["ostr", "o"]);
+                    add_entry(&store, "o", "3-1");
+                })
+                .await;
+                let read = reader.await.unwrap().unwrap();
+                assert_eq!(entry_ids(&read, "o"), ["3-1"]);
+
+                // A block that appends to the stream and then sets it to a
+                // string is checked after its last command, as Redis does
+                // after `EXEC`, so it does not serve the reader.
+                add_entry(&store, "m", "1-1");
+                expire_now(&store, "m");
+                let reader = block_xread(&store, &[("m", "0")]);
+                tokio::task::yield_now().await;
+                leader_writes(&store, || {
+                    add_entry(&store, "m", "2-1");
+                    set_string(&store, "m");
+                })
+                .await;
+                tokio::task::yield_now().await;
+                assert!(!reader.is_finished());
+                reader.abort();
+                let _ = reader.await;
+
+                // With every key a stream, the read finds the expired
+                // stream missing, and keeps waiting until the leader's
+                // `DEL` and a new entry.
+                add_entry(&store, "t", "1-1");
+                expire_now(&store, "t");
+                let reader = block_xread(&store, &[("t", "0")]);
+                tokio::task::yield_now().await;
+                leader_writes(&store, || add_entry(&store, "t", "2-1")).await;
+                tokio::task::yield_now().await;
+                assert!(!reader.is_finished());
+                leader_writes(&store, || {
+                    store.del(&["t"]);
+                    add_entry(&store, "t", "3-1");
+                })
+                .await;
+                let read = reader.await.unwrap().unwrap();
+                assert_eq!(entry_ids(&read, "t"), ["3-1"]);
+
+                tokio::task::yield_now().await;
+                assert!(store.stream_waiters.borrow().is_empty());
+                assert!(store.leader_signalled.borrow().is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn replica_snapshot_load_hides_an_expired_stream_from_xread() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                store.set_expiry_mode(ExpiryMode::Hide);
+
+                // A snapshot the replica loads signals the key as clients
+                // see it, so a stream in it that has expired does not
+                // serve the reader, as in Redis.
+                let snapshot = Store::default();
+                add_entry(&snapshot, "u", "1-1");
+                expire_now(&snapshot, "u");
+                set_string(&snapshot, "ustr");
+                let rdb = snapshot
+                    .snapshot()
+                    .into_rdb(&AtomicBool::new(false))
+                    .unwrap();
+                let reader = block_xread(&store, &[("u", "0"), ("ustr", "0")]);
+                tokio::task::yield_now().await;
+                store.load_rdb(&rdb).unwrap();
+                tokio::task::yield_now().await;
+                assert!(!reader.is_finished());
+
+                // After the reader ran again and kept waiting, the
+                // leader's append looks the stream up as the leader's
+                // client.
+                leader_writes(&store, || add_entry(&store, "u", "2-1")).await;
+                tokio::task::yield_now().await;
+                assert!(reader.is_finished());
+                assert_wrongtype(reader.await.unwrap());
 
                 tokio::task::yield_now().await;
                 assert!(store.stream_waiters.borrow().is_empty());
