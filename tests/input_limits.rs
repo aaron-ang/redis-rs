@@ -454,27 +454,43 @@ async fn an_unauthenticated_client_is_closed_once_its_replies_pass_16_kib() {
     client.expect_raw(NOAUTH_REPLY.repeat(481)).await;
     finish_unauthenticated(client).await;
 
-    // 1170 of them, in one write of 16380 bytes, pass it even if the
-    // server reads them in two goes: one has at least 482. The client is
-    // closed without the reply that passes it. Redis sends none of the
-    // replies to that read; here the ones before it may already be out,
-    // as each request of such a client is answered on its own.
+    // 1170 of them, in one write of 16380 bytes, pass it if the server
+    // reads at least 482 at once, as it does unless the write is split.
+    // The client is closed without the reply that passes it. Redis sends
+    // none of the replies to that read; here the ones before it may
+    // already be out, as each request of such a client is answered on
+    // its own. A split write is answered in full, so it is tried again.
     let count = 1170;
-    let mut client = Client::connect(port).await;
-    client.raw_write(&ping.repeat(count)).await;
-    let (replies, _) = client.read_to_close().await;
-    assert!(
-        replies.len() < count * NOAUTH_REPLY.len(),
-        "{}",
-        replies.len()
-    );
-    assert!(
-        replies
-            .chunks(NOAUTH_REPLY.len())
-            .all(|r| r == NOAUTH_REPLY),
-        "{:?}",
-        String::from_utf8_lossy(&replies)
-    );
+    let mut closed = false;
+    for _ in 0..5 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(&ping.repeat(count)).await.unwrap();
+        let mut replies = Vec::new();
+        while replies.len() < count * NOAUTH_REPLY.len() {
+            let mut chunk = vec![0; 64 * 1024];
+            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+                .await
+                .expect("a reply or a close");
+            match n {
+                Ok(0) | Err(_) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => replies.extend_from_slice(&chunk[..n]),
+            }
+        }
+        assert!(
+            replies
+                .chunks(NOAUTH_REPLY.len())
+                .all(|r| r == NOAUTH_REPLY),
+            "{:?}",
+            String::from_utf8_lossy(&replies)
+        );
+        if closed {
+            break;
+        }
+    }
+    assert!(closed, "every write was split");
     admin.finish().await;
 }
 

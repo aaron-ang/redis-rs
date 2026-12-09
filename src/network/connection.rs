@@ -450,8 +450,10 @@ impl Input {
                 return Ok(skipped + consumed);
             }
             self.skipped += consumed;
-            // Redis would have written every reply before this read.
-            self.read_left = 0;
+            // Redis' last read ends with what is buffered, the start of a
+            // request at most, and it would have written every reply
+            // before the next.
+            self.read_left = self.buffer.len();
             self.fill(stream).await?;
         }
     }
@@ -459,20 +461,28 @@ impl Input {
     /// Note that a client that has not authenticated sent a request of
     /// `consumed` bytes, from the front of `buffered`. Once the bytes of
     /// Redis' last read are used up, or the request runs past them, so
-    /// that Redis would have read its end later, the request ends in a new
-    /// read, and the replies before it count as written. That read takes
-    /// up to `READ_BUFFER_SIZE` of the bytes buffered after the last one,
-    /// as Redis' `readlen`.
+    /// that Redis would have read its end later, the request ends in a
+    /// later read, and the replies before it count as written. Each read
+    /// takes up to `READ_BUFFER_SIZE` of the bytes buffered after the one
+    /// before, as Redis' `readlen`.
     fn count_request(&mut self, buffered: usize, consumed: usize) {
-        if consumed > self.read_left {
-            // The bytes of the request in the last read, if any.
-            let carried = self.read_left;
-            let read = (buffered - carried).min(READ_BUFFER_SIZE);
-            self.read_left = read.saturating_sub(consumed - carried);
-            self.read_replies = 0;
-        } else {
+        if consumed <= self.read_left {
             self.read_left -= consumed;
+            return;
         }
+        // The bytes of the request after the last read, and those buffered.
+        let mut rest = consumed - self.read_left;
+        let mut after = buffered - self.read_left;
+        loop {
+            let read = after.min(READ_BUFFER_SIZE);
+            if rest <= read {
+                self.read_left = read - rest;
+                break;
+            }
+            rest -= read;
+            after -= read;
+        }
+        self.read_replies = 0;
     }
 
     /// Count `reply` against the limit of a client that has not
@@ -770,6 +780,52 @@ mod tests {
         peer.write_all(&bytes).await.unwrap();
         buffer(&mut conn, bytes.len()).await.unwrap();
         for _ in 0..482 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_request_read_in_parts_starts_the_read_that_ends_it() {
+        // The first 15000 bytes of a request are read before its end, so
+        // the next read holds its last 1000 and 481 PINGs: 482 replies
+        // pass 16384 bytes.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = echo(16000);
+        let rest = bytes.split_off(15000);
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        let send_rest = async {
+            // Once the parser waits for the end.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut rest = rest;
+            rest.extend(PING.repeat(481));
+            peer.write_all(&rest).await.unwrap();
+        };
+        let (answered, ()) = tokio::join!(answer(&mut conn), send_rest);
+        answered.unwrap();
+        buffer(&mut conn, 481 * PING.len()).await.unwrap();
+        for _ in 0..480 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_request_longer_than_a_read_ends_in_a_later_one() {
+        // 24034 bytes, so the second read holds its last 7650 and 481
+        // PINGs: 482 replies pass 16384 bytes.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let arg = "x".repeat(12000);
+        let mut bytes =
+            format!("*3\r\n$4\r\nECHO\r\n$12000\r\n{arg}\r\n$12000\r\n{arg}\r\n").into_bytes();
+        assert_eq!(bytes.len(), 24034);
+        bytes.extend(PING.repeat(481));
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        for _ in 0..481 {
             answer(&mut conn).await.unwrap();
         }
         let e = answer(&mut conn).await.unwrap_err();
