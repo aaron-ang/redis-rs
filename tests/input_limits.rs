@@ -271,3 +271,164 @@ async fn a_negative_argument_count_is_skipped_as_redis_does() {
         expect_silent_close(&mut client).await;
     }
 }
+
+const NOAUTH: &str = "NOAUTH Authentication required.";
+
+/// Start a server whose default user needs the password `pw`, and return
+/// its port and a client that connected before the password was set, so
+/// it needs no `AUTH`.
+async fn start_with_password() -> (u16, Client) {
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    assert_eq!(
+        admin.call(&["ACL", "SETUSER", "default", ">pw"]).await,
+        ok()
+    );
+    (port, admin)
+}
+
+/// Authenticate `client`, which `finish` needs, and finish it.
+async fn finish_unauthenticated(mut client: Client) {
+    assert_eq!(client.call(&["AUTH", "default", "pw"]).await, ok());
+    client.finish().await;
+}
+
+/// The start of an `ECHO` request: everything up to its argument of `len` bytes.
+fn echo_header(len: usize) -> String {
+    format!("*2\r\n$4\r\nECHO\r\n${len}\r\n")
+}
+
+#[tokio::test]
+async fn an_unauthenticated_client_is_held_to_redis_tighter_limits() {
+    let (port, admin) = start_with_password().await;
+    // Up to 16384 bytes per argument and 10 arguments, then NOAUTH.
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["ECHO", &value(16384)]).await, err(NOAUTH));
+    assert_eq!(client.call(&["DEL"; 10]).await, err(NOAUTH));
+    finish_unauthenticated(client).await;
+
+    // Beyond that, an error from the header alone, and a close.
+    for (header, error) in [
+        (
+            echo_header(16385),
+            "ERR Protocol error: unauthenticated bulk length",
+        ),
+        (
+            "*11\r\n".to_owned(),
+            "ERR Protocol error: unauthenticated multibulk length",
+        ),
+    ] {
+        let mut client = Client::connect(port).await;
+        client.raw_write(header.as_bytes()).await;
+        assert_eq!(client.reply().await, err(error), "{header:?}");
+        expect_silent_close(&mut client).await;
+    }
+
+    // Requests before such a header are answered first, as in Redis.
+    let mut client = Client::connect(port).await;
+    let mut bytes = common::encode(&["PING"]);
+    bytes.extend_from_slice(b"*11\r\n");
+    client.raw_write(&bytes).await;
+    assert_eq!(client.reply().await, err(NOAUTH));
+    assert_eq!(
+        client.reply().await,
+        err("ERR Protocol error: unauthenticated multibulk length")
+    );
+    expect_silent_close(&mut client).await;
+
+    // A negative count is still skipped, whatever its size.
+    let mut client = Client::connect(port).await;
+    client.raw_write(b"*-50\r\n").await;
+    assert_eq!(client.call(&["PING"]).await, err(NOAUTH));
+    finish_unauthenticated(client).await;
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn a_pipelined_auth_lifts_the_limits_for_the_requests_after_it() {
+    let (port, admin) = start_with_password().await;
+    let big = value(20000);
+    let mut client = Client::connect(port).await;
+    client
+        .send_many(&[&["AUTH", "default", "pw"], &["ECHO", &big], &["ECHO"; 12]])
+        .await;
+    assert_eq!(client.reply().await, ok());
+    assert_eq!(client.reply().await, bulk(&big));
+    assert_eq!(
+        client.reply().await,
+        err("ERR wrong number of arguments for 'echo' command")
+    );
+    client.finish().await;
+
+    // A failed AUTH lifts nothing.
+    let mut client = Client::connect(port).await;
+    client
+        .send_many(&[&["AUTH", "default", "wrong"], &["ECHO", &big]])
+        .await;
+    assert_eq!(
+        client.reply().await,
+        err("WRONGPASS invalid username-password pair or user is disabled.")
+    );
+    assert_eq!(
+        client.reply().await,
+        err("ERR Protocol error: unauthenticated bulk length")
+    );
+    expect_silent_close(&mut client).await;
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn an_unauthenticated_pipeline_past_one_mib_is_not_closed() {
+    let (port, admin) = start_with_password().await;
+    // As in Redis, the requests are read as they are answered, so many
+    // small ones do not reach the 1 MiB limit together.
+    let count = 80;
+    let request = common::encode(&["ECHO", &value(16000)]);
+    let mut client = Client::connect(port).await;
+    client.raw_write(&request.repeat(count)).await;
+    for _ in 0..count {
+        assert_eq!(client.reply().await, err(NOAUTH));
+    }
+    finish_unauthenticated(client).await;
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn a_client_that_needed_no_password_keeps_the_general_limits() {
+    let (_, mut admin) = start_with_password().await;
+    let big = value(20000);
+    assert_eq!(admin.call(&["ECHO", &big]).await, bulk(&big));
+    assert_eq!(
+        admin.call(&["ECHO"; 12]).await,
+        err("ERR wrong number of arguments for 'echo' command")
+    );
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn an_unauthenticated_client_sending_requests_fast_is_not_closed() {
+    let (port, admin) = start_with_password().await;
+    // 1.2 MB of requests, which arrive faster than they are answered one
+    // at a time, while the replies are read: Redis answers them all. Much
+    // smaller ones would make it close the client for the replies it
+    // holds, which is another limit.
+    let count = 600;
+    let request = common::encode(&["ECHO", &value(2000)]);
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut read, mut write) = stream.into_split();
+    let bytes = request.repeat(count);
+    let writer = tokio::spawn(async move {
+        write.write_all(&bytes).await.unwrap();
+        write
+    });
+    let expected = format!("-{NOAUTH}\r\n").repeat(count);
+    let mut got = vec![0; expected.len()];
+    tokio::time::timeout(Duration::from_secs(30), read.read_exact(&mut got))
+        .await
+        .expect("all replies in time")
+        .unwrap();
+    assert!(got == expected.as_bytes(), "a reply differs");
+    let client: Client = read.reunite(writer.await.unwrap()).unwrap().into();
+    finish_unauthenticated(client).await;
+    admin.finish().await;
+}
