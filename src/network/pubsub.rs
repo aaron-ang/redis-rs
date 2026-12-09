@@ -11,7 +11,7 @@ use bytes::Bytes;
 use resp::Value;
 use tokio::{
     sync::Notify,
-    time::{sleep, Duration, Instant},
+    time::{sleep_until, Duration, Instant},
 };
 
 use super::resp::encode_into;
@@ -117,6 +117,9 @@ struct Outbox {
     /// When the output was first seen at or past `SOFT_LIMIT`, since
     /// which it has stayed there, as Redis' `obuf_soft_limit_reached_time`.
     soft_since: Cell<Option<Instant>>,
+    /// When the limit was last checked, from which the next check while
+    /// past `SOFT_LIMIT` is due, however many waits end before it.
+    checked: Cell<Instant>,
     closed: Cell<bool>,
     changed: Notify,
 }
@@ -149,6 +152,7 @@ impl Outbox {
     /// Close the subscriber if its output is past the limit, as Redis'
     /// `closeClientOnOutputBufferLimitReached`, and return whether it is.
     fn check(&self, now: Instant) -> bool {
+        self.checked.set(now);
         if over_limit(self.pending(), &self.soft_since, now) {
             self.closed.set(true);
             self.queue.borrow_mut().clear();
@@ -166,7 +170,7 @@ impl Outbox {
         if self.soft_since.get().is_some() {
             tokio::select! {
                 () = self.changed.notified() => {}
-                () = sleep(SOFT_LIMIT_CHECK) => {
+                () = sleep_until(self.checked.get() + SOFT_LIMIT_CHECK) => {
                     self.check(Instant::now());
                 }
             }
@@ -216,6 +220,7 @@ impl Subscriber {
             held: Cell::new(0),
             unwritten,
             soft_since: Cell::new(None),
+            checked: Cell::new(Instant::now()),
             closed: Cell::new(false),
             changed: Notify::new(),
         });
@@ -419,6 +424,22 @@ mod tests {
         assert_eq!(subscriber.take(), Vec::<u8>::new());
         drop(subscriber);
         assert_eq!(pubsub.publish("ch", "d"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_cut_short_by_writes_still_close_past_the_soft_limit() {
+        let pubsub = Rc::new(PubSub::default());
+        let unwritten = Rc::new(Cell::new(SOFT_LIMIT));
+        let subscriber = subscriber(&pubsub, &unwritten);
+        assert_eq!(pubsub.publish("ch", "a"), 1);
+        let start = Instant::now();
+        // Each wait ends before a check is due, as one does when a write
+        // completes, and nothing more is published.
+        while !subscriber.is_closed() {
+            assert!(start.elapsed() < Duration::from_secs(62), "never closed");
+            let _ = timeout(Duration::from_millis(900), subscriber.closed()).await;
+        }
+        assert!(start.elapsed() > Duration::from_secs(60));
     }
 
     #[tokio::test(start_paused = true)]
