@@ -579,7 +579,7 @@ impl Server {
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Select => handle_select(args)?.into(),
                 Command::Set => {
-                    let (key, value, expiry) = set_args(args)?;
+                    let (key, value, expiry) = set_args(args, false)?;
                     match expiry {
                         // As in Redis, a leader deletes the key instead,
                         // sending the `DEL` only if the key existed. A
@@ -1790,28 +1790,32 @@ fn parse_xcfgset(params: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
 }
 
 /// The key, value and expiry of `SET key value [PX milliseconds | PXAT
-/// unix-time-milliseconds]`.
-fn set_args(args: &[Bytes]) -> Result<(&str, &[u8], Option<SystemTime>)> {
+/// unix-time-milliseconds]`. With `replay`, reading stops without an error
+/// at anything after the first option that does not continue it, as older
+/// versions read no further and so logged and relayed such a `SET`.
+fn set_args(args: &[Bytes], replay: bool) -> Result<(&str, &[u8], Option<SystemTime>)> {
     args.min_len(2)?;
     let key = args.bulk(0)?;
     let value: &[u8] = &args[1];
 
     // As in Redis, every option is read before the expiry is: a repeated
-    // `PX` or `PXAT` replaces the one before, and mixing them is an error.
+    // `PX` or `PXAT` replaces the one before, which a Redis leader relays
+    // as sent, and mixing them is an error.
     let mut option = None;
     for pair in args[2..].chunks(2) {
         let absolute = if pair[0].eq_ignore_ascii_case(b"px") {
-            false
+            Some(false)
         } else if pair[0].eq_ignore_ascii_case(b"pxat") {
-            true
+            Some(true)
         } else {
-            bail!(RedisError::SyntaxError)
+            None
         };
-        match (pair.get(1), option) {
-            (Some(value), None) => option = Some((absolute, value)),
-            (Some(value), Some((before, _))) if before == absolute => {
+        match (absolute, pair.get(1), option) {
+            (Some(absolute), Some(value), None) => option = Some((absolute, value)),
+            (Some(absolute), Some(value), Some((before, _))) if before == absolute => {
                 option = Some((absolute, value));
             }
+            _ if replay && option.is_some() => break,
             _ => bail!(RedisError::SyntaxError),
         }
     }
@@ -1960,7 +1964,7 @@ pub(crate) trait StoreCommands {
     /// as a replica or the AOF load applies it: an expiry already past is
     /// stored too, and the leader's `DEL` follows (see [`set_args`]).
     fn handle_set(&self, args: &[Bytes]) -> Result<()> {
-        let (key, value, expiry) = set_args(args)?;
+        let (key, value, expiry) = set_args(args, true)?;
         self.store().set(key, value.into(), expiry);
         Ok(())
     }

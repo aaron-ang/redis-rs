@@ -337,10 +337,12 @@ fn replay_keeps_an_absolute_expiry() {
     assert!(get("future"));
 }
 
-/// Clients get Redis' strict count, but older versions logged any count
-/// `str::parse` accepted, and replaying those pops must still apply them.
+/// Clients get Redis' strict `LPOP` count and `SET` options, but older
+/// versions logged any count `str::parse` accepted and a `SET` with
+/// anything after its first option, and replaying those writes must still
+/// apply them.
 #[test]
-fn replay_applies_an_lpop_count_older_versions_accepted() {
+fn replay_applies_writes_older_versions_accepted() {
     let tmp = tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
@@ -349,7 +351,9 @@ fn replay_applies_an_lpop_count_older_versions_accepted() {
         aof_dir.join(incr),
         b"*5\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n\
           *3\r\n$4\r\nLPOP\r\n$1\r\nl\r\n$2\r\n+1\r\n\
-          *3\r\n$4\r\nLPOP\r\n$1\r\nl\r\n$2\r\n01\r\n",
+          *3\r\n$4\r\nLPOP\r\n$1\r\nl\r\n$2\r\n01\r\n\
+          *6\r\n$3\r\nSET\r\n$1\r\ns\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$13\r\n9999999999999\r\n$4\r\njunk\r\n\
+          *7\r\n$3\r\nSET\r\n$1\r\nr\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$1\r\n1\r\n$4\r\nPXAT\r\n$13\r\n9999999999999\r\n",
     )
     .unwrap();
     fs::write(
@@ -370,6 +374,9 @@ fn replay_applies_an_lpop_count_older_versions_accepted() {
         .replay(&commands)
         .unwrap();
     assert_eq!(store.lrange("l", 0, -1).unwrap(), ["c"]);
+    assert!(store.with_string("s", |v| v.is_some()).unwrap());
+    // As Redis, which relays a repeated `PXAT` as sent, the last one counts.
+    assert!(store.with_string("r", |v| v.is_some()).unwrap());
 }
 
 #[test]

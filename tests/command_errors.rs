@@ -1,4 +1,4 @@
-//! Replies to `AUTH`, `ZADD`, `GEOADD` and `COMMAND` arguments, checked
+//! Replies to `AUTH`, `ZADD`, `GEOADD`, `COMMAND` and `SET` arguments, checked
 //! and worded as Redis does.
 
 mod common;
