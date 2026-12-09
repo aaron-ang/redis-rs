@@ -1,5 +1,6 @@
 //! A client or replica TCP connection: buffered request reads and reply writes.
 
+use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -198,12 +199,26 @@ struct Input {
     /// answered. Redis writes replies only between reads, so the replies
     /// to all the requests of one read wait together.
     read_left: usize,
+    /// While the client has not authenticated: the reads Redis would have
+    /// made after that one, from the bytes buffered behind it. Each is
+    /// what one read from the socket took, in parts of at most
+    /// `READ_BUFFER_SIZE`, as Redis' `readlen`, so requests that arrived
+    /// apart are not counted as read together, though they wait to be
+    /// parsed together.
+    later_reads: VecDeque<usize>,
     /// Reply bytes to the requests parsed from that read so far, and to
     /// those before while replies wait for the socket, which may not pass
     /// [`UNAUTHENTICATED_OUTPUT_BUFFER`].
     read_replies: usize,
     /// Replies wait for the socket to take them. Set by the writer.
     output_pending: bool,
+}
+
+/// Whether `request` may authenticate the client, so that the requests
+/// after it must be parsed with the limits that follow.
+fn may_authenticate(request: &Request) -> bool {
+    let name = request.name();
+    name.eq_ignore_ascii_case(b"auth") || name.eq_ignore_ascii_case(b"hello")
 }
 
 /// The reading end of a [`Connection`], which can read while its
@@ -255,6 +270,7 @@ impl Connection {
                 over_limit: false,
                 batches_out: 0,
                 read_left: 0,
+                later_reads: VecDeque::new(),
                 read_replies: 0,
                 output_pending: false,
             },
@@ -485,8 +501,16 @@ impl Input {
         // Reclaims consumed space at the front before growing, once the
         // previous batch's requests (which share that memory) are dropped.
         self.buffer.reserve(READ_BUFFER_SIZE);
-        if stream.read_buf(&mut self.buffer).await? == 0 {
+        let mut read = stream.read_buf(&mut self.buffer).await?;
+        if read == 0 {
             bail!("Connection closed")
+        }
+        if !self.state.authenticated() {
+            while read > 0 {
+                let part = read.min(READ_BUFFER_SIZE);
+                self.later_reads.push_back(part);
+                read -= part;
+            }
         }
         if let Some(heard) = &self.heard {
             heard.store(clock(), Ordering::Relaxed);
@@ -553,11 +577,11 @@ impl Input {
         let authenticated = self.state.authenticated();
         self.parser.set_authenticated(authenticated);
         loop {
-            let buffered = self.buffer.len();
-            let consumed = self.parser.split(&mut self.buffer, out)?;
+            let mut consumed = self.parser.split(&mut self.buffer, out)?;
             if !out.is_empty() {
                 if !authenticated {
-                    self.count_request(buffered, consumed);
+                    self.count_request(consumed);
+                    consumed += self.split_same_read(consumed, out);
                 }
                 let skipped = std::mem::take(&mut self.skipped);
                 if skipped > 0 {
@@ -573,33 +597,60 @@ impl Input {
             // request at most, and it would have written every reply
             // before the next.
             self.read_left = self.buffer.len();
+            self.later_reads.clear();
             self.fill(stream).await?;
         }
     }
 
+    /// For a client that has not authenticated, after its first request,
+    /// split off those that Redis would have read with it and run in the
+    /// same pass, up to one that may authenticate, which those after it
+    /// wait for, as the parser splits off one at a time. Their offsets
+    /// follow the `before` bytes already consumed. Return the bytes these
+    /// take. A malformed request among them is reported on the next call.
+    fn split_same_read(&mut self, before: usize, out: &mut Vec<Request>) -> usize {
+        let mut consumed = 0;
+        while self.read_left > 0 && !out.last().is_some_and(may_authenticate) {
+            let start = out.len();
+            let mut read = self.buffer.split_to(self.read_left.min(self.buffer.len()));
+            let split = self.parser.split(&mut read, out);
+            read.unsplit(std::mem::take(&mut self.buffer));
+            self.buffer = read;
+            let Ok(more) = split else {
+                break;
+            };
+            if more == 0 {
+                break;
+            }
+            for request in &mut out[start..] {
+                request.shift_offset(before + consumed);
+            }
+            self.count_request(more);
+            consumed += more;
+        }
+        consumed
+    }
+
     /// Note that a client that has not authenticated sent a request of
-    /// `consumed` bytes, from the front of `buffered`. Once the bytes of
+    /// `consumed` bytes, from the front of the buffer. Once the bytes of
     /// Redis' last read are used up, or the request runs past them, so
     /// that Redis would have read its end later, the request ends in a
-    /// later read, and the replies before it count as written. Each read
-    /// takes up to `READ_BUFFER_SIZE` of the bytes buffered after the one
-    /// before, as Redis' `readlen`.
-    fn count_request(&mut self, buffered: usize, consumed: usize) {
+    /// later read, and the replies before it count as written. The reads
+    /// are those in `later_reads`.
+    fn count_request(&mut self, consumed: usize) {
         if consumed <= self.read_left {
             self.read_left -= consumed;
             return;
         }
-        // The bytes of the request after the last read, and those buffered.
+        // The bytes of the request after the last read.
         let mut rest = consumed - self.read_left;
-        let mut after = buffered - self.read_left;
-        loop {
-            let read = after.min(READ_BUFFER_SIZE);
+        self.read_left = 0;
+        while let Some(read) = self.later_reads.pop_front() {
             if rest <= read {
                 self.read_left = read - rest;
                 break;
             }
             rest -= read;
-            after -= read;
         }
         // Redis' reply buffer empties only if the socket took it all.
         if !self.output_pending {
@@ -750,13 +801,25 @@ mod tests {
 
     /// Parse the next request of a client that has not authenticated, and
     /// count a `NOAUTH` reply to it.
-    async fn answer(conn: &mut Connection) -> anyhow::Result<()> {
-        let mut out = Vec::new();
-        conn.read_requests(&mut out).await?;
-        assert_eq!(out.len(), 1);
-        let mut reply = Reply::default();
-        reply.extend_from_slice(NOAUTH);
-        conn.input.count_reply(&reply)
+    /// Answer at least `n` requests, or until a reply passes the limit,
+    /// counting one reply to each as the command thread does, and return
+    /// how many replies stayed within it.
+    async fn answer(conn: &mut Connection, n: usize) -> usize {
+        let mut answered = 0;
+        while answered < n {
+            let mut out = Vec::new();
+            conn.read_requests(&mut out).await.unwrap();
+            for _ in &out {
+                let mut reply = Reply::default();
+                reply.extend_from_slice(NOAUTH);
+                if let Err(e) = conn.input.count_reply(&reply) {
+                    assert!(e.is::<OutputBufferLimit>(), "{e}");
+                    return answered;
+                }
+                answered += 1;
+            }
+        }
+        answered
     }
 
     const LIMIT: usize = 1024 * 1024;
@@ -871,11 +934,26 @@ mod tests {
         peer.write_all(&bytes).await.unwrap();
         // All buffered before the first is parsed, as one read.
         buffer(&mut conn, bytes.len()).await.unwrap();
-        for _ in 0..481 {
-            answer(&mut conn).await.unwrap();
-        }
-        let e = answer(&mut conn).await.unwrap_err();
-        assert!(e.is::<OutputBufferLimit>(), "{e}");
+        assert_eq!(answer(&mut conn, 482).await, 481);
+    }
+
+    #[tokio::test]
+    async fn the_requests_of_one_read_are_parsed_together_up_to_an_auth() {
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = PING.repeat(2);
+        bytes.extend_from_slice(b"*3\r\n$4\r\nauth\r\n$1\r\nu\r\n$1\r\np\r\n");
+        bytes.extend_from_slice(PING);
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        let mut out = Vec::new();
+        let consumed = conn.read_requests(&mut out).await.unwrap();
+        let names: Vec<&[u8]> = out.iter().map(super::Request::name).collect();
+        assert_eq!(names, [&b"PING"[..], b"PING", b"auth"]);
+        assert_eq!(out[2].offset(), 2 * PING.len());
+        assert_eq!(consumed, bytes.len() - PING.len());
+        // The rest waits until the AUTH has run.
+        conn.read_requests(&mut out).await.unwrap();
+        assert_eq!(out.len(), 1);
     }
 
     #[tokio::test]
@@ -885,14 +963,12 @@ mod tests {
         bytes.extend_from_slice(&PING[..6]);
         peer.write_all(&bytes).await.unwrap();
         buffer(&mut conn, bytes.len()).await.unwrap();
-        for _ in 0..481 {
-            answer(&mut conn).await.unwrap();
-        }
+        assert_eq!(answer(&mut conn, 481).await, 481);
         // Its end arrives while the last reply is out, as an I/O thread
         // reads ahead, but Redis would have written the replies first.
         peer.write_all(&PING[6..]).await.unwrap();
         buffer(&mut conn, PING.len()).await.unwrap();
-        answer(&mut conn).await.unwrap();
+        assert_eq!(answer(&mut conn, 1).await, 1);
     }
 
     /// An `ECHO` request of `len` bytes in all.
@@ -914,11 +990,7 @@ mod tests {
         bytes.extend(PING.repeat(481));
         peer.write_all(&bytes).await.unwrap();
         buffer(&mut conn, bytes.len()).await.unwrap();
-        for _ in 0..482 {
-            answer(&mut conn).await.unwrap();
-        }
-        let e = answer(&mut conn).await.unwrap_err();
-        assert!(e.is::<OutputBufferLimit>(), "{e}");
+        assert_eq!(answer(&mut conn, 483).await, 482);
     }
 
     #[tokio::test]
@@ -938,14 +1010,9 @@ mod tests {
             rest.extend(PING.repeat(481));
             peer.write_all(&rest).await.unwrap();
         };
-        let (answered, ()) = tokio::join!(answer(&mut conn), send_rest);
-        answered.unwrap();
-        buffer(&mut conn, 481 * PING.len()).await.unwrap();
-        for _ in 0..480 {
-            answer(&mut conn).await.unwrap();
-        }
-        let e = answer(&mut conn).await.unwrap_err();
-        assert!(e.is::<OutputBufferLimit>(), "{e}");
+        // Its end and the PINGs arrive in one read, run in one pass.
+        let (answered, ()) = tokio::join!(answer(&mut conn, 482), send_rest);
+        assert_eq!(answered, 481);
     }
 
     #[tokio::test]
@@ -960,11 +1027,7 @@ mod tests {
         bytes.extend(PING.repeat(481));
         peer.write_all(&bytes).await.unwrap();
         buffer(&mut conn, bytes.len()).await.unwrap();
-        for _ in 0..481 {
-            answer(&mut conn).await.unwrap();
-        }
-        let e = answer(&mut conn).await.unwrap_err();
-        assert!(e.is::<OutputBufferLimit>(), "{e}");
+        assert_eq!(answer(&mut conn, 482).await, 481);
     }
 
     #[tokio::test]

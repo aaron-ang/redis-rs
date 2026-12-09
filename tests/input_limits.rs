@@ -576,3 +576,35 @@ async fn an_unauthenticated_client_that_does_not_read_is_closed() {
     assert!(closed, "the connection is still open");
     admin.finish().await;
 }
+
+#[tokio::test]
+async fn an_unauthenticated_client_that_reads_its_replies_is_not_closed() {
+    // Small pipelines in quick succession, the replies read as they come.
+    // Redis runs all the requests of one read in one pass, so it keeps up,
+    // the replies to one read stay small, and they are written before the
+    // next: it is never closed, however long this goes on. Only a server
+    // that fell behind by about ten writes would hold more than 16 KiB of
+    // replies to one read.
+    const ROUNDS: usize = 2000;
+    const PER: usize = 50;
+    let (port, admin) = start_with_password().await;
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut read, mut write) = stream.into_split();
+    let pings = common::encode(&["PING"]).repeat(PER);
+    let reply = b"-NOAUTH Authentication required.\r\n";
+    let reader = tokio::spawn(async move {
+        let mut left = ROUNDS * PER * reply.len();
+        let mut buf = vec![0; 64 * 1024];
+        while left > 0 {
+            let n = read.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed with {left} bytes of replies left");
+            left -= n;
+        }
+    });
+    for _ in 0..ROUNDS {
+        write.write_all(&pings).await.unwrap();
+        tokio::time::sleep(Duration::from_micros(200)).await;
+    }
+    reader.await.unwrap();
+    admin.finish().await;
+}
