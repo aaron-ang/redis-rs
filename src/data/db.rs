@@ -29,7 +29,9 @@ use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
-use super::stream::{until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, XAddId};
+use super::stream::{
+    until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
+};
 
 /// A stored value. Every variant is behind an `Arc`, so a snapshot (see
 /// [`Store::snapshot`]) copies a pointer per key instead of the data. The
@@ -1146,24 +1148,54 @@ impl Store {
         type_.into()
     }
 
-    /// # Errors
-    /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
-    pub fn xadd(&self, key: &str, entry_id: XAddId, values: StreamFields) -> Result<StreamEntryId> {
-        let id = self.with_value_mut(key, |stream: &mut StreamRecord| {
-            Ok((stream.add(entry_id, values)?, true))
-        })?;
-        // A replica may append the leader's entry to a stream that expired
-        // here but whose `DEL` has not arrived, or the stream may expire
-        // before a woken reader runs. Either way the reader reads again,
-        // finds the stream missing, and keeps waiting.
-        self.notify_stream_waiters(key, id);
-        Ok(id)
-    }
-
-    /// `xadd` with the ID as `XADD` spells it.
+    /// `XADD` with its options: unless the stream exists, `None` if
+    /// `no_mkstream`; otherwise the new ID, and what `trim` then removed.
     ///
     /// # Errors
-    /// Returns `InvalidStreamId`, or an error from `xadd`.
+    /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
+    pub fn xadd_with(
+        &self,
+        key: &str,
+        entry_id: XAddId,
+        values: StreamFields,
+        no_mkstream: bool,
+        trim: Option<&Trim>,
+    ) -> Result<Option<(StreamEntryId, Option<Trimmed>)>> {
+        let add = |stream: &mut StreamRecord| {
+            let id = stream.add(entry_id, values)?;
+            Ok((Some((id, trim.map(|trim| stream.trim(trim)))), true))
+        };
+        let added = if no_mkstream {
+            self.with_value_get_mut(key, add)?
+        } else {
+            self.with_value_mut(key, add)?
+        };
+        if let Some((id, _)) = &added {
+            // A replica may append the leader's entry to a stream that
+            // expired here but whose `DEL` has not arrived, or the stream
+            // may expire before a woken reader runs. Either way the reader
+            // reads again, finds the stream missing, and keeps waiting.
+            self.notify_stream_waiters(key, *id);
+        }
+        Ok(added)
+    }
+
+    /// `XTRIM`: trims the stream at `key`, if there is one.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-stream value.
+    pub fn xtrim(&self, key: &str, trim: &Trim) -> Result<Trimmed> {
+        self.with_value_get_mut(key, |stream: &mut StreamRecord| {
+            let trimmed = stream.trim(trim);
+            let changed = trimmed.deleted > 0;
+            Ok((trimmed, changed))
+        })
+    }
+
+    /// A plain `XADD`, with the ID as `XADD` spells it.
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId`, or an error from `xadd_with`.
     #[cfg(test)]
     pub fn add_stream_entry(
         &self,
@@ -1171,7 +1203,27 @@ impl Store {
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
-        self.xadd(key, entry_id.parse()?, values)
+        let added = self.xadd_with(key, entry_id.parse()?, values, false, None)?;
+        added
+            .map(|(id, _)| id)
+            .ok_or_else(|| anyhow::anyhow!("XADD creates a missing stream"))
+    }
+
+    /// `XRANGE` from bounds as it takes them.
+    ///
+    /// # Errors
+    /// Returns an error from `StreamEntryId::parse_range` or `stream_range`.
+    #[cfg(test)]
+    pub fn get_range_stream_entries(
+        &self,
+        key: &str,
+        start: &str,
+        end: &str,
+        rev: bool,
+    ) -> Result<StreamValue> {
+        let (start, end) = StreamEntryId::parse_range(start, end)?;
+        let entries = self.stream_range(key, start, end, rev, None)?;
+        Ok(entries.unwrap_or_default())
     }
 
     /// Wake every `XREAD` on `key` waiting for an entry after its start,
@@ -1206,32 +1258,47 @@ impl Store {
         Ok(Some(stream.xrange(start, StreamEntryId::MAX, true)))
     }
 
-    /// The entries of the stream at `key` from the `start` bound to the
-    /// `end` bound, as `XRANGE` takes them, newest first if `rev`, as
-    /// `XREVRANGE` returns them. A missing key has none.
+    /// The ID an `XREAD` reads after for `start_id`, given the stream's last
+    /// ID and its newest entry's ID.
     ///
     /// # Errors
-    /// Returns an error from `StreamEntryId::parse_range`, checked first as
-    /// in Redis, or `WrongType` if the key holds a non-stream value.
-    pub fn get_range_stream_entries(
+    /// Returns an error if `start_id` is not `$`, `+` or a valid ID.
+    fn stream_start(
+        start_id: &str,
+        last: StreamEntryId,
+        newest: Option<StreamEntryId>,
+    ) -> Result<StreamEntryId> {
+        // Redis compares the ID as a C string, which ends at a NUL.
+        Ok(match until_nul(start_id) {
+            "$" => last,
+            // The newest entry, which the last ID may be past once entries
+            // were trimmed; with none, any entry, as after `0`.
+            "+" => newest.and_then(StreamEntryId::prev).unwrap_or_default(),
+            _ => StreamEntryId::parse_strict(start_id)?,
+        })
+    }
+
+    /// The entries of the stream at `key` from `start` to `end`, inclusive,
+    /// newest first if `rev`, as `XREVRANGE` returns them, and at most
+    /// `count` of them; `None` if the key is missing.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-stream value.
+    pub fn stream_range(
         &self,
         key: &str,
-        start: &str,
-        end: &str,
+        start: StreamEntryId,
+        end: StreamEntryId,
         rev: bool,
-    ) -> Result<StreamValue> {
-        let (start, end) = StreamEntryId::parse_range(start, end)?;
+        count: Option<usize>,
+    ) -> Result<Option<StreamValue>> {
         let Some(entry) = self.live(key) else {
-            return Ok(StreamValue::default());
+            return Ok(None);
         };
         let Value::Stream(stream) = &entry.value else {
             bail!(RedisError::WrongType);
         };
-        let mut entries = stream.xrange(start, end, false);
-        if rev {
-            entries.reverse();
-        }
-        Ok(entries)
+        Ok(Some(stream.range_count(start, end, rev, count)))
     }
 
     /// The entries of each `(key, start)` in `streams` after its start, in
@@ -1262,22 +1329,25 @@ impl Store {
             // An expired stream reads as missing, like one never created.
             // As in Redis, the key's type is checked before its ID is
             // parsed.
-            let last = match self.live(key).as_deref() {
+            // The start is resolved and the entries read under one lookup,
+            // so that `$` and `+` see the same stream the read does.
+            let (start, found) = match self.live(key).as_deref() {
                 Some(Entry {
                     value: Value::Stream(stream),
                     ..
-                }) => stream.last_entry_id(),
+                }) => {
+                    let start =
+                        Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?;
+                    (start, Some(stream.xrange(start, StreamEntryId::MAX, true)))
+                }
                 Some(_) => bail!(RedisError::WrongType),
-                None => StreamEntryId::default(),
-            };
-            // Redis compares the ID as a C string, which ends at a NUL.
-            let start = if until_nul(start_id) == "$" {
-                last
-            } else {
-                StreamEntryId::parse_strict(start_id)?
+                None => (
+                    Self::stream_start(start_id, StreamEntryId::default(), None)?,
+                    None,
+                ),
             };
             starts.push((key, start));
-            match self.stream_entries_after(key, start)? {
+            match found {
                 Some(found) if !found.is_empty() => {
                     res.push((key, found));
                 }
