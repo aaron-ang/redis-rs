@@ -4,7 +4,7 @@ use std::{
     future::{poll_fn, Future},
     rc::Rc,
     str::FromStr,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     task::Poll,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -31,7 +31,7 @@ use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::args::{arg_str, check_arity, name_arity_error, parse_score, Args};
 use super::connection::{ClientState, Connection};
-use super::io_threads::{ClientConn, IoThreads};
+use super::io_threads::{clock, ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
@@ -175,6 +175,14 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
                 }
             })
             .abort_handle(),
+        )
+    });
+    // A replica passes on its leader's pings rather than sending its own,
+    // so its replicas count the same offsets.
+    let _ping_replicas = (config.role == ReplicaType::Leader).then(|| {
+        let hub = Rc::clone(&config.replication);
+        AbortOnDrop(
+            tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
         )
     });
     loop {
@@ -756,6 +764,9 @@ impl Server {
                     "proto-max-bulk-len" => Some(Value::Bulk(
                         self.config.input_limits.max_bulk_len.to_string(),
                     )),
+                    "repl-ping-replica-period" | "repl-ping-slave-period" => Some(Value::Bulk(
+                        self.config.replication.ping_period().as_secs().to_string(),
+                    )),
                     _ => None,
                 };
                 match value {
@@ -787,11 +798,18 @@ impl Server {
         // Like Redis, a replica reports right after its role whether its
         // link to the leader is up.
         let link = match self.config.role {
-            ReplicaType::Leader => "",
+            // As in Redis, how long ago bytes last came from the leader,
+            // which its pings keep from growing much past its
+            // `repl-ping-replica-period` on an idle link.
             ReplicaType::Follower if self.config.leader_link_up.get() => {
-                "\r\nmaster_link_status:up"
+                let heard = self.config.leader_heard.load(Ordering::Relaxed);
+                let ago = clock().saturating_sub(heard) / 1_000_000_000;
+                format!("\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:{ago}")
             }
-            ReplicaType::Follower => "\r\nmaster_link_status:down",
+            ReplicaType::Follower => {
+                "\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1".to_owned()
+            }
+            ReplicaType::Leader => String::new(),
         };
         // On a replica, the ID and offset of the leader's stream it has
         // applied, which its own replicas share.
