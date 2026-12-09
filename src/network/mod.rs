@@ -1,5 +1,6 @@
 mod aof;
 pub(crate) mod args;
+mod command;
 mod connection;
 mod follower;
 mod io_threads;

@@ -23,7 +23,7 @@ pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
 pub(crate) fn command_name(command: Command, args: &[Bytes]) -> String {
     let sub = args.first().and_then(|name| command.subcommand(name));
     match sub {
-        Some((name, _)) if command.has_subcommands() => name.to_owned(),
+        Some(sub) => sub.name.to_owned(),
         _ => command.to_string().to_ascii_lowercase(),
     }
 }
@@ -33,7 +33,7 @@ pub(crate) fn command_name(command: Command, args: &[Bytes]) -> String {
 pub(crate) fn check_arity(command: Command, args: &[Bytes]) -> Result<()> {
     let arity = match args.first() {
         Some(name) if command.has_subcommands() => match command.subcommand(name) {
-            Some((_, arity)) => arity,
+            Some(sub) => sub.arity,
             None => bail!(RedisError::UnknownSubcommand(quotable(name), command)),
         },
         _ => command.arity(),
@@ -61,6 +61,14 @@ pub(crate) fn name_arity_error(
         }
         _ => error,
     }
+}
+
+/// Whether `word` names the option `name`, compared as Redis's `strcasecmp`
+/// does, which stops at a NUL byte.
+pub(crate) fn is_option(word: &[u8], name: &[u8]) -> bool {
+    word.split(|&b| b == 0)
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case(name))
 }
 
 pub(crate) trait Args {

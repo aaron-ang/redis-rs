@@ -13,7 +13,6 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
 use sha2::{Digest, Sha256};
-use strum::VariantArray;
 use tokio::{
     net::TcpListener,
     time::{timeout, Duration},
@@ -26,10 +25,10 @@ use crate::data::{
 };
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
-use crate::pattern::string_match;
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
-use super::args::{arg_str, check_arity, name_arity_error, parse_score, Args};
+use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
+use super::command::handle_command;
 use super::connection::{ClientState, Connection};
 use super::io_threads::{clock, ClientConn, IoThreads};
 use super::pubsub::{Event, Subscriber};
@@ -1830,14 +1829,6 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
     }
 }
 
-/// Whether `word` names the option `name`, compared as Redis's `strcasecmp`
-/// does, which stops at a NUL byte.
-fn is_option(word: &[u8], name: &[u8]) -> bool {
-    word.split(|&b| b == 0)
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case(name))
-}
-
 /// Read the words of `args` from `from` on that name one of `options`, as
 /// ZADD and GEOADD read their flags. Returns which were given, and the
 /// index of the first word that is not one.
@@ -1857,52 +1848,6 @@ fn leading_options<const N: usize>(
         next += 1;
     }
     (given, next)
-}
-
-// COMMAND [COUNT | LIST [FILTERBY (MODULE name | ACLCAT category | PATTERN pattern)]]
-fn handle_command(args: &[Bytes]) -> Result<Value> {
-    let Some(subcommand) = args.first() else {
-        // Command details are not kept here.
-        return Ok(Value::Array(Vec::new()));
-    };
-    match subcommand.to_ascii_uppercase().as_slice() {
-        b"COUNT" => Ok(Value::Integer(i64::try_from(Command::VARIANTS.len())?)),
-        b"LIST" => command_list(&args[1..]),
-        _ => bail!(
-            "ERR Unsupported COMMAND subcommand: {}",
-            quotable(subcommand).to_ascii_uppercase()
-        ),
-    }
-}
-
-/// `COMMAND LIST`: the commands' names, and their subcommands' as
-/// `config|get`, optionally filtered.
-fn command_list(options: &[Bytes]) -> Result<Value> {
-    let names = Command::VARIANTS
-        .iter()
-        .map(|command| command.to_string().to_ascii_lowercase())
-        .chain(Command::implemented_subcommands().map(str::to_owned));
-    // As Redis, a lone FILTERBY with its two arguments, or nothing.
-    let names: Vec<String> = match options {
-        [] => names.collect(),
-        [filterby, kind, arg] if is_option(filterby, b"filterby") => {
-            if is_option(kind, b"module") {
-                // No modules are loaded.
-                Vec::new()
-            } else if is_option(kind, b"aclcat") {
-                bail!("ERR Unsupported COMMAND LIST filter: ACLCAT")
-            } else if is_option(kind, b"pattern") {
-                // Redis matches names without regard to case.
-                names
-                    .filter(|name| string_match(arg, name.as_bytes(), true))
-                    .collect()
-            } else {
-                bail!(RedisError::SyntaxError)
-            }
-        }
-        _ => bail!(RedisError::SyntaxError),
-    };
-    Ok(Value::Array(names.into_iter().map(Value::Bulk).collect()))
 }
 
 // ECHO message

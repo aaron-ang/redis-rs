@@ -246,10 +246,6 @@ async fn command_takes_redis_subcommands() {
         c.call(&["COMMAND", "GETKEYS"]).await,
         err("ERR wrong number of arguments for 'command|getkeys' command")
     );
-    assert_eq!(
-        c.call(&["COMMAND", "DOCS", "get"]).await,
-        err("ERR Unsupported COMMAND subcommand: DOCS")
-    );
     let Value::Integer(count) = c.call(&["COMMAND", "COUNT"]).await else {
         panic!("COMMAND COUNT is not an integer");
     };

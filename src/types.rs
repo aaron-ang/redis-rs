@@ -9,6 +9,8 @@ use anyhow::Result;
 use strum::{Display, EnumString, VariantArray};
 use thiserror::Error;
 
+use crate::commands::{self, CommandSpec};
+
 #[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, VariantArray)]
 #[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
 pub enum Command {
@@ -67,25 +69,17 @@ pub enum Command {
 }
 
 impl Command {
+    /// Redis' metadata for the command, which drives its arity check and
+    /// `COMMAND`'s replies.
+    #[must_use]
+    pub(crate) fn spec(self) -> &'static CommandSpec {
+        commands::spec(self)
+    }
+
+    /// Whether Redis flags the command as a write.
     #[must_use]
     pub fn is_write(self) -> bool {
-        matches!(
-            self,
-            Command::BLPop
-                | Command::Del
-                | Command::FlushAll
-                | Command::GeoAdd
-                | Command::Incr
-                | Command::LPop
-                | Command::LPush
-                | Command::RPush
-                | Command::Set
-                | Command::XAdd
-                | Command::XCfgSet
-                | Command::XTrim
-                | Command::ZAdd
-                | Command::ZRem
-        )
+        self.spec().has_flag("write")
     }
 
     /// Redis' arity: the exact number of words, counting the name, or, if
@@ -93,90 +87,21 @@ impl Command {
     /// [`Command::subcommand`].
     #[must_use]
     pub fn arity(self) -> i32 {
-        match self {
-            Command::DbSize
-            | Command::Discard
-            | Command::Exec
-            | Command::Multi
-            | Command::Unwatch => 1,
-            Command::Echo
-            | Command::Get
-            | Command::Incr
-            | Command::Keys
-            | Command::LLen
-            | Command::Select
-            | Command::Type
-            | Command::XLen
-            | Command::ZCard => 2,
-            Command::Publish | Command::Wait | Command::ZScore => 3,
-            Command::LRange => 4,
-            Command::Cmd
-            | Command::FlushAll
-            | Command::Info
-            | Command::Ping
-            | Command::ReplConf
-            | Command::Unsubscribe => -1,
-            Command::Acl
-            | Command::Auth
-            | Command::Config
-            | Command::Del
-            | Command::Exists
-            | Command::GeoPos
-            | Command::LPop
-            | Command::Subscribe
-            | Command::Watch
-            | Command::XCfgSet => -2,
-            Command::BLPop
-            | Command::LPush
-            | Command::PSync
-            | Command::RPush
-            | Command::Set
-            | Command::ZRank
-            | Command::ZRem => -3,
-            Command::GeoDist
-            | Command::XRange
-            | Command::XRead
-            | Command::XRevRange
-            | Command::XTrim
-            | Command::ZAdd
-            | Command::ZRange => -4,
-            Command::GeoAdd | Command::XAdd => -5,
-            Command::GeoSearch => -7,
-        }
+        self.spec().arity
     }
 
     /// Whether the first argument names a subcommand.
     #[must_use]
     pub fn has_subcommands(self) -> bool {
-        matches!(self, Command::Acl | Command::Cmd | Command::Config)
+        self.spec().subcommands.is_some()
     }
 
-    /// The full name and arity of a subcommand, as Redis has them. Every
-    /// subcommand Redis has is listed, so one not implemented here passes
-    /// the arity check and reaches the handler, which reports it.
+    /// The subcommand Redis has by that name. Every subcommand Redis has is
+    /// found, so one not implemented here passes the arity check and
+    /// reaches the handler, which reports it.
     #[must_use]
-    pub fn subcommand(self, name: &[u8]) -> Option<(&'static str, i32)> {
-        let prefix = match self {
-            Command::Acl => "acl|",
-            Command::Cmd => "command|",
-            Command::Config => "config|",
-            _ => return None,
-        };
-        SUBCOMMANDS
-            .iter()
-            .find(|(full, ..)| {
-                full.strip_prefix(prefix)
-                    .is_some_and(|sub| sub.as_bytes().eq_ignore_ascii_case(name))
-            })
-            .map(|&(full, arity, _)| (full, arity))
-    }
-
-    /// The full names of the subcommands implemented here, as `config|get`.
-    pub fn implemented_subcommands() -> impl Iterator<Item = &'static str> {
-        SUBCOMMANDS
-            .iter()
-            .filter(|&&(.., implemented)| implemented)
-            .map(|&(full, ..)| full)
+    pub(crate) fn subcommand(self, name: &[u8]) -> Option<&'static CommandSpec> {
+        self.spec().subcommand(name)
     }
 
     /// Whether the command can wait for other clients or replicas.
@@ -185,36 +110,6 @@ impl Command {
         matches!(self, Command::BLPop | Command::Wait | Command::XRead)
     }
 }
-
-/// Redis' subcommands of [`Command::has_subcommands`] commands, with
-/// their arities and whether they are implemented here.
-const SUBCOMMANDS: &[(&str, i32, bool)] = &[
-    ("acl|cat", -2, false),
-    ("acl|deluser", -3, false),
-    ("acl|dryrun", -4, false),
-    ("acl|genpass", -2, false),
-    ("acl|getuser", 3, true),
-    ("acl|help", 2, false),
-    ("acl|list", 2, false),
-    ("acl|load", 2, false),
-    ("acl|log", -2, false),
-    ("acl|save", 2, false),
-    ("acl|setuser", -3, true),
-    ("acl|users", 2, false),
-    ("acl|whoami", 2, true),
-    ("command|count", 2, true),
-    ("command|docs", -2, false),
-    ("command|getkeys", -3, false),
-    ("command|getkeysandflags", -3, false),
-    ("command|help", 2, false),
-    ("command|info", -2, false),
-    ("command|list", -2, true),
-    ("config|get", -3, true),
-    ("config|help", 2, false),
-    ("config|resetstat", 2, false),
-    ("config|rewrite", 2, false),
-    ("config|set", -4, false),
-];
 
 /// The arguments an unknown command is quoted with, formatted as Redis
 /// does: each in quotes and followed by a space, stopping once 128 bytes
