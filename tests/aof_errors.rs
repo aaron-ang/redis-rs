@@ -13,13 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use resp::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use common::{bulk, err, ok, simple, Client, Value};
 
 use redis_rs::{AofSink, AofWriter, AppendFsync};
 
-const MISCONF: &str = "-MISCONF Errors writing to the AOF file: No space left on device\r\n";
+const MISCONF: &str = "MISCONF Errors writing to the AOF file: No space left on device";
 
 /// An AOF that takes `budget` more bytes, then fails as a full disk does,
 /// and whose fsync fails while `sync_fails` is set.
@@ -100,24 +98,7 @@ impl AofSink for FlakySink {
 }
 
 fn frame(parts: &[&str]) -> String {
-    let value = Value::Array(
-        parts
-            .iter()
-            .map(|s| Value::Bulk((*s).to_string()))
-            .collect(),
-    );
-    String::from_utf8(value.encode()).unwrap()
-}
-
-/// Send one command and return its raw reply.
-async fn call(stream: &mut TcpStream, parts: &[&str]) -> String {
-    stream.write_all(frame(parts).as_bytes()).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .expect("no reply")
-        .unwrap();
-    String::from_utf8_lossy(&buf[..n]).into_owned()
+    String::from_utf8(common::encode(parts)).unwrap()
 }
 
 fn start(sink: &FlakySink, fsync: AppendFsync) -> u16 {
@@ -153,7 +134,7 @@ fn always_reports_a_failed_append() {
     sink.allow(0);
     writer.append(frame(&["SET", "a", "1"]).as_bytes());
     let err = writer.flush().unwrap_err();
-    assert_eq!(format!("-{err}\r\n"), MISCONF);
+    assert_eq!(err.to_string(), MISCONF);
 
     sink.allow(usize::MAX);
     writer.check().unwrap();
@@ -170,7 +151,7 @@ fn always_retries_a_failed_fsync_until_it_succeeds() {
     // Written in full, but not durable: the reply must not say it is.
     writer.append(set.as_bytes());
     let err = writer.flush().unwrap_err();
-    assert_eq!(format!("-{err}\r\n"), MISCONF);
+    assert_eq!(err.to_string(), MISCONF);
     assert_eq!(sink.contents(), set);
     assert_eq!(sink.syncs(), 1);
 
@@ -217,27 +198,28 @@ fn a_flush_owes_only_the_frames_up_to_its_mark() {
 async fn reads_do_no_aof_io_while_it_fails() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::Always);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
 
-    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
     sink.fail_sync(true);
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, MISCONF);
+    assert_eq!(client.call(&["SET", "b", "2"]).await, err(MISCONF));
     let syncs = sink.syncs();
     for _ in 0..5 {
-        assert_eq!(call(&mut client, &["GET", "a"]).await, "$1\r\n1\r\n");
+        assert_eq!(client.call(&["GET", "a"]).await, bulk("1"));
     }
     // Only the once-a-second retry may have run meanwhile.
     assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn a_replica_syncs_once_the_leaders_aof_recovers() {
     let sink = FlakySink::new();
     let leader = start(&sink, AppendFsync::No);
-    let mut client = TcpStream::connect(("127.0.0.1", leader)).await.unwrap();
-    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "+OK\r\n");
+    let mut client = Client::connect(leader).await;
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
     sink.allow(0);
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "b", "2"]).await, ok());
 
     // Its handshake PING gets MISCONF until the leader's retry succeeds.
     let replica = common::start_server(Some(leader));
@@ -245,54 +227,53 @@ async fn a_replica_syncs_once_the_leaders_aof_recovers() {
     sink.allow(usize::MAX);
 
     // A write streams to the replica once its handshake is done.
-    let mut reader = TcpStream::connect(("127.0.0.1", replica)).await.unwrap();
+    let mut reader = Client::connect(replica).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        assert_eq!(call(&mut client, &["SET", "c", "3"]).await, "+OK\r\n");
+        assert_eq!(client.call(&["SET", "c", "3"]).await, ok());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if call(&mut reader, &["GET", "c"]).await == "$1\r\n3\r\n" {
+        if reader.call(&["GET", "c"]).await == bulk("3") {
             break;
         }
         assert!(Instant::now() < deadline, "the replica never synced");
     }
+    client.finish().await;
+    reader.finish().await;
 }
 
 #[tokio::test]
 async fn writes_get_misconf_until_the_aof_can_be_written() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::No);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
 
-    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "+OK\r\n");
-    assert_eq!(
-        call(&mut client, &["SET", "gone", "x", "PX", "1"]).await,
-        "+OK\r\n"
-    );
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "gone", "x", "PX", "1"]).await, ok());
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     sink.allow(0);
     // As in Redis, the write that fails is applied and stays buffered.
-    assert_eq!(call(&mut client, &["SET", "d", "4"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "d", "4"]).await, ok());
     // Reads still work, and the `DEL` for a key found expired queues
     // behind the buffered write.
-    assert_eq!(call(&mut client, &["GET", "gone"]).await, "$-1\r\n");
-    assert_eq!(call(&mut client, &["GET", "d"]).await, "$1\r\n4\r\n");
+    assert_eq!(client.call(&["GET", "gone"]).await, Value::Null);
+    assert_eq!(client.call(&["GET", "d"]).await, bulk("4"));
 
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, MISCONF);
-    assert_eq!(call(&mut client, &["DEL", "a"]).await, MISCONF);
-    assert_eq!(call(&mut client, &["PING"]).await, MISCONF);
-    assert_eq!(call(&mut client, &["GET", "a"]).await, "$1\r\n1\r\n");
+    assert_eq!(client.call(&["SET", "b", "2"]).await, err(MISCONF));
+    assert_eq!(client.call(&["DEL", "a"]).await, err(MISCONF));
+    assert_eq!(client.call(&["PING"]).await, err(MISCONF));
+    assert_eq!(client.call(&["GET", "a"]).await, bulk("1"));
 
-    assert_eq!(call(&mut client, &["MULTI"]).await, "+OK\r\n");
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, MISCONF);
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["SET", "b", "2"]).await, err(MISCONF));
     assert_eq!(
-        call(&mut client, &["EXEC"]).await,
-        "-EXECABORT Transaction discarded because of previous errors.\r\n"
+        client.call(&["EXEC"]).await,
+        err("EXECABORT Transaction discarded because of previous errors.")
     );
 
     sink.allow(usize::MAX);
-    assert_eq!(call(&mut client, &["SET", "c", "3"]).await, "+OK\r\n");
-    assert_eq!(call(&mut client, &["GET", "b"]).await, "$-1\r\n");
+    assert_eq!(client.call(&["SET", "c", "3"]).await, ok());
+    assert_eq!(client.call(&["GET", "b"]).await, Value::Null);
 
     let contents = sink.contents();
     let tail = [
@@ -311,37 +292,39 @@ async fn writes_get_misconf_until_the_aof_can_be_written() {
         "{contents:?}"
     );
     assert_eq!(middle.matches("\r\n").count(), 11, "{contents:?}");
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn exec_is_discarded_when_the_aof_fails_after_queuing() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::No);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut other = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
+    let mut other = Client::connect(port).await;
 
-    assert_eq!(call(&mut client, &["MULTI"]).await, "+OK\r\n");
-    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "+QUEUED\r\n");
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["SET", "a", "1"]).await, simple("QUEUED"));
     sink.allow(0);
-    assert_eq!(call(&mut other, &["SET", "b", "2"]).await, "+OK\r\n");
+    assert_eq!(other.call(&["SET", "b", "2"]).await, ok());
     assert_eq!(
-        call(&mut client, &["EXEC"]).await,
-        format!(
-            "-EXECABORT Transaction discarded because of: {}",
-            &MISCONF[1..]
-        )
+        client.call(&["EXEC"]).await,
+        err(&format!(
+            "EXECABORT Transaction discarded because of: {MISCONF}"
+        ))
     );
-    assert_eq!(call(&mut client, &["GET", "a"]).await, "$-1\r\n");
+    assert_eq!(client.call(&["GET", "a"]).await, Value::Null);
+    client.finish().await;
+    other.finish().await;
 }
 
 #[tokio::test]
 async fn buffered_writes_land_without_another_command() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::No);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
 
     sink.allow(0);
-    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
     sink.allow(usize::MAX);
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -349,22 +332,24 @@ async fn buffered_writes_land_without_another_command() {
         assert!(Instant::now() < deadline, "never retried");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn always_replies_misconf_to_the_write_that_failed() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::Always);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
 
     sink.allow(0);
-    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, MISCONF);
+    assert_eq!(client.call(&["SET", "a", "1"]).await, err(MISCONF));
     sink.allow(usize::MAX);
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "b", "2"]).await, ok());
     assert_eq!(
         sink.contents(),
         [frame(&["SET", "a", "1"]), frame(&["SET", "b", "2"])].concat()
     );
+    client.finish().await;
 }
 
 #[test]
@@ -386,33 +371,17 @@ fn appends_are_written_together_at_the_flush() {
     assert_eq!((sink.writes(), sink.syncs()), (1, 1));
 }
 
-/// Send `commands` in one write, and check that the replies are `expected`.
-async fn pipeline(stream: &mut TcpStream, commands: &[&[&str]], expected: &str) {
-    let request: String = commands.iter().map(|parts| frame(parts)).collect();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut replies = String::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    while replies.len() < expected.len() {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-            .await
-            .expect("no reply")
-            .unwrap();
-        assert!(n > 0, "connection closed");
-        replies.push_str(&String::from_utf8_lossy(&buf[..n]));
-    }
-    assert_eq!(replies, expected);
-}
-
 #[tokio::test]
 async fn a_pipelined_batch_is_written_and_fsynced_once() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::Always);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
 
     let keys: Vec<String> = (0..100).map(|i| format!("k{i}")).collect();
     let commands: Vec<[&str; 3]> = keys.iter().map(|k| ["SET", k, "v"]).collect();
     let commands: Vec<&[&str]> = commands.iter().map(|c| &c[..]).collect();
-    pipeline(&mut client, &commands, &"+OK\r\n".repeat(commands.len())).await;
+    client.send_many(&commands).await;
+    client.expect_raw("+OK\r\n".repeat(commands.len())).await;
 
     // One write per batch the server read, not one per command. The
     // pipeline may arrive in a few reads, but far fewer than 100.
@@ -420,22 +389,22 @@ async fn a_pipelined_batch_is_written_and_fsynced_once() {
     assert_eq!(sink.contents(), expected);
     assert!(sink.writes() < 10, "{} writes", sink.writes());
     assert!(sink.syncs() < 10, "{} fsyncs", sink.syncs());
+    client.finish().await;
 }
 
 #[tokio::test]
 async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::Always);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = Client::connect(port).await;
 
-    assert_eq!(call(&mut client, &["SET", "a", "0"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
     sink.allow(0);
     // The reads keep their replies; the writes, applied but not durable,
     // get the error, also inside EXEC. The failure is found when the batch
     // is flushed, so its PING still gets PONG.
-    pipeline(
-        &mut client,
-        &[
+    client
+        .send_many(&[
             &["SET", "a", "1"],
             &["GET", "a"],
             &["MULTI"],
@@ -443,17 +412,19 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
             &["GET", "a"],
             &["EXEC"],
             &["PING"],
-        ],
-        &format!(
-            "{MISCONF}$1\r\n1\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n{MISCONF}$1\r\n2\r\n+PONG\r\n"
-        ),
-    )
-    .await;
+        ])
+        .await;
+    client
+        .expect_raw(format!(
+            "-{MISCONF}\r\n$1\r\n1\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n\
+             *2\r\n-{MISCONF}\r\n$1\r\n2\r\n+PONG\r\n"
+        ))
+        .await;
     // Later writes are refused until the AOF can be written.
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, MISCONF);
+    assert_eq!(client.call(&["SET", "b", "2"]).await, err(MISCONF));
 
     sink.allow(usize::MAX);
-    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "b", "2"]).await, ok());
     assert_eq!(
         sink.contents(),
         [
@@ -464,4 +435,5 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
         ]
         .concat()
     );
+    client.finish().await;
 }

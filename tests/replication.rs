@@ -2,43 +2,21 @@ mod common;
 
 use std::time::Duration;
 
-use resp::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{sleep, timeout, timeout_at, Instant};
+use common::{array, bulk, encode, int, ok, simple, Client, Value};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, Instant};
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/redis-8.12-all-types.rdb"
 ));
 
-fn encode(parts: &[&str]) -> Vec<u8> {
-    Value::Array(
-        parts
-            .iter()
-            .map(|s| Value::Bulk((*s).to_string()))
-            .collect(),
-    )
-    .encode()
-}
-
-/// Send one command and return its reply.
-async fn request(stream: &mut TcpStream, parts: &[&str]) -> String {
-    stream.write_all(&encode(parts)).await.unwrap();
-    let mut buf = vec![0; 4096];
-    let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .expect("reply")
-        .unwrap();
-    String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
 /// Poll the replica until `key` has a value, so tests do not race the
 /// replication stream.
-async fn wait_for_key(replica: &mut TcpStream, key: &str) -> String {
+async fn wait_for_key(replica: &mut Client, key: &str) -> Value {
     for _ in 0..100 {
-        let reply = request(replica, &["GET", key]).await;
-        if reply != "$-1\r\n" {
+        let reply = replica.call(&["GET", key]).await;
+        if reply != Value::Null {
             return reply;
         }
         sleep(Duration::from_millis(20)).await;
@@ -46,89 +24,68 @@ async fn wait_for_key(replica: &mut TcpStream, key: &str) -> String {
     panic!("{key} never reached the replica");
 }
 
-/// A leader that sends its whole handshake, snapshot and first commands in
-/// one write, so the replica must keep every byte it has buffered.
-#[tokio::test]
-async fn replica_keeps_bytes_buffered_with_the_handshake() {
-    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let leader_port = leader.local_addr().unwrap().port();
-    let replica_port = common::start_server(Some(leader_port));
-    let (mut conn, _) = leader.accept().await.unwrap();
-
-    let set = encode(&["SET", "foo", "bar"]);
+/// Accept the replica's connection to a fake leader on `leader` and send,
+/// in one write, a full resync at offset 100 with the fixture snapshot,
+/// then `stream` and a `GETACK`. Return the connection once the replica
+/// has acknowledged everything in `stream`.
+async fn full_resync(leader: &TcpListener, stream: &[u8]) -> Client {
+    let mut conn = Client::from(leader.accept().await.unwrap().0);
     // With the newlines a Redis leader sends to keep the link alive while
     // it prepares the snapshot.
     let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n\n+FULLRESYNC 0123 100\r\n\n\n".to_vec();
     burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
     burst.extend(RDB);
-    burst.extend(&set);
-    burst.extend(b"*0\r\n"); // Empty arrays still count towards the offset.
+    burst.extend(stream);
     burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
-    conn.write_all(&burst).await.unwrap();
+    conn.raw_write(&burst).await;
 
-    let expected_ack = encode(&["REPLCONF", "ACK", &(100 + set.len() + 4).to_string()]);
-    let mut received = Vec::new();
-    let mut buf = vec![0; 4096];
     // Unprompted ACKs may arrive around it, with other offsets.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !received
-        .windows(expected_ack.len())
-        .any(|window| window == expected_ack)
-    {
-        let n = timeout_at(deadline, conn.read(&mut buf))
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "no ACK for the expected offset: {}",
-                    String::from_utf8_lossy(&received)
-                )
-            })
-            .unwrap();
-        assert_ne!(
-            n,
-            0,
-            "replica closed: {}",
-            String::from_utf8_lossy(&received)
-        );
-        received.extend(&buf[..n]);
-    }
+    let offset = (100 + stream.len()).to_string();
+    conn.read_until(&encode(&["REPLCONF", "ACK", &offset]))
+        .await;
+    conn
+}
 
-    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
-        .await
-        .unwrap();
-    assert_eq!(
-        request(&mut replica, &["GET", "foo"]).await,
-        "$3\r\nbar\r\n"
-    );
+/// A leader that sends its whole handshake, snapshot and first commands in
+/// one write, so the replica must keep every byte it has buffered.
+#[tokio::test]
+async fn replica_keeps_bytes_buffered_with_the_handshake() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+
+    let mut stream = encode(&["SET", "foo", "bar"]);
+    stream.extend(b"*0\r\n"); // Empty arrays still count towards the offset.
+    let _conn = full_resync(&leader, &stream).await;
+
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(replica.call(&["GET", "foo"]).await, bulk("bar"));
     // Loaded from the leader's snapshot.
-    assert_eq!(
-        request(&mut replica, &["GET", "str"]).await,
-        "$5\r\nhello\r\n"
-    );
+    assert_eq!(replica.call(&["GET", "str"]).await, bulk("hello"));
 }
 
 /// Start a leader and a replica, and return connections to both once the
 /// replica has finished its handshake.
-async fn leader_and_replica() -> (TcpStream, TcpStream) {
+async fn leader_and_replica() -> (Client, Client) {
     let leader_port = common::start_server(None);
     let replica_port = common::start_server(Some(leader_port));
-    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
-        .await
-        .unwrap();
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
     // Wait until the replica has synced: a write reaches it either in the
     // snapshot or in the stream that follows.
     for attempt in 0.. {
         assert!(attempt < 100, "replica never finished its handshake");
-        request(&mut leader, &["SET", "warmup", "1"]).await;
+        assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
         sleep(Duration::from_millis(20)).await;
-        if request(&mut replica, &["GET", "warmup"]).await != "$-1\r\n" {
+        if replica.call(&["GET", "warmup"]).await != Value::Null {
             break;
         }
     }
     (leader, replica)
+}
+
+/// A stream entry as XRANGE returns it.
+fn entry(id: &str, field: &str, value: &str) -> Value {
+    array(vec![bulk(id), array(vec![bulk(field), bulk(value)])])
 }
 
 /// A replica that connects after the leader has data starts with it, from
@@ -136,9 +93,7 @@ async fn leader_and_replica() -> (TcpStream, TcpStream) {
 #[tokio::test]
 async fn a_new_replica_loads_the_leaders_data() {
     let leader_port = common::start_server(None);
-    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut leader = Client::connect(leader_port).await;
     for command in [
         &["SET", "s", "v", "PX", "100000"][..],
         &["SET", "gone", "v", "PXAT", "1"],
@@ -147,42 +102,37 @@ async fn a_new_replica_loads_the_leaders_data() {
         &["XADD", "x", "1-1", "f", "v"],
         &["XADD", "x", "2-0", "g", "w"],
     ] {
-        assert!(!request(&mut leader, command).await.starts_with('-'));
+        let reply = leader.call(command).await;
+        assert!(!reply.is_error(), "{reply:?}");
     }
 
     let replica_port = common::start_server(Some(leader_port));
-    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
-        .await
-        .unwrap();
-    assert_eq!(wait_for_key(&mut replica, "s").await, "$1\r\nv\r\n");
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(wait_for_key(&mut replica, "s").await, bulk("v"));
     assert_eq!(
-        request(&mut replica, &["LRANGE", "l", "0", "-1"]).await,
-        "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+        replica.call(&["LRANGE", "l", "0", "-1"]).await,
+        array(vec![bulk("a"), bulk("b")])
     );
+    assert_eq!(replica.call(&["ZSCORE", "z", "m"]).await, bulk("1.5"));
     assert_eq!(
-        request(&mut replica, &["ZSCORE", "z", "m"]).await,
-        "$3\r\n1.5\r\n"
-    );
-    assert_eq!(
-        request(&mut replica, &["XRANGE", "x", "-", "+"]).await,
-        "*2\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n\
-         *2\r\n$3\r\n2-0\r\n*2\r\n$1\r\ng\r\n$1\r\nw\r\n"
+        replica.call(&["XRANGE", "x", "-", "+"]).await,
+        array(vec![entry("1-1", "f", "v"), entry("2-0", "g", "w")])
     );
     // Sent with its expiry, so the replica hides it but counts it.
-    assert_eq!(request(&mut replica, &["GET", "gone"]).await, "$-1\r\n");
-    assert_eq!(request(&mut replica, &["DBSIZE"]).await, ":5\r\n");
+    assert_eq!(replica.call(&["GET", "gone"]).await, Value::Null);
+    assert_eq!(replica.call(&["DBSIZE"]).await, int(5));
 
     // Writes after the snapshot follow it.
-    request(&mut leader, &["SET", "after", "1"]).await;
-    assert_eq!(wait_for_key(&mut replica, "after").await, "$1\r\n1\r\n");
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "after").await, bulk("1"));
 }
 
 #[tokio::test]
 async fn wait_counts_a_replica_that_applied_the_write() {
     let (mut leader, mut replica) = leader_and_replica().await;
-    assert_eq!(request(&mut leader, &["SET", "k", "v"]).await, "+OK\r\n");
-    assert_eq!(request(&mut leader, &["WAIT", "1", "2000"]).await, ":1\r\n");
-    assert_eq!(wait_for_key(&mut replica, "k").await, "$1\r\nv\r\n");
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "2000"]).await, int(1));
+    assert_eq!(wait_for_key(&mut replica, "k").await, bulk("v"));
 }
 
 #[tokio::test]
@@ -190,12 +140,14 @@ async fn wait_times_out_with_the_replicas_that_caught_up() {
     let (mut leader, _replica) = leader_and_replica().await;
     // Let unprompted ACKs arrive: they must not count as extra replicas.
     sleep(Duration::from_millis(1200)).await;
-    request(&mut leader, &["SET", "k", "v"]).await;
-    assert_eq!(request(&mut leader, &["WAIT", "2", "300"]).await, ":1\r\n");
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "2", "300"]).await, int(1));
 }
 
-async fn repl_offset(leader: &mut TcpStream) -> String {
-    let info = request(leader, &["INFO", "replication"]).await;
+async fn repl_offset(leader: &mut Client) -> String {
+    let Value::Bulk(info) = leader.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
     let line = info.lines().find(|l| l.starts_with("master_repl_offset:"));
     line.expect("master_repl_offset in INFO").to_owned()
 }
@@ -205,24 +157,23 @@ async fn blpop_propagates_only_the_pop() {
     let (mut leader, mut replica) = leader_and_replica().await;
 
     let before = repl_offset(&mut leader).await;
-    assert_eq!(
-        request(&mut leader, &["BLPOP", "l", "0.05"]).await,
-        "*-1\r\n"
-    );
+    assert_eq!(leader.call(&["BLPOP", "l", "0.05"]).await, Value::NullArray);
     assert_eq!(
         repl_offset(&mut leader).await,
         before,
         "timed-out BLPOP propagated"
     );
 
-    request(&mut leader, &["RPUSH", "l", "a", "b"]).await;
-    let popped = request(&mut leader, &["BLPOP", "l", "1"]).await;
-    assert_eq!(popped, "*2\r\n$1\r\nl\r\n$1\r\na\r\n");
-    request(&mut leader, &["SET", "done", "1"]).await;
+    assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
+    assert_eq!(
+        leader.call(&["BLPOP", "l", "1"]).await,
+        array(vec![bulk("l"), bulk("a")])
+    );
+    assert_eq!(leader.call(&["SET", "done", "1"]).await, ok());
     wait_for_key(&mut replica, "done").await;
     assert_eq!(
-        request(&mut replica, &["LRANGE", "l", "0", "-1"]).await,
-        "*1\r\n$1\r\nb\r\n"
+        replica.call(&["LRANGE", "l", "0", "-1"]).await,
+        array(vec![bulk("b")])
     );
 }
 
@@ -230,21 +181,24 @@ async fn blpop_propagates_only_the_pop() {
 async fn xadd_propagates_the_generated_id_and_not_failures() {
     let (mut leader, mut replica) = leader_and_replica().await;
 
-    let reply = request(&mut leader, &["XADD", "s", "*", "f", "v"]).await;
-    let id = reply.lines().nth(1).expect("generated ID").to_owned();
+    let Value::Bulk(id) = leader.call(&["XADD", "s", "*", "f", "v"]).await else {
+        panic!("no generated ID");
+    };
     let before = repl_offset(&mut leader).await;
-    let failed = request(&mut leader, &["XADD", "s", "0-1", "f", "v"]).await;
-    assert!(failed.starts_with('-'), "{failed}");
+    let failed = leader.call(&["XADD", "s", "0-1", "f", "v"]).await;
+    assert!(failed.is_error(), "{failed:?}");
     assert_eq!(
         repl_offset(&mut leader).await,
         before,
         "failed XADD propagated"
     );
 
-    request(&mut leader, &["SET", "done", "1"]).await;
+    assert_eq!(leader.call(&["SET", "done", "1"]).await, ok());
     wait_for_key(&mut replica, "done").await;
-    let range = request(&mut replica, &["XRANGE", "s", "-", "+"]).await;
-    assert!(range.contains(&id), "replica has {range}, leader made {id}");
+    assert_eq!(
+        replica.call(&["XRANGE", "s", "-", "+"]).await,
+        array(vec![entry(&id, "f", "v")])
+    );
 }
 
 #[tokio::test]
@@ -256,63 +210,52 @@ async fn a_long_pipeline_of_writes_keeps_the_replica() {
     let burst: Vec<u8> = (0..100)
         .flat_map(|i| encode(&["SET", &format!("k{i}"), "v"]))
         .collect();
-    leader.write_all(&burst).await.unwrap();
-    let mut replies = vec![0; b"+OK\r\n".len() * 100];
-    timeout(Duration::from_secs(5), leader.read_exact(&mut replies))
-        .await
-        .expect("replies")
-        .unwrap();
+    leader.raw_write(&burst).await;
+    leader.expect_raw("+OK\r\n".repeat(100)).await;
 
-    assert_eq!(wait_for_key(&mut replica, "k99").await, "$1\r\nv\r\n");
-    request(&mut leader, &["SET", "after", "1"]).await;
-    assert_eq!(wait_for_key(&mut replica, "after").await, "$1\r\n1\r\n");
+    assert_eq!(wait_for_key(&mut replica, "k99").await, bulk("v"));
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "after").await, bulk("1"));
 }
 
 #[tokio::test]
 async fn flushall_reaches_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
-    request(&mut leader, &["SET", "k", "v"]).await;
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
     wait_for_key(&mut replica, "k").await;
 
-    assert_eq!(request(&mut leader, &["FLUSHALL"]).await, "+OK\r\n");
-    request(&mut leader, &["SET", "after", "1"]).await;
+    assert_eq!(leader.call(&["FLUSHALL"]).await, ok());
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
     wait_for_key(&mut replica, "after").await;
-    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+    assert_eq!(replica.call(&["GET", "k"]).await, Value::Null);
 }
 
 #[tokio::test]
 async fn flushall_async_reaches_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
-    request(&mut leader, &["SET", "k", "v"]).await;
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
     wait_for_key(&mut replica, "k").await;
 
-    assert_eq!(
-        request(&mut leader, &["FLUSHALL", "ASYNC"]).await,
-        "+OK\r\n"
-    );
-    request(&mut leader, &["SET", "after", "1"]).await;
+    assert_eq!(leader.call(&["FLUSHALL", "ASYNC"]).await, ok());
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
     wait_for_key(&mut replica, "after").await;
-    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+    assert_eq!(replica.call(&["GET", "k"]).await, Value::Null);
 }
 
 #[tokio::test]
 async fn a_replica_rejects_client_writes() {
     let (_leader, mut replica) = leader_and_replica().await;
-    assert_eq!(
-        request(&mut replica, &["SET", "k", "v"]).await,
-        "-READONLY You can't write against a read only replica.\r\n"
-    );
-    assert_eq!(request(&mut replica, &["GET", "k"]).await, "$-1\r\n");
+    let readonly = Value::Error("READONLY You can't write against a read only replica.".into());
+    assert_eq!(replica.call(&["SET", "k", "v"]).await, readonly);
+    assert_eq!(replica.call(&["GET", "k"]).await, Value::Null);
 
     // Inside MULTI the write is rejected as it is queued, and EXEC aborts.
-    assert_eq!(request(&mut replica, &["MULTI"]).await, "+OK\r\n");
-    assert!(request(&mut replica, &["SET", "k", "v"])
-        .await
-        .starts_with("-READONLY"));
-    assert_eq!(request(&mut replica, &["GET", "k"]).await, "+QUEUED\r\n");
+    assert_eq!(replica.call(&["MULTI"]).await, ok());
+    assert_eq!(replica.call(&["SET", "k", "v"]).await, readonly);
+    assert_eq!(replica.call(&["GET", "k"]).await, simple("QUEUED"));
     assert_eq!(
-        request(&mut replica, &["EXEC"]).await,
-        "-EXECABORT Transaction discarded because of previous errors.\r\n"
+        replica.call(&["EXEC"]).await,
+        Value::Error("EXECABORT Transaction discarded because of previous errors.".into())
     );
 }
 
@@ -321,68 +264,23 @@ async fn a_replica_rejects_client_writes() {
 #[tokio::test]
 async fn flushall_from_another_database_reaches_the_replica() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let leader_port = leader.local_addr().unwrap().port();
-    let replica_port = common::start_server(Some(leader_port));
-    let (mut conn, _) = leader.accept().await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
 
     let mut stream = encode(&["SET", "foo", "bar"]);
     stream.extend(encode(&["SELECT", "1"]));
     stream.extend(encode(&["FLUSHALL"]));
-    // With the newlines a Redis leader sends to keep the link alive while
-    // it prepares the snapshot.
-    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n\n+FULLRESYNC 0123 100\r\n\n\n".to_vec();
-    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
-    burst.extend(RDB);
-    burst.extend(&stream);
-    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
-    conn.write_all(&burst).await.unwrap();
+    let _conn = full_resync(&leader, &stream).await;
 
-    let expected_ack = encode(&["REPLCONF", "ACK", &(100 + stream.len()).to_string()]);
-    let mut received: Vec<u8> = Vec::new();
-    let mut buf = vec![0; 4096];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !received
-        .windows(expected_ack.len())
-        .any(|window| window == expected_ack)
-    {
-        let n = timeout_at(deadline, conn.read(&mut buf))
-            .await
-            .expect("no ACK for the expected offset")
-            .unwrap();
-        assert_ne!(n, 0, "replica closed");
-        received.extend(&buf[..n]);
-    }
-
-    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
-        .await
-        .unwrap();
-    assert_eq!(request(&mut replica, &["GET", "foo"]).await, "$-1\r\n");
-    assert_eq!(request(&mut replica, &["DBSIZE"]).await, ":0\r\n");
-}
-
-/// Read from `conn` until `needle` appears, and return everything read.
-async fn read_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
-    let mut received = Vec::new();
-    let mut buf = vec![0; 4096];
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !received.windows(needle.len()).any(|w| w == needle) {
-        let n = timeout_at(deadline, conn.read(&mut buf))
-            .await
-            .unwrap_or_else(|_| panic!("timed out: {}", String::from_utf8_lossy(&received)))
-            .unwrap();
-        assert_ne!(n, 0, "closed: {}", String::from_utf8_lossy(&received));
-        received.extend(&buf[..n]);
-    }
-    received
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(replica.call(&["GET", "foo"]).await, Value::Null);
+    assert_eq!(replica.call(&["DBSIZE"]).await, int(0));
 }
 
 #[tokio::test]
 async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
     let leader_port = common::start_server(None);
     let mut replica = fake_replica(leader_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
     for ttl in [
         &["PX", "0"][..],
         &["PX", "-1"],
@@ -391,36 +289,29 @@ async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
     ] {
         let command = [&["SET", "k", "v"][..], ttl].concat();
         assert_eq!(
-            request(&mut client, &command).await,
-            "-ERR invalid expire time in 'set' command\r\n"
+            client.call(&command).await,
+            Value::Error("ERR invalid expire time in 'set' command".into())
         );
     }
-    assert_eq!(
-        request(&mut client, &["SET", "k", "v", "PX", "100000"]).await,
-        "+OK\r\n"
-    );
-    read_until(
-        &mut replica,
-        b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$13\r\n",
-    )
-    .await;
+    assert_eq!(client.call(&["SET", "k", "v", "PX", "100000"]).await, ok());
+    replica
+        .read_until(b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$13\r\n")
+        .await;
 }
 
 /// Connect to `leader_port` as a replica and return the connection once the
 /// leader has accepted it.
-async fn fake_replica(leader_port: u16) -> TcpStream {
-    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    for command in [
-        &["PING"][..],
-        &["REPLCONF", "listening-port", "1"],
-        &["REPLCONF", "capa", "psync2"],
-        &["PSYNC", "?", "-1"],
-    ] {
-        replica.write_all(&encode(command)).await.unwrap();
-    }
-    read_until(&mut replica, b"FULLRESYNC").await;
+async fn fake_replica(leader_port: u16) -> Client {
+    let mut replica = Client::connect(leader_port).await;
+    replica
+        .send_many(&[
+            &["PING"],
+            &["REPLCONF", "listening-port", "1"],
+            &["REPLCONF", "capa", "psync2"],
+            &["PSYNC", "?", "-1"],
+        ])
+        .await;
+    replica.read_until(b"FULLRESYNC").await;
     replica
 }
 
@@ -428,21 +319,19 @@ async fn fake_replica(leader_port: u16) -> TcpStream {
 async fn a_key_dropped_on_expiry_propagates_a_del_first() {
     let leader_port = common::start_server(None);
     let mut replica = fake_replica(leader_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
 
-    request(&mut client, &["SET", "k", "10", "PX", "50"]).await;
-    request(&mut client, &["SET", "g", "1", "PX", "50"]).await;
+    assert_eq!(client.call(&["SET", "k", "10", "PX", "50"]).await, ok());
+    assert_eq!(client.call(&["SET", "g", "1", "PX", "50"]).await, ok());
     sleep(Duration::from_millis(100)).await;
-    assert_eq!(request(&mut client, &["RPUSH", "k", "a"]).await, ":1\r\n");
+    assert_eq!(client.call(&["RPUSH", "k", "a"]).await, int(1));
     let mut expected = encode(&["DEL", "k"]);
     expected.extend(encode(&["RPUSH", "k", "a"]));
-    read_until(&mut replica, &expected).await;
+    replica.read_until(&expected).await;
 
     // A read that drops an expired key propagates its DEL too.
-    assert_eq!(request(&mut client, &["GET", "g"]).await, "$-1\r\n");
-    read_until(&mut replica, &encode(&["DEL", "g"])).await;
+    assert_eq!(client.call(&["GET", "g"]).await, Value::Null);
+    replica.read_until(&encode(&["DEL", "g"])).await;
 }
 
 /// The `DEL` goes out even when the command that dropped the key fails,
@@ -451,28 +340,23 @@ async fn a_key_dropped_on_expiry_propagates_a_del_first() {
 async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
     let leader_port = common::start_server(None);
     let mut replica = fake_replica(leader_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
 
-    request(&mut client, &["SET", "s", "v", "PXAT", "1"]).await;
-    assert!(request(&mut client, &["XADD", "s", "0-0", "f", "v"])
-        .await
-        .starts_with('-'));
-    read_until(&mut replica, &encode(&["DEL", "s"])).await;
+    assert_eq!(client.call(&["SET", "s", "v", "PXAT", "1"]).await, ok());
+    let failed = client.call(&["XADD", "s", "0-0", "f", "v"]).await;
+    assert!(failed.is_error(), "{failed:?}");
+    replica.read_until(&encode(&["DEL", "s"])).await;
 
-    request(&mut client, &["SET", "l", "v", "PXAT", "1"]).await;
-    let command = encode(&["BLPOP", "l", "0"]);
-    client.write_all(&command).await.unwrap();
-    read_until(&mut replica, &encode(&["DEL", "l"])).await;
+    assert_eq!(client.call(&["SET", "l", "v", "PXAT", "1"]).await, ok());
+    client.send(&["BLPOP", "l", "0"]).await;
+    replica.read_until(&encode(&["DEL", "l"])).await;
 
-    let mut reader = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    request(&mut reader, &["SET", "x", "v", "PXAT", "1"]).await;
-    let command = encode(&["XREAD", "BLOCK", "0", "STREAMS", "x", "0"]);
-    reader.write_all(&command).await.unwrap();
-    read_until(&mut replica, &encode(&["DEL", "x"])).await;
+    let mut reader = Client::connect(leader_port).await;
+    assert_eq!(reader.call(&["SET", "x", "v", "PXAT", "1"]).await, ok());
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "x", "0"])
+        .await;
+    replica.read_until(&encode(&["DEL", "x"])).await;
 }
 
 /// A blocked `BLPOP` that wakes to find its key expired sends the `DEL`
@@ -481,61 +365,47 @@ async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
 async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
     let leader_port = common::start_server(None);
     let mut replica = fake_replica(leader_port).await;
-    let mut blocked = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    let mut writer = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut blocked = Client::connect(leader_port).await;
+    let mut writer = Client::connect(leader_port).await;
 
-    request(&mut blocked, &["PING"]).await;
-    blocked
-        .write_all(&encode(&["BLPOP", "k", "0"]))
-        .await
-        .unwrap();
+    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    blocked.send(&["BLPOP", "k", "0"]).await;
     // Let the BLPOP block before the writer runs.
     sleep(Duration::from_millis(50)).await;
     // EXEC runs both writes before the blocked client resumes.
-    request(&mut writer, &["MULTI"]).await;
-    request(&mut writer, &["RPUSH", "k", "v"]).await;
-    request(&mut writer, &["SET", "k", "v", "PXAT", "1"]).await;
-    request(&mut writer, &["EXEC"]).await;
+    writer
+        .send_many(&[
+            &["MULTI"],
+            &["RPUSH", "k", "v"],
+            &["SET", "k", "v", "PXAT", "1"],
+            &["EXEC"],
+        ])
+        .await;
+    assert_eq!(
+        writer.replies(4).await,
+        [
+            ok(),
+            simple("QUEUED"),
+            simple("QUEUED"),
+            array(vec![int(1), ok()])
+        ]
+    );
 
     let mut expected = encode(&["SET", "k", "v", "PXAT", "1"]);
     expected.extend(encode(&["DEL", "k"]));
-    read_until(&mut replica, &expected).await;
+    replica.read_until(&expected).await;
 }
 
 #[tokio::test]
 async fn del_removes_keys_and_reaches_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
-    request(&mut leader, &["SET", "a", "1"]).await;
-    request(&mut leader, &["RPUSH", "b", "x"]).await;
-    assert_eq!(
-        request(&mut leader, &["DEL", "a", "b", "missing"]).await,
-        ":2\r\n"
-    );
-    request(&mut leader, &["SET", "after", "1"]).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
+    assert_eq!(leader.call(&["RPUSH", "b", "x"]).await, int(1));
+    assert_eq!(leader.call(&["DEL", "a", "b", "missing"]).await, int(2));
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
     wait_for_key(&mut replica, "after").await;
-    assert_eq!(request(&mut replica, &["GET", "a"]).await, "$-1\r\n");
-    assert_eq!(request(&mut replica, &["TYPE", "b"]).await, "+none\r\n");
-}
-
-/// Read from `conn` until the leader closes it, failing after 10 seconds,
-/// and return how many bytes arrived.
-async fn read_to_close(conn: &mut TcpStream) -> usize {
-    let mut received = 0;
-    let mut buf = vec![0; 64 * 1024];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match timeout_at(deadline, conn.read(&mut buf))
-            .await
-            .expect("the leader kept the replica")
-        {
-            Ok(0) | Err(_) => return received,
-            Ok(n) => received += n,
-        }
-    }
+    assert_eq!(replica.call(&["GET", "a"]).await, Value::Null);
+    assert_eq!(replica.call(&["TYPE", "b"]).await, simple("none"));
 }
 
 const SHORT_REPL_TIMEOUT: Duration = Duration::from_millis(300);
@@ -543,29 +413,19 @@ const SHORT_REPL_TIMEOUT: Duration = Duration::from_millis(300);
 #[tokio::test]
 async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
     let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
-    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut leader = Client::connect(leader_port).await;
     // Far more than the leader's I/O queue and the kernel's buffers hold.
     let value = "x".repeat(4 * 1024 * 1024);
     let keys = 16;
     for i in 0..keys {
-        assert_eq!(
-            request(&mut leader, &["SET", &format!("k{i}"), &value]).await,
-            "+OK\r\n"
-        );
+        assert_eq!(leader.call(&["SET", &format!("k{i}"), &value]).await, ok());
     }
 
-    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    replica
-        .write_all(&encode(&["PSYNC", "?", "-1"]))
-        .await
-        .unwrap();
+    let mut replica = Client::connect(leader_port).await;
+    replica.send(&["PSYNC", "?", "-1"]).await;
     sleep(SHORT_REPL_TIMEOUT * 4).await;
     // Only what was already on its way arrives before the close.
-    assert!(read_to_close(&mut replica).await < keys * value.len());
+    assert!(replica.read_to_close().await.0.len() < keys * value.len());
 }
 
 /// The leader encodes a full resync's snapshot off the command thread, so
@@ -573,41 +433,33 @@ async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
 #[tokio::test]
 async fn clients_are_served_while_a_snapshot_encodes() {
     let leader_port = common::start_server(None);
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
     // Enough elements that encoding them takes far longer than a PING.
     let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
     let push: Vec<&str> = ["RPUSH", "big"]
         .into_iter()
         .chain(items.iter().map(String::as_str))
         .collect();
-    for _ in 0..200 {
-        assert!(request(&mut client, &push).await.starts_with(':'));
+    for i in 1..=200 {
+        assert_eq!(client.call(&push).await, int(i * 10_000));
     }
 
-    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    replica
-        .write_all(&encode(&["PSYNC", "?", "-1"]))
-        .await
-        .unwrap();
+    let mut replica = Client::connect(leader_port).await;
+    replica.send(&["PSYNC", "?", "-1"]).await;
     // FULLRESYNC comes at once; the snapshot follows once it is encoded.
-    let reply = read_until(&mut replica, b"FULLRESYNC").await;
+    replica.read_until(b"FULLRESYNC").await;
+    replica.read_until(b"\r\n").await;
     let start = Instant::now();
-    assert_eq!(request(&mut client, &["PING"]).await, "+PONG\r\n");
+    assert_eq!(client.call(&["PING"]).await, simple("PONG"));
     let ping = start.elapsed();
     // Encoding takes far longer than the PING, so none of the snapshot
     // has reached the replica yet.
-    let mut buf = [0; 64];
-    let early = replica.try_read(&mut buf);
+    let early = replica.try_read();
     assert!(
-        !reply.contains(&b'$')
-            && matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "the snapshot was encoded before the PING was served ({ping:?}): {early:?}"
     );
-    read_until(&mut replica, b"$").await;
+    replica.read_until(b"$").await;
 }
 
 #[tokio::test]
@@ -615,7 +467,7 @@ async fn a_replica_that_never_acknowledges_is_dropped() {
     let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
     let mut replica = fake_replica(leader_port).await;
     let start = Instant::now();
-    read_to_close(&mut replica).await;
+    let _ = replica.read_to_close().await;
     // Closed by the timeout, not at once.
     assert!(start.elapsed() >= SHORT_REPL_TIMEOUT / 2);
 }
@@ -626,18 +478,14 @@ async fn a_replica_that_acknowledges_is_kept() {
     let repl_timeout = Duration::from_secs(3);
     let leader_port = common::start_server_with_repl_timeout(repl_timeout);
     let replica_port = common::start_server(Some(leader_port));
-    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
-    let mut replica = TcpStream::connect(("127.0.0.1", replica_port))
-        .await
-        .unwrap();
-    assert_eq!(request(&mut leader, &["SET", "a", "1"]).await, "+OK\r\n");
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
     wait_for_key(&mut replica, "a").await;
     // Longer than the timeout: its acknowledgements keep it.
     sleep(repl_timeout * 2).await;
-    assert_eq!(request(&mut leader, &["SET", "b", "2"]).await, "+OK\r\n");
-    assert_eq!(wait_for_key(&mut replica, "b").await, "$1\r\n2\r\n");
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "b").await, bulk("2"));
 }
 
 /// The leader reads a replica's acknowledgements even while a write to it
@@ -646,25 +494,17 @@ async fn a_replica_that_acknowledges_is_kept() {
 async fn wait_counts_an_ack_sent_while_a_write_to_the_replica_waits() {
     let leader_port = common::start_server(None);
     let mut replica = fake_replica(leader_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
     // Far more than the leader's I/O queue and the kernel's buffers hold,
     // and the replica reads none of it.
     let value = "x".repeat(4 * 1024 * 1024);
     for i in 0..16 {
-        assert_eq!(
-            request(&mut client, &["SET", &format!("k{i}"), &value]).await,
-            "+OK\r\n"
-        );
+        assert_eq!(client.call(&["SET", &format!("k{i}"), &value]).await, ok());
     }
     let offset = repl_offset(&mut client).await;
     let offset = offset.trim_start_matches("master_repl_offset:");
-    replica
-        .write_all(&encode(&["REPLCONF", "ACK", offset]))
-        .await
-        .unwrap();
-    assert_eq!(request(&mut client, &["WAIT", "1", "2000"]).await, ":1\r\n");
+    replica.send(&["REPLCONF", "ACK", offset]).await;
+    assert_eq!(client.call(&["WAIT", "1", "2000"]).await, int(1));
 }
 
 /// A replica that sends only the newlines a Redis replica sends while it
@@ -673,16 +513,14 @@ async fn wait_counts_an_ack_sent_while_a_write_to_the_replica_waits() {
 async fn a_replica_that_sends_only_newlines_is_kept() {
     let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
     let mut replica = fake_replica(leader_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
     let start = Instant::now();
     while start.elapsed() < SHORT_REPL_TIMEOUT * 4 {
-        replica.write_all(b"\n").await.unwrap();
+        replica.raw_write(b"\n").await;
         sleep(SHORT_REPL_TIMEOUT / 4).await;
     }
-    assert_eq!(request(&mut client, &["SET", "k", "v"]).await, "+OK\r\n");
-    read_until(&mut replica, &encode(&["SET", "k", "v"])).await;
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    replica.read_until(&encode(&["SET", "k", "v"])).await;
 }
 
 /// A replica that keeps taking a long write but sends nothing is dropped
@@ -694,18 +532,13 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
     let repl_timeout = Duration::from_secs(1);
     let leader_port = common::start_server_with_repl_timeout(repl_timeout);
     let mut replica = fake_replica(leader_port).await;
-    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
-        .await
-        .unwrap();
+    let mut client = Client::connect(leader_port).await;
     let value = "x".repeat(32 * 1024 * 1024);
-    assert_eq!(request(&mut client, &["SET", "k", &value]).await, "+OK\r\n");
+    assert_eq!(client.call(&["SET", "k", &value]).await, ok());
     // Slow enough that the write would take far longer than the test.
     let start = Instant::now();
-    let mut buf = vec![0; 16 * 1024];
     loop {
-        let read = timeout(Duration::from_secs(10), replica.read(&mut buf))
-            .await
-            .expect("the leader kept the replica");
+        let read = replica.read_some(Duration::from_secs(10)).await;
         if matches!(read, Ok(0) | Err(_)) {
             break;
         }

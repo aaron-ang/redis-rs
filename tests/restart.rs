@@ -1,5 +1,7 @@
 //! Restarts the real binary from its AOF.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
@@ -7,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use resp::Value;
+use common::{array, bulk, int, ok, simple, Client};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -42,7 +44,7 @@ fn free_port() -> u16 {
 }
 
 /// Start the binary with an AOF in `dir` and connect to it.
-async fn start(dir: &Path) -> (Server, TcpStream) {
+async fn start(dir: &Path) -> (Server, Client) {
     let port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
         .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
@@ -57,7 +59,7 @@ async fn start(dir: &Path) -> (Server, TcpStream) {
         // else, such as the socket itself, so only a PONG proves it is ours.
         if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", port)).await {
             if ping(&mut conn).await {
-                return (server, conn);
+                return (server, conn.into());
             }
         }
         sleep(Duration::from_millis(20)).await;
@@ -76,43 +78,6 @@ async fn ping(conn: &mut TcpStream) -> bool {
         && &reply == b"+PONG\r\n"
 }
 
-async fn request(conn: &mut TcpStream, parts: &[&str]) -> String {
-    let command = Value::Array(parts.iter().map(|s| Value::Bulk((*s).into())).collect());
-    conn.write_all(&command.encode()).await.unwrap();
-    let mut reply = Vec::new();
-    timeout(Duration::from_secs(5), async {
-        while frame_len(&reply).is_none() {
-            let mut buf = [0; 4096];
-            let n = conn.read(&mut buf).await.unwrap();
-            assert!(n > 0, "connection closed");
-            reply.extend_from_slice(&buf[..n]);
-        }
-    })
-    .await
-    .expect("reply");
-    String::from_utf8_lossy(&reply).into_owned()
-}
-
-/// The length of the complete RESP frame at the start of `buf`, if any.
-fn frame_len(buf: &[u8]) -> Option<usize> {
-    let line = buf.windows(2).position(|w| w == b"\r\n")?;
-    let header = std::str::from_utf8(buf.get(1..line)?).ok()?;
-    let mut len = line + 2;
-    match buf[0] {
-        b'$' => match header.parse::<i64>().ok()? {
-            n if n < 0 => {}
-            n => len += usize::try_from(n).ok()? + 2,
-        },
-        b'*' => {
-            for _ in 0..header.parse::<i64>().ok()?.max(0) {
-                len += frame_len(&buf[len..])?;
-            }
-        }
-        _ => {}
-    }
-    (buf.len() >= len).then_some(len)
-}
-
 /// A write that finds a key expired must give the same result after a
 /// restart, even though the replayed `SET` has its own idea of expiry.
 #[tokio::test]
@@ -120,18 +85,15 @@ async fn a_write_after_expiry_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut conn) = start(dir.path()).await;
     // Already expired, so the test does not depend on timing.
-    assert_eq!(
-        request(&mut conn, &["SET", "k", "10", "PXAT", "1"]).await,
-        "+OK\r\n"
-    );
-    assert_eq!(request(&mut conn, &["RPUSH", "k", "a"]).await, ":1\r\n");
+    assert_eq!(conn.call(&["SET", "k", "10", "PXAT", "1"]).await, ok());
+    assert_eq!(conn.call(&["RPUSH", "k", "a"]).await, int(1));
     drop(server);
 
     let (_server, mut conn) = start(dir.path()).await;
-    assert_eq!(request(&mut conn, &["TYPE", "k"]).await, "+list\r\n");
+    assert_eq!(conn.call(&["TYPE", "k"]).await, simple("list"));
     assert_eq!(
-        request(&mut conn, &["LRANGE", "k", "0", "-1"]).await,
-        "*1\r\n$1\r\na\r\n"
+        conn.call(&["LRANGE", "k", "0", "-1"]).await,
+        array(vec![bulk("a")])
     );
 }
 
@@ -141,10 +103,9 @@ async fn a_write_after_expiry_survives_a_restart() {
 async fn a_failed_write_after_expiry_logs_only_the_del() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut conn) = start(dir.path()).await;
-    request(&mut conn, &["SET", "s", "v", "PXAT", "1"]).await;
-    assert!(request(&mut conn, &["XADD", "s", "0-0", "f", "v"])
-        .await
-        .starts_with('-'));
+    assert_eq!(conn.call(&["SET", "s", "v", "PXAT", "1"]).await, ok());
+    let failed = conn.call(&["XADD", "s", "0-0", "f", "v"]).await;
+    assert!(failed.is_error(), "{failed:?}");
     drop(server);
 
     let aof = std::fs::read(dir.path().join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap();
@@ -153,5 +114,5 @@ async fn a_failed_write_after_expiry_logs_only_the_del() {
     assert!(!aof.contains("XADD"), "{aof}");
 
     let (_server, mut conn) = start(dir.path()).await;
-    assert_eq!(request(&mut conn, &["TYPE", "s"]).await, "+none\r\n");
+    assert_eq!(conn.call(&["TYPE", "s"]).await, simple("none"));
 }
