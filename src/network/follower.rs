@@ -192,9 +192,14 @@ impl Follower {
     /// newlines, which also carry none, so this server's replicas count
     /// the same offsets.
     fn pass_on_skipped(&self, to: usize) {
-        let skipped = to - self.hub.offset();
-        if skipped > 0 {
-            self.hub.publish(&vec![b'\n'; skipped]);
+        // A fixed buffer, so a long run of skipped bytes needs no buffer
+        // as long.
+        const NEWLINES: [u8; 4096] = [b'\n'; 4096];
+        let mut skipped = to - self.hub.offset();
+        while skipped > 0 {
+            let n = skipped.min(NEWLINES.len());
+            self.hub.publish(&NEWLINES[..n]);
+            skipped -= n;
         }
     }
 
