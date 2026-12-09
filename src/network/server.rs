@@ -22,8 +22,8 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
 use crate::data::{
-    parse_range_count, string2ll, AddTrimArgs, ListEffect, Store, StreamEntryId, StreamValue,
-    Trimmed, ZAddCompare, ZAddOnly, ZAddRules,
+    idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, IdmpArg, ListEffect, Store,
+    StreamEntryId, StreamValue, Trimmed, XAdded, ZAddCompare, ZAddOnly, ZAddRules,
 };
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
@@ -533,6 +533,12 @@ impl Server {
                     propagate = frame.map(Cow::Owned);
                     reply.into()
                 }
+                Command::XCfgSet => {
+                    if !self.handle_xcfgset(args)? {
+                        propagate = None;
+                    }
+                    Response::Static(b"+OK\r\n")
+                }
                 Command::XLen => self.handle_xlen(args)?.into(),
                 Command::XRange => self.handle_xrange(args, false)?.into(),
                 Command::XRead => self.handle_xread(args).await?.into(),
@@ -826,6 +832,8 @@ impl Server {
                     "repl-timeout" => Some(Value::Bulk(
                         self.config.replication.timeout().as_secs().to_string(),
                     )),
+                    "stream-idmp-duration" => Some(Value::Bulk(idmp::DEFAULT_DURATION.to_string())),
+                    "stream-idmp-maxsize" => Some(Value::Bulk(idmp::DEFAULT_MAX_SIZE.to_string())),
                     _ => None,
                 };
                 match value {
@@ -1568,6 +1576,51 @@ fn exact_trim(trim_arg: usize, trimmed: &Trimmed) -> [(usize, &str); 2] {
     [(trim_arg - 1, "="), (trim_arg, trimmed.threshold.as_str())]
 }
 
+/// `XCFGSET`'s parameters, after the key, as Redis' `xcfgsetCommand`
+/// parses them: `IDMP-DURATION` and `IDMP-MAXSIZE`, each at most once.
+fn parse_xcfgset(params: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
+    let (mut duration, mut max_size) = (None, None);
+    let mut rest = params;
+    while let Some((&name, after)) = rest.split_first() {
+        // Redis compares the name as a C string, which ends at a NUL.
+        let name = until_nul(name);
+        let Some((&value, after)) = after.split_first() else {
+            bail!(RedisError::SyntaxError)
+        };
+        let (slot, given_twice, range, out_of_range) = if name.eq_ignore_ascii_case("idmp-duration")
+        {
+            (
+                &mut duration,
+                "IDMP-DURATION",
+                idmp::DURATION_RANGE,
+                RedisError::IdmpDurationRange,
+            )
+        } else if name.eq_ignore_ascii_case("idmp-maxsize") {
+            (
+                &mut max_size,
+                "IDMP-MAXSIZE",
+                idmp::MAX_SIZE_RANGE,
+                RedisError::IdmpMaxSizeRange,
+            )
+        } else {
+            bail!(RedisError::SyntaxError)
+        };
+        if slot.is_some() {
+            bail!(RedisError::XCfgSetGivenTwice(given_twice));
+        }
+        let n = string2ll(value).ok_or(RedisError::InvalidInteger)?;
+        match u64::try_from(n) {
+            Ok(n) if range.contains(&n) => *slot = Some(n),
+            _ => bail!(out_of_range),
+        }
+        rest = after;
+    }
+    if duration.is_none() && max_size.is_none() {
+        bail!(RedisError::XCfgSetWithoutParameter);
+    }
+    Ok((duration, max_size))
+}
+
 /// `SET key value PXAT unix-time-milliseconds`, RESP-encoded.
 fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
     let ms = expiry
@@ -1815,6 +1868,7 @@ pub(crate) trait StoreCommands {
     }
 
     // XADD key [NOMKSTREAM] [KEEPREF | DELREF | ACKED]
+    //   [IDMPAUTO pid | IDMP pid iid]
     //   [MAXLEN | MINID [= | ~] threshold [LIMIT count]] <* | id>
     //   field value [field value ...]
     //
@@ -1840,24 +1894,48 @@ pub(crate) trait StoreCommands {
             .chunks(2)
             .map(|pair| (pair[0].to_string(), pair[1].to_string()))
             .collect();
+        let auto_iid;
+        let idmp = match &parsed.idmp {
+            Some(IdmpArg {
+                pid,
+                iid: Some(iid),
+            }) => Some((pid.as_bytes(), iid.as_bytes())),
+            Some(IdmpArg { pid, iid: None }) => {
+                auto_iid = idmp::auto_iid(
+                    fields
+                        .chunks(2)
+                        .map(|pair| (pair[0].as_bytes(), pair[1].as_bytes())),
+                );
+                Some((pid.as_bytes(), &auto_iid[..]))
+            }
+            None => None,
+        };
 
         // The leader propagates only an entry it appended, which a replica
         // or the AOF must then append too, even if the stream is missing
         // there, as after it expired by the replica's clock.
         let no_mkstream = parsed.no_mkstream && !obey;
         let trim = parsed.trim.as_ref();
-        let Some((id, trimmed)) =
-            self.store()
-                .xadd_with(key, entry_id, values, no_mkstream, trim)?
-        else {
-            return Ok((Value::Null, None));
-        };
+        let (id, trimmed) =
+            match self
+                .store()
+                .xadd_with(key, entry_id, values, no_mkstream, trim, idmp)?
+            {
+                None => return Ok((Value::Null, None)),
+                Some(XAdded::New { id, trimmed }) => (id, trimmed),
+                // Unlike Redis, which propagates a duplicate as it came,
+                // with `*`, nothing is propagated: a replica that no longer
+                // tracks the IID, as its clock expired it first, would
+                // append an entry of its own.
+                Some(XAdded::Duplicate(id)) => return Ok((Value::Bulk(id.to_string()), None)),
+            };
         let id = id.to_string();
         // An obeyed write is not propagated again, so needs no frame.
         if obey {
             return Ok((Value::Bulk(id), None));
         }
-        // Replicas store the ID generated here, not their own.
+        // Replicas store the ID generated here, not their own. `IDMP` and
+        // `IDMPAUTO` stay, so they record the IID too.
         let mut replace = vec![(parsed.id_pos, id.as_str())];
         if let (Some(trim), Some(trimmed)) = (trim, &trimmed) {
             if trim.approx {
@@ -1866,6 +1944,15 @@ pub(crate) trait StoreCommands {
         }
         let frame = rewritten_frame(b"XADD", args, &replace);
         Ok((Value::Bulk(id), Some(frame)))
+    }
+
+    // XCFGSET key [IDMP-DURATION duration] [IDMP-MAXSIZE maxsize]
+    //
+    // Whether anything changed, which is all that is propagated.
+    fn handle_xcfgset(&self, args: &[Bytes]) -> Result<bool> {
+        let key = args.bulk(0)?;
+        let params = args.bulks_from(1).and_then(|params| parse_xcfgset(&params));
+        self.store().xcfgset(key, params)
     }
 
     // XTRIM key [KEEPREF | DELREF | ACKED]
@@ -2117,6 +2204,9 @@ pub(crate) trait StoreCommands {
             }
             Command::XAdd | Command::XTrim => {
                 self.handle_stream_write(command, args, true)?;
+            }
+            Command::XCfgSet => {
+                self.handle_xcfgset(args)?;
             }
             Command::ZAdd => {
                 self.handle_zadd(args)?;
