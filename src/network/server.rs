@@ -2085,6 +2085,65 @@ impl StoreCommands for Server {
     }
 }
 
+/// The list changes and expiry `DEL`s taken from the store, RESP-encoded
+/// (see [`changes_frame`]).
+struct Changes {
+    frame: Vec<u8>,
+    /// Where each list change ends in `frame`.
+    ends: Vec<usize>,
+    /// Where the last `DEL` ends in `frame`, or zero.
+    dels_end: usize,
+}
+
+/// Encode `effects` with a `DEL` for each key in `expired`, in its place
+/// among them (see [`ListEffects::expired`]), as the store made them.
+/// Putting an element back may replace an expired list, so its `DEL` must
+/// precede the `LPUSH`. A list an element went back to keeps its expiry,
+/// and may expire before the change is sent, so its `DEL` must follow:
+/// sent first, it would leave replicas and the AOF a list the leader no
+/// longer has. With `one_del_per_key`, as Redis sends inside a
+/// transaction, each key gets its own `DEL`, so each counts toward the
+/// wrap.
+fn changes_frame(
+    effects: &[ListEffect],
+    expired: &[(usize, String)],
+    one_del_per_key: bool,
+) -> Changes {
+    let mut frame = Vec::new();
+    let mut ends = Vec::with_capacity(effects.len());
+    let mut dels_end = 0;
+    let mut dels = expired;
+    for index in 0..=effects.len() {
+        // Places past the changes taken count as the last.
+        let here = if index == effects.len() {
+            dels.len()
+        } else {
+            dels.partition_point(|&(at, _)| at <= index)
+        };
+        let (now, rest) = dels.split_at(here);
+        dels = rest;
+        if !now.is_empty() {
+            if one_del_per_key {
+                for (_, key) in now {
+                    frame.extend(del_frame([key]));
+                }
+            } else {
+                frame.extend(del_frame(now.iter().map(|(_, key)| key)));
+            }
+            dels_end = frame.len();
+        }
+        if let Some(effect) = effects.get(index) {
+            frame.extend(list_effect_frame(effect));
+            ends.push(frame.len());
+        }
+    }
+    Changes {
+        frame,
+        ends,
+        dels_end,
+    }
+}
+
 /// `MULTI`, RESP-encoded.
 const MULTI_FRAME: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
 
@@ -2124,45 +2183,12 @@ impl Log {
         if config.role != ReplicaType::Leader {
             expired.clear();
         }
-        // Where each list change ends in the prefix, and where the `DEL`s do.
-        let mut ends = Vec::with_capacity(lists.effects.len());
-        let mut dels_end = 0;
         let is_write = frame.is_some();
-        // Each `DEL` goes in its place among the list changes, as
-        // the store made them. Putting an element back may replace
-        // an expired list, so its `DEL` must precede the `LPUSH`.
-        // A list an element went back to keeps its expiry, and may
-        // expire before this runs, so its `DEL` must follow: sent
-        // first, it would leave replicas and the AOF a list the
-        // leader no longer has.
-        let mut prefix = Vec::new();
-        let mut dels = expired.as_slice();
-        for index in 0..=lists.effects.len() {
-            // Places past the changes taken count as the last.
-            let here = if index == lists.effects.len() {
-                dels.len()
-            } else {
-                dels.partition_point(|&(at, _)| at <= index)
-            };
-            let (now, rest) = dels.split_at(here);
-            dels = rest;
-            if !now.is_empty() {
-                if self.exec.is_some() {
-                    // One `DEL` per key, as Redis sends inside a
-                    // transaction, so each counts toward its wrap.
-                    for (_, key) in now {
-                        prefix.extend(del_frame([key]));
-                    }
-                } else {
-                    prefix.extend(del_frame(now.iter().map(|(_, key)| key)));
-                }
-                dels_end = prefix.len();
-            }
-            if let Some(effect) = lists.effects.get(index) {
-                prefix.extend(list_effect_frame(effect));
-                ends.push(prefix.len());
-            }
-        }
+        let Changes {
+            frame: prefix,
+            ends,
+            dels_end,
+        } = changes_frame(&lists.effects, &expired, self.exec.is_some());
         if prefix.is_empty() && frame.is_none() {
             return;
         }
@@ -2296,5 +2322,61 @@ async fn unless_closed<T>(
             bail!("Client closed the connection")
         }
         done = &mut wait => Ok(done),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    fn returned(head: &[&str]) -> ListEffect {
+        ListEffect::Returned {
+            key: "k".into(),
+            replaced: 0,
+            head: head.iter().map(|&e| e.to_owned()).collect::<VecDeque<_>>(),
+        }
+    }
+
+    fn resp(parts: &[&str]) -> Vec<u8> {
+        let parts = parts.iter().map(|&p| Value::Bulk(p.to_owned())).collect();
+        Value::Array(parts).encode()
+    }
+
+    /// Each `DEL` goes in its place among the list changes: after an
+    /// element put back into a list that then expired, and before one put
+    /// back into a list created again after its key expired.
+    #[test]
+    fn expiry_dels_go_in_their_place_among_list_changes() {
+        let effects = [returned(&["a"]), returned(&["b"])];
+        let expired = [
+            (0, "x".to_owned()),
+            (1, "k".to_owned()),
+            (1, "y".to_owned()),
+            (5, "z".to_owned()),
+        ];
+        let changes = changes_frame(&effects, &expired, false);
+        let expected = [
+            resp(&["DEL", "x"]),
+            resp(&["LPUSH", "k", "a"]),
+            resp(&["DEL", "k", "y"]),
+            resp(&["LPUSH", "k", "b"]),
+            resp(&["DEL", "z"]),
+        ];
+        assert_eq!(
+            String::from_utf8_lossy(&changes.frame),
+            String::from_utf8_lossy(&expected.concat())
+        );
+        let end = |n: usize| expected[..n].iter().map(Vec::len).sum::<usize>();
+        assert_eq!(changes.ends, [end(2), end(4)]);
+        assert_eq!(changes.dels_end, end(5));
+
+        // Inside a transaction, a `DEL` each.
+        let changes = changes_frame(&[], &expired[1..3], true);
+        assert_eq!(
+            changes.frame,
+            [resp(&["DEL", "k"]), resp(&["DEL", "y"])].concat()
+        );
     }
 }
