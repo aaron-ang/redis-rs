@@ -311,6 +311,7 @@ impl Follower {
             self.relay(request.raw());
             return Ok(());
         }
+        let mut woke = false;
         match (command, &mut self.transaction) {
             // The acknowledged offset excludes the GETACK itself, as in
             // Redis, and the open block, which is not applied yet. Passed
@@ -323,11 +324,13 @@ impl Follower {
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
                 transaction.bytes.extend_from_slice(request.raw());
-                if command == Command::Exec {
+                let woke = command == Command::Exec && {
                     self.exec(&transaction, &name);
-                }
+                    self.store().end_leader_command()
+                };
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
+                self.serve_woken_readers(woke).await;
                 return Ok(());
             }
             // Errors that Redis replies to without marking the block.
@@ -347,6 +350,7 @@ impl Follower {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
+                woke = self.store().end_leader_command();
             }
             (Err(_), transaction) => {
                 eprintln!("Unknown command {name} from the leader");
@@ -359,6 +363,7 @@ impl Follower {
         // taken for a replica of this one holds exactly the stream up to the
         // hub's offset.
         self.relay(request.raw());
+        self.serve_woken_readers(woke).await;
         Ok(())
     }
 
@@ -574,6 +579,22 @@ impl Follower {
     fn flush_aof(&self) {
         if let Some(aof) = &self.aof {
             let _ = aof.flush();
+        }
+    }
+
+    /// Let the blocked `XREAD`s that the leader's last command, or block,
+    /// woke run their reads before the next command applies, as Redis
+    /// serves blocked clients after each of the leader's commands
+    /// (`handleClientsBlockedOnKeys`). Each woken reader is already
+    /// queued, so it runs before this task resumes. A replica's clients
+    /// cannot write, so the keyspace the readers see is the one the
+    /// command left. The AOF is written first, as a reader's reply does
+    /// not wait for the follower's writes, and Redis writes the AOF
+    /// before it sends replies.
+    async fn serve_woken_readers(&self, woke: bool) {
+        if woke {
+            self.flush_aof();
+            tokio::task::yield_now().await;
         }
     }
 }

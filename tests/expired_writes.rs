@@ -206,6 +206,78 @@ async fn a_replica_applies_leader_writes_to_expired_keys() {
     assert_writes_applied(snapshot_of(replica_port).await, at).await;
 }
 
+/// Send the leader's `writes` together, so the replica applies them in one
+/// batch.
+async fn leader_sends(conn: &mut Client, writes: &[&[&str]]) {
+    let stream: Vec<u8> = writes.iter().flat_map(|w| encode(w)).collect();
+    conn.raw_write(&stream).await;
+}
+
+/// A replica's blocked `XREAD` on a stream that expired by the replica's
+/// clock, but whose `DEL` has not arrived, runs again right after the
+/// leader appends to that stream. Redis looks the stream up as the
+/// leader's client after each of its commands, so it still counts, and
+/// the read runs against the keyspace that command left, even when the
+/// rest of the batch changes it before the reader would otherwise run.
+#[tokio::test]
+async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let at = SystemTime::now() + TTL;
+    let mut conn = resync(&leader, &expiring_rdb(at), &[]).await;
+    sleep_past(at).await;
+    let wrongtype =
+        common::err("WRONGTYPE Operation against a key holding the wrong kind of value");
+
+    // `x` holds a string when the append ends, so the read fails, though
+    // the batch deletes `x` again. A read that ran only after the batch
+    // would find `s` hidden and `x` missing, and keep waiting.
+    let mut reader = Client::connect(replica_port).await;
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "x", "0", "0"])
+        .await;
+    // Let the read block: `s` is hidden and `x` is missing.
+    sleep(Duration::from_millis(50)).await;
+    leader_sends(
+        &mut conn,
+        &[
+            &["SET", "x", "v"],
+            &["XADD", "s", "3-1", "f", "c"],
+            &["DEL", "x"],
+        ],
+    )
+    .await;
+    let reply = tokio::time::timeout(Duration::from_secs(5), reader.reply())
+        .await
+        .expect("the blocked XREAD did not run again");
+    assert_eq!(reply, wrongtype);
+
+    // `y` is still missing when the append ends, so the read keeps
+    // waiting, and a string set later wakes no one. Once the leader's
+    // `DEL`s arrive and the stream is created again, the read returns it.
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "t", "y", "0", "0"])
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    leader_sends(
+        &mut conn,
+        &[&["XADD", "t", "4-1", "f", "c"], &["SET", "y", "v"]],
+    )
+    .await;
+    sleep(Duration::from_millis(50)).await;
+    leader_sends(
+        &mut conn,
+        &[&["DEL", "y", "t"], &["XADD", "t", "5-1", "f", "d"]],
+    )
+    .await;
+    let entry = array(vec![bulk("5-1"), array(vec![bulk("f"), bulk("d")])]);
+    assert_eq!(
+        reader.reply().await,
+        array(vec![array(vec![bulk("t"), array(vec![entry])])])
+    );
+    reader.finish().await;
+}
+
 /// Loading the AOF applies its writes to keys that have expired since they
 /// were written, as they applied live. Redis expires nothing while loading,
 /// since the file holds a `DEL` for each key that expired live; this file
