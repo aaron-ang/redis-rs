@@ -73,6 +73,9 @@ enum Response {
     Replicate(Psync),
 }
 
+/// Redis' reply to PSYNC on a replica whose link to its leader is down.
+const NOMASTERLINK: &str = "NOMASTERLINK Can't SYNC while not connected with my master";
+
 /// What a replica asked for with `PSYNC <replid> <offset>`.
 struct Psync {
     replid: String,
@@ -304,6 +307,13 @@ impl Server {
                         // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
                         self.conn.write_reply(&mut out).await?;
+                        // The link may have gone down while those were
+                        // written, and must be up as the feed starts.
+                        if self.leader_link_down() {
+                            let error = Value::Error(NOMASTERLINK.to_owned());
+                            self.held.push((error.into(), false));
+                            continue;
+                        }
                         return self.start_replication(&psync).await;
                     }
                     response => self.held.push((response, self.log.logged)),
@@ -832,12 +842,17 @@ impl Server {
     }
 
     // PSYNC replid offset
+    /// Whether this is a replica without a synced link to its leader.
+    fn leader_link_down(&self) -> bool {
+        self.config.role == ReplicaType::Follower && !self.config.leader_link_up.get()
+    }
+
     fn handle_psync(&self, args: &[Bytes]) -> Result<Response> {
         // As in Redis: a replica serves no replica of its own while it has
         // no synced link to its leader, as what it would send could not
         // follow from its leader's stream.
-        if self.config.role == ReplicaType::Follower && !self.config.leader_link_up.get() {
-            bail!("NOMASTERLINK Can't SYNC while not connected with my master");
+        if self.leader_link_down() {
+            bail!(NOMASTERLINK);
         }
         Ok(Response::Replicate(Psync {
             replid: args.bulk(0)?.to_owned(),

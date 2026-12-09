@@ -201,12 +201,18 @@ struct KeptWrites {
 const BACKLOG_CHUNK: usize = 64 * 1024;
 
 impl KeptWrites {
-    fn push(&mut self, msg: &[u8]) {
+    /// Append `msg`, split so no chunk is longer than `BACKLOG_CHUNK`, so
+    /// trimming can drop the old part of a large write.
+    fn push(&mut self, mut msg: &[u8]) {
         self.len += msg.len();
-        self.tail.extend_from_slice(msg);
-        if self.tail.len() >= BACKLOG_CHUNK {
-            self.chunks
-                .push_back(Bytes::from(std::mem::take(&mut self.tail)));
+        while !msg.is_empty() {
+            let take = msg.len().min(BACKLOG_CHUNK - self.tail.len());
+            self.tail.extend_from_slice(&msg[..take]);
+            msg = &msg[take..];
+            if self.tail.len() == BACKLOG_CHUNK {
+                self.chunks
+                    .push_back(Bytes::from(std::mem::take(&mut self.tail)));
+            }
         }
     }
 
@@ -873,6 +879,18 @@ mod tests {
             .partial_sync("id", i64::try_from(from + 1).unwrap())
             .unwrap();
         assert_eq!(queued(&mut feed).len(), BACKLOG_SIZE);
+    }
+
+    /// A write larger than the backlog keeps no more than about the
+    /// backlog's size of its end.
+    #[test]
+    fn the_backlog_drops_the_old_part_of_a_large_write() {
+        let hub = ReplicationHub::default();
+        hub.adopt("id", 0);
+        hub.publish(&vec![b'x'; 3 * BACKLOG_SIZE]);
+        let backlog = hub.backlog.borrow();
+        let kept = backlog.as_ref().unwrap().writes.len;
+        assert!((BACKLOG_SIZE..BACKLOG_SIZE + BACKLOG_CHUNK).contains(&kept));
     }
 
     /// When the leader's ID changes, a replica's own replicas are dropped,

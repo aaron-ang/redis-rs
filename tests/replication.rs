@@ -1477,11 +1477,12 @@ async fn a_replicas_replica_continues_from_its_backlog() {
 
     wait_for_link_status(&mut sub, "master_link_status:up").await;
     assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
-    assert_eq!(sub.call(&["GET", "before"]).await, Value::Null);
     // Continued, so the replica took no second snapshot.
     assert_eq!(info_field(&mut replica, "rdb_saves").await, "1");
     assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
     assert_eq!(wait_for_key(&mut sub, "after").await, bulk("3"));
+    // Applied before `after`, so gone by now.
+    assert_eq!(sub.call(&["GET", "before"]).await, Value::Null);
     let offset = info_field(&mut leader, "master_repl_offset").await;
     wait_for_info(&mut sub, "master_repl_offset", &offset).await;
     leader.finish().await;
