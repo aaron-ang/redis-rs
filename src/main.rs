@@ -6,6 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -14,7 +15,7 @@ use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{
     serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, InputLimits,
-    ReplicaType, Store,
+    ReplicaType, ReplicationHub, Store,
 };
 
 const PORT: u16 = 6379;
@@ -54,6 +55,12 @@ struct Args {
     /// before it is disconnected, such as `1gb`.
     #[arg(long, value_parser = parse_limit)]
     client_query_buffer_limit: Option<usize>,
+
+    /// Seconds a leader's stream to its replicas may carry nothing before
+    /// it pings them, as Redis' `repl-ping-replica-period`: from 1 to
+    /// `INT_MAX`, as Redis allows.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)))]
+    repl_ping_replica_period: Option<u64>,
 
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
@@ -168,6 +175,10 @@ fn setup_config(args: Args) -> Result<Config> {
         args.replicaof,
     );
     config.input_limits = input_limits;
+    if let Some(period) = args.repl_ping_replica_period {
+        config.replication =
+            Rc::new(ReplicationHub::default().with_ping_period(Duration::from_secs(period)));
+    }
     Ok(config)
 }
 

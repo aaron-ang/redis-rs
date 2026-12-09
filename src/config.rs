@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    sync::{atomic::AtomicU64, Arc},
 };
 
 use ahash::RandomState;
@@ -81,6 +82,9 @@ pub struct Config {
     pub replicaof: Option<String>,
     /// On a replica, whether its link to the leader is up.
     pub leader_link_up: Rc<Cell<bool>>,
+    /// On a replica, the clock time bytes last arrived from its leader,
+    /// for `master_last_io_seconds_ago` in `INFO`.
+    pub leader_heard: Arc<AtomicU64>,
     pub store: Rc<Store>,
     pub replication: Rc<ReplicationHub>,
     pub pubsub: Rc<PubSub>,
@@ -127,6 +131,7 @@ impl Config {
             role,
             replicaof,
             leader_link_up: Rc::default(),
+            leader_heard: Arc::default(),
             replication: Rc::default(),
             pubsub: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),

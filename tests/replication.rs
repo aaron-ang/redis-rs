@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
-use redis_rs::{AofSink, AofWriter, AppendFsync};
+use redis_rs::{AofSink, AofWriter, AppendFsync, ReplicationHub};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
@@ -1615,4 +1615,197 @@ async fn a_replicas_replica_starts_in_the_streams_database() {
         assert_eq!(sub.call(&["GET", key]).await, Value::Null, "{key}");
     }
     sub.finish().await;
+}
+
+/// The `PING` a leader sends into an idle replication stream.
+const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+/// A short `repl-ping-replica-period` for tests.
+const SHORT_PING_PERIOD: Duration = Duration::from_millis(100);
+
+/// Start a leader that pings its replicas every `SHORT_PING_PERIOD`.
+fn start_pinging_leader() -> u16 {
+    common::start_server_with_hub(None, || {
+        ReplicationHub::default().with_ping_period(SHORT_PING_PERIOD)
+    })
+}
+
+/// Read a full resync's snapshot from a fake replica that has read
+/// `FULLRESYNC`: the rest of that line, the newlines sent while the
+/// snapshot encodes, and the snapshot. Return the offset it was taken at.
+async fn read_snapshot(replica: &mut Client) -> usize {
+    let line = String::from_utf8(replica.read_until(b"\r\n").await).unwrap();
+    let offset = line.split_whitespace().last().unwrap().parse().unwrap();
+    replica.read_until(b"$").await;
+    let len = String::from_utf8(replica.read_until(b"\r\n").await).unwrap();
+    replica.read_exact(len.trim_end().parse().unwrap()).await;
+    offset
+}
+
+/// `field` from a server's `INFO`, as a number.
+async fn info_number(server: &mut Client, field: &str) -> usize {
+    info_field(server, field).await.parse().unwrap()
+}
+
+/// A leader whose stream carries nothing pings its replicas every
+/// `repl-ping-replica-period`, as Redis does. The `PING` goes into the
+/// stream, so it counts in the offset.
+#[tokio::test]
+async fn a_leader_pings_an_idle_replica() {
+    let leader_port = start_pinging_leader();
+    let mut replica = fake_replica(leader_port).await;
+    let start = read_snapshot(&mut replica).await;
+    replica.expect_raw(PING).await;
+    replica.expect_raw(PING).await;
+
+    let mut leader = Client::connect(leader_port).await;
+    let offset = info_number(&mut leader, "master_repl_offset").await;
+    assert!(offset >= start + 2 * PING.len(), "{start} {offset}");
+    assert_eq!((offset - start) % PING.len(), 0, "{start} {offset}");
+    leader.finish().await;
+
+    // Redis' default, in seconds.
+    let mut other = Client::connect(common::start_server(None)).await;
+    assert_eq!(
+        other
+            .call(&["CONFIG", "GET", "repl-ping-replica-period"])
+            .await,
+        array(vec![bulk("repl-ping-replica-period"), bulk("10")])
+    );
+    other.finish().await;
+}
+
+/// A synced replica whose leader goes silent without closing the link, as
+/// over a half-open connection, drops it once nothing has arrived for the
+/// replication timeout, and connects again.
+#[tokio::test]
+async fn a_replica_drops_a_leader_that_goes_silent() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    // Long enough that the checks below fit well inside it.
+    let repl_timeout = Duration::from_secs(1);
+    let replica_port = common::start_replica_with_repl_timeout(leader_port, repl_timeout);
+    let mut replica = Client::connect(replica_port).await;
+    let mut silent = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
+    // The timeout runs from the last bytes received, so pings keep the
+    // link up well past it.
+    for _ in 0..6 {
+        sleep(repl_timeout / 4).await;
+        silent.raw_write(PING).await;
+    }
+    let last_sent = Instant::now();
+    assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+    assert_eq!(
+        info_field(&mut replica, "master_last_io_seconds_ago").await,
+        "0"
+    );
+
+    let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica drops the silent leader and connects again")
+        .unwrap();
+    let silence = last_sent.elapsed();
+    assert!(silence >= repl_timeout, "{silence:?}");
+    Client::from(retried).read_until(&encode(&["PING"])).await;
+    // The silent link was closed rather than left open.
+    let (_, end) = silent.read_to_close().await;
+    assert!(end.is_ok(), "{end:?}");
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    assert_eq!(
+        info_field(&mut replica, "master_last_io_seconds_ago").await,
+        "-1"
+    );
+    assert_eq!(replica.call(&["GET", "foo"]).await, bulk("bar"));
+    replica.finish().await;
+}
+
+/// An idle link stays up well past the replica's replication timeout, as
+/// the leader's pings keep it alive. The replica applies them, so its
+/// offset moves on with the leader's.
+#[tokio::test]
+async fn an_idle_link_is_kept_by_the_leaders_pings() {
+    let repl_timeout = Duration::from_millis(500);
+    let leader_port = start_pinging_leader();
+    let replica_port = common::start_replica_with_repl_timeout(leader_port, repl_timeout);
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
+    wait_for_key(&mut replica, "a").await;
+    let synced = info_number(&mut replica, "master_repl_offset").await;
+
+    // A reconnect would leave the link down for a second, which this sees.
+    let idle = Instant::now();
+    while idle.elapsed() < repl_timeout * 4 {
+        assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        info_field(&mut replica, "master_last_io_seconds_ago").await,
+        "0"
+    );
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+    let offset = info_number(&mut replica, "master_repl_offset").await;
+    assert!(offset > synced, "{synced} {offset}");
+    assert_eq!((offset - synced) % PING.len(), 0, "{synced} {offset}");
+
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "b").await, bulk("2"));
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// A replica of a replica gets the leader's pings, passed on as they came,
+/// and none from the replica in between, so offsets agree along the chain,
+/// as in Redis.
+#[tokio::test]
+async fn a_chained_replica_relays_the_leaders_pings() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    // Short, so it would send pings of its own well within the test.
+    let replica_port = common::start_server_with_hub(Some(leader_port), || {
+        ReplicationHub::default().with_ping_period(Duration::from_millis(50))
+    });
+    let mut conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
+    let mut sub = fake_replica(replica_port).await;
+    let start = read_snapshot(&mut sub).await;
+
+    conn.raw_write(PING).await;
+    sub.expect_raw(PING).await;
+    sleep(Duration::from_millis(300)).await;
+    let more = sub.try_read();
+    assert!(
+        matches!(&more, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "the replica sent more than its leader's PING: {more:?}"
+    );
+    conn.raw_write(PING).await;
+    sub.expect_raw(PING).await;
+
+    let mut replica = Client::connect(replica_port).await;
+    let offset = (start + 2 * PING.len()).to_string();
+    wait_for_info(&mut replica, "master_repl_offset", &offset).await;
+    replica.finish().await;
+}
+
+/// A replica whose leader stops reading and then goes silent drops the
+/// link even while an acknowledgement waits on a full socket.
+#[tokio::test]
+async fn a_replica_drops_a_leader_that_stops_reading() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replica_port = common::start_replica_with_repl_timeout(leader_port, SHORT_REPL_TIMEOUT);
+    let mut conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
+    // Far more acknowledgements than the socket buffers hold, none read.
+    let burst = encode(&["REPLCONF", "GETACK", "*"]).repeat(1_000_000);
+    let stalled = tokio::spawn(async move {
+        let _ = timeout(Duration::from_secs(10), conn.raw_write(&burst)).await;
+        sleep(Duration::from_secs(10)).await;
+    });
+
+    let (retried, _) = timeout(Duration::from_secs(8), leader.accept())
+        .await
+        .expect("the replica drops the leader and connects again")
+        .unwrap();
+    Client::from(retried).read_until(&encode(&["PING"])).await;
+    stalled.abort();
+    Client::connect(replica_port).await.finish().await;
 }

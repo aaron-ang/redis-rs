@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -38,8 +38,11 @@ pub struct Follower {
     /// Whether the link to the leader is synced and open, for
     /// `master_link_status` in `INFO`.
     link_up: Rc<Cell<bool>>,
-    /// How long connecting and syncing may go without hearing from the
-    /// leader: the server's replication timeout.
+    /// The [`clock`] time bytes last arrived from the leader, for the
+    /// replication timeout and for `INFO`.
+    heard: Arc<AtomicU64>,
+    /// How long the link may go without hearing from the leader, while
+    /// connecting, syncing or synced: the server's replication timeout.
     timeout: time::Duration,
     /// Replication ID the leader last sent, once a sync has given one that
     /// a later sync may continue under.
@@ -68,6 +71,7 @@ impl Follower {
             leader_addr,
             store: Rc::clone(&config.store),
             link_up: Rc::clone(&config.leader_link_up),
+            heard: Arc::clone(&config.leader_heard),
             timeout: config.replication.timeout(),
             replid: None,
             hub: Rc::clone(&config.replication),
@@ -89,9 +93,12 @@ impl Follower {
     }
 
     /// Connect, sync, and apply the leader's stream until the link fails.
-    /// Connecting and syncing give up once the leader sends nothing for the
-    /// replication timeout, as Redis' `repl-timeout` does, so a leader that
-    /// stalls without closing is tried again.
+    /// Connecting, syncing and the synced link give up once the leader
+    /// sends nothing for the replication timeout, as Redis' `repl-timeout`
+    /// does, so a leader that stalls, or a link that dies without closing,
+    /// is tried again. The AOF restart after a full resync is local work,
+    /// outside that deadline. Once synced, the leader's pings keep an idle
+    /// link from timing out.
     async fn replicate(&mut self) -> Result<()> {
         let limit = self.timeout;
         let (host, port) = &self.leader_addr;
@@ -102,7 +109,8 @@ impl Follower {
         let mut leader = Connection::new(stream);
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
-        let heard = Arc::new(AtomicU64::new(clock()));
+        let heard = Arc::clone(&self.heard);
+        heard.store(clock(), Ordering::Relaxed);
         leader.split().0.track_reads(Arc::clone(&heard));
         let resynced = tokio::select! {
             synced = self.connect_to_leader(&mut leader) => synced?,
@@ -119,10 +127,17 @@ impl Follower {
             self.replid = Some(replid);
         }
         self.link_up.set(true);
+        // The AOF restart read nothing, so the timeout starts over here.
+        heard.store(clock(), Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
         loop {
             tokio::select! {
+                // What arrived is read before the deadline is checked, as
+                // Redis reads before its cron runs. The ACK comes first, so
+                // a busy stream cannot hold it off.
+                biased;
+                _ = ack.tick() => self.ack(&mut leader, self.hub.offset()).await?,
                 read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
                     let start = self.hub.offset();
@@ -144,7 +159,10 @@ impl Follower {
                     result?;
                     self.pass_on_skipped(start + consumed);
                 }
-                _ = ack.tick() => send_ack(&mut leader, self.hub.offset()).await?,
+                // Timed from the last bytes received, as Redis' `lastinteraction`.
+                () = silence(&heard, limit) => {
+                    bail!("Leader timed out: nothing received for {limit:?}");
+                }
             }
         }
     }
@@ -172,7 +190,7 @@ impl Follower {
             // The acknowledged offset excludes the GETACK itself, as in
             // Redis. Passed on, it has this server's replicas acknowledge
             // to it.
-            Ok(Command::ReplConf) => send_ack(leader, at).await?,
+            Ok(Command::ReplConf) => self.ack(leader, at).await?,
             Ok(command) => {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
@@ -185,6 +203,19 @@ impl Follower {
         // hub's offset.
         self.hub.publish(request.raw());
         Ok(())
+    }
+
+    /// Acknowledge `offset`, giving up once the leader has sent nothing for
+    /// the replication timeout, so a leader that stops reading as well
+    /// cannot hold the link up with a write that never ends.
+    async fn ack(&self, leader: &mut Connection, offset: usize) -> Result<()> {
+        let limit = self.timeout;
+        tokio::select! {
+            sent = send_ack(leader, offset) => sent,
+            () = silence(&self.heard, limit) => {
+                bail!("Leader timed out: nothing received for {limit:?}");
+            }
+        }
     }
 
     /// Pass on, up to offset `to`, the bytes the parser skipped: empty
