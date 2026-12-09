@@ -671,12 +671,14 @@ async fn a_replica_joining_a_snapshot_gets_a_transaction_wrapped() {
 struct GatedSink {
     gate: Arc<Mutex<()>>,
     writes: Arc<AtomicUsize>,
+    bytes: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Write for GatedSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         drop(self.gate.lock().unwrap());
+        self.bytes.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -725,7 +727,9 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     let held = sink.gate.lock().unwrap();
     let started = sink.writes.load(Ordering::SeqCst);
     writer.send(&["SET", "g", "1"]).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
     while sink.writes.load(Ordering::SeqCst) == started {
+        assert!(Instant::now() < deadline, "the SET never reached the AOF");
         sleep(Duration::from_millis(5)).await;
     }
     // While the server waits on the AOF, the push arrives, then the
@@ -738,7 +742,12 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     assert_eq!(writer.reply().await, ok());
     assert_eq!(pusher.reply().await, int(4));
 
+    // Written after every element went back: the waiters, served by the
+    // push, ran before the server read anything else.
+    assert_eq!(writer.call(&["SET", "after", "1"]).await, ok());
+    wait_for_key(&mut replica, "after").await;
     let list = writer.call(&["LRANGE", "k", "0", "-1"]).await;
+    assert_eq!(replica.call(&["LRANGE", "k", "0", "-1"]).await, list);
     let Value::Array(elements) = &list else {
         panic!("{list:?}");
     };
@@ -746,6 +755,23 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     let io_threads = std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().unwrap());
     if io_threads <= 1 {
         assert_eq!(elements, &in_order.collect::<Vec<_>>());
+        // They went back in the order they were served, each one behind
+        // those before it, in a block the AOF loader keeps or drops whole.
+        let mut returns = encode(&["LPUSH", "k", "a"]);
+        returns.extend(encode(&["MULTI"]));
+        returns.extend(encode(&["LPOP", "k", "1"]));
+        returns.extend(encode(&["LPUSH", "k", "b", "a"]));
+        returns.extend(encode(&["EXEC"]));
+        returns.extend(encode(&["MULTI"]));
+        returns.extend(encode(&["LPOP", "k", "2"]));
+        returns.extend(encode(&["LPUSH", "k", "c", "b", "a"]));
+        returns.extend(encode(&["EXEC"]));
+        let aof = sink.bytes.lock().unwrap().clone();
+        assert!(
+            aof.windows(returns.len()).any(|w| w == returns),
+            "{}",
+            String::from_utf8_lossy(&aof)
+        );
     } else {
         // News of a close crosses from an I/O thread, so a client may take
         // its element before the server knows it is gone; the reply is
@@ -756,9 +782,6 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
         );
         assert_eq!(elements.last(), Some(&bulk("d")));
     }
-    assert_eq!(writer.call(&["SET", "after", "1"]).await, ok());
-    wait_for_key(&mut replica, "after").await;
-    assert_eq!(replica.call(&["LRANGE", "k", "0", "-1"]).await, list);
     for client in [writer, pusher, replica] {
         client.finish().await;
     }

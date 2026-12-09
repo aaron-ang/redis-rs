@@ -179,7 +179,8 @@ pub enum ListEffect {
     /// back before it that had been popped before it, so the list keeps
     /// the order the elements were popped in. With none ahead, an
     /// `LPUSH key value`; otherwise an `LPOP key n` of those `n` elements,
-    /// then an `LPUSH` of `value` and them, last first.
+    /// then an `LPUSH` of `value` and them, last first, inside `MULTI` and
+    /// `EXEC`.
     Returned {
         key: String,
         ahead: Vec<String>,
@@ -2201,27 +2202,37 @@ mod tests {
     /// An element put back is served again with its place in the order of
     /// pops, so the elements put back after it still go behind it: with a
     /// later waiter taking one of three elements put back, the other two
-    /// stay in order, on the replica too.
+    /// stay in order, on the replica too. If that waiter goes too, its
+    /// element goes back to its first place.
     #[tokio::test]
     async fn an_element_served_again_keeps_its_place_among_those_put_back() {
-        let store = Store::default();
-        let replica = Store::default();
-        let first = pending_pop(&store, &["k"]).await;
-        let second = pending_pop(&store, &["k"]).await;
-        let third = pending_pop(&store, &["k"]).await;
-        store.rpush("k", &["a", "b", "c"]).unwrap();
-        replica.rpush("k", &["a", "b", "c"]).unwrap();
-        store.serve_blocked_lists();
-        // The pops emptied the key: a new waiter blocks.
-        let mut late = pending_pop(&store, &["k"]).await;
-        drop(second);
-        drop(first);
-        drop(third);
-        let late = pair(late.as_mut().await.unwrap());
-        assert_eq!(late, Some(("k".to_owned(), "b".to_owned())));
-        replay(&replica, &store.take_list_effects().effects);
-        assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "c"]);
-        assert_eq!(replica.lrange("k", 0, -1).unwrap(), ["a", "c"]);
+        for late_goes in [false, true] {
+            let store = Store::default();
+            let replica = Store::default();
+            let first = pending_pop(&store, &["k"]).await;
+            let second = pending_pop(&store, &["k"]).await;
+            let third = pending_pop(&store, &["k"]).await;
+            store.rpush("k", &["a", "b", "c"]).unwrap();
+            replica.rpush("k", &["a", "b", "c"]).unwrap();
+            store.serve_blocked_lists();
+            // The pops emptied the key: a new waiter blocks.
+            let mut late = pending_pop(&store, &["k"]).await;
+            drop(second);
+            drop(first);
+            drop(third);
+            let expected: &[&str] = if late_goes {
+                // Served `b`, it goes before reading it.
+                drop(late);
+                &["a", "b", "c"]
+            } else {
+                let late = pair(late.as_mut().await.unwrap());
+                assert_eq!(late, Some(("k".to_owned(), "b".to_owned())));
+                &["a", "c"]
+            };
+            replay(&replica, &store.take_list_effects().effects);
+            assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{late_goes}");
+            assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected, "{late_goes}");
+        }
     }
 
     /// A waiter whose client is known to be gone is not served: the next

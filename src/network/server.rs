@@ -1366,19 +1366,25 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             // Replicas hold the same list: the elements ahead come off its
             // head and go back with `value` behind them. `LPUSH` puts its
             // last argument first, so they go in reverse.
-            let mut frame = Vec::new();
-            if !ahead.is_empty() {
-                let parts = ["LPOP", key, &ahead.len().to_string()]
-                    .map(|part| Value::Bulk(part.to_owned()))
-                    .into();
-                frame = Value::Array(parts).encode();
-            }
-            let parts = ["LPUSH", key, value]
+            let push = ["LPUSH", key, value]
                 .into_iter()
                 .chain(ahead.iter().rev().map(String::as_str))
                 .map(|part| Value::Bulk(part.to_owned()))
                 .collect();
-            frame.extend(Value::Array(parts).encode());
+            let push = Value::Array(push).encode();
+            if ahead.is_empty() {
+                return push;
+            }
+            // Inside `MULTI` and `EXEC`, as Redis wraps what must apply as
+            // one: an AOF cut between the two is reverted on load, rather
+            // than losing the elements ahead.
+            let pop = ["LPOP", key, &ahead.len().to_string()]
+                .map(|part| Value::Bulk(part.to_owned()))
+                .into();
+            let mut frame = Value::Array(vec![Value::Bulk("MULTI".into())]).encode();
+            frame.extend(Value::Array(pop).encode());
+            frame.extend(push);
+            frame.extend(Value::Array(vec![Value::Bulk("EXEC".into())]).encode());
             frame
         }
     }
