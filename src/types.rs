@@ -23,6 +23,7 @@ pub enum Command {
     Discard,
     Echo,
     Exec,
+    Exists,
     FlushAll,
     GeoAdd,
     GeoDist,
@@ -51,6 +52,7 @@ pub enum Command {
     Wait,
     Watch,
     XAdd,
+    XLen,
     XRange,
     XRead,
     XRevRange,
@@ -102,6 +104,7 @@ impl Command {
             | Command::LLen
             | Command::Select
             | Command::Type
+            | Command::XLen
             | Command::ZCard => 2,
             Command::Publish | Command::Wait | Command::ZScore => 3,
             Command::LRange => 4,
@@ -115,6 +118,7 @@ impl Command {
             | Command::Auth
             | Command::Config
             | Command::Del
+            | Command::Exists
             | Command::GeoPos
             | Command::LPop
             | Command::Subscribe

@@ -21,7 +21,8 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
 use crate::data::{
-    parse_range_count, AddTrimArgs, ListEffect, Store, StreamEntryId, StreamValue, Trimmed,
+    parse_range_count, string2ll, AddTrimArgs, ListEffect, Store, StreamEntryId, StreamValue,
+    Trimmed,
 };
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
@@ -384,6 +385,8 @@ impl Server {
 
     /// # Errors
     /// Returns a `RedisError` for invalid commands, auth failures, or command-specific errors.
+    // One arm per command: it grows with each command, not in complexity.
+    #[allow(clippy::too_many_lines)]
     async fn process(&mut self, command: Command, request: &Request) -> Result<Response> {
         let args = request.args();
 
@@ -437,6 +440,7 @@ impl Server {
                 Command::Del => self.handle_del(args)?.into(),
                 Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
                 Command::Echo => handle_echo(args)?.into(),
+                Command::Exists => self.handle_exists(args)?.into(),
                 Command::FlushAll => self.handle_flushall(args)?.into(),
                 Command::GeoAdd => self.handle_geoadd(args)?.into(),
                 Command::GeoDist => self.handle_geodist(args)?.into(),
@@ -482,6 +486,7 @@ impl Server {
                     propagate = frame.map(Cow::Owned);
                     reply.into()
                 }
+                Command::XLen => self.handle_xlen(args)?.into(),
                 Command::XRange => self.handle_xrange(args, false)?.into(),
                 Command::XRead => self.handle_xread(args).await?.into(),
                 Command::XRevRange => self.handle_xrange(args, true)?.into(),
@@ -738,6 +743,14 @@ impl Server {
 
     fn handle_db_size(&self) -> Value {
         Value::Integer(i64::try_from(self.config.store.db_size()).unwrap_or(i64::MAX))
+    }
+
+    // EXISTS key [key ...]
+    fn handle_exists(&self, args: &[Bytes]) -> Result<Value> {
+        args.min_len(1)?;
+        let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
+        let found = self.config.store.exists(&keys);
+        Ok(Value::Integer(i64::try_from(found).unwrap_or(i64::MAX)))
     }
 
     fn handle_info(&self) -> Value {
@@ -1069,6 +1082,12 @@ impl Server {
         Ok(Value::Integer(count(hub)))
     }
 
+    // XLEN key
+    fn handle_xlen(&self, args: &[Bytes]) -> Result<Value> {
+        args.exact_len(1)?;
+        Ok(Value::Integer(self.config.store.xlen(args.bulk(0)?)?))
+    }
+
     // XRANGE key start end [COUNT count]
     // XREVRANGE key end start [COUNT count] (`rev`)
     fn handle_xrange(&self, args: &[Bytes], rev: bool) -> Result<Value> {
@@ -1096,26 +1115,38 @@ impl Server {
         })
     }
 
-    // XREAD [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
+    // XREAD [COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
     async fn handle_xread(&mut self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
 
         let mut args_iter = args.iter();
         let mut block_option = XReadBlockType::NoWait;
+        let mut count = None;
 
+        // As in Redis, the options come in any order before `STREAMS`, the
+        // last of a repeated option wins, and an option with nothing after
+        // it is not the option but an unknown word.
         loop {
-            match args_iter.next() {
-                Some(b) if b.eq_ignore_ascii_case(b"block") => {
-                    if let Some(ms) = args_iter.next() {
-                        block_option = arg_str(ms)?.parse()?;
-                    } else {
-                        bail!(RedisError::SyntaxError)
-                    }
-                }
-                // As in Redis, `STREAMS` with nothing after it is not the
-                // option but an unknown word.
-                Some(b) if b.eq_ignore_ascii_case(b"streams") && args_iter.len() > 0 => break,
+            let Some(word) = args_iter.next() else {
+                bail!(RedisError::SyntaxError)
+            };
+            if is_option(word, b"streams") && args_iter.len() > 0 {
+                break;
+            }
+            let value = match args_iter.next() {
+                Some(value) if is_option(word, b"block") || is_option(word, b"count") => value,
                 _ => bail!(RedisError::SyntaxError),
+            };
+            // Bytes that are not UTF-8 are not a number either.
+            let value = std::str::from_utf8(value).ok();
+            if is_option(word, b"block") {
+                block_option = value.ok_or(RedisError::TimeoutNotInteger)?.parse()?;
+            } else {
+                let n = value
+                    .and_then(string2ll)
+                    .ok_or(RedisError::InvalidInteger)?;
+                // Redis reads a count below 1 as no limit.
+                count = usize::try_from(n).ok().filter(|&n| n > 0);
             }
         }
 
@@ -1143,6 +1174,7 @@ impl Server {
         let read = store.get_bulk_stream_entries(
             &streams,
             block_option,
+            count,
             self.log.before_wait(&self.config),
         );
         let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await??;
@@ -1416,6 +1448,14 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             frame
         }
     }
+}
+
+/// Whether `word` names the option `name`, compared as Redis's `strcasecmp`
+/// does, which stops at a NUL byte.
+fn is_option(word: &[u8], name: &[u8]) -> bool {
+    word.split(|&b| b == 0)
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case(name))
 }
 
 // ECHO message

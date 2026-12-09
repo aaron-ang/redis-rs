@@ -431,3 +431,196 @@ async fn xtrim_trims_and_returns_how_many_it_removed() {
     assert_eq!(c.call(&["XTRIM", "s", "MAXLEN", "1"]).await, err(WRONGTYPE));
     c.finish().await;
 }
+
+#[tokio::test]
+async fn xread_count_limits_each_stream_as_in_redis() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for id in ["1-0", "2-0", "3-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    assert_eq!(c.call(&["XADD", "j", "1-0", "f", "v"]).await, bulk("1-0"));
+    let from = |key: &str, ids: &[&str]| array(vec![bulk(key), entries(ids)]);
+    let not_integer = err("ERR value is not an integer or out of range");
+    let all = array(vec![from("k", &["1-0", "2-0", "3-0"])]);
+    let cases: [(&[&str], Value); 16] = [
+        (
+            &["XREAD", "COUNT", "2", "STREAMS", "k", "0"],
+            array(vec![from("k", &["1-0", "2-0"])]),
+        ),
+        // A count below 1 is no limit.
+        (&["XREAD", "COUNT", "0", "STREAMS", "k", "0"], all.clone()),
+        (&["XREAD", "count", "-5", "STREAMS", "k", "0"], all),
+        // The count applies to each stream, and to each start of a key
+        // named twice.
+        (
+            &[
+                "XREAD", "COUNT", "1", "STREAMS", "k", "j", "k", "0", "0", "1-0",
+            ],
+            array(vec![
+                from("k", &["1-0"]),
+                from("j", &["1-0"]),
+                from("k", &["2-0"]),
+            ]),
+        ),
+        (
+            &["XREAD", "COUNT", "2", "STREAMS", "k", "+"],
+            array(vec![from("k", &["3-0"])]),
+        ),
+        // The last of a repeated option counts, and the options come in
+        // any order before STREAMS.
+        (
+            &["XREAD", "COUNT", "1", "COUNT", "2", "STREAMS", "k", "0"],
+            array(vec![from("k", &["1-0", "2-0"])]),
+        ),
+        (
+            &["XREAD", "BLOCK", "10", "COUNT", "1", "STREAMS", "k", "0"],
+            array(vec![from("k", &["1-0"])]),
+        ),
+        (
+            &["XREAD", "COUNT", "1", "BLOCK", "10", "STREAMS", "k", "0"],
+            array(vec![from("k", &["1-0"])]),
+        ),
+        // After STREAMS, COUNT is a key and its count an ID.
+        (
+            &["XREAD", "STREAMS", "k", "0", "COUNT", "1"],
+            err(INVALID_ID),
+        ),
+        // A missing count takes the next word as the count.
+        (
+            &["XREAD", "COUNT", "STREAMS", "k", "0"],
+            not_integer.clone(),
+        ),
+        (
+            &["XREAD", "COUNT", "1.5", "STREAMS", "k", "0"],
+            not_integer.clone(),
+        ),
+        (
+            &[
+                "XREAD",
+                "COUNT",
+                "99999999999999999999",
+                "STREAMS",
+                "k",
+                "0",
+            ],
+            not_integer.clone(),
+        ),
+        // Options are checked in argument order.
+        (
+            &["XREAD", "COUNT", "x", "BLOCK", "y", "STREAMS", "k", "0"],
+            not_integer,
+        ),
+        (
+            &["XREAD", "BLOCK", "y", "COUNT", "x", "STREAMS", "k", "0"],
+            err("ERR timeout is not an integer or out of range"),
+        ),
+        // An option with nothing after it is an unknown word.
+        (&["XREAD", "COUNT", "1", "BLOCK"], err("ERR syntax error")),
+        (&["XREAD", "COUNT", "1", "STREAMS"], err("ERR syntax error")),
+    ];
+    for (cmd, reply) in cases {
+        assert_eq!(c.call(cmd).await, reply, "{cmd:?}");
+    }
+    // Bytes that are not UTF-8 are not an integer either.
+    for (option, reply) in [
+        ("COUNT", "ERR value is not an integer or out of range"),
+        ("BLOCK", "ERR timeout is not an integer or out of range"),
+    ] {
+        let mut cmd = format!("*6\r\n$5\r\nXREAD\r\n$5\r\n{option}\r\n$1\r\n").into_bytes();
+        cmd.extend_from_slice(b"\xff\r\n$7\r\nSTREAMS\r\n$1\r\nk\r\n$1\r\n0\r\n");
+        c.raw_write(&cmd).await;
+        assert_eq!(c.reply().await, err(reply), "{option}");
+    }
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    assert_eq!(
+        c.call(&["XREAD", "COUNT", "1", "STREAMS", "s", "0"]).await,
+        err(WRONGTYPE)
+    );
+    c.finish().await;
+}
+
+/// A reader blocked with COUNT and woken by several entries at once, as a
+/// transaction adds them, gets at most COUNT of each stream, as in Redis.
+#[tokio::test]
+async fn xread_count_limits_a_blocked_reader_woken_by_a_burst() {
+    let port = common::start_server(None);
+    let mut reader = Client::connect(port).await;
+    let mut writer = Client::connect(port).await;
+    reader
+        .send(&[
+            "XREAD", "COUNT", "2", "BLOCK", "0", "STREAMS", "k", "j", "$", "$",
+        ])
+        .await;
+    // Read from `$`, a read that ran only after the transaction would wait
+    // for later entries, and never reply: a reply proves the transaction
+    // woke the reader.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["MULTI"],
+            &["XADD", "k", "1-0", "f", "v"],
+            &["XADD", "k", "2-0", "f", "v"],
+            &["XADD", "k", "3-0", "f", "v"],
+            &["XADD", "j", "1-0", "f", "v"],
+            &["EXEC"],
+        ])
+        .await;
+    let queued = simple("QUEUED");
+    assert_eq!(
+        writer.replies(6).await,
+        [
+            ok(),
+            queued.clone(),
+            queued.clone(),
+            queued.clone(),
+            queued,
+            array(vec![bulk("1-0"), bulk("2-0"), bulk("3-0"), bulk("1-0")]),
+        ]
+    );
+    assert_eq!(
+        reader.reply().await,
+        array(vec![
+            array(vec![bulk("k"), entries(&["1-0", "2-0"])]),
+            array(vec![bulk("j"), entries(&["1-0"])]),
+        ])
+    );
+    reader.finish().await;
+    writer.finish().await;
+}
+
+#[tokio::test]
+async fn xlen_counts_the_entries_of_a_stream() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["XLEN", "k"]).await, int(0));
+    for id in ["1-0", "2-0", "3-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    assert_eq!(c.call(&["XLEN", "k"]).await, int(3));
+    assert_eq!(c.call(&["XTRIM", "k", "MAXLEN", "1"]).await, int(2));
+    assert_eq!(c.call(&["XLEN", "k"]).await, int(1));
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    assert_eq!(c.call(&["XLEN", "s"]).await, err(WRONGTYPE));
+    // An expired key is missing, whatever its type was.
+    assert_eq!(c.call(&["SET", "e", "v", "PX", "1"]).await, ok());
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(c.call(&["XLEN", "e"]).await, int(0));
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn exists_counts_each_key_named_that_exists() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "a", "1"]).await, ok());
+    assert_eq!(xadd(&mut c, "1-0").await, bulk("1-0"));
+    assert_eq!(c.call(&["EXISTS", "a"]).await, int(1));
+    assert_eq!(c.call(&["EXISTS", "a", "a"]).await, int(2));
+    assert_eq!(c.call(&["exists", "a", "k", "missing", "k"]).await, int(3));
+    assert_eq!(c.call(&["EXISTS", "missing"]).await, int(0));
+    assert_eq!(c.call(&["SET", "e", "v", "PX", "1"]).await, ok());
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(c.call(&["EXISTS", "e", "e", "a"]).await, int(1));
+    c.finish().await;
+}
