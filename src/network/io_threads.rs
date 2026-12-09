@@ -29,7 +29,7 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
-use super::connection::{self, Connection};
+use super::connection::{self, Connection, InputLimits, QueryBufferLimit};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
@@ -69,9 +69,15 @@ impl Drop for SocketEnd {
     }
 }
 
+/// How a new socket's input is limited: see [`Connection::with_limits`].
+struct Input {
+    limits: InputLimits,
+    queued: Arc<AtomicUsize>,
+}
+
 /// From the command thread to an I/O thread.
 enum ToIo {
-    Open(ConnId, std::net::TcpStream, SocketEnd),
+    Open(ConnId, std::net::TcpStream, SocketEnd, Input),
     Socket(ConnId, ToSocket),
     /// The command thread dropped the connection.
     Close(ConnId),
@@ -452,6 +458,8 @@ pub struct ThreadedConn {
     batches: Rc<Queue<Batch>>,
     link: Rc<Link>,
     unwritten: Arc<Unwritten>,
+    /// See [`Connection::set_queued`].
+    queued: Arc<AtomicUsize>,
 }
 
 impl ClientConn {
@@ -544,6 +552,14 @@ impl ClientConn {
         match self {
             ClientConn::Direct(conn) => conn.closed().await,
             ClientConn::Threaded(conn) => conn.batches.gone().await,
+        }
+    }
+
+    /// See [`Connection::set_queued`].
+    pub fn set_queued(&self, bytes: usize) {
+        match self {
+            ClientConn::Direct(conn) => conn.set_queued(bytes),
+            ClientConn::Threaded(conn) => conn.queued.store(bytes, Ordering::Relaxed),
         }
     }
 
@@ -670,6 +686,13 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
             match msg {
                 ToCmd::Batch(id, batch) => {
                     if let Some(batches) = conns.get(&id) {
+                        if batch
+                            .as_ref()
+                            .is_err_and(anyhow::Error::is::<QueryBufferLimit>)
+                        {
+                            // Batches read before it are not run either.
+                            batches.items.borrow_mut().clear();
+                        }
                         batches.push(batch);
                     }
                 }
@@ -755,12 +778,12 @@ impl IoThreads {
         Ok(pool)
     }
 
-    /// Move `stream` to the next I/O thread, and return the command
-    /// thread's end of it.
+    /// Move `stream` to the next I/O thread, which reads it within
+    /// `limits`, and return the command thread's end of it.
     ///
     /// # Errors
     /// Returns an error if the socket cannot be moved or the thread is gone.
-    pub fn assign(&self, stream: TcpStream) -> Result<ClientConn> {
+    pub fn assign(&self, stream: TcpStream, limits: InputLimits) -> Result<ClientConn> {
         let i = self.next.get();
         self.next.set((i + 1) % self.links.len());
         let link = &self.links[i];
@@ -773,13 +796,23 @@ impl IoThreads {
         let batches = Rc::new(Queue::default());
         link.conns.borrow_mut().insert(id, Rc::clone(&batches));
         let unwritten = Arc::new(Unwritten::default());
-        link.outbox
-            .push(ToIo::Open(id, stream, SocketEnd(Arc::clone(&unwritten))));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let input = Input {
+            limits,
+            queued: Arc::clone(&queued),
+        };
+        link.outbox.push(ToIo::Open(
+            id,
+            stream,
+            SocketEnd(Arc::clone(&unwritten)),
+            input,
+        ));
         Ok(ClientConn::Threaded(ThreadedConn {
             id,
             batches,
             link: Rc::clone(link),
             unwritten,
+            queued,
         }))
     }
 }
@@ -842,7 +875,7 @@ async fn run_io_thread(
     while let Some(msgs) = rx.recv().await {
         for msg in msgs {
             match msg {
-                ToIo::Open(id, stream, end) => {
+                ToIo::Open(id, stream, end, input) => {
                     let inbox = Rc::new(Inbox::default());
                     sockets.borrow_mut().insert(id, Rc::clone(&inbox));
                     let task = SocketTask {
@@ -852,7 +885,7 @@ async fn run_io_thread(
                     };
                     tokio::task::spawn_local(async move {
                         tokio::select! {
-                            () = run_socket(id, stream, &inbox.messages, &task.outbox, &end.0) => {}
+                            () = run_socket(id, stream, input, &inbox.messages, &task.outbox, &end.0) => {}
                             () = inbox.abort.notified() => {}
                         }
                         drop(task);
@@ -902,6 +935,7 @@ fn report_full(id: ConnId, full: &mut bool, now: bool, outbox: &Outbox<ToCmd>) {
 async fn run_socket(
     id: ConnId,
     stream: std::net::TcpStream,
+    input: Input,
     inbox: &Queue<ToSocket>,
     outbox: &Outbox<ToCmd>,
     unwritten: &Unwritten,
@@ -909,7 +943,7 @@ async fn run_socket(
     let Ok(stream) = TcpStream::from_std(stream) else {
         return;
     };
-    let mut conn = Connection::new(stream);
+    let mut conn = Connection::with_limits(stream, input.limits, input.queued);
     let (mut reader, mut writer) = conn.split();
     // Writes wait here, so the socket is still read while one is under way:
     // a replica's acknowledgements are not held up by a long write to it.
@@ -942,11 +976,20 @@ async fn run_socket(
                         Read::Ahead(reader.read_ahead().await)
                     }
                 }, if parse || !hung_up => match read {
+                    Read::Batch(Err(e)) | Read::Ahead(Err(e)) if e.is::<QueryBufferLimit>() => {
+                        // As Redis frees such a client, close the socket
+                        // now, without writing what is queued.
+                        outbox.push(ToCmd::Batch(id, Err(e)));
+                        return false;
+                    }
                     Read::Batch(read) => {
                         let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
                         // After a read error, only replies (such as the error) remain.
                         reading = msg.is_ok();
                         credit = false;
+                        if reading {
+                            reader.batch_sent();
+                        }
                         // Before the batch, so the command thread judges it
                         // by the buffer it left behind, which can be full.
                         report_full(id, &mut full, reader.read_ahead_full(), outbox);
@@ -966,53 +1009,73 @@ async fn run_socket(
                 msg = inbox.recv() => match msg {
                     Some(ToSocket::Credit) => credit = true,
                     Some(ToSocket::TrackReads(heard)) => reader.track_reads(heard),
-                    Some(ToSocket::Reply(reply, _requests)) if reply.is_empty() => {}
-                    Some(msg) => {
-                        if matches!(msg, ToSocket::Reply(..)) {
-                            replies.set(replies.get() + 1);
+                    Some(ToSocket::Reply(reply, requests)) => {
+                        // Only the reply that ends a batch carries its
+                        // requests, which are never empty.
+                        if !requests.is_empty() {
+                            if let Err(e) = reader.batch_finished() {
+                                // Closed now, even if the peer already hung up
+                                // and no read would report it.
+                                outbox.push(ToCmd::Batch(id, Err(e)));
+                                return false;
+                            }
                         }
-                        to_write.push(msg);
+                        if !reply.is_empty() {
+                            replies.set(replies.get() + 1);
+                            to_write.push(ToSocket::Reply(reply, requests));
+                        }
                     }
+                    Some(msg) => to_write.push(msg),
                     None => {
                         // Write what is queued before closing.
                         to_write.close();
-                        return;
+                        return true;
                     }
                 },
             }
         }
     };
-    let write = async {
-        while let Some(msg) = to_write.recv().await {
-            let written = match msg {
-                ToSocket::Reply(reply, _requests) => {
-                    let written = writer.write_reply(&reply).await;
-                    replies.set(replies.get() - 1);
-                    reply_written.notify_one();
-                    written
-                }
-                ToSocket::Bytes(bytes) => {
-                    let written = writer.write_all(&bytes).await;
-                    let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
-                    if before > MAX_UNWRITTEN {
-                        unwritten.drained.notify_one();
-                    }
-                    written
-                }
-                // Handled as they arrive, never queued.
-                ToSocket::Credit | ToSocket::TrackReads(_) => Ok(()),
-            };
-            if written.is_err() {
-                return;
-            }
-        }
-    };
+    let write = write_queued(&to_write, &mut writer, &replies, &reply_written, unwritten);
     tokio::pin!(write);
     tokio::select! {
         // Reads first, so a reply queued in this pass is written in it too.
         biased;
-        () = read => write.await,
+        drain = read => if drain { write.await },
         () = &mut write => {}
+    }
+}
+
+/// Write what the socket task queues until the queue closes or a write
+/// fails, counting down `replies` and `unwritten` as they go out.
+async fn write_queued(
+    to_write: &Queue<ToSocket>,
+    writer: &mut connection::Writer<'_>,
+    replies: &Cell<usize>,
+    reply_written: &Notify,
+    unwritten: &Unwritten,
+) {
+    while let Some(msg) = to_write.recv().await {
+        let written = match msg {
+            ToSocket::Reply(reply, _requests) => {
+                let written = writer.write_reply(&reply).await;
+                replies.set(replies.get() - 1);
+                reply_written.notify_one();
+                written
+            }
+            ToSocket::Bytes(bytes) => {
+                let written = writer.write_all(&bytes).await;
+                let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+                if before > MAX_UNWRITTEN {
+                    unwritten.drained.notify_one();
+                }
+                written
+            }
+            // Handled as they arrive, never queued.
+            ToSocket::Credit | ToSocket::TrackReads(_) => Ok(()),
+        };
+        if written.is_err() {
+            return;
+        }
     }
 }
 
@@ -1025,7 +1088,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::LocalSet;
 
-    use super::{average, command_runtime, is_busy, IoThreads, MAX_UNWRITTEN};
+    use super::{average, command_runtime, is_busy, InputLimits, IoThreads, MAX_UNWRITTEN};
 
     /// Bytes a peer that stops reading during a large write receives once
     /// it reads again, after the connection is dropped, aborted first if
@@ -1040,7 +1103,7 @@ mod tests {
                 .await
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
-            let mut conn = pool.assign(stream).unwrap();
+            let mut conn = pool.assign(stream, InputLimits::default()).unwrap();
             let bytes = vec![0; LEN];
             let write = tokio::time::timeout(Duration::from_millis(200), conn.write_all(&bytes));
             assert!(write.await.is_err(), "the write finished with no reader");
