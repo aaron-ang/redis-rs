@@ -189,9 +189,10 @@ impl Drop for SharedSnapshot {
     }
 }
 
-/// A stretch of the replication stream, in chunks of about `BACKLOG_CHUNK`
-/// bytes, so a replica sent it takes a few chunks rather than one message
-/// per write.
+/// A stretch of the replication stream, in chunks of exactly
+/// `BACKLOG_CHUNK` bytes and a shorter tail, so a replica sent it takes a
+/// few chunks rather than one message per write, and `after` finds where
+/// to start at once.
 #[derive(Default)]
 struct KeptWrites {
     chunks: VecDeque<Bytes>,
