@@ -445,7 +445,10 @@ impl Server {
     /// Run one command, turning a failure into an error reply.
     async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
         let args = request.args();
+        // Replies that what is propagated after them must not hold.
         let is_exec = matches!(command, Ok(Command::Exec));
+        let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
+            || matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let response = match command {
             Ok(command) => match check_arity(command, args) {
                 Ok(()) => self
@@ -468,6 +471,11 @@ impl Server {
                 // a `BLPOP` that ended put back, must not turn them all
                 // into the error.
                 self.log.logged = logged;
+            } else if pubsub {
+                // A subscribed client's reply carries the messages queued
+                // for it, and nothing it runs there appends: another
+                // client's put-back that it sent must not drop them.
+                self.log.logged = false;
             }
         }
         response.unwrap_or_else(|e| {
@@ -2537,9 +2545,9 @@ impl Log {
         // command propagated, as for its own write: a client that saw a key
         // gone must not be told so while the AOF may never hold the `DEL`.
         // Elements put back count too, whichever client sends them, except
-        // after an `EXEC` (see `Server::execute`). Redis exits instead, so
-        // it sends no reply at all. Pops for blocked clients are left to
-        // their own replies (see `Server::handle_blpop`).
+        // after an `EXEC` or for a subscribed client (see `Server::execute`).
+        // Redis exits instead, so it sends no reply at all. Pops for blocked
+        // clients are left to their own replies (see `Server::handle_blpop`).
         let returned = lists
             .effects
             .iter()
