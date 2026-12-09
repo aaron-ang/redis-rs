@@ -309,6 +309,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_of_many_chunks_round_trips_in_order() {
+        let mut stream = StreamRecord::new();
+        for i in 1..=1000 {
+            stream
+                .xadd(&format!("{i}-{}", i % 5), fields(&[("n", &i.to_string())]))
+                .unwrap();
+        }
+        let entries = HashMap::from([(
+            "x".to_owned(),
+            Entry::new(Value::Stream(Arc::new(stream.clone())), None),
+        )]);
+        let loaded = round_trip(&entries);
+        let Value::Stream(x) = &loaded["x"].value else {
+            panic!("x is not a stream")
+        };
+        assert_eq!(x.len(), 1000);
+        assert_eq!(x.last_entry_id(), stream.last_entry_id());
+        assert!(x.entries().eq(stream.entries()));
+        let range = |s: &StreamRecord| {
+            s.xrange(
+                StreamEntryId::new(120, 0),
+                StreamEntryId::new(260, 0),
+                false,
+            )
+            .iter()
+            .map(|(id, f)| (*id, f.clone()))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(range(x).len(), 141);
+        assert_eq!(range(x), range(&stream));
+    }
+
+    #[test]
     fn every_type_loads_back() {
         let expiry = Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123));
         let long = "x".repeat(5000);
