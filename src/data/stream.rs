@@ -78,12 +78,26 @@ impl StreamRecord {
         self.last_entry_id
     }
 
-    pub fn xadd(&mut self, entry_id_str: &str, values: StreamFields) -> Result<StreamEntryId> {
-        let entry_id = self.generate_entry_id(entry_id_str)?;
+    /// Appends an entry with the ID `XADD` asks for, and returns the ID.
+    ///
+    /// # Errors
+    /// Returns the `XADD` errors of `generate_entry_id` and
+    /// `validate_entry_id`.
+    pub fn add(&mut self, id: XAddId, values: StreamFields) -> Result<StreamEntryId> {
+        let entry_id = self.generate_entry_id(id)?;
         self.validate_entry_id(entry_id)?;
 
         self.push(entry_id, values);
         Ok(entry_id)
+    }
+
+    /// `add` with the ID as `XADD` spells it.
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId`, or an error from `add`.
+    #[cfg(test)]
+    pub fn xadd(&mut self, id: &str, values: StreamFields) -> Result<StreamEntryId> {
+        self.add(id.parse()?, values)
     }
 
     /// Appends an entry whose ID is after every other.
@@ -156,36 +170,18 @@ impl StreamRecord {
         StreamValue(result)
     }
 
-    /// The ID an `XADD` with `entry_id` appends with: `*` for the current
-    /// time, `ms-*` for the next sequence number in millisecond `ms`, or an
-    /// explicit ID, which `validate_entry_id` then checks.
+    /// The ID an `XADD` asking for `requested` appends with: the current
+    /// time for `Auto`, the next sequence number in the millisecond for
+    /// `NextIn`, or the explicit ID, which `validate_entry_id` then checks.
     ///
     /// # Errors
-    /// In Redis's order, after parsing: `XAddIdTooSmall` for an explicit
-    /// `0-0`; then `XAddStreamExhausted` for any ID once the last ID is the
-    /// largest possible; then `XAddIdInvalidSequence` for an `ms-*` whose
+    /// In Redis's order: `XAddIdTooSmall` for an explicit `0-0`; then
+    /// `XAddStreamExhausted` for any ID once the last ID is the largest
+    /// possible; then `XAddIdInvalidSequence` for an `ms-*` whose
     /// millisecond is before the last ID's, or equal to it while the last
     /// sequence number is already the largest possible.
-    fn generate_entry_id(&self, entry_id: &str) -> Result<StreamEntryId> {
-        enum Requested {
-            Now,
-            NextIn(u64),
-            Exact(StreamEntryId),
-        }
-
-        let requested = if entry_id == "*" {
-            Requested::Now
-        } else {
-            let (ts_str, seq_no_str) = entry_id
-                .split_once('-')
-                .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidEntryId))?;
-            if seq_no_str == "*" {
-                Requested::NextIn(ts_str.parse()?)
-            } else {
-                Requested::Exact(entry_id.parse()?)
-            }
-        };
-        if matches!(requested, Requested::Exact(id) if id == StreamEntryId::default()) {
+    fn generate_entry_id(&self, requested: XAddId) -> Result<StreamEntryId> {
+        if requested.is_zero() {
             anyhow::bail!(RedisError::XAddIdTooSmall);
         }
         let last = self.last_entry_id;
@@ -194,7 +190,7 @@ impl StreamRecord {
         }
 
         match requested {
-            Requested::Now => {
+            XAddId::Auto => {
                 let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
                 let ts_ms = u64::try_from(now.as_millis())?;
                 if ts_ms > last.ts_ms {
@@ -207,7 +203,7 @@ impl StreamRecord {
                         .ok_or_else(|| anyhow::anyhow!(RedisError::XAddStreamExhausted))
                 }
             }
-            Requested::NextIn(ts_ms) => match ts_ms.cmp(&last.ts_ms) {
+            XAddId::NextIn(ts_ms) => match ts_ms.cmp(&last.ts_ms) {
                 Ordering::Less => anyhow::bail!(RedisError::XAddIdInvalidSequence),
                 // Unlike `*`, `ms-*` never moves on to the next millisecond.
                 Ordering::Equal => last
@@ -217,7 +213,7 @@ impl StreamRecord {
                     .ok_or_else(|| anyhow::anyhow!(RedisError::XAddIdInvalidSequence)),
                 Ordering::Greater => Ok(StreamEntryId::new(ts_ms, 0)),
             },
-            Requested::Exact(id) => Ok(id),
+            XAddId::Exact(id) => Ok(id),
         }
     }
 
@@ -235,11 +231,16 @@ impl StreamRecord {
 /// them in order, duplicates included, and never looks one up by name.
 pub type StreamFields = Vec<(String, String)>;
 
-/// Entries copied out of a stream, in ID order.
-#[derive(Clone)]
+/// Entries copied out of a stream, in ID order unless reversed.
+#[derive(Clone, Default)]
 pub struct StreamValue(Vec<(StreamEntryId, StreamFields)>);
 
 impl StreamValue {
+    /// Puts the entries in the opposite order, as `XREVRANGE` returns them.
+    pub fn reverse(&mut self) {
+        self.0.reverse();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -283,28 +284,52 @@ impl StreamEntryId {
         (self.ts_ms, self.seq_no)
     }
 
-    pub fn parse_start_range(s: &str) -> Result<Self> {
-        match s {
-            "-" => Ok(Self::default()),
-            _ => Self::parse_range(s),
+    /// The ID right before this one, as Redis's `streamDecrID`: the
+    /// previous sequence number, or the last of the previous millisecond if
+    /// the sequence number is 0; `None` before `0-0`.
+    fn prev(self) -> Option<Self> {
+        match self.seq_no.checked_sub(1) {
+            Some(seq_no) => Some(Self::new(self.ts_ms, seq_no)),
+            None => Some(Self::new(self.ts_ms.checked_sub(1)?, u64::MAX)),
         }
     }
 
-    pub fn parse_end_range(s: &str) -> Result<Self> {
-        match s {
-            "+" => Ok(Self::MAX),
-            _ => Self::parse_range(s),
+    /// An ID as `XREAD` takes it, as Redis's `streamParseStrictIDOrReply`
+    /// with no sequence number meaning 0: `ms-seq` or `ms`, but not `-` or
+    /// `+`.
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId` if `s` is not such an ID.
+    pub fn parse_strict(s: &str) -> Result<Self> {
+        match parse_id(s, 0, true, false)? {
+            ParsedId::Id(id) => Ok(id),
+            ParsedId::NextIn(_) => unreachable!("only XADD parses `ms-*`"),
         }
     }
 
-    fn parse_range(s: &str) -> Result<Self> {
-        match s.split_once('-') {
-            Some((ts_ms_str, seq_no_str)) => Ok(Self {
-                ts_ms: ts_ms_str.parse()?,
-                seq_no: seq_no_str.parse()?,
-            }),
-            None => Ok(Self::new(s.parse()?, 0)),
+    /// The first and last IDs `XRANGE` and `XREVRANGE` return, from their
+    /// bounds, as Redis's `xrangeGenericCommand`. `-` and `+` are the
+    /// smallest and largest IDs, a bound with no sequence number covers
+    /// its whole millisecond, and a bound after `(` is exclusive.
+    ///
+    /// # Errors
+    /// In Redis's order: `InvalidStreamId` if `start` is not an ID, then
+    /// `InvalidStartInterval` if it is an exclusive `MAX`; then the same
+    /// for `end`, with `InvalidEndInterval` for an exclusive `0-0`.
+    pub fn parse_range(start: &str, end: &str) -> Result<(Self, Self)> {
+        let (mut first, exclusive) = parse_bound(start, 0)?;
+        if exclusive {
+            first = first
+                .next()
+                .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidStartInterval))?;
         }
+        let (mut last, exclusive) = parse_bound(end, u64::MAX)?;
+        if exclusive {
+            last = last
+                .prev()
+                .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidEndInterval))?;
+        }
+        Ok((first, last))
     }
 
     pub const MAX: Self = Self {
@@ -319,19 +344,122 @@ impl fmt::Display for StreamEntryId {
     }
 }
 
-impl FromStr for StreamEntryId {
+/// The ID an `XADD` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XAddId {
+    /// `*`: from the clock.
+    Auto,
+    /// `ms-*`: the next sequence number in millisecond `ms`.
+    NextIn(u64),
+    /// An explicit ID; `ms` alone means `ms-0`.
+    Exact(StreamEntryId),
+}
+
+impl XAddId {
+    /// Whether this is an explicit `0-0`, which `XADD` always refuses.
+    pub fn is_zero(self) -> bool {
+        self == Self::Exact(StreamEntryId::default())
+    }
+}
+
+impl FromStr for XAddId {
     type Err = anyhow::Error;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (ts_str, seq_no_str) = s
-            .split_once('-')
-            .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidEntryId))?;
-
-        let ts = ts_str.parse()?;
-        let seq_no = seq_no_str.parse()?;
-
-        Ok(Self::new(ts, seq_no))
+    /// As Redis's `XADD`: `*`, or else a strict ID, which may end in `-*`.
+    fn from_str(s: &str) -> Result<Self> {
+        // Redis compares the ID as a C string, which ends at a NUL.
+        if until_nul(s) == "*" {
+            return Ok(Self::Auto);
+        }
+        Ok(match parse_id(s, 0, true, true)? {
+            ParsedId::Id(id) => Self::Exact(id),
+            ParsedId::NextIn(ms) => Self::NextIn(ms),
+        })
     }
+}
+
+enum ParsedId {
+    Id(StreamEntryId),
+    NextIn(u64),
+}
+
+/// A stream ID, as Redis's `streamGenericParseIDOrReply`: `ms-seq`, or
+/// `ms` with `missing_seq` as the sequence number. Unless `strict`, `-` and
+/// `+` are the smallest and largest IDs. If `seq_star`, `ms-*` asks for the
+/// next sequence number.
+fn parse_id(s: &str, missing_seq: u64, strict: bool, seq_star: bool) -> Result<ParsedId> {
+    let invalid = || anyhow::anyhow!(RedisError::InvalidStreamId);
+    // Redis copies the ID into a 128-byte buffer, and reads it as a C
+    // string, which ends at the first NUL.
+    if s.len() > 127 {
+        return Err(invalid());
+    }
+    let s = until_nul(s);
+    match s {
+        "-" | "+" if strict => return Err(invalid()),
+        "-" => return Ok(ParsedId::Id(StreamEntryId::default())),
+        "+" => return Ok(ParsedId::Id(StreamEntryId::MAX)),
+        _ => {}
+    }
+    let (ms, seq) = match s.split_once('-') {
+        Some((ms, seq)) => (ms, Some(seq)),
+        None => (s, None),
+    };
+    let ms = string2ull(ms).ok_or_else(invalid)?;
+    let seq = match seq {
+        Some("*") if seq_star => return Ok(ParsedId::NextIn(ms)),
+        Some(seq) => string2ull(seq).ok_or_else(invalid)?,
+        None => missing_seq,
+    };
+    Ok(ParsedId::Id(StreamEntryId::new(ms, seq)))
+}
+
+/// `s` up to its first NUL, where Redis, reading it as a C string, stops.
+pub(super) fn until_nul(s: &str) -> &str {
+    s.split('\0').next().unwrap_or_default()
+}
+
+/// An `XRANGE` bound and whether it is exclusive, as Redis's
+/// `streamParseIntervalIDOrReply`: after `(` it is a strict ID.
+fn parse_bound(s: &str, missing_seq: u64) -> Result<(StreamEntryId, bool)> {
+    let (s, exclusive) = match s.strip_prefix('(') {
+        Some(rest) if !rest.is_empty() => (rest, true),
+        _ => (s, false),
+    };
+    match parse_id(s, missing_seq, exclusive, false)? {
+        ParsedId::Id(id) => Ok((id, exclusive)),
+        ParsedId::NextIn(_) => unreachable!("only XADD parses `ms-*`"),
+    }
+}
+
+/// A number as Redis's `string2ull` reads it: as `strtoull` in base 10,
+/// which skips leading white space, takes a sign, and negates modulo 2^64
+/// after a `-`, except that a negative number in canonical form, which
+/// `string2ll` reads first, is out of range.
+fn string2ull(s: &str) -> Option<u64> {
+    let canonical_negative = s.strip_prefix('-').is_some_and(|digits| {
+        // `string2ll` takes fewer than 21 bytes and a magnitude up to 2^63.
+        s.len() < 21
+            && digits.starts_with(|c: char| matches!(c, '1'..='9'))
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u64>().is_ok_and(|n| n <= 1 << 63)
+    });
+    if canonical_negative {
+        return None;
+    }
+    let s = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.bytes().try_fold(0u64, |n, b| {
+        n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+    })?;
+    Some(if negative { n.wrapping_neg() } else { n })
 }
 
 #[cfg(test)]
@@ -579,6 +707,124 @@ mod tests {
             Some(StreamEntryId::new(6, 0))
         );
         assert_eq!(StreamEntryId::MAX.next(), None);
+    }
+
+    #[test]
+    fn prev_id_borrows_from_the_millisecond() {
+        assert_eq!(
+            StreamEntryId::new(5, 2).prev(),
+            Some(StreamEntryId::new(5, 1))
+        );
+        assert_eq!(
+            StreamEntryId::new(6, 0).prev(),
+            Some(StreamEntryId::new(5, u64::MAX))
+        );
+        assert_eq!(StreamEntryId::default().prev(), None);
+    }
+
+    const INVALID_ID: &str = "ERR Invalid stream ID specified as stream command argument";
+
+    fn id(ms: u64, seq: u64) -> StreamEntryId {
+        StreamEntryId::new(ms, seq)
+    }
+
+    #[test]
+    fn numbers_parse_as_redis_string2ull() {
+        let cases = [
+            ("0", Some(0)),
+            ("5", Some(5)),
+            ("05", Some(5)),
+            ("+5", Some(5)),
+            (" \t5", Some(5)),
+            ("18446744073709551615", Some(u64::MAX)),
+            // `strtoull` negates modulo 2^64, but only after `string2ll`
+            // has turned down the number.
+            (" -1", Some(u64::MAX)),
+            ("-01", Some(u64::MAX)),
+            ("-18446744073709551615", Some(1)),
+            ("-1", None),
+            ("-9223372036854775808", None),
+            ("18446744073709551616", None),
+            ("", None),
+            ("+", None),
+            ("-", None),
+            ("5 ", None),
+            ("5a", None),
+            ("--1", None),
+        ];
+        for (s, expected) in cases {
+            assert_eq!(string2ull(s), expected, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn xadd_ids_parse_strictly() {
+        let parse = |s: &str| s.parse::<XAddId>().map_err(|e| e.to_string());
+        assert_eq!(parse("*"), Ok(XAddId::Auto));
+        assert_eq!(parse("5-*"), Ok(XAddId::NextIn(5)));
+        assert_eq!(parse("5"), Ok(XAddId::Exact(id(5, 0))));
+        assert_eq!(parse("5-3"), Ok(XAddId::Exact(id(5, 3))));
+        assert!(parse("0").unwrap().is_zero());
+        assert!(parse("0-0").unwrap().is_zero());
+        assert!(!parse("0-*").unwrap().is_zero());
+        // Redis reads the ID as a C string, which ends at a NUL.
+        assert_eq!(parse("5\0x"), Ok(XAddId::Exact(id(5, 0))));
+        assert_eq!(parse("*\0x"), Ok(XAddId::Auto));
+        for s in [
+            "-", "+", "abc", "5-", "-5", "5-**", "*-1", "**", "5-1-1", "\0",
+        ] {
+            assert_eq!(parse(s), Err(INVALID_ID.to_owned()), "{s:?}");
+        }
+        assert_eq!(parse(&"1".repeat(128)), Err(INVALID_ID.to_owned()));
+    }
+
+    #[test]
+    fn xread_ids_parse_strictly_with_sequence_zero() {
+        let parse = |s: &str| StreamEntryId::parse_strict(s).map_err(|e| e.to_string());
+        assert_eq!(parse("5"), Ok(id(5, 0)));
+        assert_eq!(parse("5-1"), Ok(id(5, 1)));
+        for s in ["-", "+", "(5", "5-*", "$x"] {
+            assert_eq!(parse(s), Err(INVALID_ID.to_owned()), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn range_bounds_parse_as_redis_xrange() {
+        let parse = |start: &str, end: &str| {
+            StreamEntryId::parse_range(start, end).map_err(|e| e.to_string())
+        };
+        let max = StreamEntryId::MAX;
+        assert_eq!(parse("-", "+"), Ok((id(0, 0), max)));
+        // A bound with no sequence number covers its whole millisecond.
+        assert_eq!(parse("5", "5"), Ok((id(5, 0), id(5, u64::MAX))));
+        // Exclusive bounds move one ID inwards, across milliseconds too.
+        assert_eq!(parse("(5-1", "(6-0"), Ok((id(5, 2), id(5, u64::MAX))));
+        assert_eq!(parse("(5", "(6"), Ok((id(5, 1), id(6, u64::MAX - 1))));
+        assert_eq!(parse("(0", "+"), Ok((id(0, 1), max)));
+        // `(` alone is not a bound, nor is `(` before `-` or `+`.
+        for (start, end) in [
+            ("(", "+"),
+            ("-", "("),
+            ("(-", "+"),
+            ("-", "(+"),
+            ("((5", "+"),
+        ] {
+            assert_eq!(
+                parse(start, end),
+                Err(INVALID_ID.to_owned()),
+                "{start} {end}"
+            );
+        }
+        let start = "ERR invalid start ID for the interval";
+        let end = "ERR invalid end ID for the interval";
+        let top = format!("({max}");
+        assert_eq!(parse(&top, "+"), Err(start.to_owned()));
+        assert_eq!(parse("-", "(0-0"), Err(end.to_owned()));
+        assert_eq!(parse("-", "(0"), Ok((id(0, 0), id(0, u64::MAX - 1))));
+        // Redis checks the start bound fully before the end bound.
+        assert_eq!(parse(&top, "abc"), Err(start.to_owned()));
+        assert_eq!(parse("abc", "(0-0"), Err(INVALID_ID.to_owned()));
+        assert_eq!(parse("-", "abc"), Err(INVALID_ID.to_owned()));
     }
 
     #[test]

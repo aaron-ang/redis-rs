@@ -48,6 +48,7 @@ pub enum Command {
     XAdd,
     XRange,
     XRead,
+    XRevRange,
     ZAdd,
     ZCard,
     ZRange,
@@ -118,10 +119,12 @@ pub enum RedisError {
     InvalidFloat,
     #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
     WrongType,
-    #[error("ERR no such key")]
-    KeyNotFound,
-    #[error("ERR invalid entry ID format")]
-    InvalidEntryId,
+    #[error("ERR Invalid stream ID specified as stream command argument")]
+    InvalidStreamId,
+    #[error("ERR invalid start ID for the interval")]
+    InvalidStartInterval,
+    #[error("ERR invalid end ID for the interval")]
+    InvalidEndInterval,
     #[error("ERR The ID specified in XADD must be greater than 0-0")]
     XAddIdTooSmall,
     #[error("ERR The ID specified in XADD is equal or smaller than the target stream top item")]
