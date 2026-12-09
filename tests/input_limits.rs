@@ -439,3 +439,95 @@ async fn an_unauthenticated_client_sending_requests_fast_is_not_closed() {
     finish_unauthenticated(client).await;
     admin.finish().await;
 }
+
+/// The reply to a request from a client that has not authenticated.
+const NOAUTH_REPLY: &[u8] = b"-NOAUTH Authentication required.\r\n";
+
+#[tokio::test]
+async fn an_unauthenticated_client_is_closed_once_its_replies_pass_16_kib() {
+    let (port, admin) = start_with_password().await;
+    let ping = common::encode(&["PING"]);
+    // As in Redis, the replies to the requests of one read may fill its
+    // 16384-byte reply buffer: 481 of these take 16354 bytes.
+    let mut client = Client::connect(port).await;
+    client.raw_write(&ping.repeat(481)).await;
+    client.expect_raw(NOAUTH_REPLY.repeat(481)).await;
+    finish_unauthenticated(client).await;
+
+    // One more passes it, which closes the client without that reply.
+    // Redis sends none of the 482; here the replies before it may already
+    // be out, as each request of such a client is answered on its own.
+    let mut client = Client::connect(port).await;
+    client.raw_write(&ping.repeat(482)).await;
+    let (replies, _) = client.read_to_close().await;
+    assert!(
+        replies.len() < 482 * NOAUTH_REPLY.len(),
+        "{}",
+        replies.len()
+    );
+    assert!(
+        replies
+            .chunks(NOAUTH_REPLY.len())
+            .all(|r| r == NOAUTH_REPLY),
+        "{:?}",
+        String::from_utf8_lossy(&replies)
+    );
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn unauthenticated_requests_read_apart_have_their_replies_counted_apart() {
+    let (port, admin) = start_with_password().await;
+    let ping = common::encode(&["PING"]);
+    let mut client = Client::connect(port).await;
+    // Each pipeline's replies are written before the next is read.
+    for _ in 0..3 {
+        client.raw_write(&ping.repeat(400)).await;
+        client.expect_raw(NOAUTH_REPLY.repeat(400)).await;
+    }
+    finish_unauthenticated(client).await;
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn an_unauthenticated_flood_of_small_requests_is_closed() {
+    let (port, admin) = start_with_password().await;
+    // Redis closes the client at its first read: the replies to the
+    // requests in it pass its reply buffer.
+    let count = 100_000;
+    let bytes = common::encode(&["PING"]).repeat(count);
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut read, mut write) = stream.into_split();
+    // May fail once the server closes the connection.
+    let writer = tokio::spawn(async move {
+        let _ = write.write_all(&bytes).await;
+    });
+    let mut received = 0;
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(10), read.read(&mut chunk))
+            .await
+            .expect("the server kept the connection open");
+        match n {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received += n,
+        }
+    }
+    assert!(received < count * NOAUTH_REPLY.len(), "{received}");
+    writer.await.unwrap();
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn a_pipelined_auth_lifts_the_output_limit_for_the_requests_after_it() {
+    let (port, admin) = start_with_password().await;
+    let mut bytes = common::encode(&["AUTH", "default", "pw"]);
+    // 21000 bytes of replies, which Redis sends too.
+    bytes.extend(common::encode(&["PING"]).repeat(3000));
+    let mut client = Client::connect(port).await;
+    client.raw_write(&bytes).await;
+    assert_eq!(client.reply().await, ok());
+    client.expect_raw(b"+PONG\r\n".repeat(3000)).await;
+    client.finish().await;
+    admin.finish().await;
+}
