@@ -531,13 +531,13 @@ impl Server {
         }
         .await;
 
-        self.propagate(propagate.filter(|_| response.is_ok()));
+        self.propagate(propagate.as_deref().filter(|_| response.is_ok()));
         response
     }
 
     /// See [`Log::propagate`]. A client that has hung up leaves what is
     /// left to [`propagate_returns`](Self::propagate_returns).
-    fn propagate(&mut self, frame: Option<Cow<'_, [u8]>>) {
+    fn propagate(&mut self, frame: Option<&[u8]>) {
         if self.hung_up && frame.is_none() {
             return;
         }
@@ -2116,7 +2116,7 @@ impl Log {
     /// AOF bytes are written by the next flush, before any reply goes out.
     /// A replica's own drops are not recorded: its leader sends the `DEL`s
     /// that count.
-    fn propagate(&mut self, config: &Config, frame: Option<Cow<'_, [u8]>>) {
+    fn propagate(&mut self, config: &Config, frame: Option<&[u8]>) {
         // Pops for blocked clients, and elements put back by those that
         // ended before taking theirs: made before the command's own write.
         let mut lists = config.store.take_list_effects();
@@ -2124,53 +2124,48 @@ impl Log {
         if config.role != ReplicaType::Leader {
             expired.clear();
         }
-        // Where each list change ends in the frame, and where the `DEL`s do.
+        // Where each list change ends in the prefix, and where the `DEL`s do.
         let mut ends = Vec::with_capacity(lists.effects.len());
         let mut dels_end = 0;
         let is_write = frame.is_some();
-        let frame = match frame {
-            _ if !expired.is_empty() || !lists.effects.is_empty() => {
-                // Each `DEL` goes in its place among the list changes, as
-                // the store made them. Putting an element back may replace
-                // an expired list, so its `DEL` must precede the `LPUSH`.
-                // A list an element went back to keeps its expiry, and may
-                // expire before this runs, so its `DEL` must follow: sent
-                // first, it would leave replicas and the AOF a list the
-                // leader no longer has.
-                let mut prefix = Vec::new();
-                let mut dels = expired.as_slice();
-                for index in 0..=lists.effects.len() {
-                    // Places past the changes taken count as the last.
-                    let here = if index == lists.effects.len() {
-                        dels.len()
-                    } else {
-                        dels.partition_point(|&(at, _)| at <= index)
-                    };
-                    let (now, rest) = dels.split_at(here);
-                    dels = rest;
-                    if !now.is_empty() {
-                        if self.exec.is_some() {
-                            // One `DEL` per key, as Redis sends inside a
-                            // transaction, so each counts toward its wrap.
-                            for (_, key) in now {
-                                prefix.extend(del_frame([key]));
-                            }
-                        } else {
-                            prefix.extend(del_frame(now.iter().map(|(_, key)| key)));
-                        }
-                        dels_end = prefix.len();
+        // Each `DEL` goes in its place among the list changes, as
+        // the store made them. Putting an element back may replace
+        // an expired list, so its `DEL` must precede the `LPUSH`.
+        // A list an element went back to keeps its expiry, and may
+        // expire before this runs, so its `DEL` must follow: sent
+        // first, it would leave replicas and the AOF a list the
+        // leader no longer has.
+        let mut prefix = Vec::new();
+        let mut dels = expired.as_slice();
+        for index in 0..=lists.effects.len() {
+            // Places past the changes taken count as the last.
+            let here = if index == lists.effects.len() {
+                dels.len()
+            } else {
+                dels.partition_point(|&(at, _)| at <= index)
+            };
+            let (now, rest) = dels.split_at(here);
+            dels = rest;
+            if !now.is_empty() {
+                if self.exec.is_some() {
+                    // One `DEL` per key, as Redis sends inside a
+                    // transaction, so each counts toward its wrap.
+                    for (_, key) in now {
+                        prefix.extend(del_frame([key]));
                     }
-                    if let Some(effect) = lists.effects.get(index) {
-                        prefix.extend(list_effect_frame(effect));
-                        ends.push(prefix.len());
-                    }
+                } else {
+                    prefix.extend(del_frame(now.iter().map(|(_, key)| key)));
                 }
-                prefix.extend_from_slice(frame.as_deref().unwrap_or_default());
-                Cow::Owned(prefix)
+                dels_end = prefix.len();
             }
-            Some(frame) => frame,
-            None => return,
-        };
+            if let Some(effect) = lists.effects.get(index) {
+                prefix.extend(list_effect_frame(effect));
+                ends.push(prefix.len());
+            }
+        }
+        if prefix.is_empty() && frame.is_none() {
+            return;
+        }
         // Only a write's reply waits on the flush: a read that only
         // dropped expired keys still gets its reply if the flush fails.
         self.logged |= is_write && config.aof.is_some();
@@ -2179,12 +2174,24 @@ impl Log {
             // their pops follow the block rather than join it. Nothing else
             // runs during `EXEC`, so no cancelled `BLPOP` puts one back.
             debug_assert!(lists.effects.is_empty(), "list effects inside EXEC");
-            block.extend_from_slice(&frame);
+            block.extend_from_slice(&prefix);
+            block.extend_from_slice(frame.unwrap_or_default());
             // A `DEL` frame per expired key, then the write's.
             *ops += expired.len() + usize::from(is_write);
             return;
         }
-        let start = self.send(config, &frame);
+        // Sent apart from the command's own write, as each was made, so
+        // the replication hub never takes a pending change and an unrelated
+        // write as one larger publication.
+        let start = if prefix.is_empty() {
+            config.replication.offset()
+        } else {
+            self.send(config, &prefix)
+        };
+        let prefix_logged = self.aof_owed;
+        if let Some(frame) = frame {
+            self.send(config, frame);
+        }
         if config.role == ReplicaType::Leader {
             lists.sent_at(|index| start + ends[index]);
             // This client's `WAIT` covers its own write and the `DEL`s it
@@ -2197,7 +2204,7 @@ impl Log {
             }
         }
         if config.aof.is_some() {
-            lists.logged_at(self.aof_owed);
+            lists.logged_at(prefix_logged);
         }
     }
 

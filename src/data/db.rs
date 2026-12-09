@@ -399,7 +399,8 @@ pub struct Store {
     ready_lists: RefCell<Vec<String>>,
     /// The keys in `ready_lists`, so marking one is not a scan.
     ready_set: RefCell<HashSet<String, RandomState>>,
-    /// List changes made for blocked `BLPOP`s, not yet taken by
+    /// List changes made for blocked `BLPOP`s, and keys dropped on access
+    /// because they had expired, not yet taken by
     /// [`Store::take_list_effects`].
     list_effects: RefCell<ListEffects>,
     /// The ID of the next blocked `BLPOP`.
@@ -429,10 +430,6 @@ pub struct Store {
     /// The ID of the next blocked `XREAD`.
     next_stream_wait: Cell<u64>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
-    /// Keys dropped on access because they had expired, not yet taken by
-    /// [`Store::take_list_effects`], each with the number of list changes
-    /// recorded before it in `list_effects`.
-    expired: RefCell<Vec<(usize, String)>>,
     expiry_mode: Cell<ExpiryMode>,
     /// Drops large removed values off the command thread. Declared last, so
     /// it drops after the maps and its thread has nothing left to wait for.
@@ -769,9 +766,8 @@ impl Store {
         else {
             return None;
         };
-        let expired_since = self
+        let expired_since = lists
             .expired
-            .borrow()
             .last()
             .is_some_and(|&(at, _)| at >= lists.effects.len());
         (last == key && !expired_since && self.returned_effect_at.get() == self.changes.get())
@@ -828,9 +824,7 @@ impl Store {
     /// caller to propagate (see [`ListEffects::expired`]). Taken together,
     /// so the place of each key among the changes stays valid.
     pub fn take_list_effects(&self) -> ListEffects {
-        let mut lists = std::mem::take(&mut *self.list_effects.borrow_mut());
-        lists.expired = std::mem::take(&mut *self.expired.borrow_mut());
-        lists
+        std::mem::take(&mut *self.list_effects.borrow_mut())
     }
 
     pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
@@ -872,8 +866,9 @@ impl Store {
     /// Record that `key` was dropped because it had expired.
     pub(super) fn expired_dropped(&self, key: &str) {
         self.notify_watchers(key);
-        let at = self.list_effects.borrow().effects.len();
-        self.expired.borrow_mut().push((at, key.to_owned()));
+        let mut lists = self.list_effects.borrow_mut();
+        let at = lists.effects.len();
+        lists.expired.push((at, key.to_owned()));
     }
 
     /// Whether `key` holds an entry that has expired. Only a leader
