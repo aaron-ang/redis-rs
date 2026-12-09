@@ -127,7 +127,7 @@ fn idmp_state(stream: &StreamRecord) -> Option<&Idmp> {
 /// as type `TYPE_STREAM_LISTPACKS_4`, which also holds the first ID, the
 /// greatest deleted ID and the count of entries ever added: here the
 /// oldest entry's ID, `0-0` and the length, as Redis assumes when it loads
-/// the older type. Then come the state's IIDs that have not expired.
+/// the older type. Then come every IID the state holds.
 fn write_stream(w: &mut impl Write, stream: &StreamRecord) -> Result<()> {
     let entries: Vec<_> = stream.entries().collect();
     let mut nodes = Vec::new();

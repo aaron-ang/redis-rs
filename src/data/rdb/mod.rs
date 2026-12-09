@@ -12,7 +12,7 @@ mod save;
 
 pub(super) use save::save;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -350,8 +350,11 @@ fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
         "Stream IDMP maxsize {max_size} out of range"
     );
     let mut producers = Vec::new();
+    let mut seen = HashSet::new();
     for _ in 0..read_len(r)? {
         let pid = read_bytes(r)?;
+        // As Redis, which fails to insert the producer a second time.
+        ensure!(seen.insert(pid.clone()), "Stream IDMP producer repeated");
         let mut iids = Vec::new();
         for _ in 0..read_len(r)? {
             iids.push((read_bytes(r)?, read_stream_id(r)?));
@@ -524,6 +527,18 @@ mod tests {
         // A stream that never used IDMP holds no state.
         let all = load(ALL_TYPES).unwrap();
         assert!(stream(&all, "s1").idmp().is_none());
+    }
+
+    #[test]
+    fn a_repeated_idmp_producer_is_corrupt() {
+        // Duration and maxsize 1, then two producers "p", each with IID
+        // "i" at 1-0, then both counters 0.
+        let producer = [1, b'p', 1, 1, b'i', 1, 0];
+        let section = [&[1, 1, 2][..], &producer, &producer, &[0, 0]].concat();
+        assert!(read_idmp(&mut &section[..]).is_err());
+        let section = [&[1, 1, 1][..], &producer, &[0, 0]].concat();
+        let idmp = read_idmp(&mut &section[..]).unwrap();
+        assert_eq!(idmp.find(b"p", b"i"), Some(StreamEntryId::new(1, 0)));
     }
 
     #[test]
