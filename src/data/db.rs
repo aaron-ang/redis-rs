@@ -191,17 +191,18 @@ pub enum ListEffect {
     /// An element popped from the head of `key` for a blocked `BLPOP`: an
     /// `LPOP key`.
     Popped(String),
-    /// An element popped for a blocked `BLPOP` that ended before taking
-    /// it, put back at the head of `key` behind `ahead`: the elements put
-    /// back before it that had been popped before it, so the list keeps
-    /// the order the elements were popped in. With none ahead, an
-    /// `LPUSH key value`; otherwise an `LPOP key n` of those `n` elements,
-    /// then an `LPUSH` of `value` and them, last first, inside `MULTI` and
-    /// `EXEC`.
+    /// Elements popped for blocked `BLPOP`s that ended before taking
+    /// them, put back at the head of `key`: the first `replaced` elements
+    /// of the list are replaced by `head`, which holds them and the
+    /// elements put back among them, so the list keeps the order the
+    /// elements were popped in. Elements put back one after another, with
+    /// nothing else in between, join one such change, so each is sent once.
+    /// With none replaced, an `LPUSH key` of `head`, last first; otherwise
+    /// an `LPOP key replaced`, then that `LPUSH`, inside `MULTI` and `EXEC`.
     Returned {
         key: String,
-        ahead: Vec<String>,
-        value: String,
+        replaced: usize,
+        head: VecDeque<String>,
     },
 }
 
@@ -410,6 +411,10 @@ pub struct Store {
     /// The position of the next pop for a waiter in the order of the pops
     /// from its key (see [`Served::pop`]).
     next_pop: Cell<u64>,
+    /// The [`Store::changes`] count when the last [`ListEffect::Returned`]
+    /// was recorded, so the next element put back can join it only if
+    /// nothing changed since.
+    returned_effect_at: Cell<u64>,
     /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting
     /// on a missing, deleted or expired stream wakes once it is created.
     /// Each waits for an entry after its ID.
@@ -418,8 +423,9 @@ pub struct Store {
     next_stream_wait: Cell<u64>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     /// Keys dropped on access because they had expired, not yet taken by
-    /// [`Store::take_expired`].
-    expired: RefCell<Vec<String>>,
+    /// [`Store::take_expired`], each with the number of list changes
+    /// recorded before it in `list_effects`.
+    expired: RefCell<Vec<(usize, String)>>,
     expiry_mode: Cell<ExpiryMode>,
     /// Drops large removed values off the command thread. Declared last, so
     /// it drops after the maps and its thread has nothing left to wait for.
@@ -689,6 +695,9 @@ impl Store {
                 .returned_runs()
                 .get(key)
                 .map_or(0, |run| run.partition_point(|&pop| pop < served.pop));
+            // The elements a change still open already holds need no copy.
+            let open = self.open_return(key);
+            let from = open.map_or(0, |len| len.min(at));
             let ahead = if at == 0 {
                 self.push_front(key, value.clone(), !served.had_expiry)
                     .then(Vec::new)
@@ -697,11 +706,15 @@ impl Store {
                 let put_back = |list: &mut ListRecord| {
                     let ahead: Vec<String> = (0..at).map_while(|_| list.pop_front()).collect();
                     debug_assert_eq!(ahead.len(), at, "the list holds the run");
-                    list.push_front(value.clone());
-                    for element in ahead.iter().rev() {
-                        list.push_front(element.clone());
+                    // Never so, but if it were, the change would not match.
+                    let copies = (ahead.len() == at).then(|| ahead[from..].to_vec());
+                    if copies.is_some() {
+                        list.push_front(value.clone());
                     }
-                    Ok((Some(ahead), true))
+                    for element in ahead.into_iter().rev() {
+                        list.push_front(element);
+                    }
+                    Ok((copies, true))
                 };
                 self.with_value_get_mut(key, put_back).ok().flatten()
             };
@@ -711,17 +724,64 @@ impl Store {
             self.returned_runs()
                 .entry(key.to_owned())
                 .or_default()
-                .insert(ahead.len(), served.pop);
-            self.list_effects
-                .borrow_mut()
-                .effects
-                .push(ListEffect::Returned {
+                .insert(at, served.pop);
+            let mut lists = self.list_effects.borrow_mut();
+            match (open, lists.effects.last_mut()) {
+                (Some(len), Some(ListEffect::Returned { replaced, head, .. })) => {
+                    if at <= len {
+                        head.insert(at, value);
+                    } else {
+                        // It goes behind elements put back by changes
+                        // already taken: they come off the list too.
+                        *replaced += at - len;
+                        head.extend(ahead);
+                        head.push_back(value);
+                    }
+                }
+                _ => lists.effects.push(ListEffect::Returned {
                     key: key.to_owned(),
-                    ahead,
-                    value,
-                });
+                    replaced: at,
+                    head: ahead.into_iter().chain([value]).collect(),
+                }),
+            }
+            drop(lists);
+            self.returned_effect_at.set(self.changes.get());
             self.serve_list(key);
         });
+    }
+
+    /// The length of the `head` of the last list change not yet taken, if
+    /// it put elements back at the head of `key` and nothing happened
+    /// since: no pop, no write and no key dropped on expiry. The list then
+    /// starts with that `head`, and an element put back now can join it.
+    fn open_return(&self, key: &str) -> Option<usize> {
+        let lists = self.list_effects.borrow();
+        let Some(ListEffect::Returned {
+            key: last, head, ..
+        }) = lists.effects.last()
+        else {
+            return None;
+        };
+        let expired_since = self
+            .expired
+            .borrow()
+            .last()
+            .is_some_and(|&(at, _)| at >= lists.effects.len());
+        (last == key && !expired_since && self.returned_effect_at.get() == self.changes.get())
+            .then_some(head.len())
+    }
+
+    /// Whether the list changes not yet taken put elements back and served
+    /// no waiter. Their propagation can then wait for other elements put
+    /// back to join them; a served waiter must instead learn where its pop
+    /// ends before it runs (see [`ListEffects::sent_at`]).
+    pub fn only_returns_pending(&self) -> bool {
+        let lists = self.list_effects.borrow();
+        lists.served.is_empty()
+            && lists
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, ListEffect::Returned { .. }))
     }
 
     /// Run `f` without counting its changes in [`Store::changes`]: those
@@ -801,7 +861,8 @@ impl Store {
     /// Record that `key` was dropped because it had expired.
     pub(super) fn expired_dropped(&self, key: &str) {
         self.notify_watchers(key);
-        self.expired.borrow_mut().push(key.to_owned());
+        let at = self.list_effects.borrow().effects.len();
+        self.expired.borrow_mut().push((at, key.to_owned()));
     }
 
     /// Whether `key` holds an entry that has expired. Only a leader
@@ -833,8 +894,12 @@ impl Store {
 
     /// The keys dropped on access because they had expired, since the last
     /// call. As in Redis, a leader propagates a `DEL` for each, so that a
-    /// replica or a replayed AOF, whose clock differs, drops them too.
-    pub fn take_expired(&self) -> Vec<String> {
+    /// replica or a replayed AOF, whose clock differs, drops them too. Each
+    /// comes with the number of list changes recorded before it, among
+    /// those [`Store::take_list_effects`] returns next, so a caller taking
+    /// both sends each `DEL` in its place: a list an element went back to
+    /// may expire before the change is sent.
+    pub fn take_expired(&self) -> Vec<(usize, String)> {
         std::mem::take(&mut *self.expired.borrow_mut())
     }
 
@@ -1677,6 +1742,25 @@ mod tests {
 
     use super::*;
 
+    /// A change putting `head` back at the head of `k` in place of its
+    /// first `replaced` elements.
+    fn returned(replaced: usize, head: &[&str]) -> ListEffect {
+        ListEffect::Returned {
+            key: "k".into(),
+            replaced,
+            head: head.iter().map(|&element| element.to_owned()).collect(),
+        }
+    }
+
+    /// The keys [`Store::take_expired`] returns, without their places.
+    fn expired_keys(store: &Store) -> Vec<String> {
+        store
+            .take_expired()
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect()
+    }
+
     #[test]
     fn xadd_rejects_other_types() {
         let store = Store::default();
@@ -1798,7 +1882,7 @@ mod tests {
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
                 store.set("k", Arc::from(&b"v"[..]), past);
                 store.serve_blocked_lists();
-                assert_eq!(store.take_expired(), ["k"]);
+                assert_eq!(expired_keys(&store), ["k"]);
                 tokio::task::yield_now().await;
                 assert!(!blocked.is_finished());
                 assert_eq!(waits.get(), 1);
@@ -1838,7 +1922,7 @@ mod tests {
                 store.set("s", Arc::from(&b"v"[..]), past);
                 tokio::task::yield_now().await;
                 assert_eq!(waits.get(), 2);
-                assert_eq!(store.take_expired(), ["s"]);
+                assert_eq!(expired_keys(&store), ["s"]);
                 blocked.abort();
             })
             .await;
@@ -2181,18 +2265,15 @@ mod tests {
                 let second = blocked_pop(&store, &["k"]).await;
                 store.rpush("k", &["a"]).unwrap();
                 store.serve_blocked_lists();
+                store.take_list_effects();
                 first.abort();
                 assert!(first.await.unwrap_err().is_cancelled());
+                // The waiter served must learn where its pop ends first.
+                assert!(!store.only_returns_pending());
                 assert_eq!(popped(second).await, ("k".to_owned(), "a".to_owned()));
-                let returned = ListEffect::Returned {
-                    key: "k".into(),
-                    ahead: vec![],
-                    value: "a".into(),
-                };
-                let popped = ListEffect::Popped("k".into());
                 assert_eq!(
                     store.take_list_effects().effects,
-                    [popped, returned, ListEffect::Popped("k".into())]
+                    [returned(0, &["a"]), ListEffect::Popped("k".into())]
                 );
             })
             .await;
@@ -2208,20 +2289,14 @@ mod tests {
                 let waiter = blocked_pop(&store, &["k"]).await;
                 store.rpush("k", &["a"]).unwrap();
                 store.serve_blocked_lists();
+                // Not yet taken, the pop served a waiter.
+                assert!(!store.only_returns_pending());
+                store.take_list_effects();
                 waiter.abort();
                 assert!(waiter.await.unwrap_err().is_cancelled());
                 assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
-                assert_eq!(
-                    store.take_list_effects().effects,
-                    [
-                        ListEffect::Popped("k".into()),
-                        ListEffect::Returned {
-                            key: "k".into(),
-                            ahead: vec![],
-                            value: "a".into()
-                        }
-                    ]
-                );
+                assert!(store.only_returns_pending());
+                assert_eq!(store.take_list_effects().effects, [returned(0, &["a"])]);
                 assert!(store.list_waiters.borrow().is_empty());
             })
             .await;
@@ -2269,7 +2344,7 @@ mod tests {
     /// Waiters served by one push and dropped before taking their elements
     /// all put them back: one putting its element back does not stop the
     /// others. They run, and so drop, the last served first, so each
-    /// element goes back to the head of the list on its own.
+    /// element goes back to the head of the list, and all join one change.
     #[tokio::test]
     async fn waiters_served_together_and_dropped_all_return_their_elements() {
         let store = Rc::new(Store::default());
@@ -2288,45 +2363,51 @@ mod tests {
                     assert!(waiter.await.unwrap_err().is_cancelled());
                 }
                 assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b", "c"]);
-                let returned = |value: &str| ListEffect::Returned {
-                    key: "k".into(),
-                    ahead: vec![],
-                    value: value.into(),
-                };
                 let popped = || ListEffect::Popped("k".into());
                 assert_eq!(
                     store.take_list_effects().effects,
-                    [
-                        popped(),
-                        popped(),
-                        popped(),
-                        returned("c"),
-                        returned("b"),
-                        returned("a"),
-                    ]
+                    [popped(), popped(), popped(), returned(0, &["a", "b", "c"])]
                 );
             })
             .await;
     }
 
     /// Apply list changes recorded for propagation to `replica` as the
-    /// frames sent for them do: an `LPOP` of the elements ahead, if any,
-    /// then an `LPUSH` of the element and them, last first.
+    /// frames sent for them do: an `LPOP` of the elements replaced, if
+    /// any, then an `LPUSH` of the new head, last first.
     fn replay(replica: &Store, effects: &[ListEffect]) {
-        for effect in effects {
+        replay_with_dels(replica, effects, &[]);
+    }
+
+    /// [`replay`], with a `DEL` for each key in `expired` (as
+    /// [`Store::take_expired`] returns them) in its place among `effects`.
+    fn replay_with_dels(replica: &Store, effects: &[ListEffect], expired: &[(usize, String)]) {
+        let del = |index: usize| {
+            for (_, key) in expired.iter().filter(|&&(at, _)| at == index) {
+                replica.del(&[key.as_str()]);
+            }
+        };
+        for (index, effect) in effects.iter().enumerate() {
+            del(index);
             match effect {
                 ListEffect::Popped(key) => drop(replica.lpop(key, 1).unwrap()),
-                ListEffect::Returned { key, ahead, value } => {
-                    if !ahead.is_empty() {
-                        assert_eq!(&replica.lpop(key, ahead.len()).unwrap(), ahead);
+                ListEffect::Returned {
+                    key,
+                    replaced,
+                    head,
+                } => {
+                    if *replaced > 0 {
+                        // They go back in the same order, among the others.
+                        let popped = replica.lpop(key, *replaced).unwrap();
+                        let mut rest = head.iter();
+                        assert!(popped.iter().all(|p| rest.any(|h| h == p)), "{popped:?}");
                     }
-                    let pushed: Vec<&str> = std::iter::once(value.as_str())
-                        .chain(ahead.iter().rev().map(String::as_str))
-                        .collect();
+                    let pushed: Vec<&str> = head.iter().rev().map(String::as_str).collect();
                     replica.lpush(key, &pushed).unwrap();
                 }
             }
         }
+        del(effects.len());
     }
 
     /// A `BLPOP` on `keys` that waits forever, polled until it blocks, so
@@ -2343,14 +2424,13 @@ mod tests {
     /// Three waiters served from one key and dropped before taking their
     /// elements, in any order, leave the list in the order it was popped
     /// in, and the changes recorded for propagation leave a replica with
-    /// the same list.
+    /// the same list. Put back with nothing in between, the elements join
+    /// one change, so each is sent once, whatever the order. When the
+    /// changes are taken after the first, as when they are propagated, the
+    /// next change replaces the elements put back before it that must stay
+    /// ahead.
     #[tokio::test]
     async fn dropped_waiters_return_their_elements_in_the_order_popped() {
-        let returned = |value: &str, ahead: &[&str]| ListEffect::Returned {
-            key: "k".into(),
-            ahead: ahead.iter().map(|&a| a.to_owned()).collect(),
-            value: value.into(),
-        };
         let popped = || ListEffect::Popped("k".into());
         let orders = [
             [0, 1, 2],
@@ -2360,47 +2440,92 @@ mod tests {
             [2, 0, 1],
             [2, 1, 0],
         ];
-        for order in orders {
-            let store = Store::default();
-            let replica = Store::default();
-            let mut waiters = Vec::new();
-            for _ in 0..3 {
-                waiters.push(Some(pending_pop(&store, &["k"]).await));
-            }
-            store.rpush("k", &["a", "b", "c", "d"]).unwrap();
-            replica.rpush("k", &["a", "b", "c", "d"]).unwrap();
-            store.serve_blocked_lists();
-            for index in order {
-                drop(waiters[index].take());
-            }
-            let effects = store.take_list_effects().effects;
-            replay(&replica, &effects);
-            assert_eq!(
-                store.lrange("k", 0, -1).unwrap(),
-                ["a", "b", "c", "d"],
-                "{order:?}"
-            );
-            assert_eq!(
-                replica.lrange("k", 0, -1).unwrap(),
-                ["a", "b", "c", "d"],
-                "{order:?}"
-            );
-            // The worst order for a plain `LPUSH` of each: the first popped
-            // goes back first, and each later one goes behind those before.
-            if order == [0, 1, 2] {
+        for taken_between in [false, true] {
+            for order in orders {
+                let what = format!("{order:?} {taken_between}");
+                let store = Store::default();
+                let replica = Store::default();
+                let mut waiters = Vec::new();
+                for _ in 0..3 {
+                    waiters.push(Some(pending_pop(&store, &["k"]).await));
+                }
+                store.rpush("k", &["a", "b", "c", "d"]).unwrap();
+                replica.rpush("k", &["a", "b", "c", "d"]).unwrap();
+                store.serve_blocked_lists();
+                let mut effects = Vec::new();
+                for (i, index) in order.into_iter().enumerate() {
+                    drop(waiters[index].take());
+                    if taken_between && i == 0 {
+                        effects.push(store.take_list_effects().effects);
+                    }
+                }
+                effects.push(store.take_list_effects().effects);
+                for effects in &effects {
+                    replay(&replica, effects);
+                }
                 assert_eq!(
-                    effects,
-                    [
-                        popped(),
-                        popped(),
-                        popped(),
-                        returned("a", &[]),
-                        returned("b", &["a"]),
-                        returned("c", &["a", "b"]),
-                    ]
+                    store.lrange("k", 0, -1).unwrap(),
+                    ["a", "b", "c", "d"],
+                    "{what}"
                 );
+                assert_eq!(
+                    replica.lrange("k", 0, -1).unwrap(),
+                    ["a", "b", "c", "d"],
+                    "{what}"
+                );
+                if !taken_between {
+                    assert_eq!(
+                        effects,
+                        [vec![
+                            popped(),
+                            popped(),
+                            popped(),
+                            returned(0, &["a", "b", "c"])
+                        ]],
+                        "{what}"
+                    );
+                } else if order == [1, 0, 2] {
+                    // `c` goes behind `b`, put back by the change taken.
+                    assert_eq!(
+                        effects,
+                        [
+                            vec![popped(), popped(), popped(), returned(0, &["b"])],
+                            vec![returned(1, &["a", "b", "c"])],
+                        ]
+                    );
+                }
             }
         }
+    }
+
+    /// An element put back into a list with an expiry, which then expires
+    /// before the change is propagated, has its `DEL` recorded after the
+    /// change: replayed in that order, a replica ends without the key, as
+    /// the store does. A `DEL` sent first would leave it a list.
+    #[tokio::test]
+    async fn a_list_that_expires_after_an_element_goes_back_is_deleted_after() {
+        let store = Store::default();
+        let replica = Store::default();
+        let waiter = pending_pop(&store, &["k"]).await;
+        store.rpush("k", &["a", "b"]).unwrap();
+        replica.rpush("k", &["a", "b"]).unwrap();
+        let expire_at = |store: &Store, at: u64| {
+            store.entries.borrow_mut().get_mut("k").unwrap().expiry = NonZeroU64::new(at);
+        };
+        expire_at(&store, u64::MAX);
+        store.serve_blocked_lists();
+        replay(&replica, &store.take_list_effects().effects);
+        drop(waiter);
+        assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+        // It expires, and a read drops it, before the change is taken.
+        expire_at(&store, 1);
+        assert_eq!(store.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
+        let expired = store.take_expired();
+        let effects = store.take_list_effects().effects;
+        assert_eq!(effects, [returned(0, &["a"])]);
+        replay_with_dels(&replica, &effects, &expired);
+        assert_eq!(replica.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(expired, [(1, "k".to_owned())]);
     }
 
     /// An element put back is served again with its place in the order of
@@ -3080,7 +3205,7 @@ mod tests {
         store.set_expiry_mode(ExpiryMode::Drop);
         assert!(!read(&store));
         assert_eq!(store.db_size(), 0);
-        assert_eq!(store.take_expired(), ["k"]);
+        assert_eq!(expired_keys(&store), ["k"]);
     }
 
     #[test]
@@ -3103,7 +3228,7 @@ mod tests {
         store.set_expiry_mode(ExpiryMode::Drop);
         assert_eq!(store.llen("l").unwrap(), 0);
         assert_eq!(store.db_size(), 0);
-        assert_eq!(store.take_expired(), ["l"]);
+        assert_eq!(expired_keys(&store), ["l"]);
     }
 
     #[test]
@@ -3197,7 +3322,7 @@ mod tests {
             insert(&store, "k", big_list(), expired);
             path(&store);
             assert!(store.lazy_free.is_started());
-            assert_eq!(store.take_expired(), ["k"]);
+            assert_eq!(expired_keys(&store), ["k"]);
         }
     }
 

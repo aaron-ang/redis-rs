@@ -309,6 +309,7 @@ impl Server {
                     // for its query buffer, gets no replies, and the
                     // requests it sent after are not run. Replies
                     // before a blocking command are sent before it runs.
+                    self.propagate_returns().await;
                     if let Some(aof) = &self.config.aof {
                         // An element it put back, already visible to other
                         // clients, must not wait for a later write to be
@@ -534,9 +535,31 @@ impl Server {
         response
     }
 
-    /// See [`Log::propagate`].
+    /// See [`Log::propagate`]. A client that has hung up leaves what is
+    /// left to [`propagate_returns`](Self::propagate_returns).
     fn propagate(&mut self, frame: Option<Cow<'_, [u8]>>) {
+        if self.hung_up && frame.is_none() {
+            return;
+        }
         self.log.propagate(&self.config, frame);
+    }
+
+    /// Propagate what a client that has hung up left, such as the element
+    /// its `BLPOP` put back. The clients served with it by one push have
+    /// all been woken by then, and those that are gone too put their
+    /// elements back when they run. So it first lets them run, and their
+    /// elements join one change to the list (see [`ListEffect::Returned`]),
+    /// sent once, rather than one change each that resends those before
+    /// it. Any other client that runs meanwhile sends the change first,
+    /// with its own command. If a waiter was served from the elements put
+    /// back, the change goes now: that waiter must not run before its pop
+    /// is sent. A replica sends it now too, as its AOF may be rewritten
+    /// from a snapshot meanwhile, which would then hold it twice.
+    async fn propagate_returns(&mut self) {
+        if self.config.role == ReplicaType::Leader && self.config.store.only_returns_pending() {
+            tokio::task::yield_now().await;
+        }
+        self.log.propagate(&self.config, None);
     }
 
     // GET key
@@ -913,6 +936,14 @@ impl Server {
     /// is now a replica, until it closes.
     async fn start_replication(&mut self, psync: &Psync) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
+        // A client that hung up may not have sent the elements it put back
+        // yet (see `propagate_returns`): they go out before this replica's
+        // feed starts, or before a snapshot holds them, so it gets each once.
+        self.log.propagate(&self.config, None);
+        if let Some(aof) = &self.config.aof {
+            // Visible to other clients, they must not wait for a later write.
+            let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
+        }
         if let Some((id, feed)) = hub.partial_sync(&psync.replid, psync.offset) {
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
@@ -1530,9 +1561,9 @@ fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
 }
 
 /// `DEL key [key ...]`, RESP-encoded.
-fn del_frame(keys: &[String]) -> Vec<u8> {
+fn del_frame<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
     let parts = std::iter::once("DEL")
-        .chain(keys.iter().map(String::as_str))
+        .chain(keys.into_iter().map(String::as_str))
         .map(|part| Value::Bulk(part.to_owned()))
         .collect();
     Value::Array(parts).encode()
@@ -1547,23 +1578,27 @@ fn lpop_frame(key: &str) -> Vec<u8> {
 fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
     match effect {
         ListEffect::Popped(key) => lpop_frame(key),
-        ListEffect::Returned { key, ahead, value } => {
-            // Replicas hold the same list: the elements ahead come off its
-            // head and go back with `value` behind them. `LPUSH` puts its
-            // last argument first, so they go in reverse.
-            let push = ["LPUSH", key, value]
+        ListEffect::Returned {
+            key,
+            replaced,
+            head,
+        } => {
+            // Replicas hold the same list: the elements replaced come off
+            // its head and go back with those put back among them. `LPUSH`
+            // puts its last argument first, so they go in reverse.
+            let push = ["LPUSH", key]
                 .into_iter()
-                .chain(ahead.iter().rev().map(String::as_str))
+                .chain(head.iter().rev().map(String::as_str))
                 .map(|part| Value::Bulk(part.to_owned()))
                 .collect();
             let push = Value::Array(push).encode();
-            if ahead.is_empty() {
+            if *replaced == 0 {
                 return push;
             }
             // Inside `MULTI` and `EXEC`, as Redis wraps what must apply as
             // one: an AOF cut between the two is reverted on load, rather
-            // than losing the elements ahead.
-            let pop = ["LPOP", key, &ahead.len().to_string()]
+            // than losing the elements replaced.
+            let pop = ["LPOP", key, &replaced.to_string()]
                 .map(|part| Value::Bulk(part.to_owned()))
                 .into();
             let mut frame = Value::Array(vec![Value::Bulk("MULTI".into())]).encode();
@@ -2094,27 +2129,40 @@ impl Log {
         let is_write = frame.is_some();
         let frame = match frame {
             _ if !expired.is_empty() || !lists.effects.is_empty() => {
-                // The `DEL`s go first: putting an element back may replace
-                // an expired list, recording its `DEL` after the `LPUSH`
-                // it must precede. A list put back has no expiry, so no `DEL`
-                // can follow it, and one that follows a pop leaves the key
-                // gone in either order.
-                let mut prefix = if expired.is_empty() {
-                    Vec::new()
-                } else if self.exec.is_some() {
-                    // One `DEL` per key, as Redis sends inside a
-                    // transaction, so each counts toward its wrap.
-                    expired
-                        .iter()
-                        .flat_map(|key| del_frame(std::slice::from_ref(key)))
-                        .collect()
-                } else {
-                    del_frame(&expired)
-                };
-                dels_end = prefix.len();
-                for effect in &lists.effects {
-                    prefix.extend(list_effect_frame(effect));
-                    ends.push(prefix.len());
+                // Each `DEL` goes in its place among the list changes, as
+                // the store made them. Putting an element back may replace
+                // an expired list, so its `DEL` must precede the `LPUSH`.
+                // A list an element went back to keeps its expiry, and may
+                // expire before this runs, so its `DEL` must follow: sent
+                // first, it would leave replicas and the AOF a list the
+                // leader no longer has.
+                let mut prefix = Vec::new();
+                let mut dels = expired.as_slice();
+                for index in 0..=lists.effects.len() {
+                    // Places past the changes taken count as the last.
+                    let here = if index == lists.effects.len() {
+                        dels.len()
+                    } else {
+                        dels.partition_point(|&(at, _)| at <= index)
+                    };
+                    let (now, rest) = dels.split_at(here);
+                    dels = rest;
+                    if !now.is_empty() {
+                        if self.exec.is_some() {
+                            // One `DEL` per key, as Redis sends inside a
+                            // transaction, so each counts toward its wrap.
+                            for (_, key) in now {
+                                prefix.extend(del_frame([key]));
+                            }
+                        } else {
+                            prefix.extend(del_frame(now.iter().map(|(_, key)| key)));
+                        }
+                        dels_end = prefix.len();
+                    }
+                    if let Some(effect) = lists.effects.get(index) {
+                        prefix.extend(list_effect_frame(effect));
+                        ends.push(prefix.len());
+                    }
                 }
                 prefix.extend_from_slice(frame.as_deref().unwrap_or_default());
                 Cow::Owned(prefix)
