@@ -109,6 +109,8 @@ struct Outbox {
     queued: Cell<usize>,
     /// Bytes taken from `queue` that the connection is writing itself.
     writing: Cell<usize>,
+    /// Bytes taken from `queue` into the replies of the batch being run.
+    held: Cell<usize>,
     /// For a connection whose writes are queued elsewhere, the bytes
     /// handed over that are not yet written.
     unwritten: Option<Box<dyn Fn() -> usize>>,
@@ -123,7 +125,7 @@ impl Outbox {
     /// Output waiting for the subscriber: what its socket has not taken.
     fn pending(&self) -> usize {
         let unwritten = self.unwritten.as_ref().map_or(0, |unwritten| unwritten());
-        self.queued.get() + self.writing.get() + unwritten
+        self.queued.get() + self.writing.get() + self.held.get() + unwritten
     }
 
     fn push(&self, message: Bytes, now: Instant) {
@@ -211,6 +213,7 @@ impl Subscriber {
             queue: RefCell::default(),
             queued: Cell::new(0),
             writing: Cell::new(0),
+            held: Cell::new(0),
             unwritten,
             soft_since: Cell::new(None),
             closed: Cell::new(false),
@@ -300,6 +303,27 @@ impl Subscriber {
     /// The bytes last taken have been written, or handed over.
     pub fn written(&self) {
         self.outbox.writing.set(0);
+    }
+
+    /// Take every message waiting, encoded, to go out with the replies of
+    /// the batch being run. They count toward the limit until
+    /// [`Subscriber::replies_written`].
+    #[must_use]
+    pub fn take_all(&self) -> Vec<u8> {
+        let outbox = &self.outbox;
+        let mut bytes = Vec::with_capacity(outbox.queued.get());
+        for message in outbox.queue.borrow_mut().drain(..) {
+            bytes.extend_from_slice(&message);
+        }
+        outbox.queued.set(0);
+        outbox.held.set(outbox.held.get() + bytes.len());
+        bytes
+    }
+
+    /// The replies of the batch, and the messages taken into them, have
+    /// been written, or handed over.
+    pub fn replies_written(&self) {
+        self.outbox.held.set(0);
     }
 }
 

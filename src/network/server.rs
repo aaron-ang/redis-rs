@@ -69,7 +69,7 @@ enum Response {
     /// Several top-level replies, e.g. one per channel for SUBSCRIBE.
     Many(Vec<Value>),
     /// Encoded messages a subscriber had waiting, then the reply that
-    /// ended its subscriptions.
+    /// ended some of its subscriptions.
     Messages(Vec<u8>, Box<Response>),
     /// One array of replies, for EXEC.
     Array(Vec<Response>),
@@ -355,7 +355,10 @@ impl Server {
             if let ClientMode::Subscribed { subscriber } = &self.mode {
                 // A subscriber closed while its replies wait is closed now.
                 tokio::select! {
-                    finished = self.conn.finish_batch(&mut out, &mut requests) => finished?,
+                    finished = self.conn.finish_batch(&mut out, &mut requests) => {
+                        finished?;
+                        subscriber.replies_written();
+                    }
                     () = subscriber.closed() => {
                         self.forward_messages(&Event::Closed, 0).await?;
                         return Ok(());
@@ -1217,33 +1220,26 @@ impl Server {
             replies.push(response);
         }
 
-        if subscriber.channels().is_empty() {
-            if subscriber.is_closed() {
-                // Closed for its output limit while this ran: it must not
-                // live on as a client that is not subscribed.
-                eprintln!("Client closed for overcoming of output buffer limits");
-                self.conn.abort();
-                self.hung_up = true;
-                return Ok(Response::Many(Vec::new()));
-            }
-            // Messages published before this ran still go out, ahead of
-            // its reply, as Redis already has them in the output buffer.
-            let mut messages = Vec::new();
-            loop {
-                let chunk = subscriber.take();
-                if chunk.is_empty() {
-                    break;
-                }
-                messages.extend_from_slice(&chunk);
-            }
-            self.mode = ClientMode::Normal;
-            if !messages.is_empty() {
-                let replies = Box::new(Response::Many(replies));
-                return Ok(Response::Messages(messages, replies));
-            }
+        if subscriber.is_closed() {
+            // Closed for its output limit while this ran: it must not
+            // live on, least of all as a client that is not subscribed.
+            eprintln!("Client closed for overcoming of output buffer limits");
+            self.conn.abort();
+            self.hung_up = true;
+            return Ok(Response::Many(Vec::new()));
         }
-
-        Ok(Response::Many(replies))
+        // Messages published before this ran go out ahead of its reply, as
+        // Redis already has them in the output buffer, so none arrives
+        // from a channel after the reply that ends its subscription.
+        let messages = subscriber.take_all();
+        if subscriber.channels().is_empty() {
+            self.mode = ClientMode::Normal;
+        }
+        if messages.is_empty() {
+            return Ok(Response::Many(replies));
+        }
+        let replies = Box::new(Response::Many(replies));
+        Ok(Response::Messages(messages, replies))
     }
 
     /// As in Redis with `replica-read-only yes`: a replica's data comes
