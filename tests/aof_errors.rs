@@ -209,6 +209,7 @@ async fn reads_do_no_aof_io_while_it_fails() {
     }
     // Only the once-a-second retry may have run meanwhile.
     assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
+    client.finish().await;
 }
 
 #[tokio::test]
@@ -236,6 +237,8 @@ async fn a_replica_syncs_once_the_leaders_aof_recovers() {
         }
         assert!(Instant::now() < deadline, "the replica never synced");
     }
+    client.finish().await;
+    reader.finish().await;
 }
 
 #[tokio::test]
@@ -289,6 +292,7 @@ async fn writes_get_misconf_until_the_aof_can_be_written() {
         "{contents:?}"
     );
     assert_eq!(middle.matches("\r\n").count(), 11, "{contents:?}");
+    client.finish().await;
 }
 
 #[tokio::test]
@@ -309,6 +313,8 @@ async fn exec_is_discarded_when_the_aof_fails_after_queuing() {
         ))
     );
     assert_eq!(client.call(&["GET", "a"]).await, Value::Null);
+    client.finish().await;
+    other.finish().await;
 }
 
 #[tokio::test]
@@ -326,6 +332,7 @@ async fn buffered_writes_land_without_another_command() {
         assert!(Instant::now() < deadline, "never retried");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    client.finish().await;
 }
 
 #[tokio::test]
@@ -342,6 +349,7 @@ async fn always_replies_misconf_to_the_write_that_failed() {
         sink.contents(),
         [frame(&["SET", "a", "1"]), frame(&["SET", "b", "2"])].concat()
     );
+    client.finish().await;
 }
 
 #[test]
@@ -427,4 +435,5 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
         ]
         .concat()
     );
+    client.finish().await;
 }
