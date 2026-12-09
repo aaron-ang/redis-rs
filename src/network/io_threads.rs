@@ -976,10 +976,14 @@ async fn run_socket(
     // Writes wait here, so the socket is still read while one is under way:
     // a replica's acknowledgements are not held up by a long write to it.
     let to_write = Queue::default();
-    // Replies queued or being written. Like Redis, no more requests are
-    // read while replies wait, so a client that does not read them cannot
-    // grow them without bound. Pushed bytes are bounded by `MAX_UNWRITTEN`.
+    // Replies queued or being written. No more requests are parsed while
+    // replies wait, so a client that does not read them cannot grow them
+    // without bound, unless its replies are limited: then, as Redis keeps
+    // reading it, it is closed once they pass the limit. Pushed bytes are
+    // bounded by `MAX_UNWRITTEN`.
     let replies = Cell::new(0_usize);
+    // The reply being written waits for the socket to take it.
+    let stalled = Cell::new(false);
     let reply_written = Notify::new();
     let read = async {
         let mut batch = Vec::new();
@@ -991,12 +995,20 @@ async fn run_socket(
         let mut full = false;
         loop {
             // Parse the next batch only once the command thread can take it
-            // and replies have drained. Otherwise only buffer what arrives,
-            // so a close is still seen: while a command blocks, behind a
-            // reply the client does not read, or after a read error. A
-            // client that has not authenticated is read one batch at a
-            // time: see `may_parse`.
-            let parse = reading && credit && replies.get() == 0 && reader.may_parse();
+            // and replies have drained, or, for a client whose replies are
+            // limited, wait for a socket that will not take them. Otherwise
+            // only buffer what arrives, so a close is still seen: while a
+            // command blocks, behind a reply the client does not read, or
+            // after a read error. A client that has not authenticated is
+            // read one batch at a time: see `may_parse`.
+            let drained = replies.get() == 0;
+            let parse = reading
+                && credit
+                && reader.may_parse()
+                && (drained || (stalled.get() && reader.output_limited()));
+            if parse {
+                reader.set_output_pending(!drained);
+            }
             tokio::select! {
                 // One future, as both reads need the reader.
                 read = async {
@@ -1071,7 +1083,14 @@ async fn run_socket(
             }
         }
     };
-    let write = write_queued(&to_write, &mut writer, &replies, &reply_written, unwritten);
+    let write = write_queued(
+        &to_write,
+        &mut writer,
+        &replies,
+        &stalled,
+        &reply_written,
+        unwritten,
+    );
     tokio::pin!(write);
     tokio::select! {
         // Reads first, so a reply queued in this pass is written in it too.
@@ -1082,22 +1101,42 @@ async fn run_socket(
 }
 
 /// Write what the socket task queues until the queue closes or a write
-/// fails, counting down `replies` and `unwritten` as they go out.
+/// fails, counting down `replies` and `unwritten` as they go out. Sets
+/// `stalled` while a reply waits for the socket to take it, and tells
+/// `reply_written` when that starts, as well as when a reply is written.
 async fn write_queued(
     to_write: &Queue<ToSocket>,
     writer: &mut connection::Writer<'_>,
     replies: &Cell<usize>,
+    stalled: &Cell<bool>,
     reply_written: &Notify,
     unwritten: &Unwritten,
 ) {
     while let Some(msg) = to_write.recv().await {
         let written = match msg {
             ToSocket::Reply(reply, _requests) => {
-                let written = writer.write_reply(&reply).await;
+                // Unconstrained, so a socket with room takes the write at
+                // once: it is pending only while the socket is full.
+                let write = tokio::task::unconstrained(writer.write_reply(&reply));
+                let mut write = std::pin::pin!(write);
+                let written = poll_fn(|cx| {
+                    let poll = std::future::Future::poll(write.as_mut(), cx);
+                    if poll.is_pending() && !stalled.replace(true) {
+                        reply_written.notify_one();
+                    }
+                    poll
+                })
+                .await;
+                stalled.set(false);
                 replies.set(replies.get() - 1);
                 reply_written.notify_one();
+                // Out of the write, so other sockets on this thread still
+                // get their turn while this one takes reply after reply.
+                tokio::task::consume_budget().await;
                 written
             }
+            // Never sent to a client whose replies are limited, which only
+            // a stalled reply lets be read on: see `run_socket`.
             ToSocket::Bytes(bytes) => {
                 let written = writer.write_all(&bytes).await;
                 let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
