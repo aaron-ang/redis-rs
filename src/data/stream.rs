@@ -39,22 +39,29 @@ impl StreamRecord {
 
     /// A stream restored from a snapshot, from its entries in increasing ID
     /// order. `last_entry_id` may be past the newest entry if entries were
-    /// deleted, so new IDs keep increasing. A `last_entry_id` before the
-    /// newest entry, as only a damaged file could hold, is raised to it, so
-    /// that an `XADD` cannot append an ID out of order.
+    /// deleted, so new IDs keep increasing.
+    ///
+    /// # Errors
+    /// Returns an error if `last_entry_id` is before the newest entry, as
+    /// only a damaged file holds, since an `XADD` between the two would then
+    /// append an entry out of order.
     pub(super) fn from_entries(
         entries: impl IntoIterator<Item = (StreamEntryId, StreamFields)>,
         last_entry_id: StreamEntryId,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut stream = Self::new();
         for (id, fields) in entries {
             debug_assert!(stream.last_id().is_none_or(|last| last < id));
             stream.push(id, fields);
         }
-        stream.last_entry_id = stream
-            .last_id()
-            .map_or(last_entry_id, |id| id.max(last_entry_id));
-        stream
+        if let Some(newest) = stream.last_id() {
+            anyhow::ensure!(
+                newest <= last_entry_id,
+                "Stream last ID {last_entry_id} is before its newest entry {newest}"
+            );
+        }
+        stream.last_entry_id = last_entry_id;
+        Ok(stream)
     }
 
     pub fn len(&self) -> usize {
@@ -415,7 +422,7 @@ mod tests {
     #[test]
     fn from_entries_keeps_a_last_id_past_the_newest_entry() {
         let entries = (1..=300).map(|i| (StreamEntryId::new(i, 0), vec![]));
-        let mut stream = StreamRecord::from_entries(entries, StreamEntryId::new(500, 0));
+        let mut stream = StreamRecord::from_entries(entries, StreamEntryId::new(500, 0)).unwrap();
         check(&stream);
         assert_eq!(stream.len(), 300);
         assert!(stream.xadd("400-0", vec![]).is_err());
@@ -428,13 +435,11 @@ mod tests {
     }
 
     #[test]
-    fn from_entries_raises_a_last_id_before_the_newest_entry() {
-        let entries = (1..=300).map(|i| (StreamEntryId::new(i, 0), vec![]));
-        let mut stream = StreamRecord::from_entries(entries, StreamEntryId::new(100, 0));
-        assert_eq!(stream.last_entry_id(), StreamEntryId::new(300, 0));
-        assert!(stream.xadd("200-0", vec![]).is_err());
-        assert!(stream.xadd("300-1", vec![]).is_ok());
-        check(&stream);
+    fn from_entries_rejects_a_last_id_before_the_newest_entry() {
+        let entries = || (1..=300).map(|i| (StreamEntryId::new(i, 0), vec![]));
+        assert!(StreamRecord::from_entries(entries(), StreamEntryId::new(100, 0)).is_err());
+        assert!(StreamRecord::from_entries(entries(), StreamEntryId::new(300, 0)).is_ok());
+        assert!(StreamRecord::from_entries([], StreamEntryId::new(1, 0)).is_ok());
     }
 
     #[test]

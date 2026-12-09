@@ -240,7 +240,7 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
     if value_type >= TYPE_STREAM_LISTPACKS_4 {
         skip_idempotency_records(r)?;
     }
-    Ok(StreamRecord::from_entries(entries, last_id))
+    StreamRecord::from_entries(entries, last_id)
 }
 
 fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {
