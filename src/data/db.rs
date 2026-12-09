@@ -29,7 +29,7 @@ use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
-use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
+use super::stream::{until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, XAddId};
 
 /// A stored value. Every variant is behind an `Arc`, so a snapshot (see
 /// [`Store::snapshot`]) copies a pointer per key instead of the data. The
@@ -1033,15 +1033,10 @@ impl Store {
     }
 
     /// # Errors
-    /// Returns `WrongType` or an invalid entry ID error.
-    pub fn add_stream_entry(
-        &self,
-        key: &str,
-        entry_id: &str,
-        values: StreamFields,
-    ) -> Result<StreamEntryId> {
+    /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
+    pub fn xadd(&self, key: &str, entry_id: XAddId, values: StreamFields) -> Result<StreamEntryId> {
         let id = self.with_value_mut(key, |stream: &mut StreamRecord| {
-            Ok((stream.xadd(entry_id, values)?, true))
+            Ok((stream.add(entry_id, values)?, true))
         })?;
         // A replica may append the leader's entry to a stream that expired
         // here but whose `DEL` has not arrived, or the stream may expire
@@ -1049,6 +1044,20 @@ impl Store {
         // finds the stream missing, and keeps waiting.
         self.notify_stream_waiters(key, id);
         Ok(id)
+    }
+
+    /// `xadd` with the ID as `XADD` spells it.
+    ///
+    /// # Errors
+    /// Returns `InvalidStreamId`, or an error from `xadd`.
+    #[cfg(test)]
+    pub fn add_stream_entry(
+        &self,
+        key: &str,
+        entry_id: &str,
+        values: StreamFields,
+    ) -> Result<StreamEntryId> {
+        self.xadd(key, entry_id.parse()?, values)
     }
 
     /// Wake every `XREAD` on `key` waiting for an entry after its start,
@@ -1083,24 +1092,32 @@ impl Store {
         Ok(Some(stream.xrange(start, StreamEntryId::MAX, true)))
     }
 
+    /// The entries of the stream at `key` from the `start` bound to the
+    /// `end` bound, as `XRANGE` takes them, newest first if `rev`, as
+    /// `XREVRANGE` returns them. A missing key has none.
+    ///
     /// # Errors
-    /// Returns `WrongType` or `KeyNotFound` if the key is missing or not a stream.
+    /// Returns an error from `StreamEntryId::parse_range`, checked first as
+    /// in Redis, or `WrongType` if the key holds a non-stream value.
     pub fn get_range_stream_entries(
         &self,
         key: &str,
         start: &str,
         end: &str,
+        rev: bool,
     ) -> Result<StreamValue> {
-        let start = StreamEntryId::parse_start_range(start)?;
-        let end = StreamEntryId::parse_end_range(end)?;
-
-        let entry = self
-            .live(key)
-            .ok_or_else(|| anyhow::anyhow!(RedisError::KeyNotFound))?;
+        let (start, end) = StreamEntryId::parse_range(start, end)?;
+        let Some(entry) = self.live(key) else {
+            return Ok(StreamValue::default());
+        };
         let Value::Stream(stream) = &entry.value else {
             bail!(RedisError::WrongType);
         };
-        Ok(stream.xrange(start, end, false))
+        let mut entries = stream.xrange(start, end, false);
+        if rev {
+            entries.reverse();
+        }
+        Ok(entries)
     }
 
     /// The entries of each `(key, start)` in `streams` after its start, in
@@ -1111,8 +1128,9 @@ impl Store {
     /// caller can propagate keys found expired meanwhile.
     ///
     /// # Errors
-    /// Returns `WrongType` if a key holds a non-stream value, an invalid
-    /// entry ID error, or what `before_wait` returns.
+    /// Returns `WrongType` if a key holds a non-stream value,
+    /// `InvalidStreamId` from `StreamEntryId::parse_strict`, or what
+    /// `before_wait` returns.
     pub async fn get_bulk_stream_entries<'k>(
         &self,
         streams: &[(&'k str, &str)],
@@ -1128,17 +1146,21 @@ impl Store {
         let mut pending: Map<&str, StreamEntryId> = Map::default();
         for &(key, start_id) in streams {
             // An expired stream reads as missing, like one never created.
-            let start = if start_id == "$" {
-                match self.live(key).as_deref() {
-                    Some(Entry {
-                        value: Value::Stream(stream),
-                        ..
-                    }) => stream.last_entry_id(),
-                    Some(_) => bail!(RedisError::WrongType),
-                    None => StreamEntryId::default(),
-                }
+            // As in Redis, the key's type is checked before its ID is
+            // parsed.
+            let last = match self.live(key).as_deref() {
+                Some(Entry {
+                    value: Value::Stream(stream),
+                    ..
+                }) => stream.last_entry_id(),
+                Some(_) => bail!(RedisError::WrongType),
+                None => StreamEntryId::default(),
+            };
+            // Redis compares the ID as a C string, which ends at a NUL.
+            let start = if until_nul(start_id) == "$" {
+                last
             } else {
-                StreamEntryId::parse_start_range(start_id)?
+                StreamEntryId::parse_strict(start_id)?
             };
             starts.push((key, start));
             match self.stream_entries_after(key, start)? {
@@ -3017,19 +3039,23 @@ mod tests {
         });
         time("XRANGE of 100 entries", N / 10, || {
             for _ in 0..N / 10 {
-                store.get_range_stream_entries("s", "-", "100-1").unwrap();
+                store
+                    .get_range_stream_entries("s", "-", "100-1", false)
+                    .unwrap();
             }
         });
         time("XRANGE of 100 entries from the middle", N / 10, || {
             for _ in 0..N / 10 {
                 store
-                    .get_range_stream_entries("s", "500000", "500099-1")
+                    .get_range_stream_entries("s", "500000", "500099-1", false)
                     .unwrap();
             }
         });
         time("XRANGE of the last entry", N, || {
             for _ in 0..N {
-                store.get_range_stream_entries("s", "1000000", "+").unwrap();
+                store
+                    .get_range_stream_entries("s", "1000000", "+", false)
+                    .unwrap();
             }
         });
     }

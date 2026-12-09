@@ -344,7 +344,9 @@ async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
     let mut client = Client::connect(leader_port).await;
 
     assert_eq!(client.call(&["SET", "s", "v", "PXAT", "1"]).await, ok());
-    let failed = client.call(&["XADD", "s", "0-0", "f", "v"]).await;
+    assert_eq!(client.call(&["SET", "t", "v"]).await, ok());
+    // As in Redis, BLPOP looks up `s`, dropping it, before it fails on `t`.
+    let failed = client.call(&["BLPOP", "s", "t", "0"]).await;
     assert!(failed.is_error(), "{failed:?}");
     replica.read_until(&encode(&["DEL", "s"])).await;
 

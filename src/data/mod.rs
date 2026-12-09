@@ -9,4 +9,4 @@ mod store_access;
 mod stream;
 
 pub use db::{Entry, ExpiryMode, ListEffect, Snapshot, Store, Value};
-pub use stream::StreamValue;
+pub use stream::{StreamValue, XAddId};
