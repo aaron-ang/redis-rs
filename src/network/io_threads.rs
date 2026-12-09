@@ -888,6 +888,15 @@ enum Read {
     Ahead(Result<()>),
 }
 
+/// Tell the command thread when the read-ahead buffer of socket `id`
+/// becomes full or stops being full, with `full` what it was last told.
+fn report_full(id: ConnId, full: &mut bool, now: bool, outbox: &Outbox<ToCmd>) {
+    if *full != now {
+        *full = now;
+        outbox.push(ToCmd::Full(id, now));
+    }
+}
+
 /// Serve one socket on an I/O thread until it fails or the command thread
 /// drops its end.
 async fn run_socket(
@@ -919,40 +928,40 @@ async fn run_socket(
         let mut hung_up = false;
         let mut full = false;
         loop {
+            // Parse the next batch only once the command thread can take it
+            // and replies have drained. Otherwise only buffer what arrives,
+            // so a close is still seen: while a command blocks, behind a
+            // reply the client does not read, or after a read error.
+            let parse = reading && credit && replies.get() == 0;
             tokio::select! {
                 // One future, as both reads need the reader.
                 read = async {
-                    if credit {
+                    if parse {
                         Read::Batch(reader.read_requests(&mut batch).await)
                     } else {
                         Read::Ahead(reader.read_ahead().await)
                     }
-                // After a read error, nothing more is parsed, but a close is
-                // still watched for, so a command blocked before the error
-                // ends.
-                }, if (reading && credit && replies.get() == 0) || (!credit && !hung_up) => {
-                    match read {
-                        Read::Batch(read) => {
-                            let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
-                            // After a read error, only replies (such as the error) remain.
-                            reading = msg.is_ok();
-                            credit = false;
-                            outbox.push(ToCmd::Batch(id, msg));
-                        }
-                        Read::Ahead(Ok(())) => {}
-                        Read::Ahead(Err(_)) => {
-                            // Requests already buffered are still parsed and run.
-                            hung_up = true;
-                            outbox.push(ToCmd::HungUp(id));
-                        }
+                }, if parse || !hung_up => match read {
+                    Read::Batch(read) => {
+                        let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
+                        // After a read error, only replies (such as the error) remain.
+                        reading = msg.is_ok();
+                        credit = false;
+                        // Before the batch, so the command thread judges it
+                        // by the buffer it left behind, which can be full.
+                        report_full(id, &mut full, reader.read_ahead_full(), outbox);
+                        outbox.push(ToCmd::Batch(id, msg));
                     }
-                    // After any read: a batch can leave a full buffer behind
-                    // it, and `read_ahead` never completes once it is full.
-                    if full != reader.read_ahead_full() {
-                        full = !full;
-                        outbox.push(ToCmd::Full(id, full));
+                    // `read_ahead` never completes once the buffer is full.
+                    Read::Ahead(Ok(())) => {
+                        report_full(id, &mut full, reader.read_ahead_full(), outbox);
                     }
-                }
+                    Read::Ahead(Err(_)) => {
+                        // Requests already buffered are still parsed and run.
+                        hung_up = true;
+                        outbox.push(ToCmd::HungUp(id));
+                    }
+                },
                 () = reply_written.notified(), if replies.get() > 0 => {}
                 msg = inbox.recv() => match msg {
                     Some(ToSocket::Credit) => credit = true,

@@ -571,6 +571,36 @@ async fn test_blpop_of_a_closed_client_takes_nothing() {
 }
 
 #[tokio::test]
+async fn test_blpop_behind_an_unread_reply_of_a_closed_client_takes_nothing() {
+    let port = common::start_server(None);
+    let mut setter = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let value = "x".repeat(32 * 1024 * 1024);
+    send_pipeline(&mut setter, &[build_command(&["SET", "big", &value])]).await;
+    assert_eq!(read_exact_reply(&mut setter, 5).await, b"+OK\r\n");
+
+    // A reply too large to write while the client does not read it, then
+    // a blocked command: the close must still be seen behind both.
+    let mut blocked = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(
+        &mut blocked,
+        &[
+            build_command(&["GET", "big"]),
+            build_command(&["BLPOP", "k", "0"]),
+        ],
+    )
+    .await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    let (_reader, writer) = blocked.into_split();
+    drop(writer);
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    assert_eq!(push_then_pop(port).await, ":1\r\n$1\r\nv\r\n");
+}
+
+#[tokio::test]
 async fn test_blpop_of_a_closed_client_with_pipelined_requests_takes_nothing() {
     let port = common::start_server(None);
     close_while_blocked(port, &[build_command(&["SET", "after", "1"])]).await;
