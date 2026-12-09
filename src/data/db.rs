@@ -1468,10 +1468,13 @@ impl Store {
         members: &[(f64, &str)],
         rules: ZAddRules,
     ) -> Result<ZAdded> {
-        // Only a NaN from INCR fails midway, so with one member a failure
-        // changes nothing.
+        // Checked before any change: then only a NaN from INCR fails
+        // midway, and with one member that failure changes nothing.
         if rules.incr && members.len() > 1 {
             bail!("ERR INCR option supports a single increment-element pair")
+        }
+        if members.iter().any(|(score, _)| score.is_nan()) {
+            bail!(RedisError::NanScore)
         }
         // One lookup for every member, so the key cannot expire midway.
         let add = |s: &mut SortedSetRecord| {
@@ -3261,7 +3264,7 @@ mod tests {
     }
 
     #[test]
-    fn zadd_incr_takes_one_member_and_a_nan_changes_nothing() {
+    fn a_failed_zadd_changes_nothing() {
         let store = Store::default();
         store
             .zadd("z", &[(1.0, "a"), (f64::INFINITY, "b")])
@@ -3280,6 +3283,10 @@ mod tests {
         let err = store
             .zadd_with("z", &[(f64::NEG_INFINITY, "b")], incr)
             .unwrap_err();
+        assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
+        // A NaN given as a score is refused before the members before it
+        // are added.
+        let err = store.zadd("z", &[(2.0, "a"), (f64::NAN, "b")]).unwrap_err();
         assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
         assert_eq!(store.zscore("z", "a").unwrap(), Some(1.0));
         assert_eq!(store.zscore("z", "b").unwrap(), Some(f64::INFINITY));
