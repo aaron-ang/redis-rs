@@ -709,8 +709,9 @@ impl Server {
         msg.extend_from_slice(format!("${}\r\n", rdb.len()).as_bytes());
         // A replica that stops reading is dropped, so its snapshot does not
         // stay buffered here.
-        hub.write_to_replica(&mut self.conn, &msg).await?;
-        hub.write_to_replica(&mut self.conn, &rdb).await
+        let (_, mut writer) = self.conn.split();
+        hub.write_to_replica(&mut writer, &msg).await?;
+        hub.write_to_replica(&mut writer, &rdb).await
     }
 
     // SUBSCRIBE channel [channel ...]
