@@ -1461,11 +1461,14 @@ async fn a_replicas_replica_continues_from_its_backlog() {
     let leader_port = common::start_server(None);
     let replica_port = common::start_server(Some(leader_port));
     let cut = Arc::new(Notify::new());
-    let open = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-    let proxy_port = proxy(replica_port, Arc::clone(&cut), open).await;
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(replica_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let mut replica = Client::connect(replica_port).await;
+    // Linked first, so the one permitted connection is not refused.
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
     let mut sub = Client::connect(common::start_server(Some(proxy_port))).await;
     let mut leader = Client::connect(leader_port).await;
-    let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(wait_for_key(&mut sub, "before").await, bulk("1"));
     assert_eq!(info_field(&mut replica, "rdb_saves").await, "1");
@@ -1474,6 +1477,11 @@ async fn a_replicas_replica_continues_from_its_backlog() {
     wait_for_link_status(&mut sub, "master_link_status:down").await;
     assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
     assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    // Once the replica has both writes, so they must come from its
+    // backlog, let its replica back in.
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut replica, "master_repl_offset", &offset).await;
+    gate.add_permits(1);
 
     wait_for_link_status(&mut sub, "master_link_status:up").await;
     assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
@@ -1496,8 +1504,9 @@ async fn a_replicas_replica_continues_from_its_backlog() {
 async fn a_replicas_full_resync_makes_its_replicas_resync() {
     let leader_port = common::start_server(None);
     let cut = Arc::new(Notify::new());
-    let open = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-    let proxy_port = proxy(leader_port, Arc::clone(&cut), open).await;
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
     let replica_port = common::start_server(Some(proxy_port));
     let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
     let mut leader = Client::connect(leader_port).await;
@@ -1510,6 +1519,9 @@ async fn a_replicas_full_resync_makes_its_replicas_resync() {
     // Our leader keeps no backlog, so the replica resyncs in full.
     assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
     assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    // After both writes, so the new snapshot's offset is past the end of
+    // the replica's replica's stream.
+    gate.add_permits(1);
 
     wait_for_link_status(&mut replica, "master_link_status:up").await;
     assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));

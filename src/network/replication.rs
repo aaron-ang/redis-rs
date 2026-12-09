@@ -274,6 +274,13 @@ impl Backlog {
     }
 
     fn push(&mut self, msg: &[u8]) {
+        if let Some(skip) = msg.len().checked_sub(BACKLOG_SIZE) {
+            // It alone fills the backlog, so only its end is copied.
+            self.start += self.writes.len + skip;
+            self.writes = KeptWrites::default();
+            self.writes.push(&msg[skip..]);
+            return;
+        }
         self.writes.push(msg);
         self.start += self.writes.trim(BACKLOG_SIZE);
     }
@@ -881,16 +888,28 @@ mod tests {
         assert_eq!(queued(&mut feed).len(), BACKLOG_SIZE);
     }
 
-    /// A write larger than the backlog keeps no more than about the
-    /// backlog's size of its end.
+    /// A write larger than the backlog keeps only the backlog's size of its
+    /// end, at the offsets it had in the stream.
     #[test]
     fn the_backlog_drops_the_old_part_of_a_large_write() {
         let hub = ReplicationHub::default();
         hub.adopt("id", 0);
-        hub.publish(&vec![b'x'; 3 * BACKLOG_SIZE]);
-        let backlog = hub.backlog.borrow();
-        let kept = backlog.as_ref().unwrap().writes.len;
-        assert!((BACKLOG_SIZE..BACKLOG_SIZE + BACKLOG_CHUNK).contains(&kept));
+        hub.publish(b"first");
+        let mut write = vec![b'x'; 3 * BACKLOG_SIZE];
+        write[2 * BACKLOG_SIZE] = b'y';
+        hub.publish(&write);
+        let kept = hub.backlog.borrow().as_ref().unwrap().writes.len;
+        assert_eq!(kept, BACKLOG_SIZE);
+        let from = hub.offset() - BACKLOG_SIZE;
+        assert!(hub
+            .partial_sync("id", i64::try_from(from).unwrap())
+            .is_none());
+        let (_, mut feed) = hub
+            .partial_sync("id", i64::try_from(from + 1).unwrap())
+            .unwrap();
+        let rest = queued(&mut feed);
+        assert_eq!(rest.len(), BACKLOG_SIZE);
+        assert_eq!(rest[0], b'y');
     }
 
     /// When the leader's ID changes, a replica's own replicas are dropped,
