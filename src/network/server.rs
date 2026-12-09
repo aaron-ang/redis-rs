@@ -20,7 +20,7 @@ use tokio::{
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
-use crate::data::{Store, StreamValue};
+use crate::data::{ListEffect, Store, StreamValue};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
 
@@ -267,6 +267,12 @@ impl Server {
                     // As in Redis, a client that is gone gets no replies,
                     // and the requests it sent after are not run. Replies
                     // before a blocking command are sent before it runs.
+                    if let Some(aof) = &self.config.aof {
+                        // An element it put back, already visible to other
+                        // clients, must not wait for a later write to be
+                        // logged. Nobody is left to hear of a failure.
+                        let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
+                    }
                     return Ok(());
                 }
                 match response {
@@ -315,6 +321,12 @@ impl Server {
             Ok(command) => self.process(command, request).await,
             Err(e) => Err(e),
         };
+        // As in Redis, blocked clients are served once the command, or the
+        // whole transaction, has run, with what their keys hold then.
+        if !self.in_exec {
+            self.config.store.serve_blocked_lists();
+            self.propagate(None);
+        }
         response.unwrap_or_else(|e| {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
@@ -356,9 +368,13 @@ impl Server {
                 Command::Acl => self.handle_acl(args)?.into(),
                 Command::Auth => self.handle_auth(args)?.into(),
                 Command::BLPop => {
-                    let popped = self.handle_blpop(args).await?;
-                    // As in Redis, replicas see the pop that happened, or nothing.
-                    propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
+                    let (popped, served) = self.handle_blpop(args).await?;
+                    // As in Redis, replicas see the pop that happened, or
+                    // nothing. A pop served while blocked was sent already.
+                    propagate = popped
+                        .as_ref()
+                        .filter(|_| !served)
+                        .map(|(key, _)| Cow::Owned(lpop_frame(key)));
                     match popped {
                         Some((key, value)) => {
                             Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
@@ -863,18 +879,39 @@ impl Server {
     }
 
     // BLPOP key [key ...] timeout
-    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<Option<(String, String)>> {
+    /// The element popped, if any, and whether it was served while blocked,
+    /// its pop then being sent by the client whose write served it.
+    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<(Option<(String, String)>, bool)> {
         // Inside EXEC, as in Redis, it does not wait.
         if self.in_exec {
-            return self.blpop_now(args);
+            return Ok((self.blpop_now(args)?, false));
         }
         let (keys, timeout) = blpop_args(args)?;
         let store = Rc::clone(&self.config.store);
         // Send the `DEL`s for keys found expired before each wait.
         let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config));
-        // Dropping the wait before it pops leaves the elements for other
-        // clients.
-        unless_closed(&mut self.conn, &mut self.hung_up, popped).await?
+        // Dropping the wait before it takes its element puts the element
+        // back for other clients.
+        let Some(popped) = unless_closed(&mut self.conn, &mut self.hung_up, popped).await?? else {
+            return Ok((None, false));
+        };
+        if popped.served {
+            // Sent by the client whose push served it; a later `WAIT` from
+            // this client must cover it. Unknown only while the pop is not
+            // sent yet, as when a waiter that ended passed its element on:
+            // this client's own `propagate` sends it before the reply goes
+            // out, moving `write_offset` and `aof_owed` past it.
+            self.log.write_offset = popped
+                .sent
+                .unwrap_or_else(|| self.config.replication.offset());
+            if let Some(aof) = &self.config.aof {
+                // As when it pops at once, the reply waits on the flush of
+                // its pop, and is the error if that fails.
+                self.log.aof_owed = aof.appended();
+                self.log.logged = true;
+            }
+        }
+        Ok((Some((popped.key, popped.value)), popped.served))
     }
 
     // WAIT numreplicas timeout
@@ -1213,6 +1250,19 @@ fn lpop_frame(key: &str) -> Vec<u8> {
     format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
 }
 
+/// A list change made for a `BLPOP`, RESP-encoded.
+fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
+    match effect {
+        ListEffect::Popped(key) => lpop_frame(key),
+        ListEffect::Returned { key, value } => {
+            let parts = ["LPUSH", key, value]
+                .map(|part| Value::Bulk(part.to_owned()))
+                .into();
+            Value::Array(parts).encode()
+        }
+    }
+}
+
 // ECHO message
 fn handle_echo(args: &[Bytes]) -> Result<Value> {
     args.exact_len(1)?;
@@ -1519,28 +1569,49 @@ struct Log {
 
 impl Log {
     /// Send `frame` to replicas and buffer it for the AOF, after a `DEL` for
-    /// each key the command dropped because it had expired. The AOF bytes
-    /// are written by the next flush, before any reply goes out. A
-    /// replica's own drops are not recorded: its leader sends the `DEL`s
+    /// each key the command dropped because it had expired and the list
+    /// changes made for `BLPOP`s (see [`Store::take_list_effects`]). The
+    /// AOF bytes are written by the next flush, before any reply goes out.
+    /// A replica's own drops are not recorded: its leader sends the `DEL`s
     /// that count.
     fn propagate(&mut self, config: &Config, frame: Option<Cow<'_, [u8]>>) {
         let mut expired = config.store.take_expired();
         if config.role != ReplicaType::Leader {
             expired.clear();
         }
+        // Pops for blocked clients, and elements put back by those that
+        // ended before taking theirs: made before the command's own write.
+        let lists = config.store.take_list_effects();
+        // Where each list change ends in the frame.
+        let mut ends = Vec::with_capacity(lists.effects.len());
         let is_write = frame.is_some();
         let frame = match frame {
-            _ if !expired.is_empty() => {
-                let mut dels = del_frame(&expired);
-                dels.extend_from_slice(frame.as_deref().unwrap_or_default());
-                Cow::Owned(dels)
+            _ if !expired.is_empty() || !lists.effects.is_empty() => {
+                // The `DEL`s go first: putting an element back may replace
+                // an expired list, recording its `DEL` after the `LPUSH`
+                // it must precede. A list put back has no expiry, so no `DEL`
+                // can follow it, and one that follows a pop leaves the key
+                // gone in either order.
+                let mut prefix = if expired.is_empty() {
+                    Vec::new()
+                } else {
+                    del_frame(&expired)
+                };
+                for effect in &lists.effects {
+                    prefix.extend(list_effect_frame(effect));
+                    ends.push(prefix.len());
+                }
+                prefix.extend_from_slice(frame.as_deref().unwrap_or_default());
+                Cow::Owned(prefix)
             }
             Some(frame) => frame,
             None => return,
         };
         if config.role == ReplicaType::Leader {
+            let start = config.replication.offset();
             config.replication.publish(&frame);
             self.write_offset = config.replication.offset();
+            lists.sent_at(|index| start + ends[index]);
         }
         if let Some(aof) = &config.aof {
             aof.append(&frame);

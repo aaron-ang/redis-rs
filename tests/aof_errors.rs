@@ -437,3 +437,35 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
     );
     client.finish().await;
 }
+
+/// With `always`, a blocked `BLPOP` whose pop cannot be written gets the
+/// error, as it would popping at once, and the push that served it too.
+#[tokio::test]
+async fn a_blocked_blpop_gets_the_error_of_its_pop() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut blocked = Client::connect(port).await;
+    let mut writer = Client::connect(port).await;
+    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    blocked.send(&["BLPOP", "k", "0"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    sink.allow(0);
+    assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, err(MISCONF));
+    assert_eq!(blocked.reply().await, err(MISCONF));
+
+    sink.allow(usize::MAX);
+    assert_eq!(writer.call(&["PING"]).await, simple("PONG"));
+    assert_eq!(writer.call(&["SET", "b", "2"]).await, ok());
+    assert_eq!(
+        sink.contents(),
+        [
+            frame(&["RPUSH", "k", "a"]),
+            frame(&["LPOP", "k"]),
+            frame(&["SET", "b", "2"]),
+        ]
+        .concat()
+    );
+    blocked.finish().await;
+    writer.finish().await;
+}
