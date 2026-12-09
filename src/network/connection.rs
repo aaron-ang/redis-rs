@@ -107,6 +107,9 @@ pub struct ClientState {
     /// The client has authenticated, or need not. Until it has, its input
     /// is held to Redis' tighter limits.
     authenticated: AtomicBool,
+    /// The client is subscribed to a channel, so its output counts toward
+    /// its pubsub limit, and it is read while that output waits.
+    subscribed: AtomicBool,
 }
 
 impl ClientState {
@@ -115,6 +118,7 @@ impl ClientState {
         Self {
             queued: AtomicUsize::new(0),
             authenticated: AtomicBool::new(authenticated),
+            subscribed: AtomicBool::new(false),
         }
     }
 
@@ -138,17 +142,34 @@ impl ClientState {
     pub fn authenticated(&self) -> bool {
         self.authenticated.load(Ordering::Relaxed)
     }
+
+    /// Set whether the client is subscribed, as for
+    /// [`set_authenticated`](Self::set_authenticated).
+    pub fn set_subscribed(&self, subscribed: bool) {
+        self.subscribed.store(subscribed, Ordering::Relaxed);
+    }
+
+    /// Whether the client's output waits without holding up its input:
+    /// one that has not authenticated, or is subscribed. Redis keeps
+    /// reading such a client while its output waits, and closes it once
+    /// that output passes the client's limit.
+    #[must_use]
+    pub fn output_limited(&self) -> bool {
+        !self.authenticated() || self.subscribed.load(Ordering::Relaxed)
+    }
 }
 
 pub struct Connection {
     stream: TcpStream,
     input: Input,
-    /// Reply bytes the socket would not take yet, from a client that has
-    /// not authenticated. Its replies are written without waiting, as Redis
-    /// keeps reading such a client while its replies wait, so that it can
-    /// close the client once they pass its limit. Sent before any other
-    /// write, and while reading.
+    /// Bytes the socket would not take yet, for a client whose output is
+    /// limited: see [`ClientState::output_limited`]. Its output is written
+    /// without waiting, as Redis keeps reading such a client while its
+    /// output waits, so that it can close the client once that output
+    /// passes its limit. Sent before any other write, and while reading.
     unsent: BytesMut,
+    /// The length of `unsent`, for a subscriber's limit to count.
+    unsent_len: Arc<AtomicUsize>,
 }
 
 /// What a connection has read but not yet returned.
@@ -238,12 +259,20 @@ impl Connection {
                 output_pending: false,
             },
             unsent: BytesMut::new(),
+            unsent_len: Arc::default(),
         }
     }
 
     /// What the command thread tells this connection's reader.
     pub fn state(&self) -> &ClientState {
         &self.input.state
+    }
+
+    /// The bytes the socket has not taken yet of those written without
+    /// waiting, kept current as it takes them.
+    #[must_use]
+    pub fn unsent_len(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.unsent_len)
     }
 
     /// Split into ends that can read and write at the same time.
@@ -299,11 +328,24 @@ impl Connection {
         while !self.unsent.is_empty() {
             self.input.output_pending = true;
             let (mut read, mut write) = self.stream.split();
+            let unsent = &mut self.unsent;
+            let unsent_len = &self.unsent_len;
+            let written = async {
+                while !unsent.is_empty() {
+                    let n = write.write(unsent).await?;
+                    if n == 0 {
+                        bail!("Connection closed while writing");
+                    }
+                    unsent.advance(n);
+                    unsent_len.store(unsent.len(), Ordering::Release);
+                }
+                Ok(())
+            };
             tokio::select! {
                 // Writes first, so replies the socket can take now are not
                 // counted as waiting, as Redis writes before it reads again.
                 biased;
-                written = write.write_all_buf(&mut self.unsent) => written?,
+                written = written => written?,
                 read = self.input.read_requests(&mut read, out) => return read,
             }
         }
@@ -314,14 +356,27 @@ impl Connection {
     /// Write the replies the socket did not take before.
     async fn flush_unsent(&mut self) -> Result<()> {
         self.stream.write_all_buf(&mut self.unsent).await?;
+        self.unsent_len.store(0, Ordering::Release);
         Ok(())
+    }
+
+    /// Write `bytes` without waiting, keeping what the socket does not
+    /// take in `unsent`, behind what is already there.
+    ///
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub fn write_now(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write_slices_now(&mut [IoSlice::new(bytes)])
     }
 
     /// Write `reply` without waiting, keeping what the socket does not take
     /// in `unsent`, behind what is already there.
     fn write_reply_now(&mut self, reply: &Reply) -> Result<()> {
-        let mut slices = reply.io_slices();
-        let mut remaining = &mut slices[..];
+        self.write_slices_now(&mut reply.io_slices())
+    }
+
+    fn write_slices_now(&mut self, slices: &mut [IoSlice<'_>]) -> Result<()> {
+        let mut remaining = slices;
         while self.unsent.is_empty() && !remaining.is_empty() {
             match self.stream.try_write_vectored(remaining) {
                 Ok(0) => bail!("Connection closed while writing"),
@@ -333,6 +388,7 @@ impl Connection {
         for slice in remaining.iter() {
             self.unsent.extend_from_slice(slice);
         }
+        self.unsent_len.store(self.unsent.len(), Ordering::Release);
         Ok(())
     }
 
@@ -388,7 +444,7 @@ impl Connection {
         Ok(())
     }
 
-    /// Write `reply`. For a client that has not authenticated, without
+    /// Write `reply`. For a client whose output is limited, without
     /// waiting for the socket to take it: see `unsent`.
     ///
     /// # Errors
@@ -397,7 +453,7 @@ impl Connection {
     /// connection fails.
     pub async fn write_reply(&mut self, reply: &Reply) -> Result<()> {
         self.input.count_reply(reply)?;
-        if !self.input.state.authenticated() {
+        if self.input.state.output_limited() {
             return self.write_reply_now(reply);
         }
         self.flush_unsent().await?;
@@ -616,7 +672,7 @@ impl Reader<'_> {
     /// batch may be parsed while they wait for the socket: see
     /// [`Reader::set_output_pending`].
     pub fn output_limited(&self) -> bool {
-        !self.input.state.authenticated()
+        self.input.state.output_limited()
     }
 
     /// Note whether replies wait for the socket to take them, so a read
