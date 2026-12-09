@@ -16,6 +16,61 @@ struct Entry {
     member: Arc<str>,
 }
 
+/// Which members `ZADD` may touch: any, only new ones (NX), or only
+/// existing ones (XX).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ZAddOnly {
+    #[default]
+    Any,
+    New,
+    Existing,
+}
+
+/// When `ZADD` may change an existing member's score: always, or only to
+/// a greater (GT) or a lesser (LT) one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ZAddCompare {
+    #[default]
+    Any,
+    Greater,
+    Less,
+}
+
+/// `ZADD`'s options that decide what it changes. CH only changes its
+/// reply, so it is not here.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZAddRules {
+    pub only: ZAddOnly,
+    pub compare: ZAddCompare,
+    /// Add the score to the member's current one (INCR).
+    pub incr: bool,
+}
+
+/// What `ZADD` did to one member.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZAddOutcome {
+    /// The rules skipped it.
+    Skipped,
+    Added(f64),
+    Updated(f64),
+    /// It already had the score.
+    Kept(f64),
+}
+
+/// What a whole `ZADD` did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZAdded {
+    pub added: i64,
+    pub updated: i64,
+    /// The score of the last member the rules did not skip, which INCR
+    /// replies with.
+    pub score: Option<f64>,
+}
+
+/// `ZADD` would give a member a NaN score: `+inf` plus `-inf` with INCR.
+#[derive(Debug)]
+pub struct NanScore;
+
 #[derive(Clone, Default)]
 pub struct SortedSetRecord {
     by_score: RankTree<Entry>,
@@ -47,6 +102,44 @@ impl SortedSetRecord {
         self.by_member.insert(Arc::clone(&member), score);
         self.by_score.insert(Entry { score, member });
         old.is_none()
+    }
+
+    /// Add or update `member` under `ZADD`'s rules, as Redis' `zsetAdd`.
+    // Scores are compared exactly, as Redis does.
+    #[allow(clippy::float_cmp)]
+    pub fn add_with(
+        &mut self,
+        member: &str,
+        score: f64,
+        rules: ZAddRules,
+    ) -> Result<ZAddOutcome, NanScore> {
+        let Some(current) = self.score(member) else {
+            if rules.only == ZAddOnly::Existing {
+                return Ok(ZAddOutcome::Skipped);
+            }
+            self.add(member, score);
+            return Ok(ZAddOutcome::Added(score));
+        };
+        if rules.only == ZAddOnly::New {
+            return Ok(ZAddOutcome::Skipped);
+        }
+        let score = if rules.incr { score + current } else { score };
+        if score.is_nan() {
+            return Err(NanScore);
+        }
+        let skip = match rules.compare {
+            ZAddCompare::Any => false,
+            ZAddCompare::Greater => score <= current,
+            ZAddCompare::Less => score >= current,
+        };
+        if skip {
+            Ok(ZAddOutcome::Skipped)
+        } else if score == current {
+            Ok(ZAddOutcome::Kept(score))
+        } else {
+            self.add(member, score);
+            Ok(ZAddOutcome::Updated(score))
+        }
     }
 
     pub fn remove(&mut self, members: &[&str]) -> i64 {

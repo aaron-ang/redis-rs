@@ -28,7 +28,7 @@ use crate::types::{RedisError, XReadBlockType};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
-use super::sorted_set::SortedSetRecord;
+use super::sorted_set::{NanScore, SortedSetRecord, ZAddOnly, ZAddOutcome, ZAddRules, ZAdded};
 use super::stream::{
     until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
 };
@@ -1453,14 +1453,59 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zadd(&self, key: &str, members: &[(f64, &str)]) -> Result<i64> {
+        Ok(self.zadd_with(key, members, ZAddRules::default())?.added)
+    }
+
+    /// `ZADD` with its options. Under XX, a missing key stays missing.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value,
+    /// `NanScore` if INCR would make a score NaN, and an error for INCR
+    /// with more than one member.
+    pub fn zadd_with(
+        &self,
+        key: &str,
+        members: &[(f64, &str)],
+        rules: ZAddRules,
+    ) -> Result<ZAdded> {
+        // Checked before any change: then only a NaN from INCR fails
+        // midway, and with one member that failure changes nothing.
+        if rules.incr && members.len() > 1 {
+            bail!("ERR INCR option supports a single increment-element pair")
+        }
+        if members.iter().any(|(score, _)| score.is_nan()) {
+            bail!(RedisError::NanScore)
+        }
+        // Nothing to add must not leave an empty set behind.
+        if members.is_empty() {
+            return Ok(ZAdded::default());
+        }
         // One lookup for every member, so the key cannot expire midway.
-        self.with_value_mut(key, |s: &mut SortedSetRecord| {
-            let added = members
-                .iter()
-                .filter(|&&(score, member)| s.add(member, score))
-                .count();
-            Ok((i64::try_from(added)?, true))
-        })
+        let add = |s: &mut SortedSetRecord| {
+            let mut done = ZAdded::default();
+            for &(score, member) in members {
+                match s.add_with(member, score, rules) {
+                    Ok(ZAddOutcome::Skipped) => {}
+                    Ok(ZAddOutcome::Added(score)) => {
+                        done.added += 1;
+                        done.score = Some(score);
+                    }
+                    Ok(ZAddOutcome::Updated(score)) => {
+                        done.updated += 1;
+                        done.score = Some(score);
+                    }
+                    Ok(ZAddOutcome::Kept(score)) => done.score = Some(score),
+                    Err(NanScore) => bail!(RedisError::NanScore),
+                }
+            }
+            let changed = done.added + done.updated > 0;
+            Ok((done, changed))
+        };
+        if rules.only == ZAddOnly::Existing {
+            self.with_value_get_mut(key, add)
+        } else {
+            self.with_value_mut(key, add)
+        }
     }
 
     /// # Errors
@@ -3220,6 +3265,35 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_failed_zadd_changes_nothing() {
+        let store = Store::default();
+        store
+            .zadd("z", &[(1.0, "a"), (f64::INFINITY, "b")])
+            .unwrap();
+        let incr = ZAddRules {
+            incr: true,
+            ..ZAddRules::default()
+        };
+        let err = store
+            .zadd_with("z", &[(1.0, "a"), (f64::NEG_INFINITY, "b")], incr)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ERR INCR option supports a single increment-element pair"
+        );
+        let err = store
+            .zadd_with("z", &[(f64::NEG_INFINITY, "b")], incr)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
+        // A NaN given as a score is refused before the members before it
+        // are added.
+        let err = store.zadd("z", &[(2.0, "a"), (f64::NAN, "b")]).unwrap_err();
+        assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
+        assert_eq!(store.zscore("z", "a").unwrap(), Some(1.0));
+        assert_eq!(store.zscore("z", "b").unwrap(), Some(f64::INFINITY));
     }
 
     #[test]
