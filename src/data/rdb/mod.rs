@@ -70,8 +70,20 @@ const QUICKLIST_NODE_PACKED: usize = 2;
 const STREAM_ITEM_DELETED: i64 = 1 << 0;
 const STREAM_ITEM_SAMEFIELDS: i64 = 1 << 1;
 
+/// The aux field that holds the database a replication stream was in when
+/// the snapshot was taken, as Redis writes it.
+const REPL_STREAM_DB: &[u8] = b"repl-stream-db";
+
 /// Read an RDB snapshot and return the keys of database 0.
-pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
+pub(super) fn load<R: Read>(r: R) -> Result<HashMap<String, Entry>> {
+    Ok(load_with_stream_db(r)?.0)
+}
+
+/// Read an RDB snapshot and return the keys of database 0, and the
+/// database its `repl-stream-db` aux field names, if it has one.
+pub(super) fn load_with_stream_db<R: Read>(
+    mut r: R,
+) -> Result<(HashMap<String, Entry>, Option<u64>)> {
     let mut header = [0; 9];
     r.read_exact(&mut header)?;
     ensure!(
@@ -82,19 +94,26 @@ pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
 
     let mut entries = HashMap::new();
     let mut db = 0;
+    let mut stream_db = None;
     let mut expiry = None;
     loop {
         match r.read_u8()? {
             // The checksum that follows is not verified.
-            EOF => return Ok(entries),
+            EOF => return Ok((entries, stream_db)),
             SELECTDB => db = read_len(&mut r)?,
             RESIZEDB => {
                 read_len(&mut r)?;
                 read_len(&mut r)?;
             }
             AUX => {
-                read_bytes(&mut r)?;
-                read_bytes(&mut r)?;
+                let key = read_bytes(&mut r)?;
+                let value = read_bytes(&mut r)?;
+                if key == REPL_STREAM_DB {
+                    // Redis writes -1 when no stream database is known.
+                    stream_db = std::str::from_utf8(&value)
+                        .ok()
+                        .and_then(|db| db.parse().ok());
+                }
             }
             SLOT_INFO => {
                 for _ in 0..3 {
