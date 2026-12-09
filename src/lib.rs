@@ -7,6 +7,6 @@ mod types;
 pub use config::{AofOptions, Config};
 pub use data::{ExpiryMode, Store};
 pub use network::{
-    command_runtime, serve, AofReplayer, AofSink, AofWriter, AppendFsync, Follower, PubSub,
-    ReplicaType, ReplicationHub, Request, Server,
+    command_runtime, serve, AofReplayer, AofSink, AofWriter, AppendFsync, Follower, InputLimits,
+    PubSub, ReplicaType, ReplicationHub, Request, Server,
 };

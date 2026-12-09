@@ -8,7 +8,7 @@ use std::{
 use ahash::RandomState;
 
 use crate::data::Store;
-use crate::network::{AofWriter, PubSub, ReplicaType, ReplicationHub};
+use crate::network::{AofWriter, InputLimits, PubSub, ReplicaType, ReplicationHub};
 
 const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
@@ -86,6 +86,7 @@ pub struct Config {
     pub pubsub: Rc<PubSub>,
     pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
     pub aof: Option<Rc<AofWriter>>,
+    pub input_limits: InputLimits,
 }
 
 impl Config {
@@ -130,6 +131,7 @@ impl Config {
             pubsub: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),
             aof: None,
+            input_limits: InputLimits::default(),
         }
     }
 }
