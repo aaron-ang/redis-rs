@@ -14,6 +14,7 @@ use tokio::{
     time::{sleep_until, Duration, Instant},
 };
 
+use super::output_limit::OutputLimit;
 use super::resp::encode_into;
 
 /// Output a subscriber may have waiting before it is closed at once.
@@ -25,6 +26,12 @@ const SOFT_LIMIT: usize = 8 * 1024 * 1024;
 /// How long a subscriber may stay at or past `SOFT_LIMIT`: it is closed
 /// once it has been there for longer.
 const SOFT_LIMIT_TIME: Duration = Duration::from_secs(60);
+
+const LIMIT: OutputLimit = OutputLimit {
+    hard: HARD_LIMIT,
+    soft: SOFT_LIMIT,
+    soft_time: SOFT_LIMIT_TIME,
+};
 
 /// How often a subscriber past `SOFT_LIMIT` is checked again while nothing
 /// is published to it, as Redis' `clientsCron` checks each client.
@@ -183,23 +190,9 @@ impl Outbox {
     }
 }
 
-/// Whether output of `pending` bytes is past the limits, as Redis'
-/// `checkClientOutputBufferLimits`, updating `soft_since` as it does.
+/// Whether output of `pending` bytes is past the pubsub limits.
 fn over_limit(pending: usize, soft_since: &Cell<Option<Instant>>, now: Instant) -> bool {
-    if pending >= HARD_LIMIT {
-        return true;
-    }
-    if pending < SOFT_LIMIT {
-        soft_since.set(None);
-        return false;
-    }
-    match soft_since.get() {
-        None => {
-            soft_since.set(Some(now));
-            false
-        }
-        Some(since) => now.duration_since(since) > SOFT_LIMIT_TIME,
-    }
+    LIMIT.exceeded(pending, soft_since, now)
 }
 
 /// One client's subscriptions. Dropping it unsubscribes it from all.
