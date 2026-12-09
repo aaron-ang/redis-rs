@@ -246,3 +246,28 @@ async fn a_replica_takes_more_from_its_leader_than_from_a_client() {
     writer.finish().await;
     reader.finish().await;
 }
+
+#[tokio::test]
+async fn a_negative_argument_count_is_skipped_as_redis_does() {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    // Redis reads any count of zero or below that fits a `long long` as an
+    // empty request, and runs what follows.
+    client
+        .raw_write(b"*-5\r\n*-9223372036854775808\r\n*1\r\n$4\r\nPING\r\n")
+        .await;
+    assert_eq!(client.reply().await, simple("PONG"));
+    client.finish().await;
+
+    // A count below that, or with a leading zero, is still an error.
+    for header in ["*-9223372036854775809\r\n", "*-0\r\n", "*-05\r\n"] {
+        let mut client = Client::connect(port).await;
+        client.raw_write(header.as_bytes()).await;
+        assert_eq!(
+            client.reply().await,
+            err("ERR Protocol error: invalid multibulk length"),
+            "{header:?}"
+        );
+        expect_silent_close(&mut client).await;
+    }
+}

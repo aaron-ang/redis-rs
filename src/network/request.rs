@@ -7,7 +7,7 @@
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 
-use super::resp::{find_crlf, parse_len, ParseError, MAX_HEADER_LEN};
+use super::resp::{find_crlf, parse_len, ParseError, MAX_HEADER_LEN, MAX_NEGATIVE_HEADER_LEN};
 
 /// Requests with up to this many arguments (including the command name)
 /// keep their argument list inline, without a heap allocation.
@@ -73,7 +73,7 @@ impl Request {
 /// Byte layout of one frame, relative to its start.
 struct Frame {
     len: usize,
-    /// `(start, end)` of each bulk string's data. Empty for `*0` / `*-1`.
+    /// `(start, end)` of each bulk string's data. Empty for `*0` and negative counts.
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
 }
 
@@ -236,7 +236,8 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
             return Ok(None);
         };
         let Some(count) = count else {
-            // Null array: nothing to run.
+            // A null array, or any negative count: nothing to run, as
+            // Redis skips it.
             return Ok(Some(Frame {
                 len: pos,
                 parts: SmallVec::new(),
@@ -277,7 +278,7 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
 const INVALID_BULK_LEN: &str = "invalid bulk length";
 
 /// Parse a `<prefix><len>\r\n` header at `buf[start]`. Returns the length
-/// (`None` for `-1`) and the offset just past the header. A length above
+/// (`None` if negative) and the offset just past the header. A length above
 /// `max` is rejected, with Redis' error.
 fn parse_header(
     buf: &[u8],
@@ -299,7 +300,12 @@ fn parse_header(
         }
     }
     let Some(line_end) = find_crlf(&rest[1..]) else {
-        if rest.len() >= MAX_HEADER_LEN {
+        let max_len = if rest.get(1) == Some(&b'-') {
+            MAX_NEGATIVE_HEADER_LEN
+        } else {
+            MAX_HEADER_LEN
+        };
+        if rest.len() >= max_len {
             return Err(ParseError("too big header"));
         }
         return Ok(None);
@@ -490,6 +496,32 @@ mod tests {
     }
 
     #[test]
+    fn negative_counts_are_skipped_by_both_parsers() {
+        let input = b"*-5\r\n*-9223372036854775808\r\n*1\r\n$4\r\nPING\r\n";
+        for mut parser in [RequestParser::default(), RequestParser::new(usize::MAX)] {
+            let mut buf = BytesMut::from(&input[..]);
+            let mut out = Vec::new();
+            assert_eq!(parser.split(&mut buf, &mut out), Ok(input.len()));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].name(), b"PING");
+            assert_eq!(out[0].offset(), input.len() - b"*1\r\n$4\r\nPING\r\n".len());
+        }
+        // A negative bulk length other than `-1` is still an error.
+        let (result, _, _) = split(b"*1\r\n$-5\r\n");
+        assert_eq!(result, Err(ParseError("invalid bulk length")));
+    }
+
+    #[test]
+    fn a_header_for_the_lowest_count_waits_for_its_crlf() {
+        let input = b"*-9223372036854775808\r\n";
+        for end in 0..input.len() {
+            let (result, _, rest) = split(&input[..end]);
+            assert_eq!(result, Ok(0), "prefix {end}");
+            assert_eq!(rest.as_ref(), &input[..end]);
+        }
+    }
+
+    #[test]
     fn only_a_client_parser_rejects_leading_zeros() {
         let input = b"*01\r\n$04\r\nPING\r\n";
         // An AOF written by an earlier version may hold such frames.
@@ -507,6 +539,12 @@ mod tests {
     fn oversized_header_without_crlf_is_rejected() {
         let mut input = b"*".to_vec();
         input.resize(MAX_HEADER_LEN, b'1');
+        assert!(split(&input).0.is_err());
+        // Only a negative length may be longer.
+        let mut input = b"*-".to_vec();
+        input.resize(MAX_HEADER_LEN, b'1');
+        assert_eq!(split(&input).0, Ok(0));
+        input.resize(MAX_NEGATIVE_HEADER_LEN, b'1');
         assert!(split(&input).0.is_err());
     }
 }
