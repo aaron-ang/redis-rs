@@ -597,3 +597,81 @@ async fn a_replica_that_acknowledges_is_kept() {
     assert_eq!(request(&mut leader, &["SET", "b", "2"]).await, "+OK\r\n");
     assert_eq!(wait_for_key(&mut replica, "b").await, "$1\r\n2\r\n");
 }
+
+/// The leader reads a replica's acknowledgements even while a write to it
+/// waits on a full socket, so `WAIT` counts the replica.
+#[tokio::test]
+async fn wait_counts_an_ack_sent_while_a_write_to_the_replica_waits() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    // Far more than the leader's I/O queue and the kernel's buffers hold,
+    // and the replica reads none of it.
+    let value = "x".repeat(4 * 1024 * 1024);
+    for i in 0..16 {
+        assert_eq!(
+            request(&mut client, &["SET", &format!("k{i}"), &value]).await,
+            "+OK\r\n"
+        );
+    }
+    let offset = repl_offset(&mut client).await;
+    let offset = offset.trim_start_matches("master_repl_offset:");
+    replica
+        .write_all(&encode(&["REPLCONF", "ACK", offset]))
+        .await
+        .unwrap();
+    assert_eq!(request(&mut client, &["WAIT", "1", "2000"]).await, ":1\r\n");
+}
+
+/// A replica that sends only the newlines a Redis replica sends while it
+/// loads a snapshot is alive, like one that acknowledges.
+#[tokio::test]
+async fn a_replica_that_sends_only_newlines_is_kept() {
+    let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while start.elapsed() < SHORT_REPL_TIMEOUT * 4 {
+        replica.write_all(b"\n").await.unwrap();
+        sleep(SHORT_REPL_TIMEOUT / 4).await;
+    }
+    assert_eq!(request(&mut client, &["SET", "k", "v"]).await, "+OK\r\n");
+    read_until(&mut replica, &encode(&["SET", "k", "v"])).await;
+}
+
+/// A replica that keeps taking a long write but sends nothing is dropped
+/// after the timeout, not once the write is done.
+#[tokio::test]
+async fn a_silent_replica_is_dropped_during_a_long_write() {
+    // Long enough that the replica takes something within each piece's
+    // timeout.
+    let repl_timeout = Duration::from_secs(1);
+    let leader_port = common::start_server_with_repl_timeout(repl_timeout);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    let value = "x".repeat(32 * 1024 * 1024);
+    assert_eq!(request(&mut client, &["SET", "k", &value]).await, "+OK\r\n");
+    // Slow enough that the write would take far longer than the test.
+    let start = Instant::now();
+    let mut buf = vec![0; 16 * 1024];
+    loop {
+        let read = timeout(Duration::from_secs(10), replica.read(&mut buf))
+            .await
+            .expect("the leader kept the replica");
+        if matches!(read, Ok(0) | Err(_)) {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        start.elapsed() < repl_timeout * 5,
+        "dropped only after {:?}",
+        start.elapsed()
+    );
+}

@@ -29,7 +29,7 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
-use super::connection::Connection;
+use super::connection::{self, Connection};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::encode_into;
@@ -44,7 +44,7 @@ type Map<V> = HashMap<ConnId, V, RandomState>;
 
 /// Pushed bytes (not replies) that may wait unwritten on an I/O thread
 /// before the sender waits too. Replies need no limit: a socket reads no
-/// more requests while a write to it waits. Matches the soft limit in
+/// more requests while replies to it wait. Matches the soft limit in
 /// Redis' `client-output-buffer-limit pubsub 32mb 8mb 60`, but the sender
 /// waits with no time limit instead of disconnecting the client.
 const MAX_UNWRITTEN: usize = 8 * 1024 * 1024;
@@ -90,6 +90,8 @@ enum ToSocket {
     /// the I/O thread, whose cache holds their buffer's reference count.
     Reply(Reply, Vec<Request>),
     Bytes(Vec<u8>),
+    /// Set this to [`clock`] whenever bytes arrive.
+    TrackReads(Arc<AtomicU64>),
 }
 
 /// From an I/O thread to the command thread.
@@ -194,8 +196,8 @@ struct CmdPark {
 /// out of work.
 type Doorbell = Arc<AtomicU64>;
 
-/// Nanoseconds since the first call.
-fn clock() -> u64 {
+/// Nanoseconds since the first call, on any thread.
+pub(super) fn clock() -> u64 {
     static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
     u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -380,6 +382,19 @@ pub enum ClientConn {
     Threaded(ThreadedConn),
 }
 
+/// The reading end of a [`ClientConn`], which can read while its
+/// [`ConnWriter`] writes.
+pub enum ConnReader<'a> {
+    Direct(connection::Reader<'a>),
+    Threaded(&'a ThreadedConn),
+}
+
+/// The writing end of a [`ClientConn`].
+pub enum ConnWriter<'a> {
+    Direct(connection::Writer<'a>),
+    Threaded(&'a ThreadedConn),
+}
+
 /// The command thread's end of a socket owned by an I/O thread.
 pub struct ThreadedConn {
     id: ConnId,
@@ -460,6 +475,18 @@ impl ClientConn {
         }
     }
 
+    /// Split into ends that can read and write at the same time. On the
+    /// threaded path, the I/O thread also reads while a write waits.
+    pub fn split(&mut self) -> (ConnReader<'_>, ConnWriter<'_>) {
+        match self {
+            ClientConn::Direct(conn) => {
+                let (reader, writer) = conn.split();
+                (ConnReader::Direct(reader), ConnWriter::Direct(writer))
+            }
+            ClientConn::Threaded(conn) => (ConnReader::Threaded(conn), ConnWriter::Threaded(conn)),
+        }
+    }
+
     /// Drop what is still queued for the socket on its I/O thread, such as
     /// a snapshot a peer that stopped reading would never take, and close
     /// it there; what the kernel already buffered is still sent. Dropping
@@ -475,8 +502,46 @@ impl ClientConn {
     }
 }
 
+impl ConnReader<'_> {
+    /// See [`Connection::read_requests`]. Cancel-safe.
+    ///
+    /// # Errors
+    /// Returns an error if the connection closes or fails, or for malformed RESP.
+    pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
+        match self {
+            ConnReader::Direct(reader) => reader.read_requests(out).await,
+            ConnReader::Threaded(conn) => conn.read_requests(out).await,
+        }
+    }
+
+    /// Return a clock, in [`clock`] nanoseconds, that is set from now on
+    /// whenever bytes arrive, even ones that make no request.
+    ///
+    /// # Errors
+    /// Returns an error if the connection is closed.
+    pub fn track_reads(&mut self) -> Result<Arc<AtomicU64>> {
+        let heard = Arc::new(AtomicU64::new(clock()));
+        match self {
+            ConnReader::Direct(reader) => reader.track_reads(Arc::clone(&heard)),
+            ConnReader::Threaded(conn) => conn.send(ToSocket::TrackReads(Arc::clone(&heard)))?,
+        }
+        Ok(heard)
+    }
+}
+
+impl ConnWriter<'_> {
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            ConnWriter::Direct(writer) => writer.write_all(bytes).await,
+            ConnWriter::Threaded(conn) => conn.push(bytes.to_vec()).await,
+        }
+    }
+}
+
 impl ThreadedConn {
-    async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
+    async fn read_requests(&self, out: &mut Vec<Request>) -> Result<usize> {
         let Some(batch) = self.batches.recv().await else {
             bail!("Connection closed");
         };
@@ -758,42 +823,80 @@ async fn run_socket(
         return;
     };
     let mut conn = Connection::new(stream);
-    let mut batch = Vec::new();
-    // Only the latest batch is read ahead; the rest waits in the socket.
-    let mut credit = true;
-    let mut reading = true;
-    loop {
-        tokio::select! {
-            read = conn.read_requests(&mut batch), if reading && credit => {
-                let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
-                // After a read error, only replies (such as the error) remain.
-                reading = msg.is_ok();
-                credit = false;
-                outbox.push(ToCmd::Batch(id, msg));
-            }
-            msg = inbox.recv() => {
-                let written = match msg {
-                    Some(ToSocket::Credit) => {
-                        credit = true;
-                        Ok(())
-                    }
-                    Some(ToSocket::Reply(reply, _requests)) if reply.is_empty() => Ok(()),
-                    Some(ToSocket::Reply(reply, _requests)) => conn.write_reply(&reply).await,
-                    Some(ToSocket::Bytes(bytes)) => {
-                        let written = conn.write_all(&bytes).await;
-                        let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
-                        if before > MAX_UNWRITTEN {
-                            unwritten.drained.notify_one();
-                        }
-                        written
-                    }
-                    None => return,
-                };
-                if written.is_err() {
-                    return;
+    let (mut reader, mut writer) = conn.split();
+    // Writes wait here, so the socket is still read while one is under way:
+    // a replica's acknowledgements are not held up by a long write to it.
+    let to_write = Queue::default();
+    // Replies queued or being written. Like Redis, no more requests are
+    // read while replies wait, so a client that does not read them cannot
+    // grow them without bound. Pushed bytes are bounded by `MAX_UNWRITTEN`.
+    let replies = Cell::new(0_usize);
+    let reply_written = Notify::new();
+    let read = async {
+        let mut batch = Vec::new();
+        // Only the latest batch is read ahead; the rest waits in the socket.
+        let mut credit = true;
+        let mut reading = true;
+        loop {
+            tokio::select! {
+                read = reader.read_requests(&mut batch), if reading && credit && replies.get() == 0 => {
+                    let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
+                    // After a read error, only replies (such as the error) remain.
+                    reading = msg.is_ok();
+                    credit = false;
+                    outbox.push(ToCmd::Batch(id, msg));
                 }
+                () = reply_written.notified(), if replies.get() > 0 => {}
+                msg = inbox.recv() => match msg {
+                    Some(ToSocket::Credit) => credit = true,
+                    Some(ToSocket::TrackReads(heard)) => reader.track_reads(heard),
+                    Some(ToSocket::Reply(reply, _requests)) if reply.is_empty() => {}
+                    Some(msg) => {
+                        if matches!(msg, ToSocket::Reply(..)) {
+                            replies.set(replies.get() + 1);
+                        }
+                        to_write.push(msg);
+                    }
+                    None => {
+                        // Write what is queued before closing.
+                        to_write.close();
+                        return;
+                    }
+                },
             }
         }
+    };
+    let write = async {
+        while let Some(msg) = to_write.recv().await {
+            let written = match msg {
+                ToSocket::Reply(reply, _requests) => {
+                    let written = writer.write_reply(&reply).await;
+                    replies.set(replies.get() - 1);
+                    reply_written.notify_one();
+                    written
+                }
+                ToSocket::Bytes(bytes) => {
+                    let written = writer.write_all(&bytes).await;
+                    let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+                    if before > MAX_UNWRITTEN {
+                        unwritten.drained.notify_one();
+                    }
+                    written
+                }
+                // Handled as they arrive, never queued.
+                ToSocket::Credit | ToSocket::TrackReads(_) => Ok(()),
+            };
+            if written.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(write);
+    tokio::select! {
+        // Reads first, so a reply queued in this pass is written in it too.
+        biased;
+        () = read => write.await,
+        () = &mut write => {}
     }
 }
 
