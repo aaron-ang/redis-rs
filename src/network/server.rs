@@ -1553,6 +1553,27 @@ fn is_option(word: &[u8], name: &[u8]) -> bool {
         .is_some_and(|word| word.eq_ignore_ascii_case(name))
 }
 
+/// Read the words of `args` from `from` on that name one of `options`, as
+/// ZADD and GEOADD read their flags. Returns which were given, and the
+/// index of the first word that is not one.
+fn leading_options<const N: usize>(
+    args: &[Bytes],
+    from: usize,
+    options: [&str; N],
+) -> ([bool; N], usize) {
+    let mut given = [false; N];
+    let mut next = from;
+    while let Some(i) = args.get(next).and_then(|word| {
+        options
+            .iter()
+            .position(|option| is_option(word, option.as_bytes()))
+    }) {
+        given[i] = true;
+        next += 1;
+    }
+    (given, next)
+}
+
 // COMMAND [COUNT | LIST [FILTERBY (MODULE name | ACLCAT category | PATTERN pattern)]]
 fn handle_command(args: &[Bytes]) -> Result<Value> {
     let Some(subcommand) = args.first() else {
@@ -1579,18 +1600,19 @@ fn command_list(options: &[Bytes]) -> Result<Value> {
     // As Redis, a lone FILTERBY with its two arguments, or nothing.
     let names: Vec<String> = match options {
         [] => names.collect(),
-        [filterby, kind, arg] if filterby.eq_ignore_ascii_case(b"FILTERBY") => {
-            match kind.to_ascii_uppercase().as_slice() {
+        [filterby, kind, arg] if is_option(filterby, b"filterby") => {
+            if is_option(kind, b"module") {
                 // No modules are loaded.
-                b"MODULE" => Vec::new(),
-                b"ACLCAT" => bail!("ERR Unsupported COMMAND LIST filter: ACLCAT"),
-                b"PATTERN" => {
-                    // Redis matches names without regard to case.
-                    names
-                        .filter(|name| string_match(arg, name.as_bytes(), true))
-                        .collect()
-                }
-                _ => bail!(RedisError::SyntaxError),
+                Vec::new()
+            } else if is_option(kind, b"aclcat") {
+                bail!("ERR Unsupported COMMAND LIST filter: ACLCAT")
+            } else if is_option(kind, b"pattern") {
+                // Redis matches names without regard to case.
+                names
+                    .filter(|name| string_match(arg, name.as_bytes(), true))
+                    .collect()
+            } else {
+                bail!(RedisError::SyntaxError)
             }
         }
         _ => bail!(RedisError::SyntaxError),
@@ -1847,21 +1869,8 @@ pub(crate) trait StoreCommands {
     // ZADD key [NX | XX] [GT | LT] [CH] [INCR] score member [score member ...]
     fn handle_zadd(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
-        let (mut nx, mut xx, mut gt, mut lt, mut ch, mut incr) = Default::default();
-        let mut first = 1;
-        while let Some(option) = args.get(first) {
-            let flag = match option.to_ascii_uppercase().as_slice() {
-                b"NX" => &mut nx,
-                b"XX" => &mut xx,
-                b"GT" => &mut gt,
-                b"LT" => &mut lt,
-                b"CH" => &mut ch,
-                b"INCR" => &mut incr,
-                _ => break,
-            };
-            *flag = true;
-            first += 1;
-        }
+        let ([nx, xx, gt, lt, ch, incr], first) =
+            leading_options(args, 1, ["nx", "xx", "gt", "lt", "ch", "incr"]);
         // Checked in Redis' order: the pairs, the options, then the scores.
         let pairs = &args[first..];
         if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
@@ -1917,18 +1926,7 @@ pub(crate) trait StoreCommands {
     #[allow(clippy::cast_precision_loss)]
     fn handle_geoadd(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
-        let (mut nx, mut xx, mut ch) = Default::default();
-        let mut first = 1;
-        while let Some(option) = args.get(first) {
-            let flag = match option.to_ascii_uppercase().as_slice() {
-                b"NX" => &mut nx,
-                b"XX" => &mut xx,
-                b"CH" => &mut ch,
-                _ => break,
-            };
-            *flag = true;
-            first += 1;
-        }
+        let ([nx, xx, ch], first) = leading_options(args, 1, ["nx", "xx", "ch"]);
         let triples = &args[first..];
         if triples.is_empty() || !triples.len().is_multiple_of(3) || (nx && xx) {
             bail!(RedisError::SyntaxError)
