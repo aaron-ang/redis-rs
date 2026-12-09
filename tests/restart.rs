@@ -7,12 +7,13 @@ use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout};
 
 /// Kills the server when dropped, so a failed test leaves no process behind.
@@ -427,6 +428,67 @@ async fn a_partial_resync_after_a_reconnect_keeps_the_aof() {
     assert_eq!(conn.call(&["GET", "old"]).await, bulk("1"));
     assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
     conn.finish().await;
+}
+
+/// `INFO` field `field` of the server `conn` is connected to.
+async fn info_field(conn: &mut Client, field: &str) -> String {
+    let common::Value::Bulk(info) = conn.call(&["INFO"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let prefix = format!("{field}:");
+    let line = info.lines().find_map(|l| l.strip_prefix(&prefix));
+    line.unwrap_or_else(|| panic!("{field} in INFO: {info}"))
+        .to_owned()
+}
+
+/// A replica with an AOF whose link to a real leader breaks continues from
+/// the leader's backlog and goes on with the same AOF, as in Redis, so
+/// after a restart without the leader it has the writes from before and
+/// after the break.
+#[tokio::test]
+async fn a_replica_that_continues_from_the_leaders_backlog_keeps_its_aof() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let cut = Arc::new(Notify::new());
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = common::proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let replicaof = format!("127.0.0.1 {proxy_port}");
+    let (server, mut replica) = start_with(dir.path(), &["--replicaof", &replicaof]).await;
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "old", "1"]).await, ok());
+    wait_for(&mut replica, "old", "1").await;
+
+    cut.notify_waiters();
+    // Down first, so the writes below come from the backlog.
+    for attempt in 0.. {
+        assert!(attempt < 250, "the replica never reported its link down");
+        if info_field(&mut replica, "master_link_status").await == "down" {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(leader.call(&["SET", "new", "1"]).await, ok());
+    assert_eq!(leader.call(&["DEL", "old"]).await, int(1));
+    gate.add_permits(1);
+    wait_for(&mut replica, "new", "1").await;
+    assert_eq!(replica.call(&["GET", "old"]).await, common::Value::Null);
+    // Continued: no second snapshot, and the AOF restarted once only, for
+    // the first sync.
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("appendonlydir/appendonly.aof.manifest")).unwrap(),
+        "file appendonly.aof.2.base.rdb seq 2 type b\n\
+         file appendonly.aof.2.incr.aof seq 2 type i\n"
+    );
+    replica.finish().await;
+    drop(server);
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
+    assert_eq!(conn.call(&["GET", "old"]).await, common::Value::Null);
+    conn.finish().await;
+    leader.finish().await;
 }
 
 /// A transaction is logged inside `MULTI` and `EXEC`, so one that a crash

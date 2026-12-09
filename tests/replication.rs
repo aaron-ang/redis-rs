@@ -5,10 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, encode, int, ok, simple, Client, Value};
+use common::{array, bulk, encode, int, ok, proxy, simple, Client, Value};
 use redis_rs::{AofSink, AofWriter, AppendFsync, ReplicationHub};
-use tokio::io::copy_bidirectional;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
@@ -1275,33 +1274,11 @@ async fn a_replica_skips_a_command_that_fails() {
     replica.finish().await;
 }
 
-/// Forward connections on a new port to `target`, each once it takes a
-/// permit from `gate`. Notifying `cut` closes every connection open so far;
-/// new ones are still accepted.
-async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let (mut inbound, _) = listener.accept().await.unwrap();
-            let (cut, gate) = (Arc::clone(&cut), Arc::clone(&gate));
-            tokio::spawn(async move {
-                let notified = cut.notified();
-                gate.acquire().await.unwrap().forget();
-                let mut outbound = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
-                tokio::select! {
-                    _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
-                    () = notified => {}
-                }
-            });
-        }
-    });
-    port
-}
-
 /// A replica whose link to a real leader breaks, as when the leader drops
-/// it for queueing too much, reconnects and resyncs, so writes made during
-/// the outage reach it.
+/// it for queueing too much, reconnects and catches up, so writes made
+/// during the outage reach it. It continues from the leader's backlog;
+/// `a_replica_beyond_the_leaders_backlog_resyncs_in_full` covers a full
+/// resync.
 #[tokio::test]
 async fn a_replica_resyncs_after_its_link_breaks() {
     let leader_port = common::start_server(None);
@@ -1329,6 +1306,130 @@ async fn a_replica_resyncs_after_its_link_breaks() {
     replica.finish().await;
 }
 
+/// The smallest backlog a leader keeps, as Redis raises a smaller
+/// `repl-backlog-size` to it.
+const BACKLOG_MIN: usize = 16 * 1024;
+
+/// A write more than a `BACKLOG_MIN` backlog keeps, with the whole chunks
+/// it keeps beyond that.
+const BEYOND_BACKLOG: usize = 256 * 1024;
+
+/// A leader keeps a backlog from its first replica on, as Redis does, so a
+/// replica whose link breaks continues from it: no new snapshot, the
+/// writes made meanwhile, the same replication ID, and `WAIT` counts it
+/// once it acknowledges the continued stream. `INFO` reports the backlog.
+#[tokio::test]
+async fn a_replica_continues_from_the_leaders_backlog() {
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(info_field(&mut leader, "repl_backlog_active").await, "0");
+    assert_eq!(
+        info_field(&mut leader, "repl_backlog_first_byte_offset").await,
+        "0"
+    );
+    assert_eq!(
+        info_field(&mut leader, "repl_backlog_size").await,
+        "1048576"
+    );
+    assert_eq!(
+        leader.call(&["CONFIG", "GET", "repl-backlog-size"]).await,
+        array(vec![bulk("repl-backlog-size"), bulk("1048576")])
+    );
+    assert_eq!(
+        leader.call(&["CONFIG", "GET", "repl-backlog-ttl"]).await,
+        array(vec![bulk("repl-backlog-ttl"), bulk("3600")])
+    );
+    assert_eq!(leader.call(&["SET", "unsynced", "1"]).await, ok());
+    let start = info_field(&mut leader, "master_repl_offset").await;
+    let replid = info_field(&mut leader, "master_replid").await;
+
+    let cut = Arc::new(Notify::new());
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let mut replica = Client::connect(common::start_server(Some(proxy_port))).await;
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    // Begun at the offset of the first replica's snapshot, under the ID
+    // the leader had.
+    assert_eq!(info_field(&mut leader, "repl_backlog_active").await, "1");
+    let first: usize = start.parse().unwrap();
+    assert_eq!(
+        info_field(&mut leader, "repl_backlog_first_byte_offset").await,
+        (first + 1).to_string()
+    );
+    assert_eq!(info_field(&mut leader, "master_replid").await, replid);
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
+
+    cut.notify_waiters();
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    wait_for_replicas(&mut leader, 0).await;
+    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    gate.add_permits(1);
+
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    assert_eq!(wait_for_key(&mut replica, "during").await, bulk("2"));
+    assert_eq!(replica.call(&["GET", "before"]).await, Value::Null);
+    assert_eq!(replica.call(&["GET", "unsynced"]).await, bulk("1"));
+    // Continued, so the leader took no second snapshot.
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+    assert_eq!(info_field(&mut replica, "master_replid").await, replid);
+    let offset: usize = info_field(&mut leader, "master_repl_offset")
+        .await
+        .parse()
+        .unwrap();
+    let histlen: usize = info_field(&mut leader, "repl_backlog_histlen")
+        .await
+        .parse()
+        .unwrap();
+    assert_eq!(first + histlen, offset);
+
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(replica.call(&["GET", "after"]).await, bulk("3"));
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut replica, "master_repl_offset", &offset).await;
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// A replica that falls further behind than the leader's backlog keeps
+/// resyncs in full, takes the writes made meanwhile from the new
+/// snapshot, and goes on with the stream after it.
+#[tokio::test]
+async fn a_replica_beyond_the_leaders_backlog_resyncs_in_full() {
+    let leader_port = common::start_server_with_backlog(BACKLOG_MIN);
+    let cut = Arc::new(Notify::new());
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let mut replica = Client::connect(common::start_server(Some(proxy_port))).await;
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
+    assert_eq!(
+        info_field(&mut leader, "repl_backlog_size").await,
+        BACKLOG_MIN.to_string()
+    );
+
+    cut.notify_waiters();
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    let big = "x".repeat(BEYOND_BACKLOG);
+    assert_eq!(leader.call(&["SET", "during", &big]).await, ok());
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    gate.add_permits(1);
+
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    assert_eq!(wait_for_key(&mut replica, "during").await, bulk(&big));
+    assert_eq!(replica.call(&["GET", "before"]).await, Value::Null);
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "2");
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(replica.call(&["GET", "after"]).await, bulk("3"));
+    leader.finish().await;
+    replica.finish().await;
+}
+
 /// Poll the leader until `INFO` reports `count` connected replicas.
 async fn wait_for_replicas(leader: &mut Client, count: usize) {
     for _ in 0..250 {
@@ -1340,15 +1441,22 @@ async fn wait_for_replicas(leader: &mut Client, count: usize) {
     panic!("the leader never had {count} replicas");
 }
 
-/// A replica that reconnects while the leader encodes a snapshot for
-/// another joins that encoding rather than starting its own, keeps serving
+/// A replica that reconnects too far behind for the leader's backlog while
+/// the leader encodes a snapshot for another joins that encoding rather than starting its own, keeps serving
 /// its old data until it arrives, and then follows the stream like the
 /// other replica.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     let hold = Arc::new(Mutex::new(()));
-    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let leader_port = common::start_server_with_hub(None, {
+        let hold = Arc::clone(&hold);
+        move || {
+            let hub = ReplicationHub::default().with_encoding_held(hold);
+            let ttl = hub.backlog_ttl();
+            hub.with_backlog(BACKLOG_MIN, ttl)
+        }
+    });
     let mut leader = Client::connect(leader_port).await;
     let cut = Arc::new(Notify::new());
     // The first connection goes through; the reconnect waits for a permit.
@@ -1366,7 +1474,9 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     // Once the leader has dropped the first replica, let it back in while
     // the second's snapshot encodes.
     wait_for_replicas(&mut leader, 1).await;
-    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    // More than the backlog keeps, so the first cannot continue.
+    let during = "2".repeat(BEYOND_BACKLOG);
+    assert_eq!(leader.call(&["SET", "during", &during]).await, ok());
     gate.add_permits(1);
     wait_for_replicas(&mut leader, 2).await;
     assert_eq!(first.call(&["GET", "before"]).await, bulk("1"));
@@ -1375,7 +1485,7 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
 
     for replica in [&mut first, &mut second] {
         wait_for_link_status(replica, "master_link_status:up").await;
-        assert_eq!(wait_for_key(replica, "during").await, bulk("2"));
+        assert_eq!(wait_for_key(replica, "during").await, bulk(&during));
         assert_eq!(replica.call(&["GET", "before"]).await, bulk("1"));
     }
     // One snapshot for the first sync, and one shared by both resyncs.
@@ -1499,7 +1609,7 @@ async fn a_replicas_replica_continues_from_its_backlog() {
 /// so they resync with it too and do not keep a dataset it replaced.
 #[tokio::test]
 async fn a_replicas_full_resync_makes_its_replicas_resync() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_with_backlog(BACKLOG_MIN);
     let cut = Arc::new(Notify::new());
     // The first connection goes through; the reconnect waits for a permit.
     let gate = Arc::new(Semaphore::new(1));
@@ -1513,15 +1623,23 @@ async fn a_replicas_full_resync_makes_its_replicas_resync() {
 
     cut.notify_waiters();
     wait_for_link_status(&mut replica, "master_link_status:down").await;
-    // Our leader keeps no backlog, so the replica resyncs in full.
-    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    // More than the leader's backlog keeps, so the replica resyncs in full.
+    assert_eq!(
+        leader
+            .call(&["SET", "during", &"2".repeat(BEYOND_BACKLOG)])
+            .await,
+        ok()
+    );
     assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
     // After both writes, so the new snapshot's offset is past the end of
     // the replica's replica's stream.
     gate.add_permits(1);
 
     wait_for_link_status(&mut replica, "master_link_status:up").await;
-    assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
+    assert_eq!(
+        wait_for_key(&mut sub, "during").await,
+        bulk(&"2".repeat(BEYOND_BACKLOG))
+    );
     assert_eq!(sub.call(&["GET", "before"]).await, Value::Null);
     // Its old stream ended before the new snapshot's offset, so it could
     // not continue, and took a second snapshot.
