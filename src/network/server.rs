@@ -26,6 +26,7 @@ use crate::data::{
     Trimmed, ZAddCompare, ZAddOnly, ZAddRules,
 };
 use crate::geo::{encode, is_valid_coordinate};
+use crate::pattern::string_match;
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::args::{arg_str, check_arity, name_arity_error, parse_score, Args};
@@ -1584,18 +1585,10 @@ fn command_list(options: &[Bytes]) -> Result<Value> {
                 b"MODULE" => Vec::new(),
                 b"ACLCAT" => bail!("ERR Unsupported COMMAND LIST filter: ACLCAT"),
                 b"PATTERN" => {
-                    // Redis matches names without regard to case, and an
-                    // invalid pattern matches nothing.
-                    let options = glob::MatchOptions {
-                        case_sensitive: false,
-                        ..glob::MatchOptions::new()
-                    };
-                    match glob::Pattern::new(arg_str(arg)?) {
-                        Ok(pattern) => names
-                            .filter(|name| pattern.matches_with(name, options))
-                            .collect(),
-                        Err(_) => Vec::new(),
-                    }
+                    // Redis matches names without regard to case.
+                    names
+                        .filter(|name| string_match(arg, name.as_bytes(), true))
+                        .collect()
                 }
                 _ => bail!(RedisError::SyntaxError),
             }

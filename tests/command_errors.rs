@@ -273,6 +273,27 @@ async fn command_takes_redis_subcommands() {
             .await,
         array(vec![bulk("config"), bulk("config|get")])
     );
+    // Redis' pattern rules, not a shell's.
+    let Value::Array(z) = c
+        .call(&["COMMAND", "LIST", "FILTERBY", "PATTERN", "z**"])
+        .await
+    else {
+        panic!("COMMAND LIST is not an array");
+    };
+    assert!(z.contains(&bulk("zadd")));
+    let Value::Array(not_z) = c
+        .call(&["COMMAND", "LIST", "FILTERBY", "PATTERN", "[^z]*"])
+        .await
+    else {
+        panic!("COMMAND LIST is not an array");
+    };
+    assert!(not_z.contains(&bulk("get")));
+    assert!(!not_z.contains(&bulk("zadd")));
+    assert_eq!(
+        z.len() + not_z.len(),
+        names.len(),
+        "z** and [^z]* split the list"
+    );
     assert_eq!(
         c.call(&["command", "list", "filterby", "module", "json"])
             .await,
