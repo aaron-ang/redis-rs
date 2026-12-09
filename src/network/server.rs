@@ -1544,6 +1544,10 @@ pub(crate) trait StoreCommands {
             return Ok((Value::Null, None));
         };
         let id = id.to_string();
+        // An obeyed write is not propagated again, so needs no frame.
+        if obey {
+            return Ok((Value::Bulk(id), None));
+        }
         // Replicas store the ID generated here, not their own.
         let mut replace = vec![(parsed.id_pos, id.as_str())];
         if let (Some(trim), Some(trimmed)) = (trim, &trimmed) {
@@ -1567,7 +1571,8 @@ pub(crate) trait StoreCommands {
             bail!(RedisError::XTrimWithoutStrategy)
         };
         let trimmed = self.store().xtrim(args_str[0], &trim)?;
-        let frame = (trimmed.deleted > 0).then(|| {
+        // An obeyed write is not propagated again, so needs no frame.
+        let frame = (trimmed.deleted > 0 && !obey).then(|| {
             let replace = if trim.approx {
                 exact_trim(parsed.trim_arg, &trimmed).to_vec()
             } else {

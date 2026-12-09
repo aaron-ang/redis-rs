@@ -234,9 +234,19 @@ async fn stream_trims_propagate_as_exact_trims() {
         "XADD", "s", "MAXLEN", "~", "3", "LIMIT", "500", "131", "f", "v",
     ];
     assert_eq!(leader.call(&add).await, bulk("131-0"));
-    assert_eq!(leader.call(&["XTRIM", "s", "MAXLEN", "5"]).await, int(0));
+    // `~` removed only the first chunk, and an exact trim to what is left
+    // removes nothing and is not propagated.
+    assert_eq!(leader.call(&["XTRIM", "s", "MAXLEN", "31"]).await, int(0));
+    assert_eq!(leader.call(&["SET", "mid", "1"]).await, ok());
+    wait_for_key(&mut replica, "mid").await;
+    let all = ["XRANGE", "s", "-", "+"];
+    let kept: Vec<Value> = (101..=131)
+        .map(|i| entry(&format!("{i}-0"), "f", "v"))
+        .collect();
+    assert_eq!(leader.call(&all).await, array(kept.clone()));
+    assert_eq!(replica.call(&all).await, array(kept));
     let trim = ["XTRIM", "s", "MINID", "~", "999"];
-    assert_eq!(leader.call(&trim).await, int(3));
+    assert_eq!(leader.call(&trim).await, int(31));
     assert_eq!(
         leader.call(&["XADD", "s", "200", "f", "v"]).await,
         bulk("200-0")
@@ -246,8 +256,9 @@ async fn stream_trims_propagate_as_exact_trims() {
     let mut expected = encode(&["XADD", "s", "130-0", "f", "v"]);
     for frame in [
         &[
-            "XADD", "s", "MAXLEN", "=", "3", "LIMIT", "500", "131-0", "f", "v",
+            "XADD", "s", "MAXLEN", "=", "31", "LIMIT", "500", "131-0", "f", "v",
         ][..],
+        &["SET", "mid", "1"],
         &["XTRIM", "s", "MINID", "=", "131-1"],
         &["XADD", "s", "200-0", "f", "v"],
         &["SET", "done", "1"],
@@ -257,7 +268,6 @@ async fn stream_trims_propagate_as_exact_trims() {
     fake.read_until(&expected).await;
 
     wait_for_key(&mut replica, "done").await;
-    let all = ["XRANGE", "s", "-", "+"];
     let on_leader = leader.call(&all).await;
     assert_eq!(on_leader, array(vec![entry("200-0", "f", "v")]));
     assert_eq!(replica.call(&all).await, on_leader);

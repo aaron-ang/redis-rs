@@ -10,8 +10,10 @@ use crate::types::RedisError;
 
 /// The most entries a chunk holds. A first write after a snapshot copies a
 /// pointer per chunk and the entries of the last chunk, so this balances
-/// the two.
-const CHUNK: usize = 128;
+/// the two. It is Redis's default `stream-node-max-entries`, so that an
+/// approximate trim, which removes whole chunks as Redis removes whole
+/// nodes, removes about as much, and a `LIMIT` of a node removes one.
+const CHUNK: usize = 100;
 
 type Chunk = Vec<(StreamEntryId, StreamFields)>;
 
@@ -895,6 +897,9 @@ mod tests {
             (TrimTo::MaxLen(0), c, c),
             (TrimTo::MaxLen(0), 2 * c + 9, 2 * c),
             (TrimTo::MaxLen(0), c - 1, 0),
+            // As in Redis, with its default node size, `LIMIT 100` removes
+            // one chunk.
+            (TrimTo::MaxLen(0), 100, 100),
             // A chunk goes only once all of it is before the ID.
             (TrimTo::MinId(StreamEntryId::new(c, 0)), 0, 0),
             (TrimTo::MinId(StreamEntryId::new(c + 1, 0)), 0, c),
@@ -924,19 +929,20 @@ mod tests {
 
     #[test]
     fn a_trimmed_stream_keeps_its_last_id_and_takes_new_entries() {
-        let mut stream = numbered(2 * CHUNK as u64);
+        let n = 2 * CHUNK as u64;
+        let mut stream = numbered(n);
         let trimmed = stream.trim(&trim(TrimTo::MaxLen(5), false, 0, RefStrategy::KeepRef));
         assert_eq!(trimmed.threshold, "5");
-        assert_eq!(stream.last_entry_id(), StreamEntryId::new(256, 0));
+        assert_eq!(stream.last_entry_id(), StreamEntryId::new(n, 0));
         for i in 0..2 * CHUNK as u64 {
-            stream.xadd(&format!("{}-0", 300 + i), vec![]).unwrap();
+            stream.xadd(&format!("{}-0", n + 100 + i), vec![]).unwrap();
             check(&stream);
         }
         assert_eq!(stream.len(), 5 + 2 * CHUNK);
         let tail = stream.range_count(StreamEntryId::default(), StreamEntryId::MAX, false, Some(6));
         assert_eq!(
             ids(&tail)[..],
-            [252, 253, 254, 255, 256, 300].map(|ms| id(ms, 0))
+            [n - 4, n - 3, n - 2, n - 1, n, n + 100].map(|ms| id(ms, 0))
         );
 
         // Trimming everything leaves an empty stream with the same last ID,

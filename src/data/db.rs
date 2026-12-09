@@ -1258,6 +1258,26 @@ impl Store {
         Ok(Some(stream.xrange(start, StreamEntryId::MAX, true)))
     }
 
+    /// The ID an `XREAD` reads after for `start_id`, given the stream's last
+    /// ID and its newest entry's ID.
+    ///
+    /// # Errors
+    /// Returns an error if `start_id` is not `$`, `+` or a valid ID.
+    fn stream_start(
+        start_id: &str,
+        last: StreamEntryId,
+        newest: Option<StreamEntryId>,
+    ) -> Result<StreamEntryId> {
+        // Redis compares the ID as a C string, which ends at a NUL.
+        Ok(match until_nul(start_id) {
+            "$" => last,
+            // The newest entry, which the last ID may be past once entries
+            // were trimmed; with none, any entry, as after `0`.
+            "+" => newest.and_then(StreamEntryId::prev).unwrap_or_default(),
+            _ => StreamEntryId::parse_strict(start_id)?,
+        })
+    }
+
     /// The entries of the stream at `key` from `start` to `end`, inclusive,
     /// newest first if `rev`, as `XREVRANGE` returns them, and at most
     /// `count` of them; `None` if the key is missing.
@@ -1309,24 +1329,25 @@ impl Store {
             // An expired stream reads as missing, like one never created.
             // As in Redis, the key's type is checked before its ID is
             // parsed.
-            let (last, newest) = match self.live(key).as_deref() {
+            // The start is resolved and the entries read under one lookup,
+            // so that `$` and `+` see the same stream the read does.
+            let (start, found) = match self.live(key).as_deref() {
                 Some(Entry {
                     value: Value::Stream(stream),
                     ..
-                }) => (stream.last_entry_id(), stream.last_id()),
+                }) => {
+                    let start =
+                        Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?;
+                    (start, Some(stream.xrange(start, StreamEntryId::MAX, true)))
+                }
                 Some(_) => bail!(RedisError::WrongType),
-                None => (StreamEntryId::default(), None),
-            };
-            // Redis compares the ID as a C string, which ends at a NUL.
-            let start = match until_nul(start_id) {
-                "$" => last,
-                // The newest entry, which the last ID may be past once
-                // entries were trimmed; with none, any entry, as after `0`.
-                "+" => newest.and_then(StreamEntryId::prev).unwrap_or_default(),
-                _ => StreamEntryId::parse_strict(start_id)?,
+                None => (
+                    Self::stream_start(start_id, StreamEntryId::default(), None)?,
+                    None,
+                ),
             };
             starts.push((key, start));
-            match self.stream_entries_after(key, start)? {
+            match found {
                 Some(found) if !found.is_empty() => {
                     res.push((key, found));
                 }
