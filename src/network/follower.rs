@@ -281,9 +281,18 @@ impl Follower {
         let command = server::extract_command(request);
         // Checked before queueing, as Redis' `processCommand` does: every
         // command inside a block, and the transaction commands anywhere.
+        // Inside a block, the commands a client may not queue are refused
+        // too, as Redis refuses its `no-multi` commands.
         let rejected = match &command {
             Ok(command @ (Command::Multi | Command::Exec | Command::Discard)) => {
                 check_arity(*command, request.args()).err()
+            }
+            Ok(Command::PSync | Command::Subscribe | Command::Unsubscribe)
+                if self.transaction.is_some() =>
+            {
+                Some(anyhow::anyhow!(
+                    "ERR Command not allowed inside a transaction"
+                ))
             }
             Ok(command) if self.transaction.is_some() => {
                 check_arity(*command, request.args()).err()
@@ -309,7 +318,10 @@ impl Follower {
         match (command, &mut self.transaction) {
             // The acknowledged offset excludes the GETACK itself, as in
             // Redis, and the open block, which is not applied yet. Passed
-            // on, it has this server's replicas acknowledge to it.
+            // on, it has this server's replicas acknowledge to it. Inside
+            // a block it is answered at once, where Redis would queue it
+            // and answer at `EXEC`. The offset is the same either way, and
+            // leaders send none inside a block.
             (Ok(Command::ReplConf), _) => self.ack(leader, self.hub.offset()).await?,
             (Ok(Command::Multi), None) => self.transaction = Some(Transaction::default()),
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {

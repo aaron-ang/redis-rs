@@ -590,6 +590,21 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         &["SET", "one", "1"],
         &["GET", "t1"],
         &["EXEC"],
+        // No write kept, so nothing logged.
+        &["MULTI"],
+        &["GET", "t1"],
+        &["SELECT", "1"],
+        &["SET", "other", "2"],
+        &["SELECT", "0"],
+        &["EXEC"],
+        // Discarded at `EXEC`, so nothing logged.
+        &["MULTI"],
+        &["SET", "bad", "1"],
+        &["NOSUCHCOMMAND"],
+        &["EXEC"],
+        &["MULTI"],
+        &["SET", "bad", "1"],
+        &["EXEC", "extra"],
     ];
     conn.send_many(blocks).await;
     let applied: usize = blocks.iter().map(|parts| encode(parts).len()).sum();
@@ -630,7 +645,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         array(vec![bulk("y")])
     );
     assert_eq!(conn.call(&["GET", "one"]).await, bulk("1"));
-    for key in ["other", "cut"] {
+    for key in ["other", "cut", "bad"] {
         assert_eq!(conn.call(&["TYPE", key]).await, simple("none"), "{key}");
     }
     conn.finish().await;

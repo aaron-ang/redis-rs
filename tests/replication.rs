@@ -2090,6 +2090,16 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
         &["EXEC", "extra"],
         &["MULTI", "extra"],
         &["SET", "t6", "v"],
+        // A wrong number of arguments, or a command no client may queue,
+        // fails the whole block.
+        &["MULTI"],
+        &["SET", "t7"],
+        &["SET", "t8", "v"],
+        &["EXEC"],
+        &["MULTI"],
+        &["SET", "t9", "v"],
+        &["SUBSCRIBE", "c"],
+        &["EXEC"],
         &["SET", "after", "1"],
     ] {
         rest.extend(encode(parts));
@@ -2101,7 +2111,7 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
         assert_eq!(server.call(&["GET", "t1"]).await, bulk("x"));
         assert_eq!(server.call(&["GET", "t2"]).await, bulk("y"));
         assert_eq!(server.call(&["GET", "t6"]).await, bulk("v"));
-        for key in ["in1", "t3", "t4", "t5"] {
+        for key in ["in1", "t3", "t4", "t5", "t7", "t8", "t9"] {
             assert_eq!(server.call(&["TYPE", key]).await, simple("none"), "{key}");
         }
         wait_for_info(server, "master_repl_offset", &end).await;
