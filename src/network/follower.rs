@@ -97,6 +97,7 @@ impl Follower {
     /// link fails or closes, connect again a second later and resync, as a
     /// Redis replica does. Clients keep reading the store meanwhile.
     pub async fn run(mut self) {
+        let _link_down = LinkDownOnDrop(Rc::clone(&self.link_up));
         loop {
             if let Err(e) = self.replicate().await {
                 eprintln!("Lost the link to the leader: {e:?}");
@@ -491,11 +492,14 @@ fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
     }
 }
 
-impl Drop for Follower {
-    /// The link ends with the follower, even one cancelled mid-sync, so the
-    /// server stops reporting it up and serving `PSYNC` from it.
+/// Marks the link down when dropped: the link ends with the follower task
+/// that runs it, even one cancelled mid-sync, so the server stops reporting
+/// it up and serving `PSYNC` from it.
+struct LinkDownOnDrop(Rc<Cell<bool>>);
+
+impl Drop for LinkDownOnDrop {
     fn drop(&mut self) {
-        self.link_up.set(false);
+        self.0.set(false);
     }
 }
 
