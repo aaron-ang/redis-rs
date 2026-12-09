@@ -593,21 +593,21 @@ async fn clients_are_served_while_a_snapshot_encodes() {
         .write_all(&encode(&["PSYNC", "?", "-1"]))
         .await
         .unwrap();
-    // Let the leader start the resync before the PING arrives. Were it
-    // slower than this, the PING would go first and the test pass anyway.
-    sleep(Duration::from_millis(20)).await;
+    // FULLRESYNC comes at once; the snapshot follows once it is encoded.
+    let reply = read_until(&mut replica, b"FULLRESYNC").await;
     let start = Instant::now();
     assert_eq!(request(&mut client, &["PING"]).await, "+PONG\r\n");
     let ping = start.elapsed();
-    // The leader sends FULLRESYNC once the snapshot is encoded, so nothing
+    // Encoding takes far longer than the PING, so none of the snapshot
     // has reached the replica yet.
     let mut buf = [0; 64];
     let early = replica.try_read(&mut buf);
     assert!(
-        matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        !reply.contains(&b'$')
+            && matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "the snapshot was encoded before the PING was served ({ping:?}): {early:?}"
     );
-    read_until(&mut replica, b"FULLRESYNC").await;
+    read_until(&mut replica, b"$").await;
 }
 
 #[tokio::test]

@@ -15,10 +15,12 @@ pub struct SortedSetRecord {
     by_member: HashMap<String, OrderedFloat<f64>>,
 }
 
-// `OrderedSkipList` is not `Clone`; inserting the entries in order rebuilds it.
+// `OrderedSkipList` is not `Clone`; inserting the entries rebuilds it. It
+// starts from `new`, since `with_capacity` caps its levels at the current
+// size and would slow the set as it grows.
 impl Clone for SortedSetRecord {
     fn clone(&self) -> Self {
-        let mut by_score = OrderedSkipList::with_capacity(self.by_score.len());
+        let mut by_score = OrderedSkipList::new();
         for entry in &self.by_score {
             by_score.insert(entry.clone());
         }

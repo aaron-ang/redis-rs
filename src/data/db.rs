@@ -1073,6 +1073,16 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
+        // Removing nothing must not copy a set that a snapshot shares.
+        if let Some(Entry {
+            value: Value::SortedSet(set),
+            ..
+        }) = self.live(key).as_deref()
+        {
+            if members.iter().all(|member| set.score(member).is_none()) {
+                return Ok(0);
+            }
+        }
         self.with_value_get_mut(key, |s: &mut SortedSetRecord| {
             let removed = s.remove(members);
             Ok((removed, removed > 0))
@@ -2314,6 +2324,21 @@ mod tests {
             (&entries["l"].value, &snapshot.0[0].1.value)
         else {
             panic!("l is not a list")
+        };
+        assert!(Arc::ptr_eq(stored, taken));
+    }
+
+    #[test]
+    fn removing_nothing_does_not_copy_a_shared_set() {
+        let store = Store::default();
+        store.zadd("z", &[(1.0, "m")]).unwrap();
+        let snapshot = store.snapshot();
+        assert_eq!(store.zrem("z", &["absent"]).unwrap(), 0);
+        let entries = store.entries.borrow();
+        let (Value::SortedSet(stored), Value::SortedSet(taken)) =
+            (&entries["z"].value, &snapshot.0[0].1.value)
+        else {
+            panic!("z is not a sorted set")
         };
         assert!(Arc::ptr_eq(stored, taken));
     }

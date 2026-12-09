@@ -753,7 +753,7 @@ impl Server {
         // Stop if the hub drops the replica meanwhile, so the writes queued
         // behind the snapshot are freed and encoding stops.
         let sent = tokio::select! {
-            sent = self.encode_and_send_snapshot(offset, snapshot) => sent,
+            sent = self.send_snapshot(offset, snapshot) => sent,
             () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
         };
         if let Err(e) = sent {
@@ -770,11 +770,12 @@ impl Server {
         result
     }
 
-    /// Encode `snapshot` on a blocking-pool thread, so the command thread
-    /// serves other clients meanwhile, then send it. Dropping the future
-    /// stops the encoding, which would otherwise run on, keeping values
-    /// shared that later writes would then have to copy.
-    async fn encode_and_send_snapshot(&mut self, offset: usize, snapshot: Snapshot) -> Result<()> {
+    /// Reply FULLRESYNC at once, as Redis does, then encode `snapshot` on a
+    /// blocking-pool thread, so the command thread serves other clients
+    /// meanwhile, and send it. Dropping the future stops the encoding,
+    /// which would otherwise run on, keeping values shared that later
+    /// writes would then have to copy.
+    async fn send_snapshot(&mut self, offset: usize, snapshot: Snapshot) -> Result<()> {
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -784,22 +785,21 @@ impl Server {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
-        let rdb = tokio::task::spawn_blocking(move || snapshot.into_rdb(&cancelled)).await??;
-        self.send_snapshot(offset, rdb).await
-    }
+        let encoded = tokio::task::spawn_blocking(move || snapshot.into_rdb(&cancelled));
 
-    async fn send_snapshot(&mut self, offset: usize, rdb: Vec<u8>) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
         let mut msg = Vec::new();
         encode_into(
             &Value::String(format!("FULLRESYNC {REPL_ID} {offset}")),
             &mut msg,
         );
-        msg.extend_from_slice(format!("${}\r\n", rdb.len()).as_bytes());
         // A replica that stops reading is dropped, so its snapshot does not
         // stay buffered here.
         let (_, mut writer) = self.conn.split();
         hub.write_to_replica(&mut writer, &msg).await?;
+        let rdb = encoded.await??;
+        let header = format!("${}\r\n", rdb.len());
+        hub.write_to_replica(&mut writer, header.as_bytes()).await?;
         hub.write_to_replica(&mut writer, &rdb).await
     }
 
