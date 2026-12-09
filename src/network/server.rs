@@ -27,7 +27,7 @@ use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::args::{arg_str, check_arity, name_arity_error, parse_score, Args};
-use super::connection::Connection;
+use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
@@ -173,19 +173,24 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         if let Err(e) = stream.set_nodelay(true) {
             eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
         }
+        // As Redis' `clientSetDefaultAuth`: a client starts authenticated
+        // if the default user needs no password. Set before the socket is
+        // read, which an I/O thread may start at once.
+        let authenticated = config
+            .acl_users
+            .borrow()
+            .get("default")
+            .is_some_and(|user| user.flags.contains("nopass"));
+        let state = Arc::new(ClientState::new(authenticated));
         let conn = match &threads {
-            Some(threads) => match threads.assign(stream, config.input_limits) {
+            Some(threads) => match threads.assign(stream, config.input_limits, state) {
                 Ok(conn) => conn,
                 Err(e) => {
                     eprintln!("Dropping connection from {addr}: {e:?}");
                     continue;
                 }
             },
-            None => ClientConn::Direct(Connection::with_limits(
-                stream,
-                config.input_limits,
-                Arc::default(),
-            )),
+            None => ClientConn::Direct(Connection::with_limits(stream, config.input_limits, state)),
         };
         let config = config.clone();
         tokio::task::spawn_local(async move {
@@ -198,11 +203,7 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
 
 impl Server {
     pub fn new(config: Config, conn: ClientConn) -> Self {
-        let authenticated = config
-            .acl_users
-            .borrow()
-            .get("default")
-            .is_some_and(|user| user.flags.contains("nopass"));
+        let authenticated = conn.state().authenticated();
         Server {
             config,
             conn,
@@ -303,6 +304,9 @@ impl Server {
                 }
             }
             self.release_replies(&mut out);
+            // Before the batch ends, so the next is parsed with the
+            // limits for a client that has authenticated, or not.
+            self.conn.state().set_authenticated(self.authenticated);
             self.conn.finish_batch(&mut out, &mut requests).await?;
             self.response_buf = out;
         }

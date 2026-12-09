@@ -17,6 +17,12 @@ const INLINE_ARGS: usize = 4;
 const MIN_BULK_LEN: usize = b"$0\r\n\r\n".len();
 /// Most arguments a request may declare: Redis' `INT_MAX`.
 const MAX_ARGS: usize = 2_147_483_647;
+/// Most arguments a client that has not authenticated may declare, as in
+/// Redis' `processMultibulkBuffer`.
+const UNAUTHENTICATED_MAX_ARGS: usize = 10;
+/// Longest argument a client that has not authenticated may declare, as
+/// in Redis' `processMultibulkBuffer`.
+const UNAUTHENTICATED_MAX_BULK_LEN: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -107,6 +113,12 @@ struct Rules {
     /// Reject lengths with leading zeros, as Redis does for clients, so
     /// every frame forwarded as received is in canonical form.
     canonical: bool,
+    /// The client has authenticated, or need not. Otherwise, as in Redis,
+    /// a request may declare at most `UNAUTHENTICATED_MAX_ARGS` arguments
+    /// of at most `UNAUTHENTICATED_MAX_BULK_LEN` bytes, and only one
+    /// request is split off at a time, so a pipelined `AUTH` takes effect
+    /// before the requests after it are parsed.
+    authenticated: bool,
 }
 
 impl Default for RequestParser {
@@ -119,6 +131,7 @@ impl Default for RequestParser {
             rules: Rules {
                 max_bulk_len: usize::MAX,
                 canonical: false,
+                authenticated: true,
             },
         }
     }
@@ -130,7 +143,8 @@ const INLINE_FRAMES: usize = 16;
 impl RequestParser {
     /// A parser for a client, which rejects an argument longer than
     /// `max_bulk_len` as soon as its header arrives, before buffering it,
-    /// and lengths with leading zeros.
+    /// and lengths with leading zeros. The client counts as authenticated
+    /// until [`set_authenticated`](Self::set_authenticated) says otherwise.
     #[must_use]
     pub fn new(max_bulk_len: usize) -> Self {
         Self {
@@ -138,11 +152,20 @@ impl RequestParser {
             rules: Rules {
                 max_bulk_len,
                 canonical: true,
+                authenticated: true,
             },
         }
     }
 
-    /// Move every complete request at the front of `buf` into `out` and
+    /// Set whether the client has authenticated, or need not, for the
+    /// requests split from now on. One that has not is held to Redis'
+    /// tighter limits, and gets one request per call.
+    pub fn set_authenticated(&mut self, authenticated: bool) {
+        self.rules.authenticated = authenticated;
+    }
+
+    /// Move every complete request at the front of `buf` into `out`, or
+    /// only the first for a client that has not authenticated, and
     /// return the number of bytes consumed. Empty arrays and empty lines are
     /// skipped, as Redis does, but still count as consumed; a partial frame stays in `buf`.
     ///
@@ -164,6 +187,11 @@ impl RequestParser {
                     consumed += frame.len;
                     has_request |= !frame.parts.is_empty();
                     frames.push(frame);
+                    if has_request && !self.rules.authenticated {
+                        // As Redis' lookahead of one before `AUTH`: the
+                        // next request is parsed once this one has run.
+                        break;
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -243,6 +271,9 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
                 parts: SmallVec::new(),
             }));
         };
+        if count > UNAUTHENTICATED_MAX_ARGS && !rules.authenticated {
+            return Err(ParseError("unauthenticated multibulk length"));
+        }
         p.count = Some(count);
         p.pos = pos;
         p.parts.reserve(count.min((buf.len() - pos) / MIN_BULK_LEN));
@@ -256,6 +287,9 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
             return Ok(None);
         };
         let len = len.ok_or(ParseError(INVALID_BULK_LEN))?;
+        if len > UNAUTHENTICATED_MAX_BULK_LEN && !rules.authenticated {
+            return Err(ParseError("unauthenticated bulk length"));
+        }
         let end = data + len;
         if buf.len() < end + 2 {
             p.need = end + 2;
@@ -532,6 +566,75 @@ mod tests {
         assert_eq!(
             RequestParser::new(usize::MAX).split(&mut buf, &mut Vec::new()),
             Err(ParseError("invalid multibulk length"))
+        );
+    }
+
+    /// A parser for a client that has not authenticated.
+    fn unauthenticated() -> RequestParser {
+        let mut parser = RequestParser::new(usize::MAX);
+        parser.set_authenticated(false);
+        parser
+    }
+
+    #[test]
+    fn unauthenticated_limits_match_redis() {
+        for (input, result) in [
+            (&b"*10\r\n"[..], Ok(0)),
+            (
+                b"*11\r\n",
+                Err(ParseError("unauthenticated multibulk length")),
+            ),
+            // As in Redis, a negative count is skipped whatever its size.
+            (b"*-11\r\n", Ok(6)),
+            (b"*2\r\n$4\r\nECHO\r\n$16384\r\n", Ok(0)),
+            (
+                b"*2\r\n$4\r\nECHO\r\n$16385\r\n",
+                Err(ParseError("unauthenticated bulk length")),
+            ),
+            // The general checks come first, as in Redis.
+            (
+                b"*2147483648\r\n",
+                Err(ParseError("invalid multibulk length")),
+            ),
+            (b"*1\r\n$-5\r\n", Err(ParseError("invalid bulk length"))),
+        ] {
+            let mut buf = BytesMut::from(input);
+            assert_eq!(
+                unauthenticated().split(&mut buf, &mut Vec::new()),
+                result,
+                "{:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+        let mut buf = BytesMut::from(&b"*2\r\n$4\r\nECHO\r\n$16385\r\n"[..]);
+        assert_eq!(
+            RequestParser::new(usize::MAX).split(&mut buf, &mut Vec::new()),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn an_unauthenticated_client_gets_one_request_at_a_time() {
+        let auth = b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n";
+        let mut input = b"*0\r\n".to_vec();
+        input.extend_from_slice(auth);
+        input.extend_from_slice(b"*2\r\n$4\r\nECHO\r\n$16385\r\n");
+        let mut parser = unauthenticated();
+        let mut buf = BytesMut::from(&input[..]);
+        let mut out = Vec::new();
+        // The large argument after `AUTH` is not looked at yet.
+        assert_eq!(parser.split(&mut buf, &mut out), Ok(4 + auth.len()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name(), b"AUTH");
+        // Once `AUTH` has run, it is parsed with the general limits.
+        parser.set_authenticated(true);
+        out.clear();
+        assert_eq!(parser.split(&mut buf, &mut out), Ok(0));
+        // Without it, it is an error.
+        let mut buf = BytesMut::from(&input[4 + auth.len()..]);
+        assert_eq!(
+            unauthenticated().split(&mut buf, &mut out),
+            Err(ParseError("unauthenticated bulk length"))
         );
     }
 
