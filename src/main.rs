@@ -69,6 +69,15 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)))]
     repl_timeout: Option<u64>,
 
+    /// Most of the replication stream kept for replicas to continue from,
+    /// such as `1mb`. Less than 16 KiB counts as 16 KiB, as in Redis.
+    #[arg(long, value_parser = parse_memory)]
+    repl_backlog_size: Option<usize>,
+
+    /// Seconds a leader with no replicas keeps its backlog, or 0 for ever.
+    #[arg(long)]
+    repl_backlog_ttl: Option<u64>,
+
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
     io_threads: u16,
@@ -82,11 +91,20 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
     }
 }
 
-/// Parse an amount of memory as Redis does, such as `1048576`, `64kb` or
-/// `1gb` (`k`, `m` and `g` are powers of 1000), allowing at least 1 MiB,
-/// as Redis does for its input limits.
+/// Parse an input limit, an amount of memory of at least 1 MiB, as Redis
+/// requires.
 fn parse_limit(s: &str) -> Result<usize, String> {
     const MIN: usize = 1024 * 1024;
+    let bytes = parse_memory(s)?;
+    if bytes < MIN {
+        return Err(format!("must be at least {MIN} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// Parse a positive amount of memory as Redis does, such as `1048576`,
+/// `64kb` or `1gb` (`k`, `m` and `g` are powers of 1000).
+fn parse_memory(s: &str) -> Result<usize, String> {
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = s.split_at(digits);
     let unit: usize = match unit.to_ascii_lowercase().as_str() {
@@ -103,10 +121,8 @@ fn parse_limit(s: &str) -> Result<usize, String> {
         .parse::<usize>()
         .ok()
         .and_then(|n| n.checked_mul(unit))
+        .filter(|&n| n > 0)
         .ok_or_else(|| format!("invalid memory amount '{s}'"))?;
-    if bytes < MIN {
-        return Err(format!("must be at least {MIN} bytes"));
-    }
     Ok(bytes)
 }
 
@@ -182,16 +198,19 @@ fn setup_config(args: Args) -> Result<Config> {
         args.replicaof,
     );
     config.input_limits = input_limits;
-    if args.repl_ping_replica_period.is_some() || args.repl_timeout.is_some() {
-        let mut hub = ReplicationHub::default();
-        if let Some(period) = args.repl_ping_replica_period {
-            hub = hub.with_ping_period(Duration::from_secs(period));
-        }
-        if let Some(timeout) = args.repl_timeout {
-            hub = hub.with_timeout(Duration::from_secs(timeout));
-        }
-        config.replication = Rc::new(hub);
+    let hub = ReplicationHub::default();
+    let backlog_size = args.repl_backlog_size.unwrap_or(hub.backlog_size());
+    let backlog_ttl = args
+        .repl_backlog_ttl
+        .map_or(hub.backlog_ttl(), Duration::from_secs);
+    let mut hub = hub.with_backlog(backlog_size, backlog_ttl);
+    if let Some(period) = args.repl_ping_replica_period {
+        hub = hub.with_ping_period(Duration::from_secs(period));
     }
+    if let Some(timeout) = args.repl_timeout {
+        hub = hub.with_timeout(Duration::from_secs(timeout));
+    }
+    config.replication = Rc::new(hub);
     Ok(config)
 }
 
@@ -205,7 +224,7 @@ fn determine_role(args: &Args) -> ReplicaType {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_limit;
+    use super::{parse_limit, parse_memory};
 
     #[test]
     fn parses_memory_amounts_as_redis_does() {
@@ -220,5 +239,13 @@ mod tests {
         assert!(parse_limit("mb").is_err());
         assert!(parse_limit("1tb").is_err());
         assert!(parse_limit("99999999999999999999gb").is_err());
+    }
+
+    #[test]
+    fn a_backlog_size_may_be_small_but_not_zero() {
+        assert_eq!(parse_memory("16kb"), Ok(16 * 1024));
+        assert_eq!(parse_memory("1"), Ok(1));
+        assert!(parse_memory("0").is_err());
+        assert!(parse_memory("0mb").is_err());
     }
 }
