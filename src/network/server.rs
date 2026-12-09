@@ -25,6 +25,7 @@ use crate::data::{
     parse_range_count, string2ll, AddTrimArgs, ListEffect, Store, StreamEntryId, StreamValue,
     Trimmed, ZAddCompare, ZAddOnly, ZAddRules,
 };
+use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::pattern::string_match;
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
@@ -35,7 +36,7 @@ use super::io_threads::{clock, ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encode_into, ParseError};
+use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
 
 /// How often a replica waiting for its snapshot is sent a newline, as
 /// Redis' replication cron does while it prepares one. More often under a
@@ -468,12 +469,23 @@ impl Server {
                 Command::Cmd => handle_command(args)?.into(),
                 Command::Config => self.handle_config(args)?.into(),
                 Command::DbSize => self.handle_db_size().into(),
-                Command::Del => self.handle_del(args)?.into(),
+                Command::Del => {
+                    let reply = self.handle_del(args)?;
+                    // As in Redis, a write that changed nothing is not propagated.
+                    if matches!(reply, Value::Integer(0)) {
+                        propagate = None;
+                    }
+                    reply.into()
+                }
                 Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
                 Command::Echo => handle_echo(args)?.into(),
                 Command::Exists => self.handle_exists(args)?.into(),
                 Command::FlushAll => self.handle_flushall(args)?.into(),
-                Command::GeoAdd => self.handle_geoadd(args)?.into(),
+                Command::GeoAdd => {
+                    let (reply, frame) = self.handle_geoadd(args, false)?;
+                    propagate = frame.map(Cow::Owned);
+                    reply.into()
+                }
                 Command::GeoDist => self.handle_geodist(args)?.into(),
                 Command::GeoPos => self.handle_geopos(args)?.into(),
                 Command::GeoSearch => self.handle_geosearch(args)?.into(),
@@ -488,7 +500,11 @@ impl Server {
                     if args.len() > 2 {
                         bail!(RedisError::InvalidArgument)
                     }
-                    self.handle_lpop(args)?.into()
+                    let reply = self.handle_lpop(args)?;
+                    if matches!(reply, Value::Null) {
+                        propagate = None;
+                    }
+                    reply.into()
                 }
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
@@ -521,11 +537,23 @@ impl Server {
                 Command::XRange => self.handle_xrange(args, false)?.into(),
                 Command::XRead => self.handle_xread(args).await?.into(),
                 Command::XRevRange => self.handle_xrange(args, true)?.into(),
-                Command::ZAdd => self.handle_zadd(args)?.into(),
+                Command::ZAdd => {
+                    let (reply, changed) = self.handle_zadd(args)?;
+                    if !changed {
+                        propagate = None;
+                    }
+                    reply.into()
+                }
                 Command::ZCard => self.handle_zcard(args)?.into(),
                 Command::ZRange => self.handle_zrange(args)?.into(),
                 Command::ZRank => self.handle_zrank(args)?.into(),
-                Command::ZRem => self.handle_zrem(args)?.into(),
+                Command::ZRem => {
+                    let reply = self.handle_zrem(args)?;
+                    if matches!(reply, Value::Integer(0)) {
+                        propagate = None;
+                    }
+                    reply.into()
+                }
                 Command::ZScore => self.handle_zscore(args)?.into(),
             })
         }
@@ -863,7 +891,7 @@ impl Server {
     // KEYS pattern
     fn handle_keys(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        let keys = self.config.store.keys(args.bulk(0)?)?;
+        let keys = self.config.store.keys(&args[0]);
         Ok(Value::Array(keys.into_iter().map(Value::Bulk).collect()))
     }
 
@@ -1375,7 +1403,7 @@ impl Server {
     fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
         match self.config.store.zscore(args.bulk(0)?, args.bulk(1)?)? {
-            Some(score) => Ok(Value::Bulk(score.to_string())),
+            Some(score) => Ok(Value::Bulk(d2string(score))),
             None => Ok(Value::Null),
         }
     }
@@ -1388,7 +1416,7 @@ impl Server {
             .store
             .geodist(args.bulk(0)?, args.bulk(1)?, args.bulk(2)?)?;
         match distance {
-            Some(d) => Ok(Value::Bulk(d.to_string())),
+            Some(d) => Ok(Value::Bulk(fixed4(d))),
             None => Ok(Value::Null),
         }
     }
@@ -1402,10 +1430,9 @@ impl Server {
         let result = positions
             .into_iter()
             .map(|pos| match pos {
-                Some((lat, lon)) => Value::Array(vec![
-                    Value::Bulk(lon.to_string()),
-                    Value::Bulk(lat.to_string()),
-                ]),
+                Some((lat, lon)) => {
+                    Value::Array(vec![Value::Bulk(d2string(lon)), Value::Bulk(d2string(lat))])
+                }
                 None => Value::NullArray,
             })
             .collect();
@@ -1932,7 +1959,9 @@ pub(crate) trait StoreCommands {
     }
 
     // ZADD key [NX | XX] [GT | LT] [CH] [INCR] score member [score member ...]
-    fn handle_zadd(&self, args: &[Bytes]) -> Result<Value> {
+    //
+    // The reply, and whether a member was added or its score changed.
+    fn handle_zadd(&self, args: &[Bytes]) -> Result<(Value, bool)> {
         let key = args.bulk(0)?;
         let ([nx, xx, gt, lt, ch, incr], first) =
             leading_options(args, 1, ["nx", "xx", "gt", "lt", "ch", "incr"]);
@@ -1967,15 +1996,16 @@ pub(crate) trait StoreCommands {
             incr,
         };
         let done = self.store().zadd_with(key, &members, rules)?;
-        Ok(if incr {
+        let reply = if incr {
             // Null when the options skipped the member.
             done.score
-                .map_or(Value::Null, |score| Value::Bulk(score.to_string()))
+                .map_or(Value::Null, |score| Value::Bulk(d2string(score)))
         } else if ch {
             Value::Integer(done.added + done.updated)
         } else {
             Value::Integer(done.added)
-        })
+        };
+        Ok((reply, done.added + done.updated > 0))
     }
 
     // ZREM key member [member ...]
@@ -1988,8 +2018,12 @@ pub(crate) trait StoreCommands {
     }
 
     // GEOADD key [NX | XX] [CH] longitude latitude member [longitude latitude member ...]
+    //
+    // The reply, and what to propagate: as Redis, the `ZADD` that GEOADD
+    // turns into, if it changed the set. `obey` is for a command from the
+    // leader or the AOF, which is not propagated again.
     #[allow(clippy::cast_precision_loss)]
-    fn handle_geoadd(&self, args: &[Bytes]) -> Result<Value> {
+    fn handle_geoadd(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
         let key = args.bulk(0)?;
         let ([nx, xx, ch], first) = leading_options(args, 1, ["nx", "xx", "ch"]);
         let triples = &args[first..];
@@ -1997,27 +2031,54 @@ pub(crate) trait StoreCommands {
             bail!(RedisError::SyntaxError)
         }
 
-        let mut parsed_entries = Vec::with_capacity(triples.len() / 3);
+        let mut hashes = Vec::with_capacity(triples.len() / 3);
         for chunk in triples.chunks(3) {
             let longitude = parse_score(&chunk[0])?;
             let latitude = parse_score(&chunk[1])?;
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
-            let member = arg_str(&chunk[2])?;
-            parsed_entries.push((encode(latitude, longitude) as f64, member));
+            hashes.push((encode(latitude, longitude), arg_str(&chunk[2])?));
         }
+        let entries: Vec<_> = hashes
+            .iter()
+            .map(|&(hash, member)| (hash as f64, member))
+            .collect();
 
         let rules = ZAddRules {
             only: zadd_only(nx, xx),
             ..ZAddRules::default()
         };
-        let done = self.store().zadd_with(key, &parsed_entries, rules)?;
-        Ok(Value::Integer(if ch {
+        let done = self.store().zadd_with(key, &entries, rules)?;
+        let reply = Value::Integer(if ch {
             done.added + done.updated
         } else {
             done.added
-        }))
+        });
+        let frame = (done.added + done.updated > 0 && !obey).then(|| {
+            // `zadd key [options] hash member ...`, in lower case as Redis
+            // writes it, with the options as received.
+            // Written straight from the request's bytes, without copies.
+            let size = 16
+                + args[..first]
+                    .iter()
+                    .map(|arg| arg.len() + 16)
+                    .sum::<usize>()
+                + hashes.iter().map(|(_, m)| m.len() + 48).sum::<usize>();
+            let mut frame = Vec::with_capacity(size);
+            encode_header(b'*', 1 + first + 2 * hashes.len(), &mut frame);
+            encode_bulk_bytes(b"zadd", &mut frame);
+            for arg in &args[..first] {
+                encode_bulk_bytes(arg, &mut frame);
+            }
+            let mut digits = itoa::Buffer::new();
+            for &(hash, member) in &hashes {
+                encode_bulk_bytes(digits.format(hash).as_bytes(), &mut frame);
+                encode_bulk_bytes(member.as_bytes(), &mut frame);
+            }
+            frame
+        });
+        Ok((reply, frame))
     }
 
     /// Apply a write command from the AOF or the leader, without replying.
@@ -2064,7 +2125,7 @@ pub(crate) trait StoreCommands {
                 self.handle_zrem(args)?;
             }
             Command::GeoAdd => {
-                self.handle_geoadd(args)?;
+                self.handle_geoadd(args, true)?;
             }
             Command::Del => {
                 self.handle_del(args)?;
