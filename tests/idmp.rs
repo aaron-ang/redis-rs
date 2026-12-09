@@ -215,6 +215,38 @@ async fn iids_expire_after_the_duration() {
     c.finish().await;
 }
 
+/// As in Redis' cron, expired IIDs are freed every second even from a
+/// stream no one writes, so a replica's snapshot no longer holds them.
+#[tokio::test]
+async fn an_idle_stream_frees_expired_iids() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    c.call(&["XADD", "s", "1-1", "f", "v"]).await;
+    assert_eq!(c.call(&["XCFGSET", "s", "IDMP-DURATION", "1"]).await, ok());
+    c.call(&["XADD", "s", "IDMP", "p", "idle-iid", "*", "f", "v"])
+        .await;
+    // The IID expires after a second, and the cron passes a second later
+    // at most. Each try is a new replica, which gets a new snapshot.
+    sleep(Duration::from_millis(1000)).await;
+    for attempt in 0.. {
+        assert!(attempt < 20, "the snapshot still holds the expired IID");
+        let mut replica = fake_replica(port).await;
+        replica.read_until(b"\r\n").await;
+        let header = replica.read_until(b"\r\n").await;
+        let len: usize = std::str::from_utf8(&header[1..header.len() - 2])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rdb = replica.read_exact(len).await;
+        if !rdb.windows(b"idle-iid".len()).any(|w| w == b"idle-iid") {
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(xlen(&mut c, "s").await, int(2));
+    c.finish().await;
+}
+
 /// As in Redis, neither a duplicate nor `XCFGSET` counts as a change for
 /// `WATCH`.
 #[tokio::test]
@@ -316,7 +348,8 @@ async fn full_resync(leader: &TcpListener, rdb: &[u8], stream: &[u8]) -> Client 
 /// its leader's ID even for an IID it still tracks, which then maps to the
 /// new entry, and ignores a duplicate, which a Redis leader sends with `*`.
 /// The fixture's IIDs expire after a second, by the time of the entries
-/// the leader sends.
+/// the leader sends, but a duplicate the leader sends is ignored even if
+/// its IID expired here first.
 #[tokio::test]
 async fn a_replica_keeps_the_leaders_iids() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -332,6 +365,10 @@ async fn a_replica_keeps_the_leaders_iids() {
         &["XADD", "s", "IDMP", "p3", "x", "4000000001200-0", "f", "v"],
         &["XADD", "s", "IDMP", "p1", "i2", "*", "f", "v"],
         &["XADD", "s", "IDMP", "p3", "x", "*", "f", "v"],
+        // Expired here, as it was stamped with the clock when the fixture
+        // was made, but still found by a leader whose cron had not yet
+        // expired it.
+        &["XADD", "s", "IDMP", "old", "i0", "*", "f", "v"],
     ] {
         stream.extend(encode(command));
     }
@@ -385,7 +422,9 @@ async fn a_chained_replica_keeps_the_same_iids() {
 
 /// The AOF replays a new entry with its ID and records the IID, so a
 /// duplicate written by Redis, with `*`, is ignored, however long ago the
-/// file was written. IIDs expire by the time of the entries replayed.
+/// file was written. IIDs expire by the time of the entries replayed, but
+/// a duplicate is ignored even then: Redis expires nothing while loading,
+/// and wrote it only because it found the IID.
 #[test]
 fn the_aof_replays_iids() {
     let tmp = tempdir().unwrap();
@@ -419,5 +458,5 @@ fn the_aof_replays_iids() {
     redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
         .replay(&commands)
         .unwrap();
-    assert_eq!(store.xlen("s").unwrap(), 4);
+    assert_eq!(store.xlen("s").unwrap(), 3);
 }

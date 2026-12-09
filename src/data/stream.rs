@@ -136,6 +136,26 @@ impl StreamRecord {
         Some(id)
     }
 
+    /// Counts a duplicate `XADD` the leader or the AOF found, even if this
+    /// stream no longer tracks its IID.
+    pub fn idmp_count_duplicate(&mut self) {
+        Arc::make_mut(self.idmp.get_or_insert_with(Arc::default)).count_duplicate();
+    }
+
+    /// Drops the IIDs that have expired at `now_ms`, copying them only if
+    /// some have. Returns whether any IIDs remain.
+    pub fn idmp_expire(self: &mut Arc<Self>, now_ms: u64) -> bool {
+        let Some(idmp) = self.idmp.as_deref() else {
+            return false;
+        };
+        if idmp.expires_by(now_ms) {
+            if let Some(idmp) = Arc::make_mut(self).idmp.as_mut() {
+                Arc::make_mut(idmp).expire(now_ms);
+            }
+        }
+        self.idmp.as_deref().is_some_and(|idmp| !idmp.is_empty())
+    }
+
     /// Records that `pid` appended `id` with `iid`, after dropping the IIDs
     /// that have expired at `now_ms`.
     pub fn idmp_record(&mut self, pid: &[u8], iid: &[u8], id: StreamEntryId, now_ms: u64) {
