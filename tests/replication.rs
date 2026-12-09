@@ -550,3 +550,59 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
         start.elapsed()
     );
 }
+
+/// Replicas that ask for a full resync while a snapshot is being encoded
+/// share it, as Redis shares one `BGSAVE`, and each still gets every write
+/// made after the snapshot was taken.
+#[tokio::test]
+async fn replicas_syncing_at_once_share_one_snapshot() {
+    let leader_port = common::start_server(None);
+    let mut leader = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    // Enough elements that encoding them outlasts the replicas' handshakes.
+    let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
+    let push: Vec<&str> = ["RPUSH", "big"]
+        .into_iter()
+        .chain(items.iter().map(String::as_str))
+        .collect();
+    for _ in 0..200 {
+        assert!(request(&mut leader, &push).await.starts_with(':'));
+    }
+
+    let count = 3;
+    let mut ports = Vec::new();
+    for i in 0..count {
+        ports.push(common::start_server(Some(leader_port)));
+        // Some writes land before a replica joins, some after.
+        sleep(Duration::from_millis(5)).await;
+        let key = format!("k{i}");
+        assert_eq!(request(&mut leader, &["SET", &key, "v"]).await, "+OK\r\n");
+    }
+    for port in ports {
+        let mut replica = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        for i in 0..count {
+            let key = format!("k{i}");
+            for _ in 0..500 {
+                if request(&mut replica, &["GET", &key]).await != "$-1\r\n" {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(request(&mut replica, &["GET", &key]).await, "$1\r\nv\r\n");
+        }
+        assert_eq!(
+            request(&mut replica, &["LLEN", "big"]).await,
+            ":2000000\r\n"
+        );
+    }
+    let info = request(&mut leader, &["INFO"]).await;
+    assert!(info.contains("rdb_saves:1\r\n"), "{info}");
+    // Each acknowledges the leader's offset, so each counted from the
+    // snapshot's offset and missed no write.
+    request(&mut leader, &["SET", "last", "v"]).await;
+    assert_eq!(
+        request(&mut leader, &["WAIT", &count.to_string(), "5000"]).await,
+        format!(":{count}\r\n")
+    );
+}
