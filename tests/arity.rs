@@ -11,6 +11,10 @@ fn arity(name: &str) -> Value {
     ))
 }
 
+fn exec_abort() -> Value {
+    err("EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command")
+}
+
 #[tokio::test]
 async fn arity_errors_name_the_command() {
     let mut c = Client::connect(common::start_server(None)).await;
@@ -111,9 +115,7 @@ async fn rejected_commands_abort_the_transaction() {
 #[tokio::test]
 async fn malformed_exec_discards_the_transaction() {
     let mut c = Client::connect(common::start_server(None)).await;
-    let abort = err(
-        "EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command",
-    );
+    let abort = exec_abort();
     assert_eq!(c.call(&["EXEC", "x"]).await, abort);
     assert_eq!(c.call(&["MULTI"]).await, ok());
     assert_eq!(c.call(&["SET", "k", "v"]).await, simple("QUEUED"));
@@ -133,10 +135,7 @@ async fn malformed_exec_keeps_a_subscription() {
         c.call(&["SUBSCRIBE", "ch"]).await,
         array(vec![bulk("subscribe"), bulk("ch"), int(1)])
     );
-    assert_eq!(
-        c.call(&["EXEC", "x"]).await,
-        err("EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command")
-    );
+    assert_eq!(c.call(&["EXEC", "x"]).await, exec_abort());
     let mut publisher = Client::connect(port).await;
     assert_eq!(publisher.call(&["PUBLISH", "ch", "hi"]).await, int(1));
     assert_eq!(
@@ -146,4 +145,24 @@ async fn malformed_exec_keeps_a_subscription() {
     publisher.finish().await;
     // Still subscribed, so PING replies in the subscribed form.
     assert_eq!(c.call(&["PING"]).await, array(vec![bulk("pong"), bulk("")]));
+}
+
+#[tokio::test]
+async fn malformed_exec_empties_the_queue() {
+    // Two rounds of queued commands together pass the query buffer limit,
+    // so the second round is refused unless the first was let go.
+    let port = common::start_server_with_input_limits(redis_rs::InputLimits {
+        max_bulk_len: 4 * 1024 * 1024,
+        query_buffer: 1024 * 1024,
+    });
+    let value = "x".repeat(400 * 1024);
+    let mut c = Client::connect(port).await;
+    for _ in 0..2 {
+        assert_eq!(c.call(&["MULTI"]).await, ok());
+        for _ in 0..2 {
+            assert_eq!(c.call(&["SET", "k", &value]).await, simple("QUEUED"));
+        }
+        assert_eq!(c.call(&["EXEC", "x"]).await, exec_abort());
+    }
+    c.finish().await;
 }

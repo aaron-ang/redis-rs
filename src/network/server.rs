@@ -366,6 +366,7 @@ impl Server {
             // As Redis' `discardTransaction`: a subscribed client stays so.
             if matches!(self.mode, ClientMode::Transaction { .. }) {
                 self.mode = ClientMode::Normal;
+                self.conn.set_queued(0);
             }
             self.clear_watches();
             let reason = error.to_string();
