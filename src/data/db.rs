@@ -1560,8 +1560,8 @@ impl Store {
             while rx.recv().await.is_some() {
                 // As in Redis, which runs the whole command again, the
                 // limits apply afresh to each read. A key that no longer
-                // holds a stream does not serve the reader, which stays
-                // blocked, as in Redis.
+                // holds a stream is skipped. Redis would answer WRONGTYPE
+                // for a key of another type, which is not done here yet.
                 let streams = starts
                     .iter()
                     .map(|&(key, start)| (key, start, self.live_stream(key)));
