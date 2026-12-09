@@ -159,6 +159,10 @@ struct PendingSync {
 /// Bytes per chunk of a pending snapshot's backlog.
 const BACKLOG_CHUNK: usize = 64 * 1024;
 
+/// The most a replica joining a snapshot may start with queued, so it has
+/// room for the writes made while its snapshot is sent.
+const MAX_JOIN_BACKLOG: usize = MAX_QUEUED / 2;
+
 impl PendingSync {
     fn new(snapshot: &Rc<SharedSnapshot>) -> Self {
         Self {
@@ -265,11 +269,11 @@ impl ReplicationHub {
     pub fn publish(&self, msg: &[u8]) {
         self.offset.set(self.offset.get() + msg.len());
         let mut pending = self.pending.borrow_mut();
-        // A replica joining later would be dropped for queueing too much,
-        // so it had better take a snapshot of its own.
+        // A replica joining later would soon be dropped for queueing too
+        // much, so it had better take a snapshot of its own.
         if pending
             .as_ref()
-            .is_some_and(|p| p.joinable().is_none() || p.len + msg.len() > MAX_QUEUED)
+            .is_some_and(|p| p.joinable().is_none() || p.len + msg.len() > MAX_JOIN_BACKLOG)
         {
             *pending = None;
         }
