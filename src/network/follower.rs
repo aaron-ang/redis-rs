@@ -114,6 +114,13 @@ impl Follower {
     /// synced link is read, so it is within that deadline too. Once synced,
     /// the leader's pings keep an idle link from timing out.
     async fn replicate(&mut self) -> Result<()> {
+        // A follower cancelled during a restart leaves its worker running.
+        // Refused before syncing, so the dataset, this server's replicas and
+        // the hub stay as they are rather than move to a snapshot whose AOF
+        // could not be started.
+        if self.aof.as_ref().is_some_and(|aof| aof.restarting()) {
+            bail!("An AOF restart from an earlier sync is still in progress");
+        }
         let limit = self.timeout;
         let (host, port) = &self.leader_addr;
         let stream = time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
@@ -481,6 +488,14 @@ fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
             Ok((host.to_owned(), port))
         }
         _ => bail!("Invalid replicaof format"),
+    }
+}
+
+impl Drop for Follower {
+    /// The link ends with the follower, even one cancelled mid-sync, so the
+    /// server stops reporting it up and serving `PSYNC` from it.
+    fn drop(&mut self) {
+        self.link_up.set(false);
     }
 }
 
