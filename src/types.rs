@@ -1,4 +1,9 @@
-use std::{fmt, str::FromStr, time::Duration};
+use std::{
+    fmt,
+    str::FromStr,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use strum::{Display, EnumString};
@@ -49,6 +54,7 @@ pub enum Command {
     XRange,
     XRead,
     XRevRange,
+    XTrim,
     ZAdd,
     ZCard,
     ZRange,
@@ -72,6 +78,7 @@ impl Command {
                 | Command::RPush
                 | Command::Set
                 | Command::XAdd
+                | Command::XTrim
                 | Command::ZAdd
                 | Command::ZRem
         )
@@ -123,6 +130,7 @@ impl Command {
             | Command::XRange
             | Command::XRead
             | Command::XRevRange
+            | Command::XTrim
             | Command::ZAdd
             | Command::ZRange => -4,
             Command::GeoAdd | Command::XAdd => -5,
@@ -267,6 +275,22 @@ pub enum RedisError {
     XAddIdInvalidSequence,
     #[error("ERR The stream has exhausted the last possible ID, unable to add more items")]
     XAddStreamExhausted,
+    #[error("ERR syntax error, MAXLEN and MINID options at the same time are not compatible")]
+    TrimStrategyConflict,
+    #[error("ERR The MAXLEN argument must be >= 0.")]
+    NegativeMaxLen,
+    #[error("ERR The LIMIT argument must be >= 0.")]
+    NegativeLimit,
+    #[error("ERR syntax error, LIMIT cannot be used without specifying a trimming strategy")]
+    LimitWithoutStrategy,
+    #[error("ERR syntax error, XTRIM must be called with a trimming strategy")]
+    XTrimWithoutStrategy,
+    #[error("ERR syntax error, LIMIT cannot be used without the special ~ option")]
+    LimitWithoutApprox,
+    #[error(
+        "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified."
+    )]
+    UnbalancedXRead,
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
     #[error(
@@ -277,6 +301,12 @@ pub enum RedisError {
     InvalidCoordinates(f64, f64),
     #[error("ERR WATCH inside MULTI is not allowed")]
     WatchInsideMulti,
+    #[error("ERR timeout is not an integer or out of range")]
+    TimeoutNotInteger,
+    #[error("ERR timeout is negative")]
+    NegativeTimeout,
+    #[error("ERR timeout is out of range")]
+    TimeoutOutOfRange,
 }
 
 #[derive(PartialEq)]
@@ -290,12 +320,21 @@ impl FromStr for XReadBlockType {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "0" => Ok(XReadBlockType::WaitIndefinitely),
-            s => {
-                let ms = s.parse::<u64>()?;
-                Ok(XReadBlockType::Wait(Duration::from_millis(ms)))
-            }
+        // Redis adds the timeout to its monotonic clock in milliseconds and
+        // rejects a deadline past `i64::MAX`. This clock starts at 1 ms when
+        // first read, as Redis's is never 0, so `i64::MAX` is always out of
+        // range.
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+        // Read as Redis reads a timeout in milliseconds.
+        let ms = crate::data::string2ll(s).ok_or(RedisError::TimeoutNotInteger)?;
+        let now = i64::try_from(EPOCH.elapsed().as_millis())
+            .unwrap_or(i64::MAX)
+            .saturating_add(1);
+        match u64::try_from(ms) {
+            Ok(0) => Ok(XReadBlockType::WaitIndefinitely),
+            Ok(_) if ms > i64::MAX - now => Err(RedisError::TimeoutOutOfRange.into()),
+            Ok(ms) => Ok(XReadBlockType::Wait(Duration::from_millis(ms))),
+            Err(_) => Err(RedisError::NegativeTimeout.into()),
         }
     }
 }

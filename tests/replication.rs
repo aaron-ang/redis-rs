@@ -207,6 +207,72 @@ async fn xadd_propagates_the_generated_id_and_not_failures() {
     );
 }
 
+/// As in Redis, an approximate trim propagates as the exact trim to what it
+/// left, so a replica ends up with the same entries, and a write that
+/// changed nothing does not propagate.
+#[tokio::test]
+async fn stream_trims_propagate_as_exact_trims() {
+    let leader_port = common::start_server(None);
+    let mut fake = fake_replica(leader_port).await;
+    let replica_port = common::start_server(Some(leader_port));
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
+    wait_for_key(&mut replica, "warmup").await;
+
+    let reply = leader
+        .call(&["XADD", "s", "NOMKSTREAM", "1", "f", "v"])
+        .await;
+    assert_eq!(reply, Value::Null);
+    // More entries than a chunk holds, so `~` can remove a whole one.
+    let ids: Vec<String> = (1..=130).map(|i| i.to_string()).collect();
+    let adds: Vec<[&str; 5]> = ids.iter().map(|id| ["XADD", "s", id, "f", "v"]).collect();
+    let adds: Vec<&[&str]> = adds.iter().map(|add| &add[..]).collect();
+    leader.send_many(&adds).await;
+    leader.replies(adds.len()).await;
+    let add = [
+        "XADD", "s", "MAXLEN", "~", "3", "LIMIT", "500", "131", "f", "v",
+    ];
+    assert_eq!(leader.call(&add).await, bulk("131-0"));
+    // `~` removed only the first chunk, and an exact trim to what is left
+    // removes nothing and is not propagated.
+    assert_eq!(leader.call(&["XTRIM", "s", "MAXLEN", "31"]).await, int(0));
+    assert_eq!(leader.call(&["SET", "mid", "1"]).await, ok());
+    wait_for_key(&mut replica, "mid").await;
+    let all = ["XRANGE", "s", "-", "+"];
+    let kept: Vec<Value> = (101..=131)
+        .map(|i| entry(&format!("{i}-0"), "f", "v"))
+        .collect();
+    assert_eq!(leader.call(&all).await, array(kept.clone()));
+    assert_eq!(replica.call(&all).await, array(kept));
+    let trim = ["XTRIM", "s", "MINID", "~", "999"];
+    assert_eq!(leader.call(&trim).await, int(31));
+    assert_eq!(
+        leader.call(&["XADD", "s", "200", "f", "v"]).await,
+        bulk("200-0")
+    );
+    assert_eq!(leader.call(&["SET", "done", "1"]).await, ok());
+
+    let mut expected = encode(&["XADD", "s", "130-0", "f", "v"]);
+    for frame in [
+        &[
+            "XADD", "s", "MAXLEN", "=", "31", "LIMIT", "500", "131-0", "f", "v",
+        ][..],
+        &["SET", "mid", "1"],
+        &["XTRIM", "s", "MINID", "=", "131-1"],
+        &["XADD", "s", "200-0", "f", "v"],
+        &["SET", "done", "1"],
+    ] {
+        expected.extend(encode(frame));
+    }
+    fake.read_until(&expected).await;
+
+    wait_for_key(&mut replica, "done").await;
+    let on_leader = leader.call(&all).await;
+    assert_eq!(on_leader, array(vec![entry("200-0", "f", "v")]));
+    assert_eq!(replica.call(&all).await, on_leader);
+}
+
 #[tokio::test]
 async fn a_long_pipeline_of_writes_keeps_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
@@ -574,6 +640,46 @@ async fn exec_propagates_its_writes_inside_multi_and_exec() {
     assert_eq!(replies, array(vec![bulk("1"), ok()]));
     let expected = encode(&["SET", "b", "1"]);
     assert_eq!(replica.read_exact(expected.len()).await, expected);
+    client.finish().await;
+}
+
+/// Stream writes in a transaction go out inside `MULTI` and `EXEC` as they
+/// do alone: with the generated ID and an approximate trim made exact, and
+/// an `XTRIM` that removed nothing left out.
+#[tokio::test]
+async fn stream_writes_in_exec_propagate_rewritten_inside_the_wrap() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = Client::connect(leader_port).await;
+    assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
+    replica.read_until(&encode(&["SET", "sync", "1"])).await;
+
+    let replies = transaction(
+        &mut client,
+        &[
+            &["XADD", "s", "4", "f", "v"],
+            &["XADD", "s", "MAXLEN", "1", "5", "f", "v"],
+            &["XTRIM", "s", "MAXLEN", "1"],
+            &["XTRIM", "s", "MINID", "~", "999"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies,
+        array(vec![bulk("4-0"), bulk("5-0"), int(0), int(1)])
+    );
+    let expected = [
+        encode(&["MULTI"]),
+        encode(&["XADD", "s", "4-0", "f", "v"]),
+        encode(&["XADD", "s", "MAXLEN", "1", "5-0", "f", "v"]),
+        encode(&["XTRIM", "s", "MINID", "=", "5-1"]),
+        encode(&["EXEC"]),
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8_lossy(&replica.read_exact(expected.len()).await),
+        String::from_utf8_lossy(&expected)
+    );
     client.finish().await;
 }
 
