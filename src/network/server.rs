@@ -3,7 +3,10 @@ use std::{
     cell::Cell,
     rc::Rc,
     str::FromStr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -747,8 +750,8 @@ impl Server {
         // Taken before anything yields, so it holds every write up to
         // `offset` and none after it.
         let snapshot = self.config.store.snapshot();
-        // Stop if the hub drops the replica meanwhile, so the snapshot and
-        // the writes queued behind it are freed.
+        // Stop if the hub drops the replica meanwhile, so the writes queued
+        // behind the snapshot are freed and encoding stops.
         let sent = tokio::select! {
             sent = self.encode_and_send_snapshot(offset, snapshot) => sent,
             () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
@@ -768,9 +771,20 @@ impl Server {
     }
 
     /// Encode `snapshot` on a blocking-pool thread, so the command thread
-    /// serves other clients meanwhile, then send it.
+    /// serves other clients meanwhile, then send it. Dropping the future
+    /// stops the encoding, which would otherwise run on, keeping values
+    /// shared that later writes would then have to copy.
     async fn encode_and_send_snapshot(&mut self, offset: usize, snapshot: Snapshot) -> Result<()> {
-        let rdb = tokio::task::spawn_blocking(move || snapshot.into_rdb()).await??;
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let rdb = tokio::task::spawn_blocking(move || snapshot.into_rdb(&cancelled)).await??;
         self.send_snapshot(offset, rdb).await
     }
 

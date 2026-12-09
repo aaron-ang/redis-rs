@@ -6,7 +6,10 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::SystemTime,
 };
 
@@ -125,13 +128,22 @@ pub struct Snapshot(Vec<(Key, Entry)>);
 impl Snapshot {
     /// The snapshot as an RDB file. It takes time in proportion to the
     /// data, so a leader runs it off the command thread. Each value is let
-    /// go once written, so a later write to it need not copy it.
+    /// go once written, so a later write to it need not copy it. Setting
+    /// `cancelled` stops it between keys and lets go of the rest.
     ///
     /// # Errors
-    /// Returns an error if a stream ID does not fit the RDB format.
-    pub fn into_rdb(self) -> Result<Vec<u8>> {
+    /// Returns an error if a stream ID does not fit the RDB format, or if
+    /// it was cancelled.
+    pub fn into_rdb(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
         let mut rdb = Vec::new();
-        rdb::save(&mut rdb, self.0)?;
+        let entries = self
+            .0
+            .into_iter()
+            .take_while(|_| !cancelled.load(Ordering::Relaxed));
+        rdb::save(&mut rdb, entries)?;
+        if cancelled.load(Ordering::Relaxed) {
+            bail!("Snapshot cancelled");
+        }
         Ok(rdb)
     }
 }
@@ -1491,7 +1503,7 @@ mod tests {
     async fn a_snapshot_after_a_push_keeps_waiters_in_order() {
         let leader = Store::default();
         leader.rpush("k", &["s"]).unwrap();
-        let rdb = leader.snapshot().into_rdb().unwrap();
+        let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -1759,7 +1771,7 @@ mod tests {
             .add_stream_entry("t", "1-1", vec![("f".into(), "v".into())])
             .unwrap();
         leader.rpush("l", &["a"]).unwrap();
-        let rdb = leader.snapshot().into_rdb().unwrap();
+        let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
@@ -1807,7 +1819,7 @@ mod tests {
         leader
             .add_stream_entry("s", "1-1", vec![("f".into(), "v".into())])
             .unwrap();
-        let rdb = leader.snapshot().into_rdb().unwrap();
+        let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
@@ -2266,7 +2278,9 @@ mod tests {
             .add_stream_entry("x", "1-1", vec![("f".into(), "v".into())])
             .unwrap();
         store.set("gone", Arc::from(&b"v"[..]), None);
-        let before = dump(&rdb::load(&store.snapshot().into_rdb().unwrap()[..]).unwrap());
+        let before = dump(
+            &rdb::load(&store.snapshot().into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap(),
+        );
 
         let snapshot = store.snapshot();
         store.incr("s").unwrap();
@@ -2279,7 +2293,8 @@ mod tests {
             .unwrap();
         store.del(&["gone"]);
         store.set("new", Arc::from(&b"v"[..]), None);
-        let taken = dump(&rdb::load(&snapshot.into_rdb().unwrap()[..]).unwrap());
+        let taken =
+            dump(&rdb::load(&snapshot.into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap());
         assert_eq!(taken, before);
 
         // The store itself has every write.
@@ -2301,6 +2316,13 @@ mod tests {
             panic!("l is not a list")
         };
         assert!(Arc::ptr_eq(stored, taken));
+    }
+
+    #[test]
+    fn a_cancelled_snapshot_stops() {
+        let store = Store::default();
+        store.set("k", Arc::from(&b"v"[..]), None);
+        assert!(store.snapshot().into_rdb(&AtomicBool::new(true)).is_err());
     }
 
     #[test]
@@ -2333,7 +2355,7 @@ mod tests {
         store.rpush("list", &["x"]).unwrap();
         eprintln!("first write to a shared list: {:?}", start.elapsed());
         let start = Instant::now();
-        let rdb = snapshot.into_rdb().unwrap();
+        let rdb = snapshot.into_rdb(&AtomicBool::new(false)).unwrap();
         eprintln!(
             "encoding, off it: {:?} for {} bytes",
             start.elapsed(),

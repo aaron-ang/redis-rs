@@ -593,7 +593,8 @@ async fn clients_are_served_while_a_snapshot_encodes() {
         .write_all(&encode(&["PSYNC", "?", "-1"]))
         .await
         .unwrap();
-    // Let the leader start the resync before the PING arrives.
+    // Let the leader start the resync before the PING arrives. Were it
+    // slower than this, the PING would go first and the test pass anyway.
     sleep(Duration::from_millis(20)).await;
     let start = Instant::now();
     assert_eq!(request(&mut client, &["PING"]).await, "+PONG\r\n");
