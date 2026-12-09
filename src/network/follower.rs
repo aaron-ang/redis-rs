@@ -281,19 +281,15 @@ impl Follower {
         let command = server::extract_command(request);
         // Checked before queueing, as Redis' `processCommand` does: every
         // command inside a block, and the transaction commands anywhere.
-        // Inside a block, the commands a client may not queue are refused
-        // too, as Redis refuses its `no-multi` commands.
+        // Inside a block, `PSYNC` is refused too, as Redis refuses its
+        // `no-multi` commands. Redis queues a master's `SUBSCRIBE`.
         let rejected = match &command {
             Ok(command @ (Command::Multi | Command::Exec | Command::Discard)) => {
                 check_arity(*command, request.args()).err()
             }
-            Ok(Command::PSync | Command::Subscribe | Command::Unsubscribe)
-                if self.transaction.is_some() =>
-            {
-                Some(anyhow::anyhow!(
-                    "ERR Command not allowed inside a transaction"
-                ))
-            }
+            Ok(Command::PSync) if self.transaction.is_some() => Some(anyhow::anyhow!(
+                "ERR Command not allowed inside a transaction"
+            )),
             Ok(command) if self.transaction.is_some() => {
                 check_arity(*command, request.args()).err()
             }

@@ -609,14 +609,17 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     conn.send_many(blocks).await;
     let applied: usize = blocks.iter().map(|parts| encode(parts).len()).sum();
     // The link drops inside this one. The GETACK shows that the replica
-    // read it: the offset it acknowledges stops before the block.
+    // read it: the offset it acknowledges stops before the block, after
+    // a write that makes it one no earlier ACK carries.
     conn.send_many(&[
+        &["SET", "marker", "1"],
         &["MULTI"],
         &["SET", "cut", "1"],
         &["REPLCONF", "GETACK", "*"],
     ])
     .await;
-    conn.read_until(&encode(&["REPLCONF", "ACK", &applied.to_string()]))
+    let open = applied + encode(&["SET", "marker", "1"]).len();
+    conn.read_until(&encode(&["REPLCONF", "ACK", &open.to_string()]))
         .await;
     assert_eq!(replica.call(&["GET", "one"]).await, bulk("1"));
     assert_eq!(replica.call(&["TYPE", "cut"]).await, simple("none"));
@@ -645,6 +648,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         encode(&["RPUSH", "t2", "y"]),
         encode(&["EXEC"]),
         encode(&["SET", "one", "1"]),
+        encode(&["SET", "marker", "1"]),
     ]
     .concat();
     assert_eq!(
@@ -659,6 +663,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         array(vec![bulk("y")])
     );
     assert_eq!(conn.call(&["GET", "one"]).await, bulk("1"));
+    assert_eq!(conn.call(&["GET", "marker"]).await, bulk("1"));
     for key in ["other", "cut", "bad"] {
         assert_eq!(conn.call(&["TYPE", key]).await, simple("none"), "{key}");
     }

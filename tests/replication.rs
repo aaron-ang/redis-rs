@@ -2046,25 +2046,21 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     assert_eq!(wait_for_key(&mut sub, "foo").await, bulk("bar"));
 
     // The GETACK shows that the replica has read the start of the block.
-    // It answers at once, with the offset before the block. Leaders send
+    // It answers at once, with the offset before the block, which the
+    // write ahead of it makes one no earlier ACK carries. Leaders send
     // none inside a block: here it serves only as a sync point.
-    let mut start = encode(&["MULTI"]);
+    let mut start = encode(&["SET", "marker", "1"]);
+    let open = (before + start.len()).to_string();
+    start.extend(encode(&["MULTI"]));
     start.extend(encode(&["SET", "t1", "x"]));
     start.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&start).await;
-    conn.read_until(&encode(&["REPLCONF", "ACK", &before.to_string()]))
-        .await;
+    conn.read_until(&encode(&["REPLCONF", "ACK", &open])).await;
     assert_eq!(replica.call(&["TYPE", "t1"]).await, simple("none"));
-    assert_eq!(
-        info_field(&mut replica, "master_repl_offset").await,
-        before.to_string()
-    );
+    assert_eq!(info_field(&mut replica, "master_repl_offset").await, open);
     let mut late = Client::connect(common::start_server(Some(replica_port))).await;
-    assert_eq!(wait_for_key(&mut late, "foo").await, bulk("bar"));
-    assert_eq!(
-        info_field(&mut late, "master_repl_offset").await,
-        before.to_string()
-    );
+    assert_eq!(wait_for_key(&mut late, "marker").await, bulk("1"));
+    assert_eq!(info_field(&mut late, "master_repl_offset").await, open);
     assert_eq!(late.call(&["TYPE", "t1"]).await, simple("none"));
 
     let mut rest = Vec::new();
@@ -2090,7 +2086,7 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
         &["EXEC", "extra"],
         &["MULTI", "extra"],
         &["SET", "t6", "v"],
-        // A wrong number of arguments, or a command no client may queue,
+        // A wrong number of arguments, or a command Redis never queues,
         // fails the whole block.
         &["MULTI"],
         &["SET", "t7"],
@@ -2098,7 +2094,7 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
         &["EXEC"],
         &["MULTI"],
         &["SET", "t9", "v"],
-        &["SUBSCRIBE", "c"],
+        &["PSYNC", "?", "-1"],
         &["EXEC"],
         &["SET", "after", "1"],
     ] {
