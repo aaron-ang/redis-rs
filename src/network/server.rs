@@ -441,7 +441,14 @@ impl Server {
                 Command::Info => self.handle_info().into(),
                 Command::Keys => self.handle_keys(args)?.into(),
                 Command::LLen => self.handle_llen(args)?.into(),
-                Command::LPop => self.handle_lpop(args)?.into(),
+                Command::LPop => {
+                    // Checked only here: replaying an older AOF or leader
+                    // applies an LPOP whose extra arguments were ignored.
+                    if args.len() > 2 {
+                        bail!(RedisError::InvalidArgument)
+                    }
+                    self.handle_lpop(args)?.into()
+                }
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
                 Command::Multi => self.handle_multi().into(),
@@ -682,7 +689,6 @@ impl Server {
 
     // CONFIG GET parameter
     fn handle_config(&self, args: &[Bytes]) -> Result<Value> {
-        args.min_len(2)?;
         let subcommand = args.bulk(0)?;
         let res = match subcommand.to_ascii_lowercase().as_str() {
             "get" => {
@@ -1493,9 +1499,6 @@ pub(crate) trait StoreCommands {
 
     // LPOP key [count]
     fn handle_lpop(&self, args: &[Bytes]) -> Result<Value> {
-        if args.len() > 2 {
-            bail!(RedisError::InvalidArgument)
-        }
         let key = args.bulk(0)?;
         let count = if let Some(arg) = args.get(1) {
             let parsed = arg_str(arg)?.parse::<i64>()?;

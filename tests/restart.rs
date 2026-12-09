@@ -276,6 +276,25 @@ async fn a_full_resync_restarts_the_replicas_aof() {
 /// A transaction cut short by a crash is dropped, and cut from the file,
 /// so writes logged after the restart do not join it.
 #[tokio::test]
+async fn replay_applies_an_lpop_with_extra_arguments() {
+    // Older servers ran `LPOP key count extra`, ignoring `extra`, and
+    // logged it as received. Replay must still pop.
+    let dir = tempfile::tempdir().unwrap();
+    let aof_dir = dir.path().join("appendonlydir");
+    std::fs::create_dir_all(&aof_dir).unwrap();
+    let mut aof = encode(&["RPUSH", "l", "a", "b"]);
+    aof.extend(encode(&["LPOP", "l", "1", "extra"]));
+    std::fs::write(aof_dir.join("appendonly.aof.1.incr.aof"), aof).unwrap();
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(
+        conn.call(&["LRANGE", "l", "0", "-1"]).await,
+        array(vec![bulk("b")])
+    );
+    conn.finish().await;
+}
+
+#[tokio::test]
 async fn an_incomplete_transaction_is_reverted() {
     let dir = tempfile::tempdir().unwrap();
     let aof_dir = dir.path().join("appendonlydir");

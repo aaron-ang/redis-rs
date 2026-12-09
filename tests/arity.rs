@@ -55,6 +55,10 @@ async fn arity_errors_name_the_subcommand() {
         c.call(&["CONFIG", "set", "a", "b"]).await,
         err("ERR Unsupported CONFIG subcommand: SET")
     );
+    assert_eq!(
+        c.call(&["CONFIG", "RESETSTAT"]).await,
+        err("ERR Unsupported CONFIG subcommand: RESETSTAT")
+    );
     c.finish().await;
 }
 
