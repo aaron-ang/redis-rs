@@ -34,6 +34,11 @@ use super::resp::{encode_into, ParseError};
 
 pub const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 
+/// How often a replica waiting for its snapshot is sent a newline, as
+/// Redis' replication cron does while it prepares one. More often under a
+/// replication timeout short enough to need it.
+const SNAPSHOT_KEEPALIVE: Duration = Duration::from_secs(1);
+
 enum ClientMode {
     Normal,
     Transaction {
@@ -657,8 +662,17 @@ impl Server {
     }
 
     fn handle_info(&self) -> Value {
+        // Like Redis, a replica reports right after its role whether its
+        // link to the leader is up.
+        let link = match self.config.role {
+            ReplicaType::Leader => "",
+            ReplicaType::Follower if self.config.leader_link_up.get() => {
+                "\r\nmaster_link_status:up"
+            }
+            ReplicaType::Follower => "\r\nmaster_link_status:down",
+        };
         let value = format!(
-            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}\r\n\
+            "role:{}{link}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}\r\n\
              connected_slaves:{}\r\nrdb_saves:{}",
             self.config.role,
             self.config.replication.offset(),
@@ -755,7 +769,23 @@ impl Server {
         // stay buffered here.
         let (_, mut writer) = self.conn.split();
         hub.write_to_replica(&mut writer, &msg).await?;
-        let rdb = snapshot.rdb().await?;
+        let rdb = {
+            // Newlines while the snapshot encodes, as Redis sends, tell the
+            // replica the link is alive, so it does not time out and retry.
+            // A failed write drops only this replica's wait: an encoding
+            // shared with other replicas carries on for them.
+            let rdb = snapshot.rdb();
+            tokio::pin!(rdb);
+            let period = SNAPSHOT_KEEPALIVE.min(hub.timeout() / 4);
+            let mut keepalive =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            loop {
+                tokio::select! {
+                    rdb = &mut rdb => break rdb?,
+                    _ = keepalive.tick() => hub.write_to_replica(&mut writer, b"\n").await?,
+                }
+            }
+        };
         let header = format!("${}\r\n", rdb.len());
         hub.write_to_replica(&mut writer, header.as_bytes()).await?;
         hub.write_to_replica(&mut writer, &rdb).await

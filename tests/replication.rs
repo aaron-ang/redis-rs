@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
-use tokio::net::TcpListener;
-use tokio::time::{sleep, Instant};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout, Instant};
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -722,4 +724,287 @@ async fn replicas_syncing_at_once_share_one_snapshot() {
         int(count)
     );
     leader.finish().await;
+}
+
+/// The `master_link_status` a replica reports in `INFO`.
+async fn link_status(replica: &mut Client) -> String {
+    let Value::Bulk(info) = replica.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let line = info.lines().find(|l| l.starts_with("master_link_status:"));
+    line.expect("master_link_status in INFO").to_owned()
+}
+
+/// Poll the replica until it reports `status` in `INFO`.
+async fn wait_for_link_status(replica: &mut Client, status: &str) {
+    for _ in 0..250 {
+        if link_status(replica).await == status {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the replica never reported {status}");
+}
+
+/// A replica whose leader closes the link reconnects, asks to continue from
+/// its offset with the replication ID it was given, and goes on without
+/// reloading on `CONTINUE`. It serves reads and reports the link down in
+/// between.
+#[tokio::test]
+async fn a_replica_reconnects_and_continues_from_its_offset() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut replica = Client::connect(replica_port).await;
+
+    let first = encode(&["SET", "foo", "bar"]);
+    let conn = full_resync(&leader, &first).await;
+    assert_eq!(replica.call(&["GET", "foo"]).await, bulk("bar"));
+    assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+
+    drop(conn);
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    assert_eq!(replica.call(&["GET", "foo"]).await, bulk("bar"));
+
+    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica reconnects")
+        .unwrap();
+    let mut conn = Client::from(conn);
+    // The GETACK that `full_resync` sent counts too.
+    let offset = 100 + first.len() + encode(&["REPLCONF", "GETACK", "*"]).len();
+    let second = encode(&["SET", "baz", "qux"]);
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+CONTINUE 0123\r\n".to_vec();
+    burst.extend(&second);
+    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.raw_write(&burst).await;
+    // Like Redis, it asks for the first byte it does not have.
+    conn.read_until(&encode(&["PSYNC", "0123", &(offset + 1).to_string()]))
+        .await;
+    let ack = (offset + second.len()).to_string();
+    conn.read_until(&encode(&["REPLCONF", "ACK", &ack])).await;
+
+    assert_eq!(replica.call(&["GET", "baz"]).await, bulk("qux"));
+    // Kept, as `CONTINUE` does not reload the snapshot.
+    assert_eq!(replica.call(&["GET", "foo"]).await, bulk("bar"));
+    assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+    replica.finish().await;
+}
+
+/// A replica that cannot load the snapshot of a full resync drops the link
+/// and, a second later, asks for another full resync rather than to
+/// continue the stream it had before, which that snapshot replaced.
+#[tokio::test]
+async fn a_replica_retries_a_snapshot_it_cannot_load() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut replica = Client::connect(replica_port).await;
+    drop(full_resync(&leader, &encode(&["SET", "foo", "bar"])).await);
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+
+    let accept = timeout(Duration::from_secs(5), leader.accept());
+    let mut conn = Client::from(accept.await.expect("the replica reconnects").unwrap().0);
+    conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 4567 500\r\n$9\r\nnot a rdb")
+        .await;
+    let _ = conn.read_to_close().await;
+
+    let accept = timeout(Duration::from_secs(5), leader.accept());
+    let mut conn = Client::from(accept.await.expect("the replica retries").unwrap().0);
+    conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n").await;
+    conn.read_until(&encode(&["PSYNC", "?", "-1"])).await;
+    drop(conn);
+    // The next attempt is accepted as a full resync, and loads.
+    let conn = full_resync(&leader, &encode(&["SET", "baz", "qux"])).await;
+    assert_eq!(replica.call(&["GET", "baz"]).await, bulk("qux"));
+    assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+    drop(conn);
+    replica.finish().await;
+}
+
+/// A replica whose leader accepts the connection but never answers gives up
+/// after the replication timeout and connects again.
+#[tokio::test]
+async fn a_replica_retries_a_leader_that_stalls() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replica_port = common::start_replica_with_repl_timeout(leader_port, SHORT_REPL_TIMEOUT);
+    let mut stalled = Client::from(leader.accept().await.unwrap().0);
+    stalled.read_until(&encode(&["PING"])).await;
+    let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica gives up and connects again")
+        .unwrap();
+    Client::from(retried).read_until(&encode(&["PING"])).await;
+    // The stalled connection was closed, after nothing more.
+    let (rest, end) = stalled.read_to_close().await;
+    assert!(rest.is_empty() && end.is_ok(), "{rest:?} {end:?}");
+    Client::connect(replica_port).await.finish().await;
+}
+
+/// A replica waiting for its snapshot is sent newlines while it encodes,
+/// so it does not mistake a slow snapshot for a stalled leader.
+#[tokio::test]
+async fn a_replica_waiting_for_its_snapshot_hears_newlines() {
+    // So short that the keepalive, a quarter of it, comes many times over
+    // before a snapshot this size is encoded.
+    let leader_port = common::start_server_with_repl_timeout(Duration::from_millis(20));
+    let mut client = Client::connect(leader_port).await;
+    // Enough elements that encoding them takes many keepalive periods.
+    let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
+    let push: Vec<&str> = ["RPUSH", "big"]
+        .into_iter()
+        .chain(items.iter().map(String::as_str))
+        .collect();
+    for i in 1..=200 {
+        assert_eq!(client.call(&push).await, int(i * 10_000));
+    }
+
+    let mut replica = Client::connect(leader_port).await;
+    replica.send(&["PSYNC", "?", "-1"]).await;
+    replica.read_until(b"FULLRESYNC").await;
+    replica.read_until(b"\r\n").await;
+    let start = Instant::now();
+    let before_rdb = replica.read_until(b"$").await;
+    let waited = start.elapsed();
+    let newlines = &before_rdb[..before_rdb.len() - 1];
+    assert!(
+        newlines.iter().all(|&b| b == b'\n'),
+        "only newlines may come before the snapshot: {:?}",
+        String::from_utf8_lossy(&before_rdb)
+    );
+    // A machine fast enough to encode within a few keepalive periods may
+    // see none; one that waited ten periods must have had some.
+    assert!(
+        !newlines.is_empty() || waited < Duration::from_millis(50),
+        "no newlines in the {waited:?} before the snapshot"
+    );
+    client.finish().await;
+}
+
+/// A command from the leader that fails on the replica is skipped, as in
+/// Redis, rather than breaking the link: a resync would only replay it.
+#[tokio::test]
+async fn a_replica_skips_a_command_that_fails() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut stream = Vec::new();
+    for command in [
+        &["INCR", "n"][..],
+        &["NOSUCHCOMMAND"],
+        // Not an integer, in the leader's snapshot.
+        &["INCR", "str"],
+        &["INCR", "n"],
+    ] {
+        stream.extend(encode(command));
+    }
+    let _conn = full_resync(&leader, &stream).await;
+
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(replica.call(&["GET", "n"]).await, bulk("2"));
+    assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+    replica.finish().await;
+}
+
+/// Forward connections on a new port to `target`. Notifying `cut` closes
+/// every connection open so far; new ones are still accepted.
+async fn proxy(target: u16, cut: Arc<Notify>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            let mut outbound = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+            let cut = Arc::clone(&cut);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    () = cut.notified() => {}
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A replica whose link to a real leader breaks, as when the leader drops
+/// it for queueing too much, reconnects and resyncs, so writes made during
+/// the outage reach it.
+#[tokio::test]
+async fn a_replica_resyncs_after_its_link_breaks() {
+    let leader_port = common::start_server(None);
+    let cut = Arc::new(Notify::new());
+    let proxy_port = proxy(leader_port, Arc::clone(&cut)).await;
+    let replica_port = common::start_server(Some(proxy_port));
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
+
+    cut.notify_waiters();
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    assert_eq!(wait_for_key(&mut replica, "during").await, bulk("2"));
+    assert_eq!(replica.call(&["GET", "before"]).await, Value::Null);
+    // The stream after the resync reaches it too.
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "after").await, bulk("3"));
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// Poll the leader until `INFO` reports `count` connected replicas.
+async fn wait_for_replicas(leader: &mut Client, count: usize) {
+    for _ in 0..250 {
+        if info_field(leader, "connected_slaves").await == count.to_string() {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the leader never had {count} replicas");
+}
+
+/// A replica that reconnects while the leader encodes a snapshot for
+/// another joins that encoding rather than starting its own, keeps serving
+/// its old data until it arrives, and then follows the stream like the
+/// other replica.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
+    let hold = Arc::new(Mutex::new(()));
+    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let mut leader = Client::connect(leader_port).await;
+    let cut = Arc::new(Notify::new());
+    let proxy_port = proxy(leader_port, Arc::clone(&cut)).await;
+    let mut first = Client::connect(common::start_server(Some(proxy_port))).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut first, "before").await, bulk("1"));
+
+    let encoding_held = hold.lock().unwrap();
+    let mut second = Client::connect(common::start_server(Some(leader_port))).await;
+    wait_for_replicas(&mut leader, 2).await;
+    cut.notify_waiters();
+    wait_for_link_status(&mut first, "master_link_status:down").await;
+    // The leader notices the first replica has gone before it comes back,
+    // a second later, so it comes back while the second's snapshot encodes.
+    wait_for_replicas(&mut leader, 1).await;
+    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    wait_for_replicas(&mut leader, 2).await;
+    assert_eq!(first.call(&["GET", "before"]).await, bulk("1"));
+    assert_eq!(link_status(&mut first).await, "master_link_status:down");
+    drop(encoding_held);
+
+    for replica in [&mut first, &mut second] {
+        wait_for_link_status(replica, "master_link_status:up").await;
+        assert_eq!(wait_for_key(replica, "during").await, bulk("2"));
+        assert_eq!(replica.call(&["GET", "before"]).await, bulk("1"));
+    }
+    // One snapshot for the first sync, and one shared by both resyncs.
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "2");
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "2", "5000"]).await, int(2));
+    leader.finish().await;
+    first.finish().await;
+    second.finish().await;
 }

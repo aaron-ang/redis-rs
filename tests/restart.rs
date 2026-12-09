@@ -297,3 +297,94 @@ async fn an_incomplete_transaction_is_reverted() {
     assert_eq!(conn.call(&["GET", "c"]).await, bulk("1"));
     conn.finish().await;
 }
+
+/// Poll `replica` until `key` is `value`.
+async fn wait_for(replica: &mut Client, key: &str, value: &str) {
+    for _ in 0..250 {
+        if replica.call(&["GET", key]).await == bulk(value) {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{key} never became {value} on the replica");
+}
+
+/// Start the binary as a replica with an AOF in `dir`, of a stand-in
+/// leader that sends `RDB` and `SET old 1`, then closes the link. When the
+/// replica reconnects and asks to continue, the leader answers `resync`,
+/// a PSYNC reply with any snapshot, and then sends `SET new 1`. Returns
+/// once the replica has applied it.
+async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> Server {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replicaof = format!("127.0.0.1 {}", leader.local_addr().unwrap().port());
+    let (server, mut replica) = start_with(dir, &["--replicaof", &replicaof]).await;
+    let handshake = b"+PONG\r\n+OK\r\n+OK\r\n";
+
+    let mut conn = Client::from(leader.accept().await.unwrap().0);
+    let mut stream = handshake.to_vec();
+    stream.extend(b"+FULLRESYNC 0123 0\r\n");
+    stream.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    stream.extend(RDB);
+    let old = encode(&["SET", "old", "1"]);
+    stream.extend(&old);
+    conn.raw_write(&stream).await;
+    wait_for(&mut replica, "old", "1").await;
+    drop(conn);
+
+    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica reconnects")
+        .unwrap();
+    let mut conn = Client::from(conn);
+    let mut stream = handshake.to_vec();
+    stream.extend(resync);
+    stream.extend(encode(&["SET", "new", "1"]));
+    conn.raw_write(&stream).await;
+    conn.read_until(&encode(&["PSYNC", "0123", &(old.len() + 1).to_string()]))
+        .await;
+    wait_for(&mut replica, "new", "1").await;
+    replica.finish().await;
+    server
+}
+
+/// A full resync after a reconnect starts the AOF again from the new
+/// snapshot, so after a restart without a leader the replica has the new
+/// dataset only.
+#[tokio::test]
+async fn a_full_resync_after_a_reconnect_restarts_the_aof() {
+    let dir = tempfile::tempdir().unwrap();
+    // What Redis writes for an empty dataset: header, EOF and a zero
+    // checksum, which is not verified.
+    let empty_rdb = b"REDIS0011\xff\0\0\0\0\0\0\0\0";
+    let mut resync = b"+FULLRESYNC 4567 0\r\n".to_vec();
+    resync.extend(format!("${}\r\n", empty_rdb.len()).as_bytes());
+    resync.extend(empty_rdb);
+    drop(resync_after_reconnect(dir.path(), &resync).await);
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["TYPE", "str"]).await, simple("none"));
+    assert_eq!(conn.call(&["TYPE", "old"]).await, simple("none"));
+    assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
+    conn.finish().await;
+}
+
+/// A partial resync after a reconnect goes on with the same AOF, as in
+/// Redis, so after a restart without a leader the replica has the first
+/// snapshot and every write since.
+#[tokio::test]
+async fn a_partial_resync_after_a_reconnect_keeps_the_aof() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(resync_after_reconnect(dir.path(), b"+CONTINUE 0123\r\n").await);
+    // Restarted once, for the first sync, and not for the partial one.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("appendonlydir/appendonly.aof.manifest")).unwrap(),
+        "file appendonly.aof.2.base.rdb seq 2 type b\n\
+         file appendonly.aof.2.incr.aof seq 2 type i\n"
+    );
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "str"]).await, bulk("hello"));
+    assert_eq!(conn.call(&["GET", "old"]).await, bulk("1"));
+    assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
+    conn.finish().await;
+}

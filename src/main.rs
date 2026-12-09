@@ -8,12 +8,9 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::Parser;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    task::LocalSet,
-};
+use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{
     serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, ReplicaType, Store,
@@ -95,10 +92,10 @@ async fn run() -> Result<()> {
 
     println!("Server listening on {addr}");
 
-    if let ReplicaType::Follower = config.role {
-        if let Some(replicaof) = &config.replicaof {
-            spawn_follower_connection(replicaof, config.clone()).await?;
-        }
+    if config.role == ReplicaType::Follower {
+        // It connects in the background and keeps reconnecting, so the
+        // server starts even while the leader is down, as Redis does.
+        tokio::task::spawn_local(Follower::new(&config)?.run());
     }
 
     serve(listener, config, io_threads).await
@@ -131,30 +128,5 @@ fn determine_role(args: &Args) -> ReplicaType {
         ReplicaType::Follower
     } else {
         ReplicaType::Leader
-    }
-}
-
-async fn spawn_follower_connection(replicaof: &str, config: Config) -> Result<()> {
-    let (host, leader_port) = parse_replica_string(replicaof)?;
-    let leader_stream = TcpStream::connect(format!("{host}:{leader_port}")).await?;
-    let mut follower = Follower::new(config.port, config.store, leader_stream).with_aof(config.aof);
-
-    tokio::task::spawn_local(async move {
-        if let Err(e) = follower.handle_conn().await {
-            eprintln!("Error handling connection from leader: {e:?}");
-        }
-    });
-
-    Ok(())
-}
-
-fn parse_replica_string(replicaof: &str) -> Result<(String, u16)> {
-    let mut parts = replicaof.split_whitespace();
-    match (parts.next(), parts.next()) {
-        (Some(host), Some(port_str)) => port_str
-            .parse::<u16>()
-            .map_err(|e| anyhow::anyhow!("Invalid port. {e}"))
-            .map(|port| (host.to_string(), port)),
-        _ => bail!("Invalid replicaof format"),
     }
 }
