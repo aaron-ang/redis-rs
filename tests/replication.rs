@@ -101,7 +101,7 @@ async fn a_new_replica_loads_the_leaders_data() {
     let mut leader = Client::connect(leader_port).await;
     for command in [
         &["SET", "s", "v", "PX", "100000"][..],
-        &["SET", "gone", "v", "PXAT", "1"],
+        &["SET", "gone", "v", "PX", "1"],
         &["RPUSH", "l", "a", "b"],
         &["ZADD", "z", "1.5", "m"],
         &["XADD", "x", "1-1", "f", "v"],
@@ -110,6 +110,8 @@ async fn a_new_replica_loads_the_leaders_data() {
         let reply = leader.call(command).await;
         assert!(!reply.is_error(), "{reply:?}");
     }
+    // Let `gone` expire.
+    sleep(Duration::from_millis(5)).await;
 
     let replica_port = common::start_server(Some(leader_port));
     let mut replica = Client::connect(replica_port).await;
@@ -413,29 +415,33 @@ async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
-    assert_eq!(client.call(&["SET", "s", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "s", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "t", "v"]).await, ok());
+    sleep(Duration::from_millis(5)).await;
     // As in Redis, BLPOP looks up `s`, dropping it, before it fails on `t`.
     let failed = client.call(&["BLPOP", "s", "t", "0"]).await;
     assert!(failed.is_error(), "{failed:?}");
     replica.read_until(&encode(&["DEL", "s"])).await;
 
-    assert_eq!(client.call(&["SET", "l", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "l", "v", "PX", "1"]).await, ok());
+    sleep(Duration::from_millis(5)).await;
     client.send(&["BLPOP", "l", "0"]).await;
     replica.read_until(&encode(&["DEL", "l"])).await;
 
     let mut reader = Client::connect(leader_port).await;
-    assert_eq!(reader.call(&["SET", "x", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(reader.call(&["SET", "x", "v", "PX", "1"]).await, ok());
+    sleep(Duration::from_millis(5)).await;
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "x", "0"])
         .await;
     replica.read_until(&encode(&["DEL", "x"])).await;
 }
 
-/// Serving a blocked `BLPOP` from a key that has expired sends the `DEL`
-/// and leaves the client blocked.
+/// A `SET` with an expiry already past deletes the list a push made ready
+/// for a blocked `BLPOP`, as in Redis, and the client stays blocked. (The
+/// store's tests cover a ready key that has expired when it is served.)
 #[tokio::test]
-async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
+async fn set_with_a_past_expiry_deletes_a_list_made_ready_for_blpop() {
     let leader_port = common::start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut blocked = Client::connect(leader_port).await;
@@ -464,13 +470,16 @@ async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
         ]
     );
 
-    let mut expected = encode(&["SET", "k", "v", "PXAT", "1"]);
-    expected.extend(encode(&["EXEC"]));
-    expected.extend(encode(&["DEL", "k"]));
+    let mut expected = encode(&["MULTI"]);
+    for frame in [&["RPUSH", "k", "v"][..], &["DEL", "k"], &["EXEC"]] {
+        expected.extend(encode(frame));
+    }
     replica.read_until(&expected).await;
-    // The element went with the key, so the client stays blocked.
+    // The element went with the key, so the client stays blocked, and
+    // nothing more is sent.
     sleep(Duration::from_millis(100)).await;
     assert!(blocked.try_read().is_err(), "BLPOP replied");
+    assert!(replica.try_read().is_err(), "more was sent");
     writer.finish().await;
 }
 
@@ -602,8 +611,9 @@ async fn exec_propagates_its_writes_inside_multi_and_exec() {
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
-    assert_eq!(client.call(&["SET", "e", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "e", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
+    sleep(Duration::from_millis(5)).await;
     replica.read_until(&encode(&["SET", "a", "0"])).await;
     let before = repl_offset(&mut client).await;
 
@@ -690,9 +700,10 @@ async fn expired_keys_dropped_in_exec_send_a_del_each_inside_the_wrap() {
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
-    assert_eq!(client.call(&["SET", "e1", "v", "PXAT", "1"]).await, ok());
-    assert_eq!(client.call(&["SET", "e2", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "e1", "v", "PX", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "e2", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
+    sleep(Duration::from_millis(5)).await;
     replica.read_until(&encode(&["SET", "sync", "1"])).await;
 
     let replies = transaction(&mut client, &[&["KEYS", "e*"]]).await;

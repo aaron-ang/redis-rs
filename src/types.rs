@@ -180,6 +180,10 @@ pub enum RedisError {
     WrongArity(String),
     #[error("ERR value is not an integer or out of range")]
     InvalidInteger,
+    #[error("ERR value is out of range, must be positive")]
+    NotPositive,
+    #[error("ERR unsupported unit provided. please use M, KM, FT, MI")]
+    UnsupportedUnit,
     #[error("ERR value is not a valid float")]
     InvalidFloat,
     #[error("WRONGTYPE Operation against a key holding the wrong kind of value")]
