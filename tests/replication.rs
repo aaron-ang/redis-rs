@@ -1389,3 +1389,230 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     first.finish().await;
     second.finish().await;
 }
+
+/// Poll `server` until `field` in its `INFO` is `value`.
+async fn wait_for_info(server: &mut Client, field: &str, value: &str) {
+    for _ in 0..250 {
+        if info_field(server, field).await == value {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let last = info_field(server, field).await;
+    panic!("{field} never became {value}, it is {last}");
+}
+
+/// A replica passes its leader's stream on to its own replicas, which then
+/// share its replication ID and offset, as in Redis. `INFO` on each reports
+/// the ID and offset of the stream it has applied.
+#[tokio::test]
+async fn a_replica_passes_its_leaders_stream_to_its_replicas() {
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    let replica_port = common::start_server(Some(leader_port));
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
+    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    assert_eq!(wait_for_key(&mut sub, "before").await, bulk("1"));
+
+    assert_eq!(leader.call(&["SET", "after", "2"]).await, ok());
+    assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    // Sent as a `MULTI` ... `EXEC` block, which goes on as it came and
+    // counts in the offsets compared below.
+    assert_eq!(leader.call(&["MULTI"]).await, ok());
+    assert_eq!(leader.call(&["SET", "t1", "x"]).await, simple("QUEUED"));
+    assert_eq!(leader.call(&["SET", "t2", "y"]).await, simple("QUEUED"));
+    assert_eq!(leader.call(&["EXEC"]).await, array(vec![ok(), ok()]));
+    assert_eq!(wait_for_key(&mut sub, "t2").await, bulk("y"));
+    assert_eq!(sub.call(&["GET", "t1"]).await, bulk("x"));
+    assert_eq!(sub.call(&["GET", "after"]).await, bulk("2"));
+    assert_eq!(
+        sub.call(&["LRANGE", "l", "0", "-1"]).await,
+        array(vec![bulk("a"), bulk("b")])
+    );
+    assert_eq!(sub.call(&["GET", "before"]).await, Value::Null);
+
+    let replid = info_field(&mut leader, "master_replid").await;
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    for server in [&mut replica, &mut sub] {
+        wait_for_info(server, "master_repl_offset", &offset).await;
+        assert_eq!(info_field(server, "master_replid").await, replid);
+    }
+    assert_eq!(info_field(&mut replica, "connected_slaves").await, "1");
+    // As in Redis: a replica has no writes of its own to wait for.
+    let wait = replica.call(&["WAIT", "1", "100"]).await;
+    assert!(
+        matches!(&wait, Value::Error(e) if e.starts_with("ERR WAIT cannot be used with replica")),
+        "{wait:?}"
+    );
+    // The leader counts its own replica, not its replica's.
+    assert_eq!(leader.call(&["WAIT", "2", "300"]).await, int(1));
+    leader.finish().await;
+    replica.finish().await;
+    sub.finish().await;
+}
+
+/// A replica's replica whose link breaks continues from the replica's
+/// backlog, without a new snapshot, and gets the writes made meanwhile.
+#[tokio::test]
+async fn a_replicas_replica_continues_from_its_backlog() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server(Some(leader_port));
+    let cut = Arc::new(Notify::new());
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(replica_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let mut replica = Client::connect(replica_port).await;
+    // Linked first, so the one permitted connection is not refused.
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    let mut sub = Client::connect(common::start_server(Some(proxy_port))).await;
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut sub, "before").await, bulk("1"));
+    assert_eq!(info_field(&mut replica, "rdb_saves").await, "1");
+
+    cut.notify_waiters();
+    wait_for_link_status(&mut sub, "master_link_status:down").await;
+    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    // Once the replica has both writes, so they must come from its
+    // backlog, let its replica back in.
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut replica, "master_repl_offset", &offset).await;
+    gate.add_permits(1);
+
+    wait_for_link_status(&mut sub, "master_link_status:up").await;
+    assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
+    // Continued, so the replica took no second snapshot.
+    assert_eq!(info_field(&mut replica, "rdb_saves").await, "1");
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(wait_for_key(&mut sub, "after").await, bulk("3"));
+    // Applied before `after`, so gone by now.
+    assert_eq!(sub.call(&["GET", "before"]).await, Value::Null);
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut sub, "master_repl_offset", &offset).await;
+    leader.finish().await;
+    replica.finish().await;
+    sub.finish().await;
+}
+
+/// A replica that resyncs in full with its leader drops its own replicas,
+/// so they resync with it too and do not keep a dataset it replaced.
+#[tokio::test]
+async fn a_replicas_full_resync_makes_its_replicas_resync() {
+    let leader_port = common::start_server(None);
+    let cut = Arc::new(Notify::new());
+    // The first connection goes through; the reconnect waits for a permit.
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let replica_port = common::start_server(Some(proxy_port));
+    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut sub, "before").await, bulk("1"));
+
+    cut.notify_waiters();
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    // Our leader keeps no backlog, so the replica resyncs in full.
+    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    // After both writes, so the new snapshot's offset is past the end of
+    // the replica's replica's stream.
+    gate.add_permits(1);
+
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
+    assert_eq!(sub.call(&["GET", "before"]).await, Value::Null);
+    // Its old stream ended before the new snapshot's offset, so it could
+    // not continue, and took a second snapshot.
+    wait_for_info(&mut replica, "rdb_saves", "2").await;
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(wait_for_key(&mut sub, "after").await, bulk("3"));
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut sub, "master_repl_offset", &offset).await;
+    leader.finish().await;
+    replica.finish().await;
+    sub.finish().await;
+}
+
+/// When its leader continues under a new replication ID, a replica drops
+/// its own replicas so they learn it. They continue under the old ID, up
+/// to where it ended, without a new snapshot.
+#[tokio::test]
+async fn a_replicas_replicas_learn_a_new_replication_id() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut replica = Client::connect(replica_port).await;
+    let conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
+    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    assert_eq!(wait_for_key(&mut sub, "foo").await, bulk("bar"));
+    assert_eq!(info_field(&mut sub, "master_replid").await, "0123");
+    let offset = info_field(&mut replica, "master_repl_offset").await;
+    wait_for_info(&mut sub, "master_repl_offset", &offset).await;
+
+    drop(conn);
+    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica reconnects")
+        .unwrap();
+    let mut conn = Client::from(conn);
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+CONTINUE 4567\r\n".to_vec();
+    burst.extend(encode(&["SET", "baz", "qux"]));
+    conn.raw_write(&burst).await;
+
+    wait_for_info(&mut replica, "master_replid", "4567").await;
+    wait_for_info(&mut sub, "master_replid", "4567").await;
+    assert_eq!(wait_for_key(&mut sub, "baz").await, bulk("qux"));
+    assert_eq!(info_field(&mut replica, "rdb_saves").await, "1");
+    replica.finish().await;
+    sub.finish().await;
+}
+
+/// A replica refuses `PSYNC` while it has no synced link to its leader, as
+/// Redis does, and serves it once the link is up, under its leader's ID.
+#[tokio::test]
+async fn a_replica_serves_psync_only_with_its_link_up() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut sub = Client::connect(replica_port).await;
+    assert_eq!(
+        sub.call(&["PSYNC", "?", "-1"]).await,
+        Value::Error("NOMASTERLINK Can't SYNC while not connected with my master".to_owned())
+    );
+    sub.finish().await;
+
+    let _conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
+    let mut sub = Client::connect(replica_port).await;
+    sub.send(&["PSYNC", "?", "-1"]).await;
+    let offset =
+        100 + encode(&["SET", "foo", "bar"]).len() + encode(&["REPLCONF", "GETACK", "*"]).len();
+    sub.expect_raw(format!("+FULLRESYNC 0123 {offset}\r\n"))
+        .await;
+}
+
+/// A replica's replica that syncs while the leader's stream is in another
+/// database starts in that database, which the snapshot records, as Redis'
+/// `repl-stream-db` does: the leader's `SELECT` came before the snapshot.
+#[tokio::test]
+async fn a_replicas_replica_starts_in_the_streams_database() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut stream = encode(&["SELECT", "1"]);
+    stream.extend(encode(&["SET", "in1", "x"]));
+    let mut conn = full_resync(&leader, &stream).await;
+    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    assert_eq!(wait_for_key(&mut sub, "str").await, bulk("hello"));
+
+    let mut more = encode(&["SET", "also1", "x"]);
+    more.extend(encode(&["SELECT", "0"]));
+    more.extend(encode(&["SET", "in0", "y"]));
+    conn.raw_write(&more).await;
+    assert_eq!(wait_for_key(&mut sub, "in0").await, bulk("y"));
+    for key in ["in1", "also1"] {
+        assert_eq!(sub.call(&["GET", key]).await, Value::Null, "{key}");
+    }
+    sub.finish().await;
+}

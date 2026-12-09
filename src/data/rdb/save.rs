@@ -11,8 +11,8 @@ use std::io::Write;
 use anyhow::{Context, Result};
 
 use super::{
-    EOF, EXPIRETIME_MS, SELECTDB, STREAM_ITEM_SAMEFIELDS, TYPE_LIST, TYPE_STREAM_LISTPACKS,
-    TYPE_STRING, TYPE_ZSET_2,
+    AUX, EOF, EXPIRETIME_MS, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS, TYPE_LIST,
+    TYPE_STREAM_LISTPACKS, TYPE_STRING, TYPE_ZSET_2,
 };
 use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
@@ -27,12 +27,21 @@ const STREAM_NODE_ENTRIES: usize = 100;
 const STREAM_NODE_BYTES: usize = 4096;
 
 /// Write every key in `entries`, with its expiry, as database 0. Owned
-/// entries drop as soon as they are written.
+/// entries drop as soon as they are written. With `stream_db`, record it
+/// in the `repl-stream-db` aux field, as Redis does: the database the
+/// replication stream is in at the snapshot, which a replica loading it
+/// starts the stream in.
 pub(in crate::data) fn save(
     w: &mut impl Write,
     entries: impl IntoIterator<Item = (impl AsRef<str>, impl Borrow<Entry>)>,
+    stream_db: Option<u64>,
 ) -> Result<()> {
     w.write_all(HEADER)?;
+    if let Some(db) = stream_db {
+        w.write_all(&[AUX])?;
+        write_string(w, REPL_STREAM_DB)?;
+        write_string(w, db.to_string().as_bytes())?;
+    }
     w.write_all(&[SELECTDB])?;
     write_len(w, 0)?;
     for (key, entry) in entries {
@@ -274,7 +283,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::super::{load, packed};
+    use super::super::{load, load_with_stream_db, packed};
     use super::*;
     use crate::data::list::ListRecord;
 
@@ -284,8 +293,30 @@ mod tests {
 
     fn round_trip(entries: &HashMap<String, Entry>) -> HashMap<String, Entry> {
         let mut rdb = Vec::new();
-        save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e))).unwrap();
+        save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e)), None).unwrap();
         load(&rdb[..]).unwrap()
+    }
+
+    /// The stream database a snapshot is saved with loads back, beside the
+    /// keys; a snapshot saved without one has none.
+    #[test]
+    fn the_stream_database_round_trips() {
+        let entries = HashMap::from([(
+            "k".to_owned(),
+            Entry::new(Value::String(b"v"[..].into()), None),
+        )]);
+        for stream_db in [None, Some(0), Some(3), Some(1000)] {
+            let mut rdb = Vec::new();
+            save(
+                &mut rdb,
+                entries.iter().map(|(k, e)| (k.as_str(), e)),
+                stream_db,
+            )
+            .unwrap();
+            let (loaded, loaded_db) = load_with_stream_db(&rdb[..]).unwrap();
+            assert_eq!(loaded_db, stream_db);
+            assert_eq!(loaded.len(), 1);
+        }
     }
 
     #[test]

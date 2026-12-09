@@ -128,9 +128,24 @@ type StreamWaiters = BTreeMap<u64, (StreamEntryId, StreamSender)>;
 /// thread while the command thread goes on serving clients, as Redis'
 /// forked child writes its snapshot. Values freed by dropping it are freed
 /// on the thread that drops it.
-pub struct Snapshot(Vec<(Key, Entry)>);
+pub struct Snapshot {
+    entries: Vec<(Key, Entry)>,
+    /// The database the replication stream is in at the snapshot, if it is
+    /// for a replica.
+    stream_db: Option<u64>,
+}
 
 impl Snapshot {
+    /// This snapshot, for a replica that is to apply the stream after it
+    /// starting in database `db`.
+    #[must_use]
+    pub fn in_stream_db(self, db: u64) -> Self {
+        Self {
+            stream_db: Some(db),
+            ..self
+        }
+    }
+
     /// The snapshot as an RDB file. It takes time in proportion to the
     /// data, so a leader runs it off the command thread. Each value is let
     /// go once written, so a later write to it need not copy it. Setting
@@ -142,10 +157,10 @@ impl Snapshot {
     pub fn into_rdb(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
         let mut rdb = Vec::new();
         let entries = self
-            .0
+            .entries
             .into_iter()
             .take_while(|_| !cancelled.load(Ordering::Relaxed));
-        rdb::save(&mut rdb, entries)?;
+        rdb::save(&mut rdb, entries, self.stream_db)?;
         if cancelled.load(Ordering::Relaxed) {
             bail!("Snapshot cancelled");
         }
@@ -440,11 +455,13 @@ impl Store {
 
     /// Replace the whole dataset with the contents of an RDB file, as a
     /// replica does on a full resync. Every watched key counts as modified.
+    /// Return the database its `repl-stream-db` aux field names, if any: the
+    /// one the replication stream after it starts in.
     ///
     /// # Errors
     /// Returns an error if the RDB cannot be parsed; the store is unchanged.
-    pub fn load_rdb(&self, rdb: &[u8]) -> Result<()> {
-        let entries = rdb::load(rdb)?;
+    pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<u64>> {
+        let (entries, stream_db) = rdb::load_with_stream_db(rdb)?;
         let old = std::mem::replace(
             &mut *self.entries.borrow_mut(),
             entries
@@ -458,7 +475,7 @@ impl Store {
             flag.set(true);
         }
         self.wake_loaded_waiters();
-        Ok(())
+        Ok(stream_db)
     }
 
     /// Wake readers blocked on keys a snapshot just loaded, as Redis'
@@ -497,13 +514,15 @@ impl Store {
     /// to drop when the leader's `DEL` arrives.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot(
-            self.entries
+        Snapshot {
+            entries: self
+                .entries
                 .borrow()
                 .iter()
                 .map(|(key, entry)| (key.clone(), entry.clone()))
                 .collect(),
-        )
+            stream_db: None,
+        }
     }
 
     #[must_use]
@@ -3246,7 +3265,7 @@ mod tests {
         let snapshot = store.snapshot();
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
-            (&entries["l"].value, &snapshot.0[0].1.value)
+            (&entries["l"].value, &snapshot.entries[0].1.value)
         else {
             panic!("l is not a list")
         };
@@ -3265,7 +3284,7 @@ mod tests {
         assert_eq!(store.lpop("l", 2).unwrap(), ["front", "0"]);
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
-            (&entries["l"].value, &snapshot.0[0].1.value)
+            (&entries["l"].value, &snapshot.entries[0].1.value)
         else {
             panic!("l is not a list")
         };
@@ -3290,7 +3309,7 @@ mod tests {
         store.zrem("z", &["m0"]).unwrap();
         assert_eq!(store.zrange("z", 0, 2).unwrap(), ["m5000", "new", "m1"]);
         let entries = store.entries.borrow();
-        let Value::SortedSet(taken) = &snapshot.0[0].1.value else {
+        let Value::SortedSet(taken) = &snapshot.entries[0].1.value else {
             panic!("z is not a sorted set")
         };
         assert_eq!(taken.len(), 10_000);
@@ -3311,7 +3330,7 @@ mod tests {
         assert_eq!(store.zrem("z", &["absent"]).unwrap(), 0);
         let entries = store.entries.borrow();
         let (Value::SortedSet(stored), Value::SortedSet(taken)) =
-            (&entries["z"].value, &snapshot.0[0].1.value)
+            (&entries["z"].value, &snapshot.entries[0].1.value)
         else {
             panic!("z is not a sorted set")
         };

@@ -14,7 +14,7 @@ use crate::types::Command;
 use super::aof::AofWriter;
 use super::connection::Connection;
 use super::io_threads::clock;
-use super::replication::silence;
+use super::replication::{silence, ReplicationHub};
 use super::request::Request;
 use super::server::{self, StoreCommands};
 
@@ -41,12 +41,13 @@ pub struct Follower {
     /// How long connecting and syncing may go without hearing from the
     /// leader: the server's replication timeout.
     timeout: time::Duration,
-    /// Replication ID the leader last sent, once a sync has given one.
+    /// Replication ID the leader last sent, once a sync has given one that
+    /// a later sync may continue under.
     replid: Option<String>,
-    /// Replication offset at the start of the current batch of requests.
-    offset: usize,
-    /// Database the leader last selected. Only database 0 is kept.
-    db: u64,
+    /// This server's own replication hub. It holds the replication ID and
+    /// offset of the leader's stream applied so far, and passes the stream
+    /// on to this server's own replicas, as received (see `process_request`).
+    hub: Rc<ReplicationHub>,
     /// Where the commands from the leader are logged, with `appendonly`.
     aof: Option<Rc<AofWriter>>,
 }
@@ -69,8 +70,7 @@ impl Follower {
             link_up: Rc::clone(&config.leader_link_up),
             timeout: config.replication.timeout(),
             replid: None,
-            offset: 0,
-            db: 0,
+            hub: Rc::clone(&config.replication),
             aof: config.aof.clone(),
         })
     }
@@ -125,43 +125,54 @@ impl Follower {
             tokio::select! {
                 read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
-                    let start = self.offset;
+                    let start = self.hub.offset();
                     let mut result = Ok(());
                     for request in &requests {
-                        result = self.process_request(&mut leader, start, request).await;
+                        let at = start + request.offset();
+                        self.pass_on_skipped(at);
+                        // The offset moves past each request once it is
+                        // applied, so a resync after a failure later in the
+                        // batch asks for the rest, and applies none of it
+                        // twice.
+                        result = self.process_request(&mut leader, at, request).await;
                         if result.is_err() {
                             break;
                         }
-                        // Past each request once it is applied, so a resync
-                        // after a failure later in the batch asks for the
-                        // rest, and applies none of it twice.
-                        self.offset = start + request.offset() + request.raw().len();
                     }
                     // Even if the link fails, the writes applied are logged.
                     self.flush_aof();
                     result?;
-                    self.offset = start + consumed;
+                    self.pass_on_skipped(start + consumed);
                 }
-                _ = ack.tick() => send_ack(&mut leader, self.offset).await?,
+                _ = ack.tick() => send_ack(&mut leader, self.hub.offset()).await?,
             }
         }
     }
 
-    /// Apply one request from a batch that started at offset `start`.
-    /// Only a failure to answer the leader is an error: a command that
-    /// fails is logged and skipped, as in Redis, since a resync would only
-    /// replay it.
+    /// Apply one request, which starts at offset `at`, and pass it on to
+    /// this server's own replicas, as Redis'
+    /// `replicationFeedStreamFromMasterStream` does. Only a failure to
+    /// answer the leader is an error: a command that fails is logged and
+    /// skipped, as in Redis, since a resync would only replay it. It is
+    /// still passed on, as Redis does, and fails there too.
+    ///
+    /// Unlike Redis, which passes on a transaction only once its `EXEC` has
+    /// run, each request inside a `MULTI` goes on at once, as it is applied
+    /// at once here. A replica of this one that syncs between them starts
+    /// inside the transaction.
     async fn process_request(
         &mut self,
         leader: &mut Connection,
-        start: usize,
+        at: usize,
         request: &Request,
     ) -> Result<()> {
         // Logged by name only, as Redis does: the arguments may hold data.
         let name = String::from_utf8_lossy(request.name());
         match server::extract_command(request) {
-            // The acknowledged offset excludes the GETACK itself, as in Redis.
-            Ok(Command::ReplConf) => return send_ack(leader, start + request.offset()).await,
+            // The acknowledged offset excludes the GETACK itself, as in
+            // Redis. Passed on, it has this server's replicas acknowledge
+            // to it.
+            Ok(Command::ReplConf) => send_ack(leader, at).await?,
             Ok(command) => {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
@@ -169,19 +180,42 @@ impl Follower {
             }
             Err(_) => eprintln!("Unknown command {name} from the leader"),
         }
+        // Without yielding since the command was applied, so a snapshot
+        // taken for a replica of this one holds exactly the stream up to the
+        // hub's offset.
+        self.hub.publish(request.raw());
         Ok(())
+    }
+
+    /// Pass on, up to offset `to`, the bytes the parser skipped: empty
+    /// arrays and blank lines, which carry no command. They go as as many
+    /// newlines, which also carry none, so this server's replicas count
+    /// the same offsets.
+    fn pass_on_skipped(&self, to: usize) {
+        // A fixed buffer, so a long run of skipped bytes needs no buffer
+        // as long.
+        const NEWLINES: [u8; 4096] = [b'\n'; 4096];
+        let mut skipped = to - self.hub.offset();
+        while skipped > 0 {
+            let n = skipped.min(NEWLINES.len());
+            self.hub.publish(&NEWLINES[..n]);
+            skipped -= n;
+        }
     }
 
     fn apply(&mut self, command: Command, request: &Request) -> Result<()> {
         match command {
             Command::Select => {
                 let db = request.args().first().context("SELECT without an index")?;
-                self.db = std::str::from_utf8(db)?.parse()?;
+                self.hub.set_stream_db(std::str::from_utf8(db)?.parse()?);
                 Ok(())
             }
             // Writes to other databases are dropped, like their RDB data.
             // FLUSHALL clears every database, so it applies from any.
-            command if command.is_write() && (self.db == 0 || command == Command::FlushAll) => {
+            command
+                if command.is_write()
+                    && (self.hub.stream_db() == 0 || command == Command::FlushAll) =>
+            {
                 // Writes from the leader find keys as the leader did; it
                 // sends a `DEL` for each key that expired there.
                 let mode = self.store().set_expiry_mode(ExpiryMode::Ignore);
@@ -219,7 +253,7 @@ impl Follower {
     async fn psync(&mut self, leader: &mut Connection) -> Result<Option<String>> {
         // Like Redis, which asks for the first byte it does not have.
         let (replid, offset) = match &self.replid {
-            Some(replid) => (replid.clone(), (self.offset + 1).to_string()),
+            Some(replid) => (replid.clone(), (self.hub.offset() + 1).to_string()),
             None => ("?".to_owned(), "-1".to_owned()),
         };
         send(leader, &["PSYNC", &replid, &offset]).await?;
@@ -231,18 +265,30 @@ impl Follower {
                 // stream, so a failure must lead to another full resync.
                 self.replid = None;
                 let rdb = leader.read_rdb().await?;
-                self.store.load_rdb(&rdb)?;
-                self.offset = offset;
-                // A new stream starts in database 0.
-                self.db = 0;
+                // This server's own replicas could not continue onto the
+                // new dataset, so they must resync too.
+                self.hub.attach_to_new_leader();
+                let stream_db = self.store.load_rdb(&rdb)?;
+                self.hub.adopt(replid, offset);
+                // The stream starts in the database the snapshot names, as
+                // a replica of a replica's needs: the leader's `SELECT` came
+                // before it. Otherwise in database 0, as a new stream does.
+                self.hub.set_stream_db(stream_db.unwrap_or(0));
                 return Ok(Some(replid.to_owned()));
             }
             // The stream goes on from the offset asked for, in the database
-            // it was in, and so does the AOF, as in Redis.
+            // it was in, and so does the AOF, as in Redis. So do this
+            // server's own replicas, which share its ID and offset.
             ["+CONTINUE"] => {}
             // The leader's ID changed, as after a failover, but its offsets
-            // did not.
-            ["+CONTINUE", replid] => self.replid = Some(replid.to_owned()),
+            // did not. This server's replicas learn the new ID by syncing
+            // again, and may continue under either.
+            ["+CONTINUE", replid] => {
+                if self.replid.as_deref() != Some(replid) {
+                    self.hub.change_replid(replid);
+                }
+                self.replid = Some(replid.to_owned());
+            }
             _ => bail!("Unexpected reply to PSYNC: {reply}"),
         }
         Ok(None)
