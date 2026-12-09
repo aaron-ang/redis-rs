@@ -109,6 +109,11 @@ pub struct Server {
     held: Vec<(Response, bool)>,
     /// The running command appended a write to the AOF.
     logged: bool,
+    /// The AOF mark just after this client's last appended frame, which
+    /// must be flushed before the replies that follow it go out. Zero once
+    /// a flush has tried, so a failure is reported once, not retried by
+    /// each later batch.
+    aof_owed: u64,
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.
     write_offset: usize,
@@ -196,6 +201,7 @@ impl Server {
             response_buf: Reply::default(),
             held: Vec::new(),
             logged: false,
+            aof_owed: 0,
             write_offset: 0,
             in_exec: false,
         }
@@ -281,10 +287,17 @@ impl Server {
     /// Flush the AOF, then encode the held replies into `out`, so no reply
     /// reaches the client before its command's AOF bytes are written, as
     /// Redis writes `aof_buf` before the replies. One flush serves every
-    /// command since the last. With `appendfsync always`, a failed flush
-    /// turns the reply of each command that appended into the error.
+    /// command since the last, and a batch that appended nothing does no
+    /// AOF I/O. With `appendfsync always`, a failed flush turns the reply
+    /// of each command that appended into the error.
     fn release_replies(&mut self, out: &mut Reply) {
-        let aof_error = self.config.aof.as_ref().and_then(|aof| aof.flush().err());
+        // Paid once: after an error reply, later batches do not retry it.
+        let owed = std::mem::take(&mut self.aof_owed);
+        let aof_error = self
+            .config
+            .aof
+            .as_ref()
+            .and_then(|aof| aof.flush_to(owed).err());
         let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
         for (response, logged) in self.held.drain(..) {
             match &aof_error {
@@ -446,6 +459,7 @@ impl Server {
         }
         if let Some(aof) = &self.config.aof {
             aof.append(&frame);
+            self.aof_owed = aof.appended();
             // Only a write's reply waits on the flush: a read that only
             // dropped expired keys still gets its reply if the flush fails.
             self.logged |= is_write;
@@ -460,7 +474,7 @@ impl Server {
             self.propagate(None);
             if let Some(aof) = &self.config.aof {
                 // Only a write's reply reports a failure; these stay buffered.
-                let _ = aof.flush();
+                let _ = aof.flush_to(std::mem::take(&mut self.aof_owed));
             }
             Ok(())
         }

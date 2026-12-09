@@ -175,19 +175,59 @@ fn always_retries_a_failed_fsync_until_it_succeeds() {
     assert_eq!(sink.syncs(), 1);
 
     // Each retry fsyncs again, without writing the bytes twice. A flush
-    // retries too, though nothing new was appended: another client's
-    // flush may have written its bytes.
+    // for the frame retries too, though nothing is buffered: another
+    // client's flush may have written it.
     assert!(writer.check().is_err());
     assert_eq!(sink.syncs(), 2);
-    assert!(writer.flush().is_err());
+    assert!(writer.flush_to(1).is_err());
+    assert_eq!(sink.syncs(), 3);
+    // A flush that owes nothing does no I/O, even while the AOF fails.
+    writer.flush_to(0).unwrap();
     assert_eq!(sink.syncs(), 3);
     sink.fail_sync(false);
     writer.check().unwrap();
     assert_eq!(sink.syncs(), 4);
     writer.check().unwrap();
-    writer.flush().unwrap();
+    writer.flush_to(1).unwrap();
     assert_eq!(sink.syncs(), 4);
     assert_eq!(sink.contents(), set);
+}
+
+#[test]
+fn a_flush_owes_only_the_frames_up_to_its_mark() {
+    let sink = FlakySink::new();
+    let writer = AofWriter::with_sink(sink.clone(), AppendFsync::Always);
+    writer.append(frame(&["SET", "a", "1"]).as_bytes());
+    let first = writer.appended();
+    writer.flush_to(first).unwrap();
+    assert_eq!((sink.writes(), sink.syncs()), (1, 1));
+
+    sink.fail_sync(true);
+    writer.append(frame(&["SET", "b", "2"]).as_bytes());
+    // The first frame is durable; only the second one's owner sees the error.
+    writer.flush_to(first).unwrap();
+    assert_eq!((sink.writes(), sink.syncs()), (1, 1));
+    assert!(writer.flush_to(writer.appended()).is_err());
+    assert_eq!(sink.syncs(), 2);
+    writer.flush_to(first).unwrap();
+    assert_eq!(sink.syncs(), 2);
+}
+
+#[tokio::test]
+async fn reads_do_no_aof_io_while_it_fails() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+    assert_eq!(call(&mut client, &["SET", "a", "1"]).await, "+OK\r\n");
+    sink.fail_sync(true);
+    assert_eq!(call(&mut client, &["SET", "b", "2"]).await, MISCONF);
+    let syncs = sink.syncs();
+    for _ in 0..5 {
+        assert_eq!(call(&mut client, &["GET", "a"]).await, "$1\r\n1\r\n");
+    }
+    // Only the once-a-second retry may have run meanwhile.
+    assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
 }
 
 #[tokio::test]

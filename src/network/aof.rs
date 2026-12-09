@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -62,6 +62,10 @@ impl AofSink for File {
     }
 }
 
+/// The largest buffer kept for the next batch once written, as Redis
+/// reuses `aof_buf` only while it is this small.
+const REUSE_MAX: usize = 4000;
+
 pub struct AofWriter {
     file: RefCell<Box<dyn AofSink>>,
     /// Bytes not yet written, oldest first: those appended since the last
@@ -69,6 +73,10 @@ pub struct AofWriter {
     /// failed bytes are retried, and later commands queue behind them, so
     /// the file never loses one or gets them out of order.
     pending: RefCell<Vec<u8>>,
+    /// How many frames were appended so far.
+    appended: Cell<u64>,
+    /// How many of them are written, and fsynced with `always`.
+    done: Cell<u64>,
     /// Why the last write failed, while it keeps failing. Writes are
     /// refused with `MISCONF` meanwhile, as Redis does.
     error: RefCell<Option<String>>,
@@ -142,6 +150,8 @@ impl AofWriter {
         AofWriter {
             file: RefCell::new(file),
             pending: RefCell::default(),
+            appended: Cell::new(0),
+            done: Cell::new(0),
             error: RefCell::default(),
             fsync,
             dirty,
@@ -154,21 +164,42 @@ impl AofWriter {
     /// as Redis writes its `aof_buf` once per event loop turn.
     pub fn append(&self, buf: &[u8]) {
         self.pending.borrow_mut().extend_from_slice(buf);
+        self.appended.set(self.appended.get() + 1);
     }
 
-    /// Write the buffered bytes, fsyncing when configured. Call it before
-    /// sending the replies of the commands that appended them. Bytes that
-    /// cannot be written stay buffered, and are retried by the next flush
-    /// and by [`check`](Self::check). After a failed fsync, which leaves
-    /// nothing buffered, the fsync is retried even if nothing was appended.
+    /// How many frames were appended so far: the mark to pass to
+    /// [`flush_to`](Self::flush_to) for the frames appended up to now.
+    #[must_use]
+    pub fn appended(&self) -> u64 {
+        self.appended.get()
+    }
+
+    /// Write every buffered byte, as [`flush_to`](Self::flush_to) does
+    /// for all frames appended so far.
+    ///
+    /// # Errors
+    /// As [`flush_to`](Self::flush_to).
+    pub fn flush(&self) -> Result<(), RedisError> {
+        self.flush_to(self.appended())
+    }
+
+    /// Make the first `mark` frames written, and fsynced when configured,
+    /// writing every buffered byte if they are not yet. Call it before
+    /// sending the replies of the commands that appended them. With
+    /// nothing owed, it does no I/O, even while the AOF is failing: then
+    /// only writes and the retry timer pay for retries. Bytes that cannot
+    /// be written stay buffered, and are retried by the next flush and by
+    /// [`check`](Self::check). After a failed fsync, which leaves nothing
+    /// buffered, a frame written but not fsynced is still owed, so the
+    /// fsync is retried.
     ///
     /// # Errors
     /// Returns a `MISCONF` error only with `appendfsync always`, when the
     /// bytes could not be written and fsynced: the replies of the writes
     /// that appended them must not claim they are on disk. Redis exits
     /// instead; here they stay buffered.
-    pub fn flush(&self) -> Result<(), RedisError> {
-        if self.pending.borrow().is_empty() && self.error.borrow().is_none() {
+    pub fn flush_to(&self, mark: u64) -> Result<(), RedisError> {
+        if self.done.get() >= mark {
             return Ok(());
         }
         match self.write_pending() {
@@ -199,7 +230,16 @@ impl AofWriter {
         let mut file = self.file.borrow_mut();
         let (written, result) = write_from(&mut **file, &pending);
         pending.drain(..written);
-        self.finish_write(&mut **file, written, result)
+        if pending.is_empty() && pending.capacity() > REUSE_MAX {
+            // As Redis frees a large `aof_buf`: one large batch must not
+            // keep its memory for good.
+            *pending = Vec::new();
+        }
+        let result = self.finish_write(&mut **file, written, result);
+        if result.is_ok() {
+            self.done.set(self.appended.get());
+        }
+        result
     }
 
     /// Fsync after a write as configured, and record whether the AOF is
