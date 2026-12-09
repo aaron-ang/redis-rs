@@ -1,5 +1,6 @@
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
@@ -549,4 +550,70 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
         "dropped only after {:?}",
         start.elapsed()
     );
+}
+
+/// Read `field` from the leader's INFO.
+async fn info_field(leader: &mut Client, field: &str) -> String {
+    let Value::Bulk(info) = leader.call(&["INFO"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let prefix = format!("{field}:");
+    let line = info.lines().find_map(|l| l.strip_prefix(&prefix));
+    line.unwrap_or_else(|| panic!("{field} in INFO: {info}"))
+        .to_owned()
+}
+
+/// Replicas that ask for a full resync while a snapshot is being encoded
+/// share it, as Redis shares one `BGSAVE`, and each still gets every write
+/// made after the snapshot was taken.
+#[tokio::test]
+// The lock is what holds up the leader's encoding, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn replicas_syncing_at_once_share_one_snapshot() {
+    let hold = Arc::new(Mutex::new(()));
+    let encoding_held = hold.lock().unwrap();
+    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
+
+    let count: i64 = 3;
+    let mut ports = Vec::new();
+    for i in 0..count {
+        ports.push(common::start_server(Some(leader_port)));
+        // Wait until the leader has the replica, so each write below lands
+        // after some replicas joined the snapshot and before others did.
+        for attempt in 0.. {
+            assert!(attempt < 250, "replica {i} never asked for a resync");
+            if info_field(&mut leader, "connected_slaves").await == (i + 1).to_string() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(leader.call(&["SET", &format!("k{i}"), "v"]).await, ok());
+    }
+    drop(encoding_held);
+
+    for port in ports {
+        let mut replica = Client::connect(port).await;
+        for i in 0..count {
+            assert_eq!(
+                wait_for_key(&mut replica, &format!("k{i}")).await,
+                bulk("v")
+            );
+        }
+        assert_eq!(
+            replica.call(&["LRANGE", "l", "0", "-1"]).await,
+            array(vec![bulk("a"), bulk("b")])
+        );
+        replica.finish().await;
+    }
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+    // Each acknowledges the leader's offset, so each counted from the
+    // snapshot's offset and missed no write.
+    assert_eq!(leader.call(&["SET", "last", "v"]).await, ok());
+    assert_eq!(
+        leader.call(&["WAIT", &count.to_string(), "5000"]).await,
+        int(count)
+    );
+    leader.finish().await;
 }
