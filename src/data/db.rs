@@ -1459,14 +1459,20 @@ impl Store {
     /// `ZADD` with its options. Under XX, a missing key stays missing.
     ///
     /// # Errors
-    /// Returns `WrongType` if the key holds a non-sorted-set value, and
-    /// `NanScore` if INCR would make a score NaN.
+    /// Returns `WrongType` if the key holds a non-sorted-set value,
+    /// `NanScore` if INCR would make a score NaN, and an error for INCR
+    /// with more than one member.
     pub fn zadd_with(
         &self,
         key: &str,
         members: &[(f64, &str)],
         rules: ZAddRules,
     ) -> Result<ZAdded> {
+        // Only a NaN from INCR fails midway, so with one member a failure
+        // changes nothing.
+        if rules.incr && members.len() > 1 {
+            bail!("ERR INCR option supports a single increment-element pair")
+        }
         // One lookup for every member, so the key cannot expire midway.
         let add = |s: &mut SortedSetRecord| {
             let mut done = ZAdded::default();
@@ -3252,6 +3258,31 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn zadd_incr_takes_one_member_and_a_nan_changes_nothing() {
+        let store = Store::default();
+        store
+            .zadd("z", &[(1.0, "a"), (f64::INFINITY, "b")])
+            .unwrap();
+        let incr = ZAddRules {
+            incr: true,
+            ..ZAddRules::default()
+        };
+        let err = store
+            .zadd_with("z", &[(1.0, "a"), (f64::NEG_INFINITY, "b")], incr)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ERR INCR option supports a single increment-element pair"
+        );
+        let err = store
+            .zadd_with("z", &[(f64::NEG_INFINITY, "b")], incr)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
+        assert_eq!(store.zscore("z", "a").unwrap(), Some(1.0));
+        assert_eq!(store.zscore("z", "b").unwrap(), Some(f64::INFINITY));
     }
 
     #[test]
