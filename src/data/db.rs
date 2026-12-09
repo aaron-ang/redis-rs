@@ -16,13 +16,13 @@ use std::{
 use ahash::RandomState;
 use anyhow::{bail, Result};
 use compact_str::CompactString;
-use glob::Pattern;
 use tokio::{
     sync::mpsc,
     time::{self, Duration, Instant},
 };
 
 use crate::geo::{decode, get_distance};
+use crate::pattern::string_match;
 use crate::types::{RedisError, XReadBlockType};
 
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
@@ -921,6 +921,11 @@ impl Store {
                 self.notify_watchers(key);
                 if !self.expired(&entry) {
                     removed += 1;
+                } else if self.expiry_mode.get() == ExpiryMode::Drop {
+                    // As Redis expires the key first: its `DEL` reaches
+                    // replicas and the AOF even when this `DEL` removed
+                    // nothing live, and so is not propagated itself.
+                    self.expired_dropped(key);
                 }
                 self.free_value(entry.value);
             }
@@ -1192,10 +1197,13 @@ impl Store {
         Ok(i64::try_from(list.len()).unwrap_or(i64::MAX))
     }
 
-    /// # Errors
-    /// Returns an error if the glob pattern is invalid.
-    pub fn keys(&self, pattern: &str) -> Result<Vec<String>> {
-        let pattern = Pattern::new(pattern)?;
+    /// `KEYS`: the live keys that match `pattern`, with Redis' rules (see
+    /// [`string_match`]).
+    #[must_use]
+    pub fn keys(&self, pattern: &[u8]) -> Vec<String> {
+        // As Redis, `*` skips the matcher, which alone would not match an
+        // empty key.
+        let all = pattern == b"*";
         let mut expired = Vec::new();
         let mut matched = Vec::new();
 
@@ -1206,7 +1214,7 @@ impl Store {
                 if drop_expired {
                     expired.push(key.clone());
                 }
-            } else if pattern.matches(key) {
+            } else if all || string_match(pattern, key.as_bytes(), false) {
                 matched.push(key.to_string());
             }
         }
@@ -1220,7 +1228,7 @@ impl Store {
             self.expired_dropped(key);
         }
 
-        Ok(matched)
+        matched
     }
 
     #[must_use]
@@ -3190,7 +3198,7 @@ mod tests {
         store.set_expiry_mode(ExpiryMode::Hide);
         assert!(!read(&store));
         assert_eq!(store.db_size(), 1);
-        assert_eq!(store.keys("*").unwrap(), Vec::<String>::new());
+        assert_eq!(store.keys(b"*"), Vec::<String>::new());
         assert_eq!(store.type_("k"), "none");
         assert_eq!(store.db_size(), 1);
 
@@ -3306,7 +3314,7 @@ mod tests {
         // Each way an expired key leaves the keyspace on access.
         let paths: [fn(&Store); 4] = [
             |store| assert!(store.with_string("k", |rec| rec.is_none()).unwrap()),
-            |store| assert_eq!(store.keys("*").unwrap(), Vec::<String>::new()),
+            |store| assert_eq!(store.keys(b"*"), Vec::<String>::new()),
             |store| assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new()),
             |store| {
                 store
