@@ -454,14 +454,17 @@ async fn an_unauthenticated_client_is_closed_once_its_replies_pass_16_kib() {
     client.expect_raw(NOAUTH_REPLY.repeat(481)).await;
     finish_unauthenticated(client).await;
 
-    // One more passes it, which closes the client without that reply.
-    // Redis sends none of the 482; here the replies before it may already
-    // be out, as each request of such a client is answered on its own.
+    // 1170 of them, in one write of 16380 bytes, pass it even if the
+    // server reads them in two goes: one has at least 482. The client is
+    // closed without the reply that passes it. Redis sends none of the
+    // replies to that read; here the ones before it may already be out,
+    // as each request of such a client is answered on its own.
+    let count = 1170;
     let mut client = Client::connect(port).await;
-    client.raw_write(&ping.repeat(482)).await;
+    client.raw_write(&ping.repeat(count)).await;
     let (replies, _) = client.read_to_close().await;
     assert!(
-        replies.len() < 482 * NOAUTH_REPLY.len(),
+        replies.len() < count * NOAUTH_REPLY.len(),
         "{}",
         replies.len()
     );

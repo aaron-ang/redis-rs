@@ -717,7 +717,10 @@ mod tests {
     async fn the_replies_to_one_read_may_fill_only_redis_reply_buffer() {
         // 481 replies take 16354 bytes, and 482 pass 16384.
         let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
-        peer.write_all(&PING.repeat(482)).await.unwrap();
+        let bytes = PING.repeat(482);
+        peer.write_all(&bytes).await.unwrap();
+        // All buffered before the first is parsed, as one read.
+        buffer(&mut conn, bytes.len()).await.unwrap();
         for _ in 0..481 {
             answer(&mut conn).await.unwrap();
         }
