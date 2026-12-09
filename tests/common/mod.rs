@@ -63,6 +63,14 @@ pub fn start_server_with_input_limits(limits: InputLimits) -> u16 {
     start(None, move |config| config.input_limits = limits)
 }
 
+/// Start a replica of the server on `leader_port` that limits client input
+/// to `limits`.
+pub fn start_replica_with_input_limits(leader_port: u16, limits: InputLimits) -> u16 {
+    start(Some(leader_port), move |config| {
+        config.input_limits = limits;
+    })
+}
+
 /// Start a server, letting `setup` change its config on the server's thread.
 fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();

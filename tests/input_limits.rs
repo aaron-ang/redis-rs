@@ -215,3 +215,26 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
     }
     expect_unset(port, "j").await;
 }
+
+#[tokio::test]
+async fn a_replica_takes_more_from_its_leader_than_from_a_client() {
+    let leader = common::start_server_with_input_limits(limits(4 * MIB, 8 * MIB));
+    let replica = common::start_replica_with_input_limits(leader, limits(MIB, MIB));
+    let value = value(2 * MIB);
+    let mut client = Client::connect(leader).await;
+    assert_eq!(client.call(&["SET", "k", &value]).await, ok());
+    client.finish().await;
+    // As Redis exempts its master link, the replica applies a write that
+    // its own clients could not send.
+    let mut client = Client::connect(replica).await;
+    let mut reply = Value::Null;
+    for _ in 0..250 {
+        reply = client.call(&["GET", "k"]).await;
+        if reply != Value::Null {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(reply, bulk(&value));
+    client.finish().await;
+}
