@@ -1,6 +1,6 @@
 mod common;
 
-use common::{array, bulk, err, ok, Client, Value};
+use common::{array, bulk, err, int, ok, simple, Client, Value};
 
 const MAX: &str = "18446744073709551615";
 
@@ -180,5 +180,202 @@ async fn xread_ids_parse_strictly() {
     assert_eq!(c.call(&two("s", "k", "abc", "0")).await, err(WRONGTYPE));
     assert_eq!(c.call(&two("k", "s", "abc", "0")).await, err(INVALID_ID));
     assert_eq!(c.call(&two("k", "s", "0", "abc")).await, err(WRONGTYPE));
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn xread_plus_reads_the_newest_entry() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    let read = |key: &'static str| ["XREAD", "STREAMS", key, "+"];
+    let from = |key: &str, ids: &[&str]| array(vec![array(vec![bulk(key), entries(ids)])]);
+    // A missing stream has no newest entry, so `+` reads nothing.
+    assert_eq!(c.call(&read("k")).await, Value::NullArray);
+    for id in ["5-0", "5-1", "6-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    assert_eq!(c.call(&read("k")).await, from("k", &["6-0"]));
+    // A stream trimmed empty has no newest entry either.
+    assert_eq!(
+        c.call(&["XADD", "t", "MINID", "9", "1-0", "f", "v"]).await,
+        bulk("1-0")
+    );
+    assert_eq!(c.call(&read("t")).await, Value::NullArray);
+
+    // With BLOCK, `+` on a stream with entries answers at once, and on an
+    // empty one waits for the next entry, as `0` does.
+    let block = |key: &'static str| ["XREAD", "BLOCK", "0", "STREAMS", key, "+"];
+    assert_eq!(c.call(&block("k")).await, from("k", &["6-0"]));
+    c.send(&block("t")).await;
+    let mut writer = Client::connect(port).await;
+    assert_eq!(
+        writer.call(&["XADD", "t", "2-0", "f", "v"]).await,
+        bulk("2-0")
+    );
+    assert_eq!(c.reply().await, from("t", &["2-0"]));
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn xrange_count_limits_the_reply_as_in_redis() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for id in ["1-0", "2-0", "3-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    let not_integer = err("ERR value is not an integer or out of range");
+    let cases: [(&[&str], Value); 10] = [
+        (
+            &["XRANGE", "k", "-", "+", "COUNT", "2"],
+            entries(&["1-0", "2-0"]),
+        ),
+        (
+            &["XREVRANGE", "k", "+", "-", "count", "2"],
+            entries(&["3-0", "2-0"]),
+        ),
+        (
+            &["XRANGE", "k", "-", "+", "COUNT", "5"],
+            entries(&["1-0", "2-0", "3-0"]),
+        ),
+        // The last COUNT counts; a negative one is 0, a null array.
+        (
+            &["XRANGE", "k", "-", "+", "COUNT", "1", "COUNT", "3"],
+            entries(&["1-0", "2-0", "3-0"]),
+        ),
+        (&["XRANGE", "k", "-", "+", "COUNT", "0"], Value::NullArray),
+        (
+            &["XREVRANGE", "k", "+", "-", "COUNT", "-5"],
+            Value::NullArray,
+        ),
+        // A missing key is an empty array even so.
+        (&["XRANGE", "m", "-", "+", "COUNT", "0"], array(vec![])),
+        (&["XRANGE", "k", "-", "+", "COUNT", "x"], not_integer),
+        (&["XRANGE", "k", "-", "+", "COUNT"], err("ERR syntax error")),
+        // The range is checked before COUNT.
+        (&["XRANGE", "k", "abc", "+", "COUNT", "x"], err(INVALID_ID)),
+    ];
+    for (cmd, reply) in cases {
+        assert_eq!(c.call(cmd).await, reply, "{cmd:?}");
+    }
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    assert_eq!(
+        c.call(&["XRANGE", "s", "-", "+", "COUNT", "0"]).await,
+        err(WRONGTYPE)
+    );
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn xadd_takes_its_options() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    // NOMKSTREAM leaves a missing stream missing, and replies null.
+    assert_eq!(
+        c.call(&["XADD", "k", "NOMKSTREAM", "1-0", "f", "v"]).await,
+        Value::Null
+    );
+    assert_eq!(c.call(&["TYPE", "k"]).await, simple("none"));
+    for id in ["1-0", "2-0", "3-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    let cmd = ["XADD", "k", "nomkstream", "MAXLEN", "=", "2", "4", "f", "v"];
+    assert_eq!(c.call(&cmd).await, bulk("4-0"));
+    let all = ["XRANGE", "k", "-", "+"];
+    assert_eq!(c.call(&all).await, entries(&["3-0", "4-0"]));
+    let cmd = ["XADD", "k", "DELREF", "MINID", "4-0", "5-0", "f", "v"];
+    assert_eq!(c.call(&cmd).await, bulk("5-0"));
+    assert_eq!(c.call(&all).await, entries(&["4-0", "5-0"]));
+    // `~` removes only whole chunks, here the only one, which holds
+    // more entries than the stream may lose.
+    let cmd = [
+        "XADD", "k", "MAXLEN", "~", "1", "LIMIT", "10", "6-0", "f", "v",
+    ];
+    assert_eq!(c.call(&cmd).await, bulk("6-0"));
+    assert_eq!(c.call(&all).await, entries(&["4-0", "5-0", "6-0"]));
+    // MAXLEN 0 empties a stream it creates, which stays.
+    let cmd = ["XADD", "e", "MAXLEN", "0", "1-0", "f", "v"];
+    assert_eq!(c.call(&cmd).await, bulk("1-0"));
+    assert_eq!(c.call(&["TYPE", "e"]).await, simple("stream"));
+
+    let errors: [(&[&str], &str); 6] = [
+        (
+            &["XADD", "k", "MAXLEN", "-1", "*", "f", "v"],
+            "ERR The MAXLEN argument must be >= 0.",
+        ),
+        (
+            &["XADD", "k", "MAXLEN", "~", "*", "f", "v"],
+            "ERR value is not an integer or out of range",
+        ),
+        (
+            &["XADD", "k", "LIMIT", "5", "*", "f", "v"],
+            "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy",
+        ),
+        (
+            &["XADD", "k", "MAXLEN", "1", "LIMIT", "5", "*", "f", "v"],
+            "ERR syntax error, LIMIT cannot be used without the special ~ option",
+        ),
+        // A second reference option is read as the ID.
+        (
+            &["XADD", "k", "KEEPREF", "ACKED", "*", "f", "v"],
+            INVALID_ID,
+        ),
+        (
+            &["XADD", "k", "MAXLEN", "1", "MINID", "1", "*", "f", "v"],
+            "ERR syntax error, MAXLEN and MINID options at the same time are not compatible",
+        ),
+    ];
+    for (cmd, reply) in errors {
+        assert_eq!(c.call(cmd).await, err(reply), "{cmd:?}");
+    }
+    // Options that leave no ID or fields fail on the argument count.
+    let reply = c.call(&["XADD", "k", "MAXLEN", "1", "NOMKSTREAM"]).await;
+    assert!(reply.is_error(), "{reply:?}");
+    assert_eq!(c.call(&all).await, entries(&["4-0", "5-0", "6-0"]));
+    // `0-0` is refused before the key is looked up, NOMKSTREAM or not.
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    assert_eq!(
+        c.call(&["XADD", "s", "NOMKSTREAM", "0-0", "f", "v"]).await,
+        err("ERR The ID specified in XADD must be greater than 0-0")
+    );
+    assert_eq!(
+        c.call(&["XADD", "s", "NOMKSTREAM", "1-0", "f", "v"]).await,
+        err(WRONGTYPE)
+    );
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn xtrim_trims_and_returns_how_many_it_removed() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["XTRIM", "k", "MAXLEN", "1"]).await, int(0));
+    for id in ["1-0", "2-0", "3-0", "4-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    for (cmd, removed) in [
+        (&["XTRIM", "k", "MAXLEN", "=", "3"][..], 1),
+        (&["XTRIM", "k", "minid", "3"], 1),
+        (&["XTRIM", "k", "MAXLEN", "~", "1"], 0),
+        // Without consumer groups, ACKED may remove any entry.
+        (&["XTRIM", "k", "ACKED", "MAXLEN", "~", "1"], 1),
+    ] {
+        assert_eq!(c.call(cmd).await, int(removed), "{cmd:?}");
+    }
+    assert_eq!(c.call(&["XRANGE", "k", "-", "+"]).await, entries(&["4-0"]));
+    for (cmd, reply) in [
+        (
+            &["XTRIM", "k", "LIMIT", "0"][..],
+            "ERR syntax error, XTRIM must be called with a trimming strategy",
+        ),
+        (
+            &["XTRIM", "k", "NOMKSTREAM", "MAXLEN", "1"],
+            "ERR syntax error",
+        ),
+        (&["XTRIM", "k", "MAXLEN", "1", "extra"], "ERR syntax error"),
+    ] {
+        assert_eq!(c.call(cmd).await, err(reply), "{cmd:?}");
+    }
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    assert_eq!(c.call(&["XTRIM", "s", "MAXLEN", "1"]).await, err(WRONGTYPE));
     c.finish().await;
 }

@@ -2,9 +2,9 @@
 //! `ValueVariant::from_value_mut`) costs a pointer per chunk plus the last
 //! chunk, not the whole stream, as with `ListRecord`.
 
-use std::{cmp::Ordering, fmt, str::FromStr, sync::Arc, time::SystemTime};
+use std::{cmp::Ordering, collections::VecDeque, fmt, str::FromStr, sync::Arc, time::SystemTime};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use crate::types::RedisError;
 
@@ -18,12 +18,13 @@ type Chunk = Vec<(StreamEntryId, StreamFields)>;
 /// A stream's entries, in ID order, in chunks that clones share until one
 /// is written.
 ///
-/// Entries are only appended, so every chunk but the last is full and no
-/// chunk is empty. A lookup by ID binary-searches the chunks by their last
-/// ID, then the entries of one chunk.
+/// Entries are appended at the back and trimmed from the front, so every
+/// chunk but the first and the last is full and no chunk is empty. A lookup
+/// by ID binary-searches the chunks by their last ID, then the entries of
+/// one chunk.
 #[derive(Clone)]
 pub struct StreamRecord {
-    chunks: Vec<Arc<Chunk>>,
+    chunks: VecDeque<Arc<Chunk>>,
     len: usize,
     last_entry_id: StreamEntryId,
 }
@@ -31,7 +32,7 @@ pub struct StreamRecord {
 impl StreamRecord {
     pub fn new() -> Self {
         Self {
-            chunks: Vec::new(),
+            chunks: VecDeque::new(),
             len: 0,
             last_entry_id: StreamEntryId::default(),
         }
@@ -102,7 +103,7 @@ impl StreamRecord {
 
     /// Appends an entry whose ID is after every other.
     fn push(&mut self, id: StreamEntryId, fields: StreamFields) {
-        match self.chunks.last_mut() {
+        match self.chunks.back_mut() {
             Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push((id, fields)),
             _ => {
                 // A stream that already filled a chunk is likely to fill
@@ -114,7 +115,7 @@ impl StreamRecord {
                     Chunk::with_capacity(CHUNK)
                 };
                 chunk.push((id, fields));
-                self.chunks.push(Arc::new(chunk));
+                self.chunks.push_back(Arc::new(chunk));
             }
         }
         self.len += 1;
@@ -130,8 +131,13 @@ impl StreamRecord {
     }
 
     /// The ID of the newest entry still in the stream.
-    fn last_id(&self) -> Option<StreamEntryId> {
-        Some(self.chunks.last()?.last()?.0)
+    pub(super) fn last_id(&self) -> Option<StreamEntryId> {
+        Some(self.chunks.back()?.last()?.0)
+    }
+
+    /// The ID of the oldest entry still in the stream.
+    fn first_id(&self) -> Option<StreamEntryId> {
+        Some(self.chunks.front()?.first()?.0)
     }
 
     /// Copies of the entries from `start` to `end`, inclusive, leaving out
@@ -142,32 +148,119 @@ impl StreamRecord {
         end: StreamEntryId,
         start_exclusive: bool,
     ) -> StreamValue {
-        let before = |id: StreamEntryId| {
-            if start_exclusive {
-                id <= start
-            } else {
-                id < start
+        let start = if start_exclusive {
+            match start.next() {
+                Some(next) => next,
+                None => return StreamValue::default(),
             }
+        } else {
+            start
         };
-        // No chunk is empty, so each has a last entry.
+        StreamValue(self.range(start, end).cloned().collect())
+    }
+
+    /// Copies of the entries from `start` to `end`, inclusive, newest first
+    /// if `rev`, and at most `count` of them, as `XRANGE` and `XREVRANGE`
+    /// return them. Only the entries returned are copied.
+    pub fn range_count(
+        &self,
+        start: StreamEntryId,
+        end: StreamEntryId,
+        rev: bool,
+        count: Option<usize>,
+    ) -> StreamValue {
+        let count = count.unwrap_or(usize::MAX);
+        let range = self.range(start, end);
+        StreamValue(if rev {
+            range.rev().take(count).cloned().collect()
+        } else {
+            range.take(count).cloned().collect()
+        })
+    }
+
+    /// The entries from `start` to `end`, inclusive, in ID order.
+    fn range(
+        &self,
+        start: StreamEntryId,
+        end: StreamEntryId,
+    ) -> impl DoubleEndedIterator<Item = &(StreamEntryId, StreamFields)> {
+        // No chunk is empty, so each has a first and a last entry. The
+        // chunks from `first` to before `past` hold the range.
         let first = self
             .chunks
-            .partition_point(|chunk| chunk.last().is_some_and(|&(id, _)| before(id)));
-        let mut result = Vec::new();
-        for (i, chunk) in self.chunks[first..].iter().enumerate() {
-            let from = if i == 0 {
-                chunk.partition_point(|&(id, _)| before(id))
-            } else {
-                0
+            .partition_point(|chunk| chunk.last().is_some_and(|&(id, _)| id < start));
+        let past = self
+            .chunks
+            .partition_point(|chunk| chunk.first().is_some_and(|&(id, _)| id <= end))
+            .max(first);
+        self.chunks
+            .range(first..past)
+            .enumerate()
+            .flat_map(move |(i, chunk)| {
+                let from = if i == 0 {
+                    chunk.partition_point(|&(id, _)| id < start)
+                } else {
+                    0
+                };
+                let to = if first + i + 1 == past {
+                    chunk.partition_point(|&(id, _)| id <= end)
+                } else {
+                    chunk.len()
+                };
+                // `start` may be after `end`.
+                &chunk[from..to.max(from)]
+            })
+    }
+
+    /// Removes the oldest entries as `trim` asks, as Redis's `streamTrim`
+    /// does, with chunks for its nodes. A chunk wholly past the threshold
+    /// goes at once, which drops one pointer even if a snapshot shares the
+    /// chunk; an exact trim then removes entries from the first chunk left.
+    /// So a trim costs what it removes, plus at most a chunk.
+    pub fn trim(&mut self, trim: &Trim) -> Trimmed {
+        let mut deleted = 0;
+        let mut max_deleted = None;
+        while let Some(chunk) = self.chunks.front_mut() {
+            let entries = chunk.len();
+            let remove = match trim.to {
+                TrimTo::MaxLen(max_len) => {
+                    let len = u64::try_from(self.len).unwrap_or(u64::MAX);
+                    usize::try_from(len.saturating_sub(max_len)).map_or(entries, |n| n.min(entries))
+                }
+                TrimTo::MinId(min_id) => chunk.partition_point(|&(id, _)| id < min_id),
             };
-            let entries = &chunk[from..];
-            let to = entries.partition_point(|&(id, _)| id <= end);
-            result.extend_from_slice(&entries[..to]);
-            if to < entries.len() {
+            let over_limit = trim.limit != 0
+                && u64::try_from(deleted + entries).unwrap_or(u64::MAX) > trim.limit;
+            // Redis removes only whole nodes for `~`, unless it must look at
+            // each entry's consumer group references.
+            let whole_only = trim.approx && trim.refs == RefStrategy::KeepRef;
+            if remove == 0 || over_limit || (remove < entries && whole_only) {
+                break;
+            }
+            max_deleted = Some(chunk[remove - 1].0);
+            if remove == entries {
+                self.chunks.pop_front();
+            } else {
+                Arc::make_mut(chunk).drain(..remove);
+            }
+            self.len -= remove;
+            deleted += remove;
+            if remove < entries {
                 break;
             }
         }
-        StreamValue(result)
+        let threshold = match trim.to {
+            TrimTo::MaxLen(_) => self.len.to_string(),
+            // The ID after the last one removed, or else the oldest left, as
+            // Redis's `streamRewriteTrimArgument`, so that the exact trim
+            // removes just as much where it is replayed.
+            TrimTo::MinId(_) => max_deleted
+                .and_then(StreamEntryId::next)
+                .or_else(|| self.first_id())
+                .unwrap_or_default()
+                .to_string(),
+        };
+        Trimmed { deleted, threshold }
     }
 
     /// The ID an `XADD` asking for `requested` appends with: the current
@@ -236,11 +329,6 @@ pub type StreamFields = Vec<(String, String)>;
 pub struct StreamValue(Vec<(StreamEntryId, StreamFields)>);
 
 impl StreamValue {
-    /// Puts the entries in the opposite order, as `XREVRANGE` returns them.
-    pub fn reverse(&mut self) {
-        self.0.reverse();
-    }
-
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -287,7 +375,7 @@ impl StreamEntryId {
     /// The ID right before this one, as Redis's `streamDecrID`: the
     /// previous sequence number, or the last of the previous millisecond if
     /// the sequence number is 0; `None` before `0-0`.
-    fn prev(self) -> Option<Self> {
+    pub(super) fn prev(self) -> Option<Self> {
         match self.seq_no.checked_sub(1) {
             Some(seq_no) => Some(Self::new(self.ts_ms, seq_no)),
             None => Some(Self::new(self.ts_ms.checked_sub(1)?, u64::MAX)),
@@ -378,6 +466,189 @@ impl FromStr for XAddId {
     }
 }
 
+/// What a trim keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimTo {
+    /// `MAXLEN`: at most this many entries.
+    MaxLen(u64),
+    /// `MINID`: no entry before this ID.
+    MinId(StreamEntryId),
+}
+
+/// How a trim treats consumer group references to the entries it removes.
+/// This server has no consumer groups, so `DELREF` and `ACKED` differ from
+/// `KEEPREF` only in that Redis then trims entry by entry, even with `~`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefStrategy {
+    KeepRef,
+    DelRef,
+    Acked,
+}
+
+/// A trim, as `XADD` and `XTRIM` ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trim {
+    pub to: TrimTo,
+    /// `~`: remove only whole chunks, as Redis removes only whole nodes.
+    pub approx: bool,
+    /// The most entries to remove, or 0 for no limit.
+    pub limit: u64,
+    pub refs: RefStrategy,
+}
+
+/// What a trim removed.
+#[derive(Debug, Default)]
+pub struct Trimmed {
+    pub deleted: usize,
+    /// The threshold of the exact trim that leaves the stream as this one
+    /// did, as Redis propagates a `~` trim.
+    pub threshold: String,
+}
+
+/// The options of `XADD` and `XTRIM`, as Redis's
+/// `streamParseAddOrTrimArgsOrReply` parses them.
+#[derive(Debug)]
+pub struct AddTrimArgs {
+    /// The index of `XADD`'s ID among the arguments after the command name,
+    /// or their count if there is none.
+    pub id_pos: usize,
+    pub id: Option<XAddId>,
+    pub no_mkstream: bool,
+    pub trim: Option<Trim>,
+    /// The index of the trim's threshold, which follows its `~` or `=`.
+    pub trim_arg: usize,
+}
+
+impl AddTrimArgs {
+    /// Parses `args`, the arguments after the command name, the key first.
+    /// For `XADD` the options end at the ID. `obey` is for a command from
+    /// the leader or the AOF, which takes any `LIMIT` and ignores it, since
+    /// the trim it carries was rewritten to be exact.
+    ///
+    /// `IDMP` and `IDMPAUTO`, which need idempotency tracking this server
+    /// does not have, are not options here, so `XADD` reads them as the ID
+    /// and fails.
+    ///
+    /// # Errors
+    /// Returns the errors Redis does, in its order.
+    pub fn parse(args: &[&str], xadd: bool, obey: bool) -> Result<Self> {
+        let mut parsed = Self {
+            id_pos: args.len(),
+            id: None,
+            no_mkstream: false,
+            trim: None,
+            trim_arg: 0,
+        };
+        let mut approx = false;
+        let mut limit = 0;
+        let mut limit_given = false;
+        let mut refs = None;
+        let mut i = 1;
+        while i < args.len() {
+            let more = args.len() - 1 - i;
+            // Redis compares options as C strings, which end at a NUL.
+            let opt = until_nul(args[i]);
+            let is = |name: &str| opt.eq_ignore_ascii_case(name);
+            if (is("maxlen") || is("minid")) && more > 0 {
+                if parsed.trim.is_some() {
+                    bail!(RedisError::TrimStrategyConflict);
+                }
+                approx = false;
+                if more >= 2 {
+                    match until_nul(args[i + 1]) {
+                        "~" => {
+                            approx = true;
+                            i += 1;
+                        }
+                        "=" => i += 1,
+                        _ => {}
+                    }
+                }
+                let to = if is("maxlen") {
+                    let max_len = string2ll(args[i + 1]).ok_or(RedisError::InvalidInteger)?;
+                    TrimTo::MaxLen(u64::try_from(max_len).map_err(|_| RedisError::NegativeMaxLen)?)
+                } else {
+                    TrimTo::MinId(StreamEntryId::parse_strict(args[i + 1])?)
+                };
+                i += 1;
+                parsed.trim = Some(Trim {
+                    to,
+                    approx,
+                    limit: 0,
+                    refs: RefStrategy::KeepRef,
+                });
+                parsed.trim_arg = i;
+            } else if is("limit") && more > 0 {
+                let n = string2ll(args[i + 1]).ok_or(RedisError::InvalidInteger)?;
+                limit = u64::try_from(n).map_err(|_| RedisError::NegativeLimit)?;
+                limit_given = true;
+                i += 1;
+            } else if is("keepref") && refs.is_none() {
+                refs = Some(RefStrategy::KeepRef);
+            } else if is("delref") && refs.is_none() {
+                refs = Some(RefStrategy::DelRef);
+            } else if is("acked") && refs.is_none() {
+                refs = Some(RefStrategy::Acked);
+            } else if xadd && is("nomkstream") {
+                parsed.no_mkstream = true;
+            } else if xadd {
+                // An ID, or else not an option.
+                parsed.id_pos = i;
+                parsed.id = Some(args[i].parse()?);
+                break;
+            } else {
+                bail!(RedisError::SyntaxError);
+            }
+            i += 1;
+        }
+
+        if limit != 0 && parsed.trim.is_none() {
+            bail!(RedisError::LimitWithoutStrategy);
+        }
+        if !xadd && parsed.trim.is_none() {
+            bail!(RedisError::XTrimWithoutStrategy);
+        }
+        if obey {
+            limit = 0;
+        } else if limit_given {
+            if !approx {
+                bail!(RedisError::LimitWithoutApprox);
+            }
+        } else if approx {
+            // Redis's default: 100 nodes of `stream-node-max-entries`.
+            limit = 100 * 100;
+        }
+        if let Some(trim) = &mut parsed.trim {
+            trim.limit = limit;
+            trim.refs = refs.unwrap_or(RefStrategy::KeepRef);
+        }
+        Ok(parsed)
+    }
+}
+
+/// The `COUNT` of `XRANGE` and `XREVRANGE`, from the arguments after the
+/// range, as Redis's `xrangeGenericCommand`: the last `COUNT` given counts,
+/// and a negative one is 0.
+///
+/// # Errors
+/// Returns `SyntaxError` for anything but `COUNT n`, or `InvalidInteger`
+/// if `n` is not an integer.
+pub fn parse_range_count(args: &[&str]) -> Result<Option<usize>> {
+    let mut count = None;
+    let mut rest = args;
+    while let Some((&opt, after)) = rest.split_first() {
+        match after.split_first() {
+            Some((&n, after)) if until_nul(opt).eq_ignore_ascii_case("count") => {
+                let n = string2ll(n).ok_or(RedisError::InvalidInteger)?;
+                count = Some(usize::try_from(n.max(0)).unwrap_or(usize::MAX));
+                rest = after;
+            }
+            _ => bail!(RedisError::SyntaxError),
+        }
+    }
+    Ok(count)
+}
+
 enum ParsedId {
     Id(StreamEntryId),
     NextIn(u64),
@@ -432,19 +703,18 @@ fn parse_bound(s: &str, missing_seq: u64) -> Result<(StreamEntryId, bool)> {
     }
 }
 
+/// A number as Redis's `string2ll` reads it: an `i64` in canonical form,
+/// with no sign but `-`, no leading zero, and no `-0`.
+fn string2ll(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok().filter(|n| n.to_string() == s)
+}
+
 /// A number as Redis's `string2ull` reads it: as `strtoull` in base 10,
 /// which skips leading white space, takes a sign, and negates modulo 2^64
 /// after a `-`, except that a negative number in canonical form, which
 /// `string2ll` reads first, is out of range.
 fn string2ull(s: &str) -> Option<u64> {
-    let canonical_negative = s.strip_prefix('-').is_some_and(|digits| {
-        // `string2ll` takes fewer than 21 bytes and a magnitude up to 2^63.
-        s.len() < 21
-            && digits.starts_with(|c: char| matches!(c, '1'..='9'))
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && digits.parse::<u64>().is_ok_and(|n| n <= 1 << 63)
-    });
-    if canonical_negative {
+    if string2ll(s).is_some_and(|n| n < 0) {
         return None;
     }
     let s = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
@@ -468,12 +738,17 @@ mod tests {
 
     use super::*;
 
-    /// Every chunk but the last is full, none is empty, and `len` adds up.
+    /// Every chunk but the first and the last is full, none is empty, the
+    /// IDs increase, and `len` adds up.
     fn check(stream: &StreamRecord) {
         let final_chunk = stream.chunks.len().saturating_sub(1);
+        assert!(stream
+            .entries()
+            .zip(stream.entries().skip(1))
+            .all(|((a, _), (b, _))| a < b));
         for (i, chunk) in stream.chunks.iter().enumerate() {
             assert!(!chunk.is_empty() && chunk.len() <= CHUNK);
-            if i != final_chunk {
+            if i != 0 && i != final_chunk {
                 assert_eq!(chunk.len(), CHUNK);
             }
         }
@@ -485,6 +760,331 @@ mod tests {
 
     fn ids(value: &StreamValue) -> Vec<StreamEntryId> {
         value.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// A stream of the entries `1-0` to `n-0`.
+    fn numbered(n: u64) -> StreamRecord {
+        let mut stream = StreamRecord::new();
+        for i in 1..=n {
+            stream.push(StreamEntryId::new(i, 0), vec![]);
+        }
+        stream.last_entry_id = StreamEntryId::new(n, 0);
+        stream
+    }
+
+    fn all_ids(stream: &StreamRecord) -> Vec<StreamEntryId> {
+        stream.entries().map(|(id, _)| *id).collect()
+    }
+
+    fn trim(to: TrimTo, approx: bool, limit: u64, refs: RefStrategy) -> Trim {
+        Trim {
+            to,
+            approx,
+            limit,
+            refs,
+        }
+    }
+
+    #[test]
+    fn range_count_takes_from_the_right_end() {
+        let stream = numbered(3 * CHUNK as u64 + 10);
+        let model: Vec<StreamEntryId> = all_ids(&stream);
+        let bounds = [0, 1, 5, 127, 128, 129, 200, 300, 394, 400];
+        for &lo in &bounds {
+            for &hi in &bounds {
+                let (start, end) = (StreamEntryId::new(lo, 0), StreamEntryId::new(hi, 0));
+                let inside: Vec<_> = model
+                    .iter()
+                    .copied()
+                    .filter(|id| (start..=end).contains(id))
+                    .collect();
+                for count in [None, Some(0), Some(1), Some(130), Some(1000)] {
+                    let n = count.unwrap_or(usize::MAX);
+                    let forward: Vec<_> = inside.iter().copied().take(n).collect();
+                    let backward: Vec<_> = inside.iter().rev().copied().take(n).collect();
+                    let got = stream.range_count(start, end, false, count);
+                    assert_eq!(ids(&got), forward, "{lo}..={hi} {count:?}");
+                    let got = stream.range_count(start, end, true, count);
+                    assert_eq!(ids(&got), backward, "rev {lo}..={hi} {count:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_trims_match_a_model_and_replay_alike() {
+        let n = 5 * CHUNK as u64 + 37;
+        let original = numbered(n);
+        let model = all_ids(&original);
+        let mut cases = Vec::new();
+        for max_len in [0, 1, 37, 127, 128, 129, 300, n - 1, n, n + 5] {
+            cases.push(TrimTo::MaxLen(max_len));
+        }
+        for min in [0, 1, 2, 100, 129, 130, 257, n, n + 1] {
+            cases.push(TrimTo::MinId(StreamEntryId::new(min, 0)));
+        }
+        cases.push(TrimTo::MinId(StreamEntryId::new(5, 1)));
+        for to in cases {
+            for refs in [
+                RefStrategy::KeepRef,
+                RefStrategy::DelRef,
+                RefStrategy::Acked,
+            ] {
+                // Without consumer groups, `~` with references to check is
+                // exact too.
+                for approx in [false, refs != RefStrategy::KeepRef] {
+                    let mut stream = original.clone();
+                    let trimmed = stream.trim(&trim(to, approx, 0, refs));
+                    check(&stream);
+                    let kept: Vec<_> = match to {
+                        TrimTo::MaxLen(max) => {
+                            let skip = model.len().saturating_sub(usize::try_from(max).unwrap());
+                            model[skip..].to_vec()
+                        }
+                        TrimTo::MinId(min) => {
+                            model.iter().copied().filter(|&id| id >= min).collect()
+                        }
+                    };
+                    assert_eq!(all_ids(&stream), kept, "{to:?} {refs:?}");
+                    assert_eq!(trimmed.deleted, model.len() - kept.len());
+                    // The original, which a snapshot would hold, is intact,
+                    // and shares all but at most one chunk.
+                    assert_eq!(all_ids(&original), model);
+                    assert!(stream.chunks_not_shared_with(&original) <= 1);
+                    assert_replays(&original, &stream, to, &trimmed);
+                }
+            }
+        }
+    }
+
+    /// The exact trim `trimmed` gives for `to` leaves `original` as `trim`
+    /// left `trimmed_stream`.
+    fn assert_replays(
+        original: &StreamRecord,
+        trimmed_stream: &StreamRecord,
+        to: TrimTo,
+        trimmed: &Trimmed,
+    ) {
+        let exact = match to {
+            TrimTo::MaxLen(_) => TrimTo::MaxLen(trimmed.threshold.parse().unwrap()),
+            TrimTo::MinId(_) => {
+                TrimTo::MinId(StreamEntryId::parse_strict(&trimmed.threshold).unwrap())
+            }
+        };
+        let mut replica = original.clone();
+        replica.trim(&trim(exact, false, 0, RefStrategy::KeepRef));
+        assert_eq!(
+            all_ids(&replica),
+            all_ids(trimmed_stream),
+            "{to:?} as {exact:?}"
+        );
+    }
+
+    #[test]
+    fn approximate_trims_remove_only_whole_chunks_within_the_limit() {
+        let c = CHUNK as u64;
+        let original = numbered(3 * c + 10);
+        let keep_ref = RefStrategy::KeepRef;
+        let cases = [
+            // Two chunks go; a third would leave fewer than asked for.
+            (TrimTo::MaxLen(c + 5), 0, 2 * c),
+            (TrimTo::MaxLen(c + 10), 0, 2 * c),
+            (TrimTo::MaxLen(0), 0, 3 * c + 10),
+            (TrimTo::MaxLen(3 * c), 0, 0),
+            // The limit stops at a chunk that would pass it.
+            (TrimTo::MaxLen(0), c, c),
+            (TrimTo::MaxLen(0), 2 * c + 9, 2 * c),
+            (TrimTo::MaxLen(0), c - 1, 0),
+            // A chunk goes only once all of it is before the ID.
+            (TrimTo::MinId(StreamEntryId::new(c, 0)), 0, 0),
+            (TrimTo::MinId(StreamEntryId::new(c + 1, 0)), 0, c),
+            (TrimTo::MinId(StreamEntryId::new(2 * c + 50, 0)), 0, 2 * c),
+            (TrimTo::MinId(StreamEntryId::MAX), 0, 3 * c + 10),
+        ];
+        for (to, limit, deleted) in cases {
+            let mut stream = original.clone();
+            let trimmed = stream.trim(&trim(to, true, limit, keep_ref));
+            check(&stream);
+            assert_eq!(trimmed.deleted as u64, deleted, "{to:?} limit {limit}");
+            assert_eq!(stream.len() as u64, 3 * c + 10 - deleted);
+            assert_eq!(stream.chunks_not_shared_with(&original), 0);
+            assert_replays(&original, &stream, to, &trimmed);
+        }
+
+        // With references to check, `~` removes entries one by one, but the
+        // limit still counts whole chunks.
+        let mut stream = original.clone();
+        let to = TrimTo::MaxLen(c + 5);
+        let trimmed = stream.trim(&trim(to, true, 2 * c, RefStrategy::DelRef));
+        assert_eq!(trimmed.deleted as u64, 2 * c);
+        let trimmed = stream.trim(&trim(to, true, 0, RefStrategy::Acked));
+        assert_eq!(trimmed.deleted, 5);
+        assert_eq!(stream.len() as u64, c + 5);
+    }
+
+    #[test]
+    fn a_trimmed_stream_keeps_its_last_id_and_takes_new_entries() {
+        let mut stream = numbered(2 * CHUNK as u64);
+        let trimmed = stream.trim(&trim(TrimTo::MaxLen(5), false, 0, RefStrategy::KeepRef));
+        assert_eq!(trimmed.threshold, "5");
+        assert_eq!(stream.last_entry_id(), StreamEntryId::new(256, 0));
+        for i in 0..2 * CHUNK as u64 {
+            stream.xadd(&format!("{}-0", 300 + i), vec![]).unwrap();
+            check(&stream);
+        }
+        assert_eq!(stream.len(), 5 + 2 * CHUNK);
+        let tail = stream.range_count(StreamEntryId::default(), StreamEntryId::MAX, false, Some(6));
+        assert_eq!(
+            ids(&tail)[..],
+            [252, 253, 254, 255, 256, 300].map(|ms| id(ms, 0))
+        );
+
+        // Trimming everything leaves an empty stream with the same last ID,
+        // and `MINID` then propagates as nothing.
+        let mut empty = stream.clone();
+        let trimmed = empty.trim(&trim(
+            TrimTo::MinId(StreamEntryId::MAX),
+            false,
+            0,
+            RefStrategy::KeepRef,
+        ));
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.last_id(), None);
+        assert_eq!(empty.last_entry_id(), stream.last_entry_id());
+        assert_eq!(
+            trimmed.threshold,
+            stream.last_entry_id().next().unwrap().to_string()
+        );
+    }
+
+    fn parse_args(args: &str, xadd: bool, obey: bool) -> Result<AddTrimArgs, String> {
+        let args: Vec<&str> = args.split(' ').collect();
+        AddTrimArgs::parse(&args, xadd, obey).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn xadd_options_parse_as_redis() {
+        let p = parse_args("k * f v", true, false).unwrap();
+        assert_eq!((p.id_pos, p.id, p.trim), (1, Some(XAddId::Auto), None));
+
+        let p = parse_args("k NoMkStream maxlen ~ 5 1-1 f v", true, false).unwrap();
+        assert!(p.no_mkstream);
+        assert_eq!((p.id_pos, p.trim_arg), (5, 4));
+        assert_eq!(
+            p.trim,
+            Some(trim(TrimTo::MaxLen(5), true, 10_000, RefStrategy::KeepRef))
+        );
+
+        let p = parse_args("k delref MINID = 5 limit 0 6", true, true).unwrap();
+        assert_eq!((p.id_pos, p.trim_arg), (7, 4));
+        assert_eq!(
+            p.trim,
+            Some(trim(TrimTo::MinId(id(5, 0)), false, 0, RefStrategy::DelRef))
+        );
+        // A leader's LIMIT is ignored, even with `=`.
+        let p = parse_args("k maxlen ~ 5 limit 9 *", true, true).unwrap();
+        assert_eq!(p.trim.unwrap().limit, 0);
+        let p = parse_args("k acked maxlen ~ 5 limit 9 *", true, false).unwrap();
+        assert_eq!(
+            p.trim,
+            Some(trim(TrimTo::MaxLen(5), true, 9, RefStrategy::Acked))
+        );
+        // The last trim option counts, and `=` or `~` resets.
+        let p = parse_args("k maxlen 5 *", true, false).unwrap();
+        assert_eq!(p.trim_arg, 2);
+        // With no ID, the arguments run out.
+        let p = parse_args("k maxlen 1 nomkstream", true, false).unwrap();
+        assert_eq!((p.id_pos, p.id), (4, None));
+
+        let errors = [
+            ("k keepref keepref * f v", INVALID_ID),
+            ("k maxlen", INVALID_ID),
+            ("k idmp a b * f v", INVALID_ID),
+            (
+                "k maxlen ~ * f v",
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                "k maxlen 01 * f v",
+                "ERR value is not an integer or out of range",
+            ),
+            ("k maxlen -1 * f v", "ERR The MAXLEN argument must be >= 0."),
+            (
+                "k maxlen 1 limit -1 * f v",
+                "ERR The LIMIT argument must be >= 0.",
+            ),
+            ("k minid + * f v", INVALID_ID),
+            (
+                "k maxlen 1 minid 1 * f v",
+                "ERR syntax error, MAXLEN and MINID options at the same time are not compatible",
+            ),
+            (
+                "k limit 5 * f v",
+                "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy",
+            ),
+            (
+                "k limit 0 * f v",
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ),
+            (
+                "k maxlen = 1 limit 5 * f v",
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ),
+        ];
+        for (args, expected) in errors {
+            assert_eq!(
+                parse_args(args, true, false).unwrap_err(),
+                expected,
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn xtrim_options_parse_as_redis() {
+        let p = parse_args("k minid ~ 5-1 limit 3", false, false).unwrap();
+        assert_eq!(p.trim_arg, 3);
+        assert_eq!(
+            p.trim,
+            Some(trim(TrimTo::MinId(id(5, 1)), true, 3, RefStrategy::KeepRef))
+        );
+        let syntax = "ERR syntax error";
+        for (args, expected) in [
+            ("k keepref keepref maxlen 1", syntax),
+            ("k nomkstream maxlen 1", syntax),
+            ("k maxlen 1 extra", syntax),
+            ("k maxlen", syntax),
+            (
+                "k limit 0",
+                "ERR syntax error, XTRIM must be called with a trimming strategy",
+            ),
+        ] {
+            assert_eq!(
+                parse_args(args, false, false).unwrap_err(),
+                expected,
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn xrange_count_parses_as_redis() {
+        let parse = |s: &str| {
+            let args: Vec<&str> = s.split(' ').filter(|a| !a.is_empty()).collect();
+            parse_range_count(&args).map_err(|e| e.to_string())
+        };
+        assert_eq!(parse(""), Ok(None));
+        assert_eq!(parse("COUNT 2"), Ok(Some(2)));
+        assert_eq!(parse("count 0"), Ok(Some(0)));
+        assert_eq!(parse("count -5"), Ok(Some(0)));
+        assert_eq!(parse("count 1 count 7"), Ok(Some(7)));
+        let not_int = "ERR value is not an integer or out of range";
+        for s in ["count x", "count 01", "count +1", "count 1.5"] {
+            assert_eq!(parse(s), Err(not_int.to_owned()), "{s}");
+        }
+        for s in ["count", "foo 1", "count 1 foo"] {
+            assert_eq!(parse(s), Err("ERR syntax error".to_owned()), "{s}");
+        }
     }
 
     #[test]

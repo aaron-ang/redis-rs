@@ -207,6 +207,62 @@ async fn xadd_propagates_the_generated_id_and_not_failures() {
     );
 }
 
+/// As in Redis, an approximate trim propagates as the exact trim to what it
+/// left, so a replica ends up with the same entries, and a write that
+/// changed nothing does not propagate.
+#[tokio::test]
+async fn stream_trims_propagate_as_exact_trims() {
+    let leader_port = common::start_server(None);
+    let mut fake = fake_replica(leader_port).await;
+    let replica_port = common::start_server(Some(leader_port));
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
+    wait_for_key(&mut replica, "warmup").await;
+
+    let reply = leader
+        .call(&["XADD", "s", "NOMKSTREAM", "1", "f", "v"])
+        .await;
+    assert_eq!(reply, Value::Null);
+    // More entries than a chunk holds, so `~` can remove a whole one.
+    let ids: Vec<String> = (1..=130).map(|i| i.to_string()).collect();
+    let adds: Vec<[&str; 5]> = ids.iter().map(|id| ["XADD", "s", id, "f", "v"]).collect();
+    let adds: Vec<&[&str]> = adds.iter().map(|add| &add[..]).collect();
+    leader.send_many(&adds).await;
+    leader.replies(adds.len()).await;
+    let add = [
+        "XADD", "s", "MAXLEN", "~", "3", "LIMIT", "500", "131", "f", "v",
+    ];
+    assert_eq!(leader.call(&add).await, bulk("131-0"));
+    assert_eq!(leader.call(&["XTRIM", "s", "MAXLEN", "5"]).await, int(0));
+    let trim = ["XTRIM", "s", "MINID", "~", "999"];
+    assert_eq!(leader.call(&trim).await, int(3));
+    assert_eq!(
+        leader.call(&["XADD", "s", "200", "f", "v"]).await,
+        bulk("200-0")
+    );
+    assert_eq!(leader.call(&["SET", "done", "1"]).await, ok());
+
+    let mut expected = encode(&["XADD", "s", "130-0", "f", "v"]);
+    for frame in [
+        &[
+            "XADD", "s", "MAXLEN", "=", "3", "LIMIT", "500", "131-0", "f", "v",
+        ][..],
+        &["XTRIM", "s", "MINID", "=", "131-1"],
+        &["XADD", "s", "200-0", "f", "v"],
+        &["SET", "done", "1"],
+    ] {
+        expected.extend(encode(frame));
+    }
+    fake.read_until(&expected).await;
+
+    wait_for_key(&mut replica, "done").await;
+    let all = ["XRANGE", "s", "-", "+"];
+    let on_leader = leader.call(&all).await;
+    assert_eq!(on_leader, array(vec![entry("200-0", "f", "v")]));
+    assert_eq!(replica.call(&all).await, on_leader);
+}
+
 #[tokio::test]
 async fn a_long_pipeline_of_writes_keeps_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;

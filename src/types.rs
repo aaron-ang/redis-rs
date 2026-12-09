@@ -49,6 +49,7 @@ pub enum Command {
     XRange,
     XRead,
     XRevRange,
+    XTrim,
     ZAdd,
     ZCard,
     ZRange,
@@ -72,6 +73,7 @@ impl Command {
                 | Command::RPush
                 | Command::Set
                 | Command::XAdd
+                | Command::XTrim
                 | Command::ZAdd
                 | Command::ZRem
         )
@@ -267,6 +269,18 @@ pub enum RedisError {
     XAddIdInvalidSequence,
     #[error("ERR The stream has exhausted the last possible ID, unable to add more items")]
     XAddStreamExhausted,
+    #[error("ERR syntax error, MAXLEN and MINID options at the same time are not compatible")]
+    TrimStrategyConflict,
+    #[error("ERR The MAXLEN argument must be >= 0.")]
+    NegativeMaxLen,
+    #[error("ERR The LIMIT argument must be >= 0.")]
+    NegativeLimit,
+    #[error("ERR syntax error, LIMIT cannot be used without specifying a trimming strategy")]
+    LimitWithoutStrategy,
+    #[error("ERR syntax error, XTRIM must be called with a trimming strategy")]
+    XTrimWithoutStrategy,
+    #[error("ERR syntax error, LIMIT cannot be used without the special ~ option")]
+    LimitWithoutApprox,
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
     #[error(

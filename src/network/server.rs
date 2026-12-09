@@ -20,7 +20,9 @@ use tokio::{
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
-use crate::data::{ListEffect, Store, StreamValue, XAddId};
+use crate::data::{
+    parse_range_count, AddTrimArgs, ListEffect, Store, StreamEntryId, StreamValue, Trimmed,
+};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
@@ -472,14 +474,18 @@ impl Server {
                 Command::Wait => self.handle_wait(args).await?.into(),
                 Command::Watch => self.handle_watch(args)?.into(),
                 Command::XAdd => {
-                    let id = self.handle_xadd(args)?;
-                    // Replicas store the ID generated here, not their own.
-                    propagate = Some(Cow::Owned(xadd_frame(args, &id)));
-                    Value::Bulk(id).into()
+                    let (reply, frame) = self.handle_xadd(args, false)?;
+                    propagate = frame.map(Cow::Owned);
+                    reply.into()
                 }
                 Command::XRange => self.handle_xrange(args, false)?.into(),
                 Command::XRead => self.handle_xread(args).await?.into(),
                 Command::XRevRange => self.handle_xrange(args, true)?.into(),
+                Command::XTrim => {
+                    let (reply, frame) = self.handle_xtrim(args, false)?;
+                    propagate = frame.map(Cow::Owned);
+                    reply.into()
+                }
                 Command::ZAdd => self.handle_zadd(args)?.into(),
                 Command::ZCard => self.handle_zcard(args)?.into(),
                 Command::ZRange => self.handle_zrange(args)?.into(),
@@ -1064,23 +1070,31 @@ impl Server {
         Ok(Value::Integer(count(hub)))
     }
 
-    // XRANGE key start end
-    // XREVRANGE key end start (`rev`)
+    // XRANGE key start end [COUNT count]
+    // XREVRANGE key end start [COUNT count] (`rev`)
     fn handle_xrange(&self, args: &[Bytes], rev: bool) -> Result<Value> {
-        args.exact_len(3)?;
+        args.min_len(3)?;
         let key = args.bulk(0)?;
         let (start, end) = if rev {
             (args.bulk(2)?, args.bulk(1)?)
         } else {
             (args.bulk(1)?, args.bulk(2)?)
         };
+        // Checked in Redis's order: the range, then COUNT, then the key.
+        let (start, end) = StreamEntryId::parse_range(start, end)?;
+        let count = parse_range_count(&args.bulks_from(3)?)?;
 
-        let stream_entries = self
+        let entries = self
             .config
             .store
-            .get_range_stream_entries(key, start, end, rev)?;
-        // An empty range, or a missing key, is an empty array, as in Redis.
-        Ok(Value::Array(build_stream_entry_list(&stream_entries)))
+            .stream_range(key, start, end, rev, count)?;
+        Ok(match entries {
+            // An empty range, or a missing key, is an empty array, as in
+            // Redis, but `COUNT 0` on a stream is a null array.
+            None => Value::Array(Vec::new()),
+            Some(_) if count == Some(0) => Value::NullArray,
+            Some(entries) => Value::Array(build_stream_entry_list(&entries)),
+        })
     }
 
     // XREAD [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
@@ -1313,16 +1327,29 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
     Ok((keys, timeout))
 }
 
-/// `XADD` as received, with the entry ID replaced by `id`.
-fn xadd_frame(args: &[Bytes], id: &str) -> Vec<u8> {
+/// The command `name` with `args` as received, but for the argument at
+/// each index in `replace`, RESP-encoded.
+fn rewritten_frame(name: &[u8], args: &[Bytes], replace: &[(usize, &str)]) -> Vec<u8> {
     let mut parts = Vec::with_capacity(args.len() + 1);
-    parts.push(Value::BufBulk(b"XADD".to_vec()));
-    parts.push(Value::BufBulk(args[0].to_vec()));
-    parts.push(Value::BufBulk(id.as_bytes().to_vec()));
-    parts.extend(args[2..].iter().map(|arg| Value::BufBulk(arg.to_vec())));
+    parts.push(Value::BufBulk(name.to_vec()));
+    parts.extend(args.iter().enumerate().map(|(i, arg)| {
+        let arg = replace
+            .iter()
+            .find(|&&(at, _)| at == i)
+            .map_or(&arg[..], |(_, new)| new.as_bytes());
+        Value::BufBulk(arg.to_vec())
+    }));
     let mut frame = Vec::new();
     encode_into(&Value::Array(parts), &mut frame);
     frame
+}
+
+/// The `~ threshold` ending at `trim_arg`, the threshold's index,
+/// rewritten as `= exact`, as Redis propagates a `~` trim: an exact trim to
+/// what this one left, which a replica or the AOF repeats however its
+/// chunks fall.
+fn exact_trim(trim_arg: usize, trimmed: &Trimmed) -> [(usize, &str); 2] {
+    [(trim_arg - 1, "="), (trim_arg, trimmed.threshold.as_str())]
 }
 
 /// `SET key value PXAT unix-time-milliseconds`, RESP-encoded.
@@ -1478,28 +1505,77 @@ pub(crate) trait StoreCommands {
         Ok(Value::String("OK".into()))
     }
 
-    // XADD key <* | id> field value [field value ...]
-    fn handle_xadd(&self, args: &[Bytes]) -> Result<String> {
-        // Redis checks the argument count first, then the ID, then that
-        // fields and values pair up, then `0-0`, and only then the key's
-        // type.
+    // XADD key [NOMKSTREAM] [KEEPREF | DELREF | ACKED]
+    //   [MAXLEN | MINID [= | ~] threshold [LIMIT count]] <* | id>
+    //   field value [field value ...]
+    //
+    // The reply, and what to propagate. `obey` is for a command from the
+    // leader or the AOF.
+    fn handle_xadd(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
+        // Redis checks the argument count first, then the options and the
+        // ID, then that fields and values pair up, then `0-0`, and only
+        // then the key's type.
         args.min_len(4)?;
-        let key = args.bulk(0)?;
-        let entry_id: XAddId = args.bulk(1)?.parse()?;
-        let values = args[2..]
-            .chunks(2)
-            .map(|pair| match pair {
-                [field, value] => Ok((arg_str(field)?.to_string(), arg_str(value)?.to_string())),
-                _ => bail!(RedisError::InvalidArgument),
-            })
-            .collect::<Result<Vec<_>>>()?;
-
+        let args_str = args.bulks_from(0)?;
+        let key = args_str[0];
+        let parsed = AddTrimArgs::parse(&args_str, true, obey)?;
+        let fields = args_str.get(parsed.id_pos + 1..).unwrap_or_default();
+        let entry_id = match parsed.id {
+            Some(id) if fields.len() >= 2 && fields.len() % 2 == 0 => id,
+            _ => bail!(RedisError::InvalidArgument),
+        };
         if entry_id.is_zero() {
             bail!(RedisError::XAddIdTooSmall)
         }
+        let values = fields
+            .chunks(2)
+            .map(|pair| (pair[0].to_string(), pair[1].to_string()))
+            .collect();
 
-        let id = self.store().xadd(key, entry_id, values)?;
-        Ok(id.to_string())
+        // The leader propagates only an entry it appended, which a replica
+        // or the AOF must then append too, even if the stream is missing
+        // there, as after it expired by the replica's clock.
+        let no_mkstream = parsed.no_mkstream && !obey;
+        let trim = parsed.trim.as_ref();
+        let Some((id, trimmed)) =
+            self.store()
+                .xadd_with(key, entry_id, values, no_mkstream, trim)?
+        else {
+            return Ok((Value::Null, None));
+        };
+        let id = id.to_string();
+        // Replicas store the ID generated here, not their own.
+        let mut replace = vec![(parsed.id_pos, id.as_str())];
+        if let (Some(trim), Some(trimmed)) = (trim, &trimmed) {
+            if trim.approx {
+                replace.extend(exact_trim(parsed.trim_arg, trimmed));
+            }
+        }
+        let frame = rewritten_frame(b"XADD", args, &replace);
+        Ok((Value::Bulk(id), Some(frame)))
+    }
+
+    // XTRIM key [KEEPREF | DELREF | ACKED]
+    //   MAXLEN | MINID [= | ~] threshold [LIMIT count]
+    //
+    // The reply, and what to propagate: nothing if nothing was removed.
+    fn handle_xtrim(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
+        args.min_len(3)?;
+        let args_str = args.bulks_from(0)?;
+        let parsed = AddTrimArgs::parse(&args_str, false, obey)?;
+        let Some(trim) = parsed.trim else {
+            bail!(RedisError::XTrimWithoutStrategy)
+        };
+        let trimmed = self.store().xtrim(args_str[0], &trim)?;
+        let frame = (trimmed.deleted > 0).then(|| {
+            let replace = if trim.approx {
+                exact_trim(parsed.trim_arg, &trimmed).to_vec()
+            } else {
+                Vec::new()
+            };
+            rewritten_frame(b"XTRIM", args, &replace)
+        });
+        Ok((Value::Integer(i64::try_from(trimmed.deleted)?), frame))
     }
 
     // INCR key
@@ -1650,7 +1726,10 @@ pub(crate) trait StoreCommands {
                 self.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
             }
             Command::XAdd => {
-                self.handle_xadd(args)?;
+                self.handle_xadd(args, true)?;
+            }
+            Command::XTrim => {
+                self.handle_xtrim(args, true)?;
             }
             Command::ZAdd => {
                 self.handle_zadd(args)?;
