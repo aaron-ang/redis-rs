@@ -2316,7 +2316,15 @@ pub(crate) trait StoreCommands {
                 self.handle_rpush(args)?;
             }
             Command::LPop => {
-                self.handle_lpop(args)?;
+                // Older versions accepted, and so logged and relayed, any
+                // count `str::parse` takes, such as `+1` or `01`.
+                let count = match args.get(1) {
+                    Some(arg) => {
+                        usize::try_from(arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX)
+                    }
+                    None => 1,
+                };
+                self.store().lpop(args.bulk(0)?, count)?;
             }
             Command::BLPop => {
                 // Older files and leaders sent BLPOP itself. Replaying must
