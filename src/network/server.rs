@@ -4,10 +4,7 @@ use std::{
     future::{poll_fn, Future},
     rc::Rc,
     str::FromStr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::Poll,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -23,14 +20,14 @@ use tokio::{
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
-use crate::data::{Snapshot, Store, StreamValue};
+use crate::data::{Store, StreamValue};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::args::{arg_str, parse_score, Args};
 use super::connection::Connection;
 use super::io_threads::{ClientConn, IoThreads};
-use super::replication::{ReplicaType, ReplicationHub};
+use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
@@ -644,9 +641,12 @@ impl Server {
 
     fn handle_info(&self) -> Value {
         let value = format!(
-            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}",
+            "role:{}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}\r\n\
+             connected_slaves:{}\r\nrdb_saves:{}",
             self.config.role,
-            self.config.replication.offset()
+            self.config.replication.offset(),
+            self.config.replication.num_replicas(),
+            self.config.replication.rdb_saves()
         );
         Value::Bulk(value)
     }
@@ -698,16 +698,19 @@ impl Server {
     /// connection, which is now a replica, until it closes.
     async fn start_replication(&mut self) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        let (id, offset, feed) = hub.register();
-        // Taken before anything yields, so it holds every write up to
-        // `offset` and none after it.
-        let snapshot = self.config.store.snapshot();
+        // A leader publishes every write; a replica applies its leader's
+        // writes without publishing them, so its replicas cannot share.
+        let share = self.config.role == ReplicaType::Leader;
+        let (id, feed, snapshot) = hub.full_sync(share, || self.config.store.snapshot());
         // Stop if the hub drops the replica meanwhile, so the writes queued
-        // behind the snapshot are freed and encoding stops.
+        // behind the snapshot are freed, and encoding stops unless another
+        // replica waits for it.
         let sent = tokio::select! {
-            sent = self.send_snapshot(offset, snapshot) => sent,
+            sent = self.send_snapshot(&snapshot) => sent,
             () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
         };
+        // Sent, so the encoded snapshot is freed once no replica needs it.
+        drop(snapshot);
         if let Err(e) = sent {
             hub.unregister(id);
             // A replica too slow to take its snapshot would hold it on the
@@ -722,34 +725,20 @@ impl Server {
         result
     }
 
-    /// Reply FULLRESYNC at once, as Redis does, then encode `snapshot` on a
-    /// blocking-pool thread, so the command thread serves other clients
-    /// meanwhile, and send it. Dropping the future stops the encoding,
-    /// which would otherwise run on, keeping values shared that later
-    /// writes would then have to copy.
-    async fn send_snapshot(&mut self, offset: usize, snapshot: Snapshot) -> Result<()> {
-        struct CancelOnDrop(Arc<AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
-        let encoded = tokio::task::spawn_blocking(move || snapshot.into_rdb(&cancelled));
-
+    /// Reply FULLRESYNC at once, as Redis does, then wait for `snapshot` to
+    /// be encoded, off the command thread, and send it.
+    async fn send_snapshot(&mut self, snapshot: &SharedSnapshot) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
         let mut msg = Vec::new();
         encode_into(
-            &Value::String(format!("FULLRESYNC {REPL_ID} {offset}")),
+            &Value::String(format!("FULLRESYNC {REPL_ID} {}", snapshot.offset())),
             &mut msg,
         );
         // A replica that stops reading is dropped, so its snapshot does not
         // stay buffered here.
         let (_, mut writer) = self.conn.split();
         hub.write_to_replica(&mut writer, &msg).await?;
-        let rdb = encoded.await??;
+        let rdb = snapshot.rdb().await?;
         let header = format!("${}\r\n", rdb.len());
         hub.write_to_replica(&mut writer, header.as_bytes()).await?;
         hub.write_to_replica(&mut writer, &rdb).await
