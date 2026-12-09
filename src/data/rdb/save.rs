@@ -273,12 +273,13 @@ impl Listpack {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::super::{load, packed};
     use super::*;
+    use crate::data::list::ListRecord;
 
     fn fields(kv: &[(&str, &str)]) -> StreamFields {
         kv.iter().map(|&(k, v)| (k.into(), v.into())).collect()
@@ -288,6 +289,23 @@ mod tests {
         let mut rdb = Vec::new();
         save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e))).unwrap();
         load(&rdb[..]).unwrap()
+    }
+
+    #[test]
+    fn a_list_of_many_chunks_round_trips_in_order() {
+        let items: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+        let list: ListRecord = items.iter().cloned().collect();
+        let entries = HashMap::from([(
+            "l".to_owned(),
+            Entry::new(Value::List(Arc::new(list)), None),
+        )]);
+        let loaded = round_trip(&entries);
+        let Value::List(list) = &loaded["l"].value else {
+            panic!("l is not a list")
+        };
+        assert_eq!(list.len(), items.len());
+        assert!(list.iter().eq(items.iter()));
+        assert_eq!(list.range(120, 260), items[120..=260]);
     }
 
     #[test]
@@ -322,7 +340,7 @@ mod tests {
             (
                 "l".to_owned(),
                 Entry::new(
-                    Value::List(Arc::new(VecDeque::from(["a".into(), long.clone()]))),
+                    Value::List(Arc::new(ListRecord::from(["a".into(), long.clone()]))),
                     None,
                 ),
             ),
@@ -347,7 +365,7 @@ mod tests {
         let Value::List(list) = &loaded["l"].value else {
             panic!("l is not a list")
         };
-        assert_eq!(&**list, &["a".to_owned(), long.clone()]);
+        assert!(list.iter().eq(["a".to_owned(), long.clone()].iter()));
         let Value::SortedSet(z) = &loaded["z"].value else {
             panic!("z is not a sorted set")
         };

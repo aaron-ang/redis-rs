@@ -2,16 +2,14 @@
 //! value-type destructuring, and watcher notification for `Store` value
 //! variants.
 
-use std::{
-    collections::{hash_map::Entry as Slot, VecDeque},
-    sync::Arc,
-};
+use std::{collections::hash_map::Entry as Slot, sync::Arc};
 
 use anyhow::{bail, Result};
 
 use crate::types::RedisError;
 
 use super::db::{Entry, ExpiryMode, Key, Store, Value};
+use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
 
@@ -28,7 +26,7 @@ pub(super) trait ValueVariant: Sized {
     }
 }
 
-impl ValueVariant for VecDeque<String> {
+impl ValueVariant for ListRecord {
     fn default_entry() -> Entry {
         Entry::new(Value::List(Arc::default()), None)
     }
@@ -39,7 +37,7 @@ impl ValueVariant for VecDeque<String> {
         }
     }
     fn is_empty(&self) -> bool {
-        VecDeque::is_empty(self)
+        ListRecord::is_empty(self)
     }
 }
 
