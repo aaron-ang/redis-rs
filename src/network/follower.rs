@@ -1,6 +1,8 @@
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -55,6 +57,18 @@ pub struct Follower {
     aof: Option<Rc<AofWriter>>,
 }
 
+/// The files an AOF restart is writing off the command thread.
+type PendingRestart = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+/// Complete with what the AOF restart in `restart` wrote, once it is
+/// done; never without a restart.
+async fn restarted(restart: &mut Option<(String, PendingRestart)>) -> Result<()> {
+    match restart {
+        Some((_, files)) => files.await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Follower {
     /// A replica of the leader in `config.replicaof`.
     ///
@@ -83,6 +97,7 @@ impl Follower {
     /// link fails or closes, connect again a second later and resync, as a
     /// Redis replica does. Clients keep reading the store meanwhile.
     pub async fn run(mut self) {
+        let _link_down = LinkDownOnDrop(Rc::clone(&self.link_up));
         loop {
             if let Err(e) = self.replicate().await {
                 eprintln!("Lost the link to the leader: {e:?}");
@@ -96,10 +111,17 @@ impl Follower {
     /// Connecting, syncing and the synced link give up once the leader
     /// sends nothing for the replication timeout, as Redis' `repl-timeout`
     /// does, so a leader that stalls, or a link that dies without closing,
-    /// is tried again. The AOF restart after a full resync is local work,
-    /// outside that deadline. Once synced, the leader's pings keep an idle
-    /// link from timing out.
+    /// is tried again. The AOF restart after a full resync runs while the
+    /// synced link is read, so it is within that deadline too. Once synced,
+    /// the leader's pings keep an idle link from timing out.
     async fn replicate(&mut self) -> Result<()> {
+        // A follower cancelled during a restart leaves the restart running.
+        // Refused before syncing, so the dataset, this server's replicas and
+        // the hub stay as they are rather than move to a snapshot whose AOF
+        // could not be started.
+        if self.aof.as_ref().is_some_and(|aof| aof.restarting()) {
+            bail!("An AOF restart from an earlier sync is still in progress");
+        }
         let limit = self.timeout;
         let (host, port) = &self.leader_addr;
         let stream = time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
@@ -118,17 +140,45 @@ impl Follower {
                 bail!("Timed out syncing with the leader: nothing received for {limit:?}");
             }
         };
+        let mut restart = None;
         if let Some(replid) = resynced {
-            // Local work, so outside the deadline for hearing the leader.
-            self.restart_aof().await?;
-            // Only now may a later sync continue from this one: an AOF left
-            // on the old dataset must be restarted by another full resync,
-            // never extended by a partial one.
-            self.replid = Some(replid);
+            match self.begin_aof_restart()? {
+                Some(files) => restart = Some((replid, files)),
+                None => self.replid = Some(replid),
+            }
         }
+        // The dataset is synced, so the link is up even while the AOF
+        // restarts, as Redis' is while its rewrite runs: this server's own
+        // replicas may sync from it meanwhile.
         self.link_up.set(true);
-        // The AOF restart read nothing, so the timeout starts over here.
-        heard.store(clock(), Ordering::Relaxed);
+        let result = self.stream(&mut leader, &mut restart).await;
+        if let Some((replid, files)) = restart {
+            // The link is gone, though the restart may take a while yet.
+            self.link_up.set(false);
+            // The new AOF holds the snapshot and every command applied
+            // since, as the dataset does, so the restart still ends, and the
+            // next sync may continue from here.
+            let finished = self.finish_aof_restart(replid, files.await);
+            if let (Err(link), Err(_)) = (&result, &finished) {
+                eprintln!("Lost the link to the leader during the AOF restart: {link:?}");
+            }
+            finished?;
+        }
+        result
+    }
+
+    /// Apply the leader's stream and acknowledge it until the link fails.
+    /// A `restart` of the AOF, under the replication ID it adopts, runs
+    /// meanwhile, and is left in place if the link fails first.
+    async fn stream(
+        &mut self,
+        leader: &mut Connection,
+        restart: &mut Option<(String, PendingRestart)>,
+    ) -> Result<()> {
+        let limit = self.timeout;
+        // Loading the snapshot read nothing, so the timeout starts over
+        // here. The AOF restart reads on.
+        self.heard.store(clock(), Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
         loop {
@@ -137,7 +187,12 @@ impl Follower {
                 // Redis reads before its cron runs. The ACK comes first, so
                 // a busy stream cannot hold it off.
                 biased;
-                _ = ack.tick() => self.ack(&mut leader, self.hub.offset()).await?,
+                _ = ack.tick() => self.ack(leader, self.hub.offset()).await?,
+                written = restarted(restart) => {
+                    if let Some((replid, _)) = restart.take() {
+                        self.finish_aof_restart(replid, written)?;
+                    }
+                }
                 read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
                     let start = self.hub.offset();
@@ -149,7 +204,7 @@ impl Follower {
                         // applied, so a resync after a failure later in the
                         // batch asks for the rest, and applies none of it
                         // twice.
-                        result = self.process_request(&mut leader, at, request).await;
+                        result = self.process_request(leader, at, request).await;
                         if result.is_err() {
                             break;
                         }
@@ -160,7 +215,7 @@ impl Follower {
                     self.pass_on_skipped(start + consumed);
                 }
                 // Timed from the last bytes received, as Redis' `lastinteraction`.
-                () = silence(&heard, limit) => {
+                () = silence(&self.heard, limit) => {
                     bail!("Leader timed out: nothing received for {limit:?}");
                 }
             }
@@ -327,22 +382,48 @@ impl Follower {
 
     /// After a full resync, start the AOF again from the dataset as
     /// loaded: the old AOF holds the dataset the snapshot replaced. The
-    /// new base leaves out the databases the replica dropped, and is
-    /// encoded off the command thread.
+    /// new base leaves out the databases the replica dropped. The snapshot
+    /// is taken, and the new incr file started, before any command from
+    /// the leader applies, so the new AOF is the base followed by exactly
+    /// the commands applied after it. The base is encoded and written off
+    /// the command thread, so the leader's stream is read, applied, logged
+    /// and acknowledged meanwhile, as a Redis replica's is while its AOF
+    /// rewrite runs in a child. Returns `None` without an AOF.
+    ///
+    /// The restart ends on a task of its own, which switches the writer to
+    /// the new files, so it ends even if this follower's task is dropped
+    /// first, and a later follower may restart the AOF again.
     ///
     /// A failure drops the link, and the next attempt, a second later,
     /// makes another full resync, which restarts the AOF again. Redis
     /// instead exits after ten tries a second apart; retrying keeps the
     /// replica serving reads while, for example, a full disk is cleared.
-    async fn restart_aof(&self) -> Result<()> {
+    fn begin_aof_restart(&self) -> Result<Option<PendingRestart>> {
         let Some(aof) = self.aof.clone() else {
-            return Ok(());
+            return Ok(None);
         };
-        let snapshot = self.store.snapshot();
-        let rdb = tokio::task::spawn_blocking(move || snapshot.into_rdb(&AtomicBool::new(false)))
-            .await??;
-        aof.restart_from_rdb(&rdb)
-            .context("Cannot start the AOF from the leader's snapshot")
+        let restart = aof
+            .begin_restart(self.store.snapshot())
+            .context("Cannot start the AOF from the leader's snapshot")?;
+        let finished = tokio::task::spawn_local(async move {
+            let written = match tokio::task::spawn_blocking(move || restart.run()).await {
+                Ok(written) => written,
+                Err(e) => Err(e.into()),
+            };
+            aof.finish_restart(&written);
+            written.map(drop)
+        });
+        Ok(Some(Box::pin(async move { finished.await? })))
+    }
+
+    /// End the AOF restart with what it wrote. Only once it succeeds may a
+    /// later sync continue from this one, under `replid`: an AOF left on
+    /// the old dataset must be restarted by another full resync, never
+    /// extended by a partial one. A failure drops the link, as above.
+    fn finish_aof_restart(&mut self, replid: String, written: Result<()>) -> Result<()> {
+        written.context("Cannot start the AOF from the leader's snapshot")?;
+        self.replid = Some(replid);
+        Ok(())
     }
 
     /// Buffer a command from the leader for the AOF, as received. The
@@ -415,6 +496,17 @@ fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
             Ok((host.to_owned(), port))
         }
         _ => bail!("Invalid replicaof format"),
+    }
+}
+
+/// Marks the link down when dropped: the link ends with the follower task
+/// that runs it, even one cancelled mid-sync, so the server stops reporting
+/// it up and serving `PSYNC` from it.
+struct LinkDownOnDrop(Rc<Cell<bool>>);
+
+impl Drop for LinkDownOnDrop {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 

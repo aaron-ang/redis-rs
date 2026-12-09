@@ -7,7 +7,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Weak,
+        Arc, Mutex, Weak,
     },
     thread,
     time::Duration,
@@ -16,7 +16,7 @@ use std::{
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 
-use crate::data::{ExpiryMode, Store};
+use crate::data::{ExpiryMode, Snapshot, Store};
 use crate::types::{Command, RedisError};
 
 use super::request::{split_requests, Request};
@@ -90,6 +90,10 @@ pub struct AofWriter {
     /// Files of the previous manifest, kept until the directory is fsynced
     /// after the rename that replaced it. See [`finish_rename`](Self::finish_rename).
     stale: RefCell<Vec<PathBuf>>,
+    /// Whether a restart has begun and not finished.
+    restarting: Cell<bool>,
+    /// Held by a test to hold up every restart until it lets go.
+    restart_hold: Option<Arc<Mutex<()>>>,
 }
 
 /// The files of a multi-part AOF, as Redis keeps them: an optional RDB
@@ -202,65 +206,105 @@ impl AofWriter {
         Ok(Some(files.dir.join(base)))
     }
 
-    /// Start the AOF again from `rdb`, the snapshot a replica just loaded,
-    /// as a Redis replica rewrites its AOF after a full resync: `rdb`
-    /// becomes the base, a new empty incr file follows it, and the old
-    /// files are removed. Commands appended but not yet written are
-    /// dropped, since they changed the dataset `rdb` replaces.
+    /// Start the AOF again from `snapshot`, the dataset a replica just
+    /// loaded, as a Redis replica rewrites its AOF after a full resync:
+    /// the snapshot becomes the base, a new incr file follows it, and the
+    /// old files are removed.
     ///
-    /// The new files are fsynced before the manifest names them, and the
-    /// manifest is replaced by a rename, so a crash leaves either the old
-    /// AOF or the new one. If the directory cannot be fsynced after the
-    /// rename, the old files stay, and the fsync is retried, with writes
-    /// failing as they do while the AOF cannot be written, until it works.
+    /// The new incr file is created now, and every command appended from
+    /// here on goes to it, as Redis sends them to a temporary incr file
+    /// while its rewrite runs. Commands appended before and not yet
+    /// written are dropped, since they changed the dataset the snapshot
+    /// replaces. The returned part encodes the snapshot, writes the base
+    /// and names both files in the manifest. It blocks on the disk, so it
+    /// runs off the command thread; then
+    /// [`finish_restart`](Self::finish_restart) drops the old files. So the
+    /// new AOF is the snapshot followed by exactly the commands appended
+    /// after it, and until the manifest names it, a crash leaves the old
+    /// AOF. That loses nothing a replica needs: it keeps its replication
+    /// ID only in memory, so after a restart it resyncs in full anyway.
     ///
     /// # Errors
-    /// Returns an error if the new files cannot be written; the writer
-    /// then keeps the old files. Also fails for a writer made by
+    /// Returns an error if the new incr file cannot be created; the
+    /// writer then keeps the old one. Also fails for a writer made by
     /// [`with_sink`](Self::with_sink), which has no files.
-    pub fn restart_from_rdb(&self, rdb: &[u8]) -> Result<()> {
+    pub(crate) fn begin_restart(&self, snapshot: Snapshot) -> Result<AofRestart> {
         let Some(files) = &self.files else {
             bail!("this AOF writes no files, so it cannot start from an RDB");
         };
+        // Its worker might still name files of the next sequence number,
+        // which another restart would then overwrite.
+        if self.restarting.get() {
+            bail!("an AOF restart is already in progress");
+        }
         let old = files.manifest.borrow().clone();
         let seq = old.seq + 1;
-        let base = format!("{}.{seq}.base.rdb", files.name);
         let manifest = Manifest {
             incr: format!("{}.{seq}.incr.aof", files.name),
-            base: Some(base.clone()),
+            base: Some(format!("{}.{seq}.base.rdb", files.name)),
             seq,
         };
-        write_durably(&files.dir, &base, rdb)?;
         let file = File::create(files.dir.join(&manifest.incr))?;
         let dirty = start_fsync_thread(&file, self.fsync)?;
-        sync_dir(&files.dir)?;
-        write_durably(
-            &files.dir,
-            &format!("{}.manifest", files.name),
-            manifest.encode().as_bytes(),
-        )?;
-
-        // The manifest now names the new files, so the writer follows it
-        // even if the rename is not durable yet.
         self.pending.borrow_mut().clear();
         self.done.set(self.appended.get());
         *self.file.borrow_mut() = Box::new(file);
         *self.dirty.borrow_mut() = dirty;
         *self.error.borrow_mut() = None;
-        *files.manifest.borrow_mut() = manifest;
-        *self.stale.borrow_mut() = old
-            .base
-            .iter()
-            .chain([&old.incr])
-            .map(|name| files.dir.join(name))
-            .collect();
-        if let Err(e) = self.finish_rename() {
-            let message = strerror(&e);
+        self.restarting.set(true);
+        Ok(AofRestart {
+            snapshot,
+            dir: files.dir.clone(),
+            name: files.name.clone(),
+            manifest,
+            old: old
+                .base
+                .iter()
+                .chain([&old.incr])
+                .map(|name| files.dir.join(name))
+                .collect(),
+            hold: self.restart_hold.clone(),
+        })
+    }
+
+    /// End the restart [`begin_restart`](Self::begin_restart) began: on
+    /// success, follow the manifest [`AofRestart::run`] wrote. On failure,
+    /// the manifest still names the old files, and the commands appended
+    /// since went only to the new incr file, which the next restart
+    /// replaces.
+    ///
+    /// If the worker could not fsync the directory after the manifest's
+    /// rename, the old files stay, and the fsync is retried, with writes
+    /// failing as they do while the AOF cannot be written, until it works.
+    pub(crate) fn finish_restart(&self, restarted: &Result<RestartedAof>) {
+        self.restarting.set(false);
+        let (Some(files), Ok(restarted)) = (&self.files, restarted) else {
+            return;
+        };
+        files.manifest.replace(restarted.manifest.clone());
+        if let Some((message, old)) = &restarted.unsynced {
             eprintln!("Cannot fsync the AOF directory after its rewrite: {message}");
+            // Added to any files a rename before this one still keeps, so
+            // none is left behind.
+            self.stale.borrow_mut().extend(old.iter().cloned());
             // Retried as a failed write is, until it succeeds.
-            *self.error.borrow_mut() = Some(message);
+            *self.error.borrow_mut() = Some(message.clone());
         }
-        Ok(())
+    }
+
+    /// Whether a restart has begun and not finished, for
+    /// `aof_rewrite_in_progress` in `INFO`.
+    #[must_use]
+    pub fn restarting(&self) -> bool {
+        self.restarting.get()
+    }
+
+    /// This writer, with each restart waiting off the command thread until
+    /// `hold` is free, so tests can hold one up.
+    #[must_use]
+    pub fn with_restart_held(mut self, hold: Arc<Mutex<()>>) -> Self {
+        self.restart_hold = Some(hold);
+        self
     }
 
     /// Make the last manifest rename durable by fsyncing the directory,
@@ -301,6 +345,8 @@ impl AofWriter {
             dirty: RefCell::new(dirty),
             files: None,
             stale: RefCell::default(),
+            restarting: Cell::new(false),
+            restart_hold: None,
         }
     }
 
@@ -435,6 +481,78 @@ impl Drop for AofWriter {
     fn drop(&mut self) {
         let _ = self.flush();
     }
+}
+
+/// The blocking part of an AOF restart, from
+/// [`AofWriter::begin_restart`]. It needs nothing from the command thread.
+pub(crate) struct AofRestart {
+    snapshot: Snapshot,
+    dir: PathBuf,
+    name: String,
+    /// The manifest that names the new base and incr file.
+    manifest: Manifest,
+    /// The files the old manifest names, to remove once the new one is
+    /// durable.
+    old: Vec<PathBuf>,
+    hold: Option<Arc<Mutex<()>>>,
+}
+
+impl AofRestart {
+    /// Encode the snapshot and write it as the new base, then name it and
+    /// the new incr file in the manifest. The base is fsynced, and so is
+    /// the directory that holds both new files, before the manifest names
+    /// them, and the manifest is replaced by a rename, so a crash leaves
+    /// either the old AOF or the new one. Once the directory is fsynced
+    /// again, making the rename durable, the old files are removed. It
+    /// blocks on the disk, so run it off the command thread.
+    ///
+    /// # Errors
+    /// Returns an error if the new files cannot be written; the manifest
+    /// then still names the old ones.
+    pub(crate) fn run(self) -> Result<RestartedAof> {
+        if let Some(hold) = &self.hold {
+            drop(hold.lock());
+        }
+        let Self {
+            snapshot,
+            dir,
+            name,
+            manifest,
+            old,
+            hold: _,
+        } = self;
+        let rdb = snapshot.into_rdb(&AtomicBool::new(false))?;
+        let base = manifest.base.as_deref().unwrap_or_default();
+        write_durably(&dir, base, &rdb)?;
+        sync_dir(&dir)?;
+        write_durably(
+            &dir,
+            &format!("{name}.manifest"),
+            manifest.encode().as_bytes(),
+        )?;
+        // The manifest names the new files from here, so the restart has
+        // succeeded even if the rename is not durable yet.
+        let unsynced = match sync_dir(&dir) {
+            Ok(()) => {
+                for path in &old {
+                    if let Err(e) = fs::remove_file(path) {
+                        eprintln!("Cannot remove the old AOF file {}: {e}", path.display());
+                    }
+                }
+                None
+            }
+            Err(e) => Some((strerror(&e), old)),
+        };
+        Ok(RestartedAof { manifest, unsynced })
+    }
+}
+
+/// What an [`AofRestart`] wrote, for [`AofWriter::finish_restart`].
+pub(crate) struct RestartedAof {
+    manifest: Manifest,
+    /// Why the directory could not be fsynced after the manifest's
+    /// rename, if it could not, and the old files kept until it is.
+    unsynced: Option<(String, Vec<PathBuf>)>,
 }
 
 /// Write as much of `buf` as `file` takes, returning how many bytes were

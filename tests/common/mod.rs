@@ -6,6 +6,7 @@
 use std::{
     io::BufReader,
     net::TcpListener as StdTcpListener,
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -20,7 +21,8 @@ use tokio::{
 };
 
 use redis_rs::{
-    serve, AofOptions, AofWriter, Config, Follower, InputLimits, ReplicaType, ReplicationHub, Store,
+    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, InputLimits,
+    ReplicaType, ReplicationHub, Store,
 };
 
 /// Start a server on its own thread and return its port: a replica of the
@@ -66,6 +68,39 @@ pub fn start_server_with_hub(
 ) -> u16 {
     start(leader_port, move |config| {
         config.replication = Rc::new(hub());
+    })
+}
+
+/// Start a replica of the server on `leader_port` with an AOF in
+/// `dir`/`appendonlydir`, fsynced always, whose restarts after a full
+/// resync each wait until `hold` is free.
+pub fn start_replica_with_aof_restart_held(
+    leader_port: u16,
+    dir: PathBuf,
+    hold: Arc<Mutex<()>>,
+) -> u16 {
+    start(Some(leader_port), move |config| {
+        let (aof, _) =
+            AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::Always).unwrap();
+        config.aof = Some(Rc::new(aof.with_restart_held(hold)));
+    })
+}
+
+/// Start a leader with the dataset of the AOF in `dir`/`appendonlydir`, as
+/// the binary loads it at startup, but logging nothing to it.
+pub fn start_server_from_aof(dir: PathBuf) -> u16 {
+    start(None, move |config| {
+        let (aof, existing) =
+            AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        if let Some(base) = aof.base_path().unwrap() {
+            config
+                .store
+                .load_rdb(&std::fs::read(base).unwrap())
+                .unwrap();
+        }
+        AofReplayer::new(Rc::clone(&config.store))
+            .replay(&existing)
+            .unwrap();
     })
 }
 

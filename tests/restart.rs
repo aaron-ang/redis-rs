@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use common::{array, bulk, encode, int, ok, simple, Client};
+use common::{array, bulk, encode, int, ok, simple, Client, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -168,14 +168,28 @@ async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> Serve
 
     for _ in 0..250 {
         // The AOF is written in the batch that applied the commands,
-        // before any client sees them.
-        if replica.call(&["GET", "done"]).await == bulk(&token) {
+        // before any client sees them, but the manifest names the new
+        // files only once the restart, which runs meanwhile, is done.
+        if replica.call(&["GET", "done"]).await == bulk(&token)
+            && !aof_restarting(&mut replica).await
+        {
             replica.finish().await;
             return server;
         }
         sleep(Duration::from_millis(20)).await;
     }
     panic!("the replica never applied the leader's commands");
+}
+
+/// Whether `INFO` reports an AOF restart in progress.
+async fn aof_restarting(replica: &mut Client) -> bool {
+    let Value::Bulk(info) = replica.call(&["INFO"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let line = info
+        .lines()
+        .find_map(|l| l.strip_prefix("aof_rewrite_in_progress:"));
+    line.expect("aof_rewrite_in_progress in INFO") == "1"
 }
 
 /// A replica logs what its leader sends to its AOF, so it keeps the data
@@ -362,8 +376,15 @@ async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> Server {
     conn.read_until(&encode(&["PSYNC", "0123", &(old.len() + 1).to_string()]))
         .await;
     wait_for(&mut replica, "new", "1").await;
-    replica.finish().await;
-    server
+    // The manifest names the new files once the restart is done.
+    for _ in 0..250 {
+        if !aof_restarting(&mut replica).await {
+            replica.finish().await;
+            return server;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the replica's AOF restart never finished");
 }
 
 /// A full resync after a reconnect starts the AOF again from the new

@@ -819,16 +819,20 @@ impl Server {
             }
             ReplicaType::Leader => String::new(),
         };
+        // A replica's AOF restart after a full resync, the only AOF rewrite
+        // here.
+        let aof_rewrite = self.config.aof.as_ref().is_some_and(|aof| aof.restarting());
         // On a replica, the ID and offset of the leader's stream it has
         // applied, which its own replicas share.
         let value = format!(
             "role:{}{link}\r\nmaster_replid:{}\r\nmaster_repl_offset:{}\r\n\
-             connected_slaves:{}\r\nrdb_saves:{}",
+             connected_slaves:{}\r\nrdb_saves:{}\r\naof_rewrite_in_progress:{}",
             self.config.role,
             self.config.replication.replid(),
             self.config.replication.offset(),
             self.config.replication.num_replicas(),
-            self.config.replication.rdb_saves()
+            self.config.replication.rdb_saves(),
+            u8::from(aof_rewrite)
         );
         Value::Bulk(value)
     }

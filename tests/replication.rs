@@ -1829,3 +1829,141 @@ async fn a_replica_drops_a_leader_that_stops_reading() {
     stalled.abort();
     Client::connect(replica_port).await.finish().await;
 }
+
+/// A replica with an AOF goes on reading, applying and acknowledging its
+/// leader's stream while its AOF restarts after a full resync, as a Redis
+/// replica does while its AOF rewrite runs in a child. Held past the
+/// leader's `repl-timeout`, the restart neither gets the replica dropped
+/// nor loses or repeats a write: the new AOF is the snapshot followed by
+/// exactly the writes applied after it, so it replays to the leader's
+/// dataset. A replica of the replica may sync from it meanwhile.
+#[tokio::test]
+// The lock is what holds up the replica's restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_replica_keeps_its_link_while_its_aof_restarts() {
+    let repl_timeout = Duration::from_secs(2);
+    let leader_port = common::start_server_with_repl_timeout(repl_timeout);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
+
+    let dir = tempfile::tempdir().unwrap();
+    let hold = Arc::new(Mutex::new(()));
+    let restart_held = hold.lock().unwrap();
+    let replica_port = common::start_replica_with_aof_restart_held(
+        leader_port,
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let mut replica = Client::connect(replica_port).await;
+    // The snapshot is loaded, so the restart has begun, and waits.
+    assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
+    assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
+    assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    assert_eq!(leader.call(&["RPUSH", "l", "c"]).await, int(3));
+    assert_eq!(wait_for_key(&mut replica, "during").await, bulk("2"));
+    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
+
+    sleep(repl_timeout * 2).await;
+    assert_eq!(leader.call(&["MULTI"]).await, ok());
+    assert_eq!(leader.call(&["SET", "t1", "x"]).await, simple("QUEUED"));
+    assert_eq!(leader.call(&["SET", "t2", "y"]).await, simple("QUEUED"));
+    assert_eq!(leader.call(&["EXEC"]).await, array(vec![ok(), ok()]));
+    assert_eq!(wait_for_key(&mut replica, "t2").await, bulk("y"));
+    // It acknowledges the leader's whole stream while still restarting.
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(
+        info_field(&mut replica, "aof_rewrite_in_progress").await,
+        "1"
+    );
+    drop(restart_held);
+
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "after").await, bulk("3"));
+    assert_eq!(wait_for_key(&mut sub, "after").await, bulk("3"));
+    // Kept all along: no second snapshot, no second replica.
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+    assert_eq!(info_field(&mut leader, "connected_slaves").await, "1");
+
+    // The last write was logged as it was applied, and the restart ends
+    // off the command thread.
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
+    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    for server in [&mut leader, &mut restored] {
+        let mut keys = server.call(&["KEYS", "*"]).await;
+        if let Value::Array(keys) = &mut keys {
+            keys.sort_by_key(|key| format!("{key:?}"));
+        }
+        let expected = ["after", "during", "l", "t1", "t2"];
+        assert_eq!(keys, array(expected.iter().map(|k| bulk(k)).collect()));
+        for (key, value) in [("during", "2"), ("t1", "x"), ("t2", "y"), ("after", "3")] {
+            assert_eq!(server.call(&["GET", key]).await, bulk(value), "{key}");
+        }
+        assert_eq!(
+            server.call(&["LRANGE", "l", "0", "-1"]).await,
+            array(vec![bulk("a"), bulk("b"), bulk("c")])
+        );
+    }
+    leader.finish().await;
+    replica.finish().await;
+    sub.finish().await;
+    restored.finish().await;
+}
+
+/// A replica whose link breaks while its AOF restarts still finishes the
+/// restart, with the writes it applied meanwhile, so its AOF matches its
+/// dataset and offset, and the next sync continues from there.
+#[tokio::test]
+// The lock is what holds up the replica's restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let hold = Arc::new(Mutex::new(()));
+    let restart_held = hold.lock().unwrap();
+    let replica_port = common::start_replica_with_aof_restart_held(
+        leader.local_addr().unwrap().port(),
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let first = encode(&["SET", "foo", "bar"]);
+    // Acknowledged while the restart waits.
+    let synced = timeout(Duration::from_secs(5), full_resync(&leader, &first)).await;
+    drop(synced.expect("the replica syncs"));
+    // The link is down, and the restart still waits.
+    let mut replica = Client::connect(replica_port).await;
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    assert_eq!(
+        info_field(&mut replica, "aof_rewrite_in_progress").await,
+        "1"
+    );
+    drop(restart_held);
+
+    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica reconnects")
+        .unwrap();
+    let mut conn = Client::from(conn);
+    let offset = 100 + first.len() + encode(&["REPLCONF", "GETACK", "*"]).len();
+    let second = encode(&["SET", "baz", "qux"]);
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+CONTINUE\r\n".to_vec();
+    burst.extend(&second);
+    conn.raw_write(&burst).await;
+    conn.read_until(&encode(&["PSYNC", "0123", &(offset + 1).to_string()]))
+        .await;
+
+    assert_eq!(wait_for_key(&mut replica, "baz").await, bulk("qux"));
+    assert_eq!(
+        info_field(&mut replica, "aof_rewrite_in_progress").await,
+        "0"
+    );
+    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    for server in [&mut replica, &mut restored] {
+        for (key, value) in [("foo", "bar"), ("baz", "qux"), ("str", "hello")] {
+            assert_eq!(server.call(&["GET", key]).await, bulk(value), "{key}");
+        }
+    }
+    replica.finish().await;
+    restored.finish().await;
+}
