@@ -541,6 +541,44 @@ async fn a_blocked_blpop_keeps_a_logged_pop_when_a_later_write_fails() {
     writer.finish().await;
 }
 
+/// As above, for a `BLPOP` that dropped an expired key before it blocked,
+/// whether its `DEL` was written then or only with its pop.
+#[tokio::test]
+async fn a_blocked_blpop_keeps_a_logged_pop_after_an_expiry_del() {
+    for del_written_first in [true, false] {
+        let sink = FlakySink::new();
+        let port = start(&sink, AppendFsync::Always);
+        let mut blocked = Client::connect(port).await;
+        let mut writer = Client::connect(port).await;
+        expired_keys(&mut blocked, &["k"]).await;
+        let before = sink.contents();
+
+        let del = frame(&["DEL", "k"]);
+        sink.allow(if del_written_first { del.len() } else { 0 });
+        blocked
+            .send_many(&[&["BLPOP", "k", "0"], &["SET", "b", "2"]])
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let rest = [frame(&["RPUSH", "k", "a"]), frame(&["LPOP", "k"])].concat();
+        sink.allow(if del_written_first {
+            rest.len()
+        } else {
+            del.len() + rest.len()
+        });
+        assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
+        assert_eq!(
+            blocked.replies(2).await,
+            [Value::Array(vec![bulk("k"), bulk("a")]), err(MISCONF)]
+        );
+        assert_eq!(sink.contents(), [before, del, rest].concat());
+
+        sink.allow(usize::MAX);
+        blocked.finish().await;
+        writer.finish().await;
+    }
+}
+
 /// Set `keys` to expire at once, and wait until they have.
 async fn expired_keys(client: &mut Client, keys: &[&str]) {
     for key in keys {

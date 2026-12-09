@@ -1361,6 +1361,10 @@ impl Server {
                 if aof.flush_to(mark).is_err() {
                     self.log.aof_owed = self.log.aof_owed.max(mark);
                     self.log.logged = true;
+                } else {
+                    // The `DEL`s it sent before it blocked came first, so
+                    // they are written too.
+                    self.log.logged = false;
                 }
             }
         }
@@ -2625,9 +2629,10 @@ impl Log {
 
     /// What a blocking command runs before each wait: send the `DEL`s for
     /// keys found expired. No reply follows them yet, so they are flushed
-    /// to the AOF now, not with the batch's replies. If that fails, they
-    /// stay owed, so the reply waits on them, and is the error if they
-    /// still cannot be written then.
+    /// to the AOF now, not with the batch's replies. Once written, the
+    /// reply no longer depends on them. If that fails, they stay owed, so
+    /// the reply waits on them, and is the error if they still cannot be
+    /// written then.
     fn before_wait<'a>(&'a mut self, config: &'a Config) -> impl FnMut() -> Result<()> + 'a {
         move || {
             self.propagate(config, None);
@@ -2635,6 +2640,10 @@ impl Log {
                 let owed = std::mem::take(&mut self.aof_owed);
                 if aof.flush_to(owed).is_err() {
                     self.aof_owed = owed;
+                } else {
+                    // Written: a later write in this batch that fails
+                    // must not turn this reply into the error.
+                    self.logged = false;
                 }
             }
             Ok(())
