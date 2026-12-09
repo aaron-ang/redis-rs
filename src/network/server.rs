@@ -13,6 +13,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
 use sha2::{Digest, Sha256};
+use strum::VariantArray;
 use tokio::{
     net::TcpListener,
     time::{timeout, Duration},
@@ -22,7 +23,7 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 use crate::config::Config;
 use crate::data::{
     parse_range_count, string2ll, AddTrimArgs, ListEffect, Store, StreamEntryId, StreamValue,
-    Trimmed,
+    Trimmed, ZAddCompare, ZAddOnly, ZAddRules,
 };
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
@@ -449,7 +450,7 @@ impl Server {
                         None => Value::NullArray.into(),
                     }
                 }
-                Command::Cmd => Value::Array(vec![]).into(),
+                Command::Cmd => handle_command(args)?.into(),
                 Command::Config => self.handle_config(args)?.into(),
                 Command::DbSize => self.handle_db_size().into(),
                 Command::Del => self.handle_del(args)?.into(),
@@ -690,17 +691,30 @@ impl Server {
 
     // AUTH [username] password
     fn handle_auth(&mut self, args: &[Bytes]) -> Result<Value> {
-        args.min_len(2)?;
-        let username = args.bulk(0)?;
-        let password = args.bulk(1)?;
+        let (username, password) = match args {
+            [password] => ("default", password),
+            [username, password] => (arg_str(username)?, password),
+            _ => bail!(RedisError::SyntaxError),
+        };
         let users = self.config.acl_users.borrow();
+        if args.len() == 1
+            && users
+                .get(username)
+                .is_some_and(|user| user.flags.contains("nopass"))
+        {
+            bail!(
+                "ERR AUTH <password> called without any password configured for the \
+                 default user. Are you sure your configuration is correct?"
+            )
+        }
         let user = users.get(username).ok_or_else(|| {
             anyhow::anyhow!("WRONGPASS invalid username-password pair or user is disabled.")
         })?;
         let password_ok = if user.flags.contains("nopass") {
             true
         } else {
-            let hash = Sha256::digest(password.as_bytes());
+            // Compared as bytes: Redis passwords need not be UTF-8.
+            let hash = Sha256::digest(password);
             let hex_hash = format!("{hash:x}");
             user.passwords.iter().any(|p| p == &hex_hash)
         };
@@ -1428,6 +1442,18 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
     Ok((keys, timeout))
 }
 
+/// The members `ZADD` or `GEOADD` may touch under NX or XX, which the
+/// caller has checked are not both given.
+fn zadd_only(nx: bool, xx: bool) -> ZAddOnly {
+    if nx {
+        ZAddOnly::New
+    } else if xx {
+        ZAddOnly::Existing
+    } else {
+        ZAddOnly::Any
+    }
+}
+
 /// The command `name` with `args` as received, but for the argument at
 /// each index in `replace`, RESP-encoded.
 fn rewritten_frame(name: &[u8], args: &[Bytes], replace: &[(usize, &str)]) -> Vec<u8> {
@@ -1524,6 +1550,59 @@ fn is_option(word: &[u8], name: &[u8]) -> bool {
     word.split(|&b| b == 0)
         .next()
         .is_some_and(|word| word.eq_ignore_ascii_case(name))
+}
+
+// COMMAND [COUNT | LIST [FILTERBY (MODULE name | ACLCAT category | PATTERN pattern)]]
+fn handle_command(args: &[Bytes]) -> Result<Value> {
+    let Some(subcommand) = args.first() else {
+        // Command details are not kept here.
+        return Ok(Value::Array(Vec::new()));
+    };
+    match subcommand.to_ascii_uppercase().as_slice() {
+        b"COUNT" => Ok(Value::Integer(i64::try_from(Command::VARIANTS.len())?)),
+        b"LIST" => command_list(&args[1..]),
+        _ => bail!(
+            "ERR Unsupported COMMAND subcommand: {}",
+            quotable(subcommand).to_ascii_uppercase()
+        ),
+    }
+}
+
+/// `COMMAND LIST`: the commands' names, and their subcommands' as
+/// `config|get`, optionally filtered.
+fn command_list(options: &[Bytes]) -> Result<Value> {
+    let names = Command::VARIANTS
+        .iter()
+        .map(|command| command.to_string().to_ascii_lowercase())
+        .chain(Command::implemented_subcommands().map(str::to_owned));
+    // As Redis, a lone FILTERBY with its two arguments, or nothing.
+    let names: Vec<String> = match options {
+        [] => names.collect(),
+        [filterby, kind, arg] if filterby.eq_ignore_ascii_case(b"FILTERBY") => {
+            match kind.to_ascii_uppercase().as_slice() {
+                // No modules are loaded.
+                b"MODULE" => Vec::new(),
+                b"ACLCAT" => bail!("ERR Unsupported COMMAND LIST filter: ACLCAT"),
+                b"PATTERN" => {
+                    // Redis matches names without regard to case, and an
+                    // invalid pattern matches nothing.
+                    let options = glob::MatchOptions {
+                        case_sensitive: false,
+                        ..glob::MatchOptions::new()
+                    };
+                    match glob::Pattern::new(arg_str(arg)?) {
+                        Ok(pattern) => names
+                            .filter(|name| pattern.matches_with(name, options))
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    }
+                }
+                _ => bail!(RedisError::SyntaxError),
+            }
+        }
+        _ => bail!(RedisError::SyntaxError),
+    };
+    Ok(Value::Array(names.into_iter().map(Value::Bulk).collect()))
 }
 
 // ECHO message
@@ -1772,19 +1851,64 @@ pub(crate) trait StoreCommands {
         Ok(None)
     }
 
-    // ZADD key score member [score member ...]
-    #[allow(clippy::similar_names)]
+    // ZADD key [NX | XX] [GT | LT] [CH] [INCR] score member [score member ...]
     fn handle_zadd(&self, args: &[Bytes]) -> Result<Value> {
-        if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
-            bail!(RedisError::InvalidArgument);
-        }
         let key = args.bulk(0)?;
+        let (mut nx, mut xx, mut gt, mut lt, mut ch, mut incr) = Default::default();
+        let mut first = 1;
+        while let Some(option) = args.get(first) {
+            let flag = match option.to_ascii_uppercase().as_slice() {
+                b"NX" => &mut nx,
+                b"XX" => &mut xx,
+                b"GT" => &mut gt,
+                b"LT" => &mut lt,
+                b"CH" => &mut ch,
+                b"INCR" => &mut incr,
+                _ => break,
+            };
+            *flag = true;
+            first += 1;
+        }
+        // Checked in Redis' order: the pairs, the options, then the scores.
+        let pairs = &args[first..];
+        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+            bail!(RedisError::SyntaxError)
+        }
+        if nx && xx {
+            bail!("ERR XX and NX options at the same time are not compatible")
+        }
+        if (gt || lt) && nx || gt && lt {
+            bail!("ERR GT, LT, and/or NX options at the same time are not compatible")
+        }
+        if incr && pairs.len() > 2 {
+            bail!("ERR INCR option supports a single increment-element pair")
+        }
         // Parse every pair first, so bad input changes nothing.
-        let members = args[1..]
+        let members = pairs
             .chunks(2)
             .map(|pair| Ok((parse_score(&pair[0])?, arg_str(&pair[1])?)))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Value::Integer(self.store().zadd(key, &members)?))
+        let rules = ZAddRules {
+            only: zadd_only(nx, xx),
+            compare: if gt {
+                ZAddCompare::Greater
+            } else if lt {
+                ZAddCompare::Less
+            } else {
+                ZAddCompare::Any
+            },
+            incr,
+        };
+        let done = self.store().zadd_with(key, &members, rules)?;
+        Ok(if incr {
+            // Null when the options skipped the member.
+            done.score
+                .map_or(Value::Null, |score| Value::Bulk(score.to_string()))
+        } else if ch {
+            Value::Integer(done.added + done.updated)
+        } else {
+            Value::Integer(done.added)
+        })
     }
 
     // ZREM key member [member ...]
@@ -1796,27 +1920,48 @@ pub(crate) trait StoreCommands {
         Ok(Value::Integer(removed))
     }
 
-    // GEOADD key longitude latitude member [longitude latitude member ...]
-    #[allow(clippy::similar_names, clippy::cast_precision_loss)]
+    // GEOADD key [NX | XX] [CH] longitude latitude member [longitude latitude member ...]
+    #[allow(clippy::cast_precision_loss)]
     fn handle_geoadd(&self, args: &[Bytes]) -> Result<Value> {
-        let arg_len = args.len();
-        if arg_len < 4 || !(arg_len - 1).is_multiple_of(3) {
-            bail!(RedisError::InvalidArgument)
+        let key = args.bulk(0)?;
+        let (mut nx, mut xx, mut ch) = Default::default();
+        let mut first = 1;
+        while let Some(option) = args.get(first) {
+            let flag = match option.to_ascii_uppercase().as_slice() {
+                b"NX" => &mut nx,
+                b"XX" => &mut xx,
+                b"CH" => &mut ch,
+                _ => break,
+            };
+            *flag = true;
+            first += 1;
+        }
+        let triples = &args[first..];
+        if triples.is_empty() || !triples.len().is_multiple_of(3) || (nx && xx) {
+            bail!(RedisError::SyntaxError)
         }
 
-        let key = args.bulk(0)?;
-        let mut parsed_entries = Vec::with_capacity((arg_len - 1) / 3);
-        for chunk in args[1..].chunks(3) {
-            let longitude = arg_str(&chunk[0])?.parse::<f64>()?;
-            let latitude = arg_str(&chunk[1])?.parse::<f64>()?;
-            let member = arg_str(&chunk[2])?;
+        let mut parsed_entries = Vec::with_capacity(triples.len() / 3);
+        for chunk in triples.chunks(3) {
+            let longitude = parse_score(&chunk[0])?;
+            let latitude = parse_score(&chunk[1])?;
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
+            let member = arg_str(&chunk[2])?;
             parsed_entries.push((encode(latitude, longitude) as f64, member));
         }
 
-        Ok(Value::Integer(self.store().zadd(key, &parsed_entries)?))
+        let rules = ZAddRules {
+            only: zadd_only(nx, xx),
+            ..ZAddRules::default()
+        };
+        let done = self.store().zadd_with(key, &parsed_entries, rules)?;
+        Ok(Value::Integer(if ch {
+            done.added + done.updated
+        } else {
+            done.added
+        }))
     }
 
     /// Apply a write command from the AOF or the leader, without replying.

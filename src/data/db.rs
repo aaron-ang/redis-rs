@@ -28,7 +28,7 @@ use crate::types::{RedisError, XReadBlockType};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
-use super::sorted_set::SortedSetRecord;
+use super::sorted_set::{NanScore, SortedSetRecord, ZAddOnly, ZAddOutcome, ZAddRules, ZAdded};
 use super::stream::{
     until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
 };
@@ -1453,14 +1453,46 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zadd(&self, key: &str, members: &[(f64, &str)]) -> Result<i64> {
+        Ok(self.zadd_with(key, members, ZAddRules::default())?.added)
+    }
+
+    /// `ZADD` with its options. Under XX, a missing key stays missing.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value, and
+    /// `NanScore` if INCR would make a score NaN.
+    pub fn zadd_with(
+        &self,
+        key: &str,
+        members: &[(f64, &str)],
+        rules: ZAddRules,
+    ) -> Result<ZAdded> {
         // One lookup for every member, so the key cannot expire midway.
-        self.with_value_mut(key, |s: &mut SortedSetRecord| {
-            let added = members
-                .iter()
-                .filter(|&&(score, member)| s.add(member, score))
-                .count();
-            Ok((i64::try_from(added)?, true))
-        })
+        let add = |s: &mut SortedSetRecord| {
+            let mut done = ZAdded::default();
+            for &(score, member) in members {
+                match s.add_with(member, score, rules) {
+                    Ok(ZAddOutcome::Skipped) => {}
+                    Ok(ZAddOutcome::Added(score)) => {
+                        done.added += 1;
+                        done.score = Some(score);
+                    }
+                    Ok(ZAddOutcome::Updated(score)) => {
+                        done.updated += 1;
+                        done.score = Some(score);
+                    }
+                    Ok(ZAddOutcome::Kept(score)) => done.score = Some(score),
+                    Err(NanScore) => bail!(RedisError::NanScore),
+                }
+            }
+            let changed = done.added + done.updated > 0;
+            Ok((done, changed))
+        };
+        if rules.only == ZAddOnly::Existing {
+            self.with_value_get_mut(key, add)
+        } else {
+            self.with_value_mut(key, add)
+        }
     }
 
     /// # Errors
