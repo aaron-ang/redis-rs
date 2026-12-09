@@ -3,9 +3,15 @@
 // Each test crate uses only some of these helpers.
 #![allow(dead_code)]
 
-use std::{net::TcpListener as StdTcpListener, rc::Rc, time::Duration};
+use std::{io::BufReader, net::TcpListener as StdTcpListener, rc::Rc, time::Duration};
 
-use tokio::{net::TcpListener, task::LocalSet};
+pub use resp::Value;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::LocalSet,
+    time::{timeout_at, Instant},
+};
 
 use redis_rs::{
     serve, AofOptions, AofWriter, Config, Follower, ReplicaType, ReplicationHub, Store,
@@ -77,4 +83,228 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
 /// suite again with it set to cover the threaded socket path.
 fn io_threads() -> usize {
     std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().expect("a thread count"))
+}
+
+/// How long a client waits for bytes before the test fails.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A connection that sends commands and reads one complete reply at a time,
+/// or exact bytes for tests about the wire format.
+pub struct Client {
+    stream: TcpStream,
+    /// Bytes read but not yet returned.
+    buf: Vec<u8>,
+}
+
+impl From<TcpStream> for Client {
+    fn from(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl Client {
+    pub async fn connect(port: u16) -> Self {
+        TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap()
+            .into()
+    }
+
+    /// Send one command without reading its reply.
+    pub async fn send(&mut self, parts: &[&str]) {
+        self.raw_write(&encode(parts)).await;
+    }
+
+    /// Send several commands in one write, as a pipeline.
+    pub async fn send_many(&mut self, commands: &[&[&str]]) {
+        let bytes: Vec<u8> = commands.iter().flat_map(|parts| encode(parts)).collect();
+        self.raw_write(&bytes).await;
+    }
+
+    pub async fn raw_write(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.unwrap();
+    }
+
+    /// Close the sending side, so the server reads end of input, while
+    /// replies can still be read.
+    pub async fn shutdown_write(&mut self) {
+        self.stream.shutdown().await.unwrap();
+    }
+
+    /// Send one command and return its reply.
+    pub async fn call(&mut self, parts: &[&str]) -> Value {
+        self.send(parts).await;
+        self.reply().await
+    }
+
+    /// Read exactly one complete reply.
+    pub async fn reply(&mut self) -> Value {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            if let Some(len) = frame_len(&self.buf) {
+                let frame: Vec<u8> = self.buf.drain(..len).collect();
+                return resp::Decoder::new(BufReader::new(&frame[..]))
+                    .decode()
+                    .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(&frame)));
+            }
+            self.fill(deadline).await;
+        }
+    }
+
+    /// Read the next `n` replies.
+    pub async fn replies(&mut self, n: usize) -> Vec<Value> {
+        let mut replies = Vec::with_capacity(n);
+        for _ in 0..n {
+            replies.push(self.reply().await);
+        }
+        replies
+    }
+
+    /// Read exactly `n` bytes.
+    pub async fn read_exact(&mut self, n: usize) -> Vec<u8> {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        while self.buf.len() < n {
+            self.fill(deadline).await;
+        }
+        self.buf.drain(..n).collect()
+    }
+
+    /// Read exactly as many bytes as `expected` has, and check they match.
+    pub async fn expect_raw(&mut self, expected: impl AsRef<[u8]>) {
+        let expected = expected.as_ref();
+        let got = self.read_exact(expected.len()).await;
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(expected)
+        );
+        assert_eq!(got, expected);
+    }
+
+    /// Read until `needle` appears, and return everything read up to and
+    /// including it.
+    pub async fn read_until(&mut self, needle: &[u8]) -> Vec<u8> {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            if let Some(i) = self.buf.windows(needle.len()).position(|w| w == needle) {
+                return self.buf.drain(..i + needle.len()).collect();
+            }
+            self.fill(deadline).await;
+        }
+    }
+
+    /// Without waiting, whether any bytes have arrived beyond those
+    /// returned so far: `Ok(n)` with how many, or a `WouldBlock` error.
+    pub fn try_read(&mut self) -> std::io::Result<usize> {
+        if self.buf.is_empty() {
+            self.buf.reserve(16 * 1024);
+            self.stream.try_read_buf(&mut self.buf)
+        } else {
+            Ok(self.buf.len())
+        }
+    }
+
+    /// Read and discard at most one chunk of up to 16 KiB, for a reader
+    /// that takes data slowly. Fail after `wait`. `Ok(0)` is a close.
+    pub async fn read_some(&mut self, wait: Duration) -> std::io::Result<usize> {
+        if !self.buf.is_empty() {
+            return Ok(self.buf.drain(..).len());
+        }
+        let mut chunk = vec![0; 16 * 1024];
+        timeout_at(Instant::now() + wait, self.stream.read(&mut chunk))
+            .await
+            .expect("no bytes and no close")
+    }
+
+    /// Check that nothing beyond the replies read so far has arrived: an
+    /// `ECHO` sent now must get the very next bytes. Its marker cannot be
+    /// mistaken for a reply a test expects, such as a second `+PONG`.
+    pub async fn finish(mut self) {
+        self.send(&["ECHO", "end-of-test"]).await;
+        self.expect_raw("$11\r\nend-of-test\r\n").await;
+    }
+
+    /// Read until the server closes the connection, failing after 10
+    /// seconds. Return everything read, and how the connection ended: an
+    /// error means a reset rather than a clean close.
+    pub async fn read_to_close(&mut self) -> (Vec<u8>, std::io::Result<()>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.buf.reserve(64 * 1024);
+            let end = match timeout_at(deadline, self.stream.read_buf(&mut self.buf))
+                .await
+                .expect("the server kept the connection open")
+            {
+                Ok(0) => Ok(()),
+                Err(e) => Err(e),
+                Ok(_) => continue,
+            };
+            return (std::mem::take(&mut self.buf), end);
+        }
+    }
+
+    /// Read more bytes into the buffer, failing at `deadline` or on close.
+    async fn fill(&mut self, deadline: Instant) {
+        self.buf.reserve(16 * 1024);
+        let n = timeout_at(deadline, self.stream.read_buf(&mut self.buf))
+            .await
+            .unwrap_or_else(|_| panic!("timed out with {:?}", String::from_utf8_lossy(&self.buf)))
+            .unwrap();
+        assert_ne!(n, 0, "closed with {:?}", String::from_utf8_lossy(&self.buf));
+    }
+}
+
+/// `parts` as a RESP command.
+pub fn encode(parts: &[&str]) -> Vec<u8> {
+    resp::encode_slice(parts)
+}
+
+/// The length of the complete RESP frame at the start of `buf`, if any.
+fn frame_len(buf: &[u8]) -> Option<usize> {
+    let line = buf.windows(2).position(|w| w == b"\r\n")?;
+    let mut len = line + 2;
+    match buf[0] {
+        b'$' | b'*' => {
+            let header: i64 = std::str::from_utf8(buf.get(1..line)?).ok()?.parse().ok()?;
+            if buf[0] == b'$' {
+                if let Ok(n) = usize::try_from(header) {
+                    len = len.checked_add(n)?.checked_add(2)?;
+                }
+            } else {
+                for _ in 0..header.max(0) {
+                    len += frame_len(&buf[len..])?;
+                }
+            }
+        }
+        _ => {}
+    }
+    (buf.len() >= len).then_some(len)
+}
+
+pub fn ok() -> Value {
+    simple("OK")
+}
+
+/// A simple string reply, such as `+QUEUED`.
+pub fn simple(s: &str) -> Value {
+    Value::String(s.to_owned())
+}
+
+pub fn bulk(s: &str) -> Value {
+    Value::Bulk(s.to_owned())
+}
+
+pub fn int(n: i64) -> Value {
+    Value::Integer(n)
+}
+
+/// An error reply, without its leading `-`.
+pub fn err(s: &str) -> Value {
+    Value::Error(s.to_owned())
+}
+
+pub fn array(items: Vec<Value>) -> Value {
+    Value::Array(items)
 }
