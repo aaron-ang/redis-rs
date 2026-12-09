@@ -565,6 +565,10 @@ impl Server {
                         if *queued_bytes > self.config.input_limits.query_buffer {
                             eprintln!("Closing client that reached max query buffer length");
                             self.hung_up = true;
+                            // As Redis frees the client, without writing
+                            // replies still queued for a peer that does not
+                            // read them.
+                            self.conn.abort();
                         }
                     }
                 }

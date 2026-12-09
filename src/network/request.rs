@@ -96,15 +96,31 @@ struct Partial {
 /// got through an incomplete frame.
 pub struct RequestParser {
     partial: Partial,
+    rules: Rules,
+}
+
+/// What a parser accepts.
+#[derive(Clone, Copy)]
+struct Rules {
     /// Longest argument accepted, as Redis' `proto-max-bulk-len`.
     max_bulk_len: usize,
+    /// Reject lengths with leading zeros, as Redis does for clients, so
+    /// every frame forwarded as received is in canonical form.
+    canonical: bool,
 }
 
 impl Default for RequestParser {
-    /// A parser that accepts arguments of any length, for input the server
-    /// trusts, such as its own AOF.
+    /// A parser that accepts arguments of any length, and lengths with
+    /// leading zeros, for input the server trusts: its own AOF, which an
+    /// earlier version may have written, or its leader.
     fn default() -> Self {
-        Self::new(usize::MAX)
+        Self {
+            partial: Partial::default(),
+            rules: Rules {
+                max_bulk_len: usize::MAX,
+                canonical: false,
+            },
+        }
     }
 }
 
@@ -112,13 +128,17 @@ impl Default for RequestParser {
 const INLINE_FRAMES: usize = 16;
 
 impl RequestParser {
-    /// A parser that rejects an argument longer than `max_bulk_len` as soon
-    /// as its header arrives, before buffering it.
+    /// A parser for a client, which rejects an argument longer than
+    /// `max_bulk_len` as soon as its header arrives, before buffering it,
+    /// and lengths with leading zeros.
     #[must_use]
     pub fn new(max_bulk_len: usize) -> Self {
         Self {
             partial: Partial::default(),
-            max_bulk_len,
+            rules: Rules {
+                max_bulk_len,
+                canonical: true,
+            },
         }
     }
 
@@ -139,7 +159,7 @@ impl RequestParser {
         let mut consumed = 0;
         let mut has_request = false;
         loop {
-            match parse_frame(&buf[consumed..], &mut self.partial, self.max_bulk_len) {
+            match parse_frame(&buf[consumed..], &mut self.partial, self.rules) {
                 Ok(Some(frame)) => {
                     consumed += frame.len;
                     has_request |= !frame.parts.is_empty();
@@ -191,11 +211,7 @@ pub fn split_requests(buf: &mut BytesMut, out: &mut Vec<Request>) -> Result<usiz
 
 /// Continue parsing the request frame at the front of `buf` from `p`.
 /// Returns `Ok(None)` if the frame is not complete yet, with `p` updated.
-fn parse_frame(
-    buf: &[u8],
-    p: &mut Partial,
-    max_bulk_len: usize,
-) -> Result<Option<Frame>, ParseError> {
+fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame>, ParseError> {
     if buf.len() < p.need {
         return Ok(None);
     }
@@ -216,7 +232,7 @@ fn parse_frame(
                 parts: SmallVec::new(),
             }));
         }
-        let Some((count, pos)) = parse_header(buf, 0, b'*', MAX_ARGS)? else {
+        let Some((count, pos)) = parse_header(buf, 0, b'*', MAX_ARGS, rules.canonical)? else {
             return Ok(None);
         };
         let Some(count) = count else {
@@ -233,7 +249,9 @@ fn parse_frame(
     };
 
     while p.parts.len() < count {
-        let Some((len, data)) = parse_header(buf, p.pos, b'$', max_bulk_len)? else {
+        let Some((len, data)) =
+            parse_header(buf, p.pos, b'$', rules.max_bulk_len, rules.canonical)?
+        else {
             return Ok(None);
         };
         let len = len.ok_or(ParseError(INVALID_BULK_LEN))?;
@@ -266,6 +284,7 @@ fn parse_header(
     start: usize,
     prefix: u8,
     max: usize,
+    canonical: bool,
 ) -> Result<Option<(Option<usize>, usize)>, ParseError> {
     let rest = &buf[start..];
     match rest.first() {
@@ -285,7 +304,7 @@ fn parse_header(
         }
         return Ok(None);
     };
-    let len = parse_len(&rest[1..=line_end], max).map_err(|()| {
+    let len = parse_len(&rest[1..=line_end], max, canonical).map_err(|()| {
         ParseError(if prefix == b'*' {
             "invalid multibulk length"
         } else {
@@ -468,6 +487,20 @@ mod tests {
         assert_eq!(result, Err(ParseError("invalid multibulk length")));
         let (result, _, _) = split(b"*2147483647\r\n");
         assert_eq!(result, Ok(0));
+    }
+
+    #[test]
+    fn only_a_client_parser_rejects_leading_zeros() {
+        let input = b"*01\r\n$04\r\nPING\r\n";
+        // An AOF written by an earlier version may hold such frames.
+        let (result, out, _) = split(input);
+        assert_eq!(result, Ok(input.len()));
+        assert_eq!(out[0].name(), b"PING");
+        let mut buf = BytesMut::from(&input[..]);
+        assert_eq!(
+            RequestParser::new(usize::MAX).split(&mut buf, &mut Vec::new()),
+            Err(ParseError("invalid multibulk length"))
+        );
     }
 
     #[test]

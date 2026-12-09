@@ -68,14 +68,16 @@ pub(super) fn find_crlf(buf: &[u8]) -> Option<usize> {
 }
 
 /// Parse a bulk/array length. `-1` means null and returns `Ok(None)`.
-/// Fails for anything else that is not a decimal number up to `max`.
-pub(super) fn parse_len(bytes: &[u8], max: usize) -> Result<Option<usize>, ()> {
+/// Fails for anything else that is not a decimal number up to `max`, and,
+/// if `canonical`, for leading zeros, as Redis' `string2ll` does.
+pub(super) fn parse_len(bytes: &[u8], max: usize, canonical: bool) -> Result<Option<usize>, ()> {
     if bytes == b"-1" {
         return Ok(None);
     }
-    // Leading zeros are rejected, as Redis' `string2ll` does, so every
-    // accepted header is in the one form any reader parses.
-    if bytes.is_empty() || bytes.len() > MAX_LEN_DIGITS || (bytes[0] == b'0' && bytes.len() > 1) {
+    if bytes.is_empty()
+        || bytes.len() > MAX_LEN_DIGITS
+        || (canonical && bytes[0] == b'0' && bytes.len() > 1)
+    {
         return Err(());
     }
     let mut n = 0usize;
@@ -108,20 +110,22 @@ mod tests {
 
     #[test]
     fn parse_len_accepts_null_and_rejects_bad_lengths() {
-        assert_eq!(parse_len(b"5", 10), Ok(Some(5)));
-        assert_eq!(parse_len(b"10", 10), Ok(Some(10)));
-        assert_eq!(parse_len(b"-1", 10), Ok(None));
-        assert!(parse_len(b"11", 10).is_err());
-        assert!(parse_len(b"-2", 10).is_err());
-        assert!(parse_len(b"", 10).is_err());
-        assert!(parse_len(b"1x", 10).is_err());
-        assert!(parse_len(b"+5", 10).is_err());
-        assert_eq!(parse_len(b"0", 10), Ok(Some(0)));
-        assert!(parse_len(b"05", 10).is_err());
-        assert!(parse_len(b"0000000000005", usize::MAX).is_err());
-        assert!(parse_len(b"9999999999999999999", usize::MAX).is_err());
+        assert_eq!(parse_len(b"5", 10, true), Ok(Some(5)));
+        assert_eq!(parse_len(b"10", 10, true), Ok(Some(10)));
+        assert_eq!(parse_len(b"-1", 10, true), Ok(None));
+        assert!(parse_len(b"11", 10, true).is_err());
+        assert!(parse_len(b"-2", 10, true).is_err());
+        assert!(parse_len(b"", 10, true).is_err());
+        assert!(parse_len(b"1x", 10, true).is_err());
+        assert!(parse_len(b"+5", 10, true).is_err());
+        assert_eq!(parse_len(b"0", 10, true), Ok(Some(0)));
+        assert!(parse_len(b"05", 10, true).is_err());
+        assert!(parse_len(b"0000000000005", usize::MAX, true).is_err());
+        // Input the server wrote itself, such as an older AOF, may have them.
+        assert_eq!(parse_len(b"05", 10, false), Ok(Some(5)));
+        assert!(parse_len(b"9999999999999999999", usize::MAX, true).is_err());
         assert_eq!(
-            parse_len(b"999999999999999999", usize::MAX),
+            parse_len(b"999999999999999999", usize::MAX, true),
             Ok(Some(999_999_999_999_999_999))
         );
     }

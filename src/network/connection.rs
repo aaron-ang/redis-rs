@@ -110,17 +110,32 @@ pub struct Writer<'a> {
 impl Connection {
     /// A connection without input limits, such as a replica's link to its leader.
     pub fn new(stream: TcpStream) -> Self {
-        Self::with_limits(stream, InputLimits::UNLIMITED, Arc::default())
+        Self::build(
+            stream,
+            RequestParser::default(),
+            InputLimits::UNLIMITED,
+            Arc::default(),
+        )
     }
 
-    /// A connection that enforces `limits`, counting the bytes in `queued`
-    /// against its query buffer limit.
+    /// A client connection that enforces `limits`, counting the bytes in
+    /// `queued` against its query buffer limit.
     pub fn with_limits(stream: TcpStream, limits: InputLimits, queued: Arc<AtomicUsize>) -> Self {
+        let parser = RequestParser::new(limits.max_bulk_len);
+        Self::build(stream, parser, limits, queued)
+    }
+
+    fn build(
+        stream: TcpStream,
+        parser: RequestParser,
+        limits: InputLimits,
+        queued: Arc<AtomicUsize>,
+    ) -> Self {
         Connection {
             stream,
             input: Input {
                 buffer: BytesMut::with_capacity(READ_BUFFER_SIZE),
-                parser: RequestParser::new(limits.max_bulk_len),
+                parser,
                 skipped: 0,
                 heard: None,
                 query_buffer: limits.query_buffer,
