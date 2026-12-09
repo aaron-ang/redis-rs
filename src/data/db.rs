@@ -469,6 +469,10 @@ pub struct Store {
     next_stream_wait: Cell<u64>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     expiry_mode: Cell<ExpiryMode>,
+    /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
+    /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
+    /// emptied of IIDs leaves at the next visit.
+    idmp_keys: RefCell<HashSet<Key, RandomState>>,
     /// Drops large removed values off the command thread. Declared last, so
     /// it drops after the maps and its thread has nothing left to wait for.
     lazy_free: LazyFree,
@@ -490,7 +494,7 @@ impl Store {
 
     #[must_use]
     pub fn new_with_entries(entries: HashMap<String, Entry>) -> Self {
-        Store {
+        let store = Store {
             entries: RefCell::new(
                 entries
                     .into_iter()
@@ -498,7 +502,48 @@ impl Store {
                     .collect(),
             ),
             ..Self::default()
+        };
+        store.track_loaded_idmp_keys();
+        store
+    }
+
+    /// Tracks every stream that holds IIDs, after a snapshot was loaded,
+    /// as Redis' `streamKeyLoaded` does.
+    fn track_loaded_idmp_keys(&self) {
+        let entries = self.entries.borrow();
+        let mut keys = self.idmp_keys.borrow_mut();
+        keys.clear();
+        keys.extend(
+            entries
+                .iter()
+                .filter_map(|(key, entry)| match &entry.value {
+                    Value::Stream(stream) if stream.idmp().is_some_and(|idmp| !idmp.is_empty()) => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                }),
+        );
+    }
+
+    /// Drops the IDMP IIDs that have expired at `now_ms` from every stream
+    /// that holds any, as Redis' `handleExpiredIdmpEntries` does every
+    /// second, so a stream no one writes frees them too. A replica does it
+    /// by its own clock, as in Redis: a duplicate its leader still finds
+    /// arrives with `*`, which applies as a duplicate whether or not the
+    /// IID is still tracked here (see [`Store::xadd_with`]). As in Redis,
+    /// this is not a change for `WATCH`.
+    pub fn expire_idmp(&self, now_ms: u64) {
+        // Nothing expires while the leader's writes or the AOF apply.
+        if self.expiry_mode() == ExpiryMode::Ignore {
+            return;
         }
+        let mut entries = self.entries.borrow_mut();
+        self.idmp_keys.borrow_mut().retain(|key| {
+            match entries.get_mut(key).map(|entry| &mut entry.value) {
+                Some(Value::Stream(stream)) => stream.idmp_expire(now_ms),
+                _ => false,
+            }
+        });
     }
 
     /// Replace the whole dataset with the contents of an RDB file, as a
@@ -518,6 +563,7 @@ impl Store {
                 .collect(),
         );
         self.free_entries(old);
+        self.track_loaded_idmp_keys();
         self.changed();
         for flag in self.watchers.borrow().values().flatten() {
             flag.set(true);
@@ -1278,6 +1324,8 @@ impl Store {
     /// of `IDMP` or `IDMPAUTO`: for an ID of `*`, an IID the producer
     /// already added returns that entry instead of appending. An explicit
     /// ID, which only the leader or the AOF sends with them, always appends.
+    /// From the leader or the AOF, `*` with them never appends: it returns
+    /// the entry if the IID is still tracked here, and `None` otherwise.
     ///
     /// # Errors
     /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
@@ -1292,12 +1340,17 @@ impl Store {
     ) -> Result<Option<XAdded>> {
         // Applying the leader's writes or the AOF, IIDs expire by the time
         // of the entries appended, which is the leader's clock when it
-        // appended them, so they expire as they did there, and a duplicate
-        // the leader found is found here too, however late it is applied.
-        // An entry the leader dated ahead of its clock does not count past
-        // the clock here, which is about the leader's when it is applied
-        // live, so a stream dated ahead does not expire IIDs early.
+        // appended them, so they expire about as they did there. An entry
+        // the leader dated ahead of its clock does not count past the clock
+        // here, which is about the leader's when it is applied live.
         let replaying = self.expiry_mode() == ExpiryMode::Ignore;
+        // A leader, Redis or this one, gives a new entry its ID before it
+        // propagates it, so `*` with `IDMP` or `IDMPAUTO` from the leader
+        // or the AOF is a duplicate the leader found. The IID may have
+        // expired here first: by the entries applied since, while the
+        // leader's cron had not yet expired it, or by this replica's own
+        // clock. It is still a duplicate: it appends and creates nothing.
+        let leader_duplicate = replaying && idmp.is_some() && entry_id == XAddId::Auto;
         let add = |stream: &mut StreamRecord| {
             let clock = (!replaying).then(idmp::now_ms);
             if let Some((pid, iid)) = idmp.filter(|_| entry_id == XAddId::Auto) {
@@ -1305,6 +1358,10 @@ impl Store {
                     // As in Redis, a duplicate does not count as a change
                     // for `WATCH`.
                     return Ok((Some(XAdded::Duplicate(id)), false));
+                }
+                if leader_duplicate {
+                    stream.idmp_count_duplicate();
+                    return Ok((None, false));
                 }
             }
             let id = stream.add(entry_id, values)?;
@@ -1315,12 +1372,15 @@ impl Store {
             let trimmed = trim.map(|trim| stream.trim(trim));
             Ok((Some(XAdded::New { id, trimmed }), true))
         };
-        let added = if no_mkstream {
+        let added = if no_mkstream || leader_duplicate {
             self.with_value_get_mut(key, add)?
         } else {
             self.with_value_mut(key, add)?
         };
         if let Some(XAdded::New { .. }) = &added {
+            if idmp.is_some() {
+                self.idmp_keys.borrow_mut().insert(Key::from(key));
+            }
             // A replica may append the leader's entry to a stream that
             // expired here but whose `DEL` has not arrived, or the stream
             // may expire before a woken reader runs. Either way the reader
@@ -1860,6 +1920,96 @@ mod tests {
         let err = store.add_stream_entry("s", "1-1", vec![("f".into(), "v".into())]);
         assert!(err.unwrap_err().to_string().starts_with("WRONGTYPE"));
         assert_eq!(store.type_("s"), "string");
+    }
+
+    /// How many IIDs the stream at `key` tracks, and how many duplicates
+    /// it counted, if it ever used IDMP.
+    fn idmp_counts(store: &Store, key: &str) -> Option<(usize, u64)> {
+        let entries = store.entries.borrow();
+        let Value::Stream(stream) = &entries.get(key)?.value else {
+            return None;
+        };
+        stream
+            .idmp()
+            .map(|idmp| (idmp.iid_count(), idmp.duplicates()))
+    }
+
+    /// `XADD key IDMP p iid id f v`.
+    fn idmp_xadd(store: &Store, key: &str, id: XAddId, iid: &str) -> Option<XAdded> {
+        let fields = vec![("f".to_owned(), "v".to_owned())];
+        let idmp = Some((&b"p"[..], iid.as_bytes()));
+        store.xadd_with(key, id, fields, false, None, idmp).unwrap()
+    }
+
+    /// A leader sends a duplicate it found with `*`. Applied after an entry
+    /// that expired the IID here, as when the leader's cron has not yet
+    /// expired it there, it still appends nothing, and on a missing key it
+    /// creates nothing.
+    #[test]
+    fn a_replayed_duplicate_appends_nothing_even_if_its_iid_expired() {
+        let store = Store::default();
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        let at = |ms| XAddId::Exact(StreamEntryId::new(ms, 0));
+        idmp_xadd(&store, "s", at(1_000), "i");
+        // `IDMP-DURATION` after `1000-0`, so `i` expires.
+        idmp_xadd(&store, "s", at(101_000), "j");
+        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
+        assert!(idmp_xadd(&store, "s", XAddId::Auto, "i").is_none());
+        assert_eq!(store.xlen("s").unwrap(), 2);
+        // Counted, as the leader counted it.
+        assert_eq!(idmp_counts(&store, "s"), Some((1, 1)));
+        assert!(matches!(
+            idmp_xadd(&store, "s", XAddId::Auto, "j"),
+            Some(XAdded::Duplicate(id)) if id == StreamEntryId::new(101_000, 0)
+        ));
+        assert!(idmp_xadd(&store, "t", XAddId::Auto, "i").is_none());
+        assert_eq!(store.type_("t"), "none");
+    }
+
+    /// The cron pass frees expired IIDs of a stream no one writes, and
+    /// stops visiting a stream once it has none, or once it is gone.
+    #[test]
+    fn the_idmp_cron_frees_expired_iids_of_an_idle_stream() {
+        let store = Store::default();
+        let now = idmp::now_ms();
+        idmp_xadd(&store, "s", XAddId::Auto, "i");
+        idmp_xadd(&store, "gone", XAddId::Auto, "i");
+        store.del(&["gone"]);
+        let later = now + idmp::DEFAULT_DURATION * 1000 + 1000;
+        // Nothing expires while the leader's writes or the AOF apply.
+        store.set_expiry_mode(ExpiryMode::Ignore);
+        store.expire_idmp(later);
+        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
+        store.set_expiry_mode(ExpiryMode::Hide);
+        store.expire_idmp(now);
+        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
+        assert_eq!(store.idmp_keys.borrow().len(), 1);
+        // A snapshot keeps the IIDs it shares.
+        let shared = store.entries.borrow()["s"].value.clone();
+        store.expire_idmp(later);
+        assert_eq!(idmp_counts(&store, "s"), Some((0, 0)));
+        assert!(store.idmp_keys.borrow().is_empty());
+        let Value::Stream(shared) = shared else {
+            unreachable!()
+        };
+        assert_eq!(shared.idmp().map(idmp::Idmp::iid_count), Some(1));
+    }
+
+    /// Streams loaded with IIDs are visited too, so they expire unwritten.
+    #[test]
+    fn the_idmp_cron_visits_loaded_streams() {
+        const IDMP_RDB: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/redis-8.12-idmp.rdb"
+        ));
+        let store = Store::default();
+        store.load_rdb(IDMP_RDB).unwrap();
+        assert_eq!(idmp_counts(&store, "s").map(|(iids, _)| iids), Some(4));
+        // The fixture's IIDs last a second: the one stamped with the clock
+        // when it was made has expired, and those after its far-future
+        // entry have not.
+        store.expire_idmp(idmp::now_ms());
+        assert_eq!(idmp_counts(&store, "s").map(|(iids, _)| iids), Some(3));
     }
 
     #[test]
