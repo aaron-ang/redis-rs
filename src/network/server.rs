@@ -135,9 +135,10 @@ pub struct Server {
     watched_keys: Vec<String>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
-    /// Replies held until the AOF is flushed, each with whether its command
-    /// appended to the AOF. They are encoded once the bytes are written.
-    held: Vec<(Response, bool)>,
+    /// Replies held until the AOF is flushed, each with the AOF mark its
+    /// command must see written, if it appended. They are encoded once the
+    /// bytes are written.
+    held: Vec<(Response, Option<u64>)>,
     /// What this client has sent to replicas and the AOF.
     log: Log,
     /// `EXEC` is running the queued commands, so none may block.
@@ -353,12 +354,15 @@ impl Server {
                         // written, and must be up as the feed starts.
                         if self.leader_link_down() {
                             let error = Value::Error(NOMASTERLINK.to_owned());
-                            self.held.push((error.into(), false));
+                            self.held.push((error.into(), None));
                             continue;
                         }
                         return self.start_replication(&psync).await;
                     }
-                    response => self.held.push((response, self.log.logged)),
+                    response => {
+                        let mark = self.log.logged.then_some(self.log.aof_owed);
+                        self.held.push((response, mark));
+                    }
                 }
             }
             self.release_replies(&mut out);
@@ -424,19 +428,18 @@ impl Server {
     /// Redis writes `aof_buf` before the replies. One flush serves every
     /// command since the last, and a batch that appended nothing does no
     /// AOF I/O. With `appendfsync always`, a failed flush turns the reply
-    /// of each command that appended into the error.
+    /// of each command that appended into the error, unless what it
+    /// appended was written before, by another flush or a retry.
     fn release_replies(&mut self, out: &mut Reply) {
         // Paid once: after an error reply, later batches do not retry it.
         let owed = std::mem::take(&mut self.log.aof_owed);
-        let aof_error = self
-            .config
-            .aof
-            .as_ref()
-            .and_then(|aof| aof.flush_to(owed).err());
+        let aof = self.config.aof.as_deref();
+        let aof_error = aof.and_then(|aof| aof.flush_to(owed).err());
         let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
-        for (response, logged) in self.held.drain(..) {
+        for (response, mark) in self.held.drain(..) {
+            let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {
-                Some(error) if logged => out.push_value(error),
+                Some(error) if unwritten => out.push_value(error),
                 _ => response.encode(out, aof_error.as_ref()),
             }
         }

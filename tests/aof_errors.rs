@@ -28,6 +28,8 @@ struct FlakySink {
     sync_fails: Arc<AtomicBool>,
     syncs: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
+    /// Writes to fail before the budget applies again.
+    failing: Arc<AtomicUsize>,
 }
 
 impl FlakySink {
@@ -38,6 +40,7 @@ impl FlakySink {
             sync_fails: Arc::default(),
             syncs: Arc::default(),
             writes: Arc::default(),
+            failing: Arc::default(),
         }
     }
 
@@ -55,6 +58,11 @@ impl FlakySink {
         self.writes.load(Ordering::SeqCst)
     }
 
+    /// Fail the next `writes` writes, whatever the budget.
+    fn fail_writes(&self, writes: usize) {
+        self.failing.store(writes, Ordering::SeqCst);
+    }
+
     /// Take `budget` more bytes, then fail; `usize::MAX` never fails.
     fn allow(&self, budget: usize) {
         self.budget.store(budget, Ordering::SeqCst);
@@ -68,6 +76,12 @@ impl FlakySink {
 impl Write for FlakySink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        let failing = self.failing.load(Ordering::SeqCst);
+        if failing > 0 {
+            self.failing.store(failing - 1, Ordering::SeqCst);
+            // ENOSPC
+            return Err(io::Error::from_raw_os_error(28));
+        }
         let budget = self.budget.load(Ordering::SeqCst);
         let n = budget.min(buf.len());
         if n == 0 {
@@ -697,6 +711,33 @@ async fn a_timed_out_blpop_keeps_its_reply_once_its_expiry_del_is_written() {
     sink.allow(usize::MAX);
     blocked.finish().await;
     writer.finish().await;
+}
+
+/// With `always`, a `BLPOP` whose `DEL` could not be written before it
+/// blocked, nor when it timed out, keeps its reply if the `DEL` is written
+/// before a write it pipelined after it fails: only that write gets the
+/// error.
+#[tokio::test]
+async fn a_timed_out_blpop_keeps_its_reply_when_its_del_lands_before_a_failed_write() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    expired_keys(&mut client, &["k"]).await;
+    let before = sink.contents();
+
+    let del = frame(&["DEL", "k"]);
+    // Before it blocks and when it times out, then `SET`'s check writes
+    // the `DEL`, and the `SET` itself fails.
+    sink.fail_writes(2);
+    sink.allow(del.len());
+    client
+        .send_many(&[&["BLPOP", "k", "0.05"], &["SET", "b", "2"]])
+        .await;
+    assert_eq!(client.replies(2).await, [Value::NullArray, err(MISCONF)]);
+    assert_eq!(sink.contents(), [before, del].concat());
+
+    sink.allow(usize::MAX);
+    client.finish().await;
 }
 
 /// With `always`, a `BLPOP` whose `DEL` failed before it blocked, but was

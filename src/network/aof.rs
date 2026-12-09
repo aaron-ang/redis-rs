@@ -366,6 +366,13 @@ impl AofWriter {
         self.appended.get()
     }
 
+    /// Whether the first `mark` frames are written, and fsynced with
+    /// `always`.
+    #[must_use]
+    pub fn is_written(&self, mark: u64) -> bool {
+        self.done.get() >= mark
+    }
+
     /// Write every buffered byte, as [`flush_to`](Self::flush_to) does
     /// for all frames appended so far.
     ///
