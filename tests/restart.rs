@@ -620,6 +620,20 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         .await;
     assert_eq!(replica.call(&["GET", "one"]).await, bulk("1"));
     assert_eq!(replica.call(&["TYPE", "cut"]).await, simple("none"));
+    // The AOF restart of the full resync runs while the stream is applied:
+    // until it ends, the manifest still names the old files.
+    let mut restarted = false;
+    for _ in 0..250 {
+        let Value::Bulk(info) = replica.call(&["INFO"]).await else {
+            panic!("INFO is not a bulk string");
+        };
+        restarted = info.contains("aof_rewrite_in_progress:0");
+        if restarted {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(restarted, "the AOF restart never ended");
     replica.finish().await;
     drop(conn);
     drop(server);
