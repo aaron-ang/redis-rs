@@ -1546,8 +1546,10 @@ impl Server {
             limits,
             self.log.before_wait(&self.config),
         );
-        let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await??;
+        let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await?;
+        // Also for a read that fails once woken, such as with `WRONGTYPE`.
         self.log.settle_wait(&self.config);
+        let entries = entries?;
 
         if entries.is_empty() {
             Ok(Value::NullArray)
