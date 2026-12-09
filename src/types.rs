@@ -338,6 +338,15 @@ pub enum RedisError {
         "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified."
     )]
     UnbalancedXRead,
+    #[error("ERR MAXCOUNT must be a positive integer")]
+    MaxCountNotPositive,
+    #[error("ERR MAXSIZE must be a positive integer")]
+    MaxSizeNotPositive,
+    #[error("ERR MAXCOUNT must be greater than or equal to COUNT")]
+    MaxCountBelowCount,
+    /// An `XREADGROUP` option given to `XREAD`, such as `GROUP`.
+    #[error("ERR The {0} option is only supported by XREADGROUP. You called XREAD instead.")]
+    XReadGroupOnly(&'static str),
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
     #[error(

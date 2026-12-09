@@ -23,7 +23,7 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 use crate::config::Config;
 use crate::data::{
     idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, IdmpArg, ListEffect, Store,
-    StreamEntryId, StreamValue, Trimmed, XAdded, ZAddCompare, ZAddOnly, ZAddRules,
+    StreamEntryId, StreamValue, Trimmed, XAdded, XReadLimits, ZAddCompare, ZAddOnly, ZAddRules,
 };
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
@@ -1313,38 +1313,66 @@ impl Server {
         })
     }
 
-    // XREAD [COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
+    // XREAD [COUNT count] [MAXCOUNT maxcount] [MAXSIZE maxsize]
+    //       [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
     async fn handle_xread(&mut self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
 
         let mut args_iter = args.iter();
         let mut block_option = XReadBlockType::NoWait;
-        let mut count = None;
+        let mut limits = XReadLimits::default();
 
-        // As in Redis, the options come in any order before `STREAMS`, the
-        // last of a repeated option wins, and an option with nothing after
-        // it is not the option but an unknown word.
+        // As in Redis's `xreadCommand`, the options come in any order before
+        // `STREAMS`, the last of a repeated option wins, each value is
+        // checked as it is read, and an option with nothing after it is not
+        // the option but an unknown word. `XREADGROUP`'s options are
+        // refused by name, `NOACK` even as the last word and `GROUP` only
+        // with two words after it.
         loop {
             let Some(word) = args_iter.next() else {
                 bail!(RedisError::SyntaxError)
             };
-            if is_option(word, b"streams") && args_iter.len() > 0 {
+            let more = args_iter.len();
+            if is_option(word, b"streams") && more > 0 {
                 break;
             }
+            if is_option(word, b"noack") {
+                bail!(RedisError::XReadGroupOnly("NOACK"))
+            }
+            if is_option(word, b"group") && more >= 2 {
+                bail!(RedisError::XReadGroupOnly("GROUP"))
+            }
+            if is_option(word, b"claim") && more > 0 {
+                bail!(RedisError::XReadGroupOnly("CLAIM"))
+            }
             let value = match args_iter.next() {
-                Some(value) if is_option(word, b"block") || is_option(word, b"count") => value,
+                Some(value)
+                    if [&b"block"[..], b"count", b"maxcount", b"maxsize"]
+                        .iter()
+                        .any(|name| is_option(word, name)) =>
+                {
+                    value
+                }
                 _ => bail!(RedisError::SyntaxError),
             };
             // Bytes that are not UTF-8 are not a number either.
             let value = std::str::from_utf8(value).ok();
             if is_option(word, b"block") {
                 block_option = value.ok_or(RedisError::TimeoutNotInteger)?.parse()?;
-            } else {
-                let n = value
-                    .and_then(string2ll)
-                    .ok_or(RedisError::InvalidInteger)?;
+                continue;
+            }
+            let n = value
+                .and_then(string2ll)
+                .ok_or(RedisError::InvalidInteger)?;
+            // A limit too large for a `usize` is as good as none.
+            let positive = (n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX));
+            if is_option(word, b"count") {
                 // Redis reads a count below 1 as no limit.
-                count = usize::try_from(n).ok().filter(|&n| n > 0);
+                limits.count = positive;
+            } else if is_option(word, b"maxcount") {
+                limits.max_count = Some(positive.ok_or(RedisError::MaxCountNotPositive)?);
+            } else {
+                limits.max_size = Some(positive.ok_or(RedisError::MaxSizeNotPositive)?);
             }
         }
 
@@ -1355,6 +1383,14 @@ impl Server {
         let stream_args = args_iter.collect::<Vec<_>>();
         if stream_args.len() % 2 != 0 {
             bail!(RedisError::UnbalancedXRead)
+        }
+
+        // `MAXCOUNT` caps the whole reply, so it may not be below the cap on
+        // each stream.
+        if let (Some(max_count), Some(count)) = (limits.max_count, limits.count) {
+            if max_count < count {
+                bail!(RedisError::MaxCountBelowCount)
+            }
         }
 
         let mid = stream_args.len() / 2;
@@ -1372,7 +1408,7 @@ impl Server {
         let read = store.get_bulk_stream_entries(
             &streams,
             block_option,
-            count,
+            limits,
             self.log.before_wait(&self.config),
         );
         let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await??;

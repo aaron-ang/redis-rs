@@ -3,6 +3,7 @@ mod common;
 use common::{array, bulk, err, int, ok, simple, Client, Value};
 
 const MAX: &str = "18446744073709551615";
+const I64_MAX: &str = "9223372036854775807";
 
 async fn xadd(c: &mut Client, id: &str) -> Value {
     c.call(&["XADD", "k", id, "f", "v"]).await
@@ -586,6 +587,357 @@ async fn xread_count_limits_a_blocked_reader_woken_by_a_burst() {
         ])
     );
     reader.finish().await;
+    writer.finish().await;
+}
+
+/// `MAXCOUNT` and `MAXSIZE` limit the whole `XREAD` reply, across streams,
+/// as in Redis 8.10. Each entry here takes 31 bytes of RESP and each stream
+/// name 11, and an array of entries counts its 4-byte header only after it.
+#[tokio::test]
+async fn xread_maxcount_and_maxsize_limit_the_whole_reply_as_in_redis() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for id in ["1-0", "2-0", "3-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    for id in ["1-0", "2-0"] {
+        assert_eq!(c.call(&["XADD", "j", id, "f", "v"]).await, bulk(id));
+    }
+    let from = |key: &str, ids: &[&str]| array(vec![bulk(key), entries(ids)]);
+    let k_all = from("k", &["1-0", "2-0", "3-0"]);
+    let cases: [(&[&str], Value); 15] = [
+        // MAXCOUNT stops within a stream, and skips the streams after it.
+        (
+            &["XREAD", "MAXCOUNT", "2", "STREAMS", "k", "j", "0", "0"],
+            array(vec![from("k", &["1-0", "2-0"])]),
+        ),
+        (
+            &["XREAD", "MAXCOUNT", "4", "STREAMS", "k", "j", "0", "0"],
+            array(vec![k_all.clone(), from("j", &["1-0"])]),
+        ),
+        // With COUNT, each stream takes the lesser of COUNT and what is
+        // left of MAXCOUNT.
+        (
+            &[
+                "XREAD", "MAXCOUNT", "4", "COUNT", "2", "STREAMS", "k", "j", "0", "0",
+            ],
+            array(vec![from("k", &["1-0", "2-0"]), from("j", &["1-0", "2-0"])]),
+        ),
+        (
+            &[
+                "XREAD", "COUNT", "3", "MAXCOUNT", "3", "STREAMS", "k", "k", "0", "1-0",
+            ],
+            array(vec![k_all.clone()]),
+        ),
+        // Streams with nothing to read use none of the budget.
+        (
+            &[
+                "XREAD", "MAXCOUNT", "1", "STREAMS", "none", "k", "j", "0", "3-0", "0",
+            ],
+            array(vec![from("j", &["1-0"])]),
+        ),
+        (
+            &["XREAD", "MAXCOUNT", "1", "STREAMS", "k", "3-0"],
+            Value::NullArray,
+        ),
+        // The first entry is returned however large, and the entry that
+        // reaches MAXSIZE is included: the first entry ends at byte 42.
+        (
+            &["XREAD", "MAXSIZE", "1", "STREAMS", "k", "j", "0", "0"],
+            array(vec![from("k", &["1-0"])]),
+        ),
+        (
+            &["XREAD", "MAXSIZE", "42", "STREAMS", "k", "j", "0", "0"],
+            array(vec![from("k", &["1-0"])]),
+        ),
+        (
+            &["XREAD", "MAXSIZE", "43", "STREAMS", "k", "j", "0", "0"],
+            array(vec![from("k", &["1-0", "2-0"])]),
+        ),
+        // Two entries of `k` and their header end at byte 77. Below 78, `j`
+        // is not read; at 78 its name reaches the limit, so it answers with
+        // no entries; at 89 it fits one.
+        (
+            &[
+                "XREAD", "COUNT", "2", "MAXSIZE", "77", "STREAMS", "k", "j", "0", "0",
+            ],
+            array(vec![from("k", &["1-0", "2-0"])]),
+        ),
+        (
+            &[
+                "XREAD", "COUNT", "2", "MAXSIZE", "78", "STREAMS", "k", "j", "0", "0",
+            ],
+            array(vec![from("k", &["1-0", "2-0"]), from("j", &[])]),
+        ),
+        (
+            &[
+                "XREAD", "COUNT", "2", "MAXSIZE", "89", "STREAMS", "k", "j", "0", "0",
+            ],
+            array(vec![from("k", &["1-0", "2-0"]), from("j", &["1-0"])]),
+        ),
+        // The last of a repeated option counts, in any case and order.
+        (
+            &[
+                "XREAD", "maxcount", "1", "MaxCount", "5", "STREAMS", "k", "j", "0", "0",
+            ],
+            array(vec![k_all.clone(), from("j", &["1-0", "2-0"])]),
+        ),
+        (
+            &[
+                "XREAD", "maxsize", "1000", "BLOCK", "10", "maxcount", "1", "STREAMS", "k", "0",
+            ],
+            array(vec![from("k", &["1-0"])]),
+        ),
+        (
+            &[
+                "XREAD", "MAXSIZE", I64_MAX, "MAXCOUNT", I64_MAX, "STREAMS", "k", "0",
+            ],
+            array(vec![k_all]),
+        ),
+    ];
+    for (cmd, reply) in cases {
+        assert_eq!(c.call(cmd).await, reply, "{cmd:?}");
+    }
+    c.finish().await;
+}
+
+/// Inside a transaction, the replies before `XREAD`'s do not count toward
+/// its MAXSIZE, as in Redis.
+#[tokio::test]
+async fn xread_maxsize_in_a_transaction_counts_only_its_own_reply() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for id in ["1-0", "2-0", "3-0"] {
+        assert_eq!(xadd(&mut c, id).await, bulk(id));
+    }
+    // The first entry ends at byte 42, so a MAXSIZE of 43 takes two.
+    c.send_many(&[
+        &["MULTI"],
+        &["XRANGE", "k", "-", "+"],
+        &["XREAD", "MAXSIZE", "43", "STREAMS", "k", "0"],
+        &["EXEC"],
+    ])
+    .await;
+    let queued = simple("QUEUED");
+    assert_eq!(
+        c.replies(4).await,
+        [
+            ok(),
+            queued.clone(),
+            queued,
+            array(vec![
+                entries(&["1-0", "2-0", "3-0"]),
+                array(vec![array(vec![bulk("k"), entries(&["1-0", "2-0"])])]),
+            ]),
+        ]
+    );
+    c.finish().await;
+}
+
+/// `XREAD` checks `MAXCOUNT` and `MAXSIZE` as Redis does.
+#[tokio::test]
+async fn xread_rejects_bad_limits_as_in_redis() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(xadd(&mut c, "1-0").await, bulk("1-0"));
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    let not_integer = err("ERR value is not an integer or out of range");
+    let max_count = err("ERR MAXCOUNT must be a positive integer");
+    let max_size = err("ERR MAXSIZE must be a positive integer");
+    let below_count = err("ERR MAXCOUNT must be greater than or equal to COUNT");
+    let unbalanced = err(
+        "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified.",
+    );
+    let cases: [(&[&str], Value); 17] = [
+        (
+            &["XREAD", "MAXCOUNT", "0", "STREAMS", "k", "0"],
+            max_count.clone(),
+        ),
+        (
+            &["XREAD", "MAXCOUNT", "-1", "STREAMS", "k", "0"],
+            max_count.clone(),
+        ),
+        (
+            &["XREAD", "MAXSIZE", "0", "STREAMS", "k", "0"],
+            max_size.clone(),
+        ),
+        (&["XREAD", "MAXSIZE", "-1", "STREAMS", "k", "0"], max_size),
+        (
+            &["XREAD", "MAXCOUNT", "x", "STREAMS", "k", "0"],
+            not_integer.clone(),
+        ),
+        (
+            &["XREAD", "MAXSIZE", "1.5", "STREAMS", "k", "0"],
+            not_integer.clone(),
+        ),
+        (
+            &[
+                "XREAD",
+                "MAXCOUNT",
+                "9223372036854775808",
+                "STREAMS",
+                "k",
+                "0",
+            ],
+            not_integer.clone(),
+        ),
+        // A missing value takes the next word as the value.
+        (
+            &["XREAD", "MAXCOUNT", "STREAMS", "k", "0"],
+            not_integer.clone(),
+        ),
+        (&["XREAD", "COUNT", "1", "MAXSIZE"], err("ERR syntax error")),
+        // Each value is checked as it is read, so the last word does not
+        // save a bad one before it.
+        (
+            &[
+                "XREAD", "MAXCOUNT", "0", "MAXCOUNT", "5", "STREAMS", "k", "0",
+            ],
+            max_count.clone(),
+        ),
+        (
+            &[
+                "XREAD", "MAXCOUNT", "5", "MAXCOUNT", "0", "STREAMS", "k", "0",
+            ],
+            max_count.clone(),
+        ),
+        (
+            &["XREAD", "MAXCOUNT", "0", "BLOCK", "x", "STREAMS", "k", "0"],
+            max_count,
+        ),
+        (
+            &["XREAD", "BLOCK", "x", "MAXCOUNT", "0", "STREAMS", "k", "0"],
+            err("ERR timeout is not an integer or out of range"),
+        ),
+        // MAXCOUNT below COUNT is refused after the stream list is checked
+        // and before any key is looked at.
+        (
+            &["XREAD", "MAXCOUNT", "2", "COUNT", "3", "STREAMS", "k", "0"],
+            below_count.clone(),
+        ),
+        (
+            &["XREAD", "COUNT", "3", "MAXCOUNT", "2", "STREAMS", "s", "x"],
+            below_count,
+        ),
+        (
+            &["XREAD", "COUNT", "3", "MAXCOUNT", "2", "STREAMS", "k"],
+            unbalanced,
+        ),
+        // A COUNT below 1 is no limit, so any MAXCOUNT is above it.
+        (
+            &["XREAD", "COUNT", "-5", "MAXCOUNT", "1", "STREAMS", "k", "0"],
+            array(vec![array(vec![bulk("k"), entries(&["1-0"])])]),
+        ),
+    ];
+    for (cmd, reply) in cases {
+        assert_eq!(c.call(cmd).await, reply, "{cmd:?}");
+    }
+    c.finish().await;
+}
+
+/// `XREAD` names the options only `XREADGROUP` takes, as Redis does, in
+/// argument order.
+#[tokio::test]
+async fn xread_names_the_options_only_xreadgroup_takes() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    let group_only = |option: &str| {
+        err(&format!(
+            "ERR The {option} option is only supported by XREADGROUP. You called XREAD instead."
+        ))
+    };
+    let cases: [(&[&str], Value); 10] = [
+        (
+            &["XREAD", "GROUP", "g", "c", "STREAMS", "k", "0"],
+            group_only("GROUP"),
+        ),
+        (
+            &["XREAD", "group", "g", "STREAMS", "k", "0"],
+            group_only("GROUP"),
+        ),
+        (
+            &["XREAD", "NOACK", "STREAMS", "k", "0"],
+            group_only("NOACK"),
+        ),
+        (&["XREAD", "COUNT", "1", "NOACK"], group_only("NOACK")),
+        (
+            &["XREAD", "CLAIM", "5", "STREAMS", "k", "0"],
+            group_only("CLAIM"),
+        ),
+        (&["XREAD", "COUNT", "1", "CLAIM", "x"], group_only("CLAIM")),
+        // GROUP needs two words after it, and CLAIM one, to be the option.
+        (
+            &["XREAD", "COUNT", "1", "GROUP", "g"],
+            err("ERR syntax error"),
+        ),
+        (&["XREAD", "COUNT", "1", "CLAIM"], err("ERR syntax error")),
+        (
+            &["XREAD", "MAXCOUNT", "0", "NOACK", "STREAMS", "k", "0"],
+            err("ERR MAXCOUNT must be a positive integer"),
+        ),
+        (
+            &["XREAD", "x", "NOACK", "STREAMS", "k", "0"],
+            err("ERR syntax error"),
+        ),
+    ];
+    for (cmd, reply) in cases {
+        assert_eq!(c.call(cmd).await, reply, "{cmd:?}");
+    }
+    c.finish().await;
+}
+
+/// Readers blocked with MAXCOUNT or MAXSIZE and woken by several entries
+/// at once, as a transaction adds them, get what the limits allow across
+/// streams, as in Redis.
+#[tokio::test]
+async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
+    let port = common::start_server(None);
+    let mut by_count = Client::connect(port).await;
+    let mut by_size = Client::connect(port).await;
+    let mut writer = Client::connect(port).await;
+    by_count
+        .send(&[
+            "XREAD", "MAXCOUNT", "4", "BLOCK", "0", "STREAMS", "k", "j", "$", "$",
+        ])
+        .await;
+    by_size
+        .send(&[
+            "XREAD", "MAXSIZE", "1", "BLOCK", "0", "STREAMS", "k", "j", "$", "$",
+        ])
+        .await;
+    // Read from `$`, a read that ran only after the transaction would wait
+    // for later entries, and never reply: a reply proves the transaction
+    // woke the reader.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["MULTI"],
+            &["XADD", "k", "1-0", "f", "v"],
+            &["XADD", "k", "2-0", "f", "v"],
+            &["XADD", "k", "3-0", "f", "v"],
+            &["XADD", "j", "1-0", "f", "v"],
+            &["XADD", "j", "2-0", "f", "v"],
+            &["EXEC"],
+        ])
+        .await;
+    let replies = writer.replies(7).await;
+    assert_eq!(
+        replies[6],
+        array(["1-0", "2-0", "3-0", "1-0", "2-0"].map(bulk).to_vec())
+    );
+    assert_eq!(
+        by_count.reply().await,
+        array(vec![
+            array(vec![bulk("k"), entries(&["1-0", "2-0", "3-0"])]),
+            array(vec![bulk("j"), entries(&["1-0"])]),
+        ])
+    );
+    assert_eq!(
+        by_size.reply().await,
+        array(vec![array(vec![bulk("k"), entries(&["1-0"])])])
+    );
+    by_count.finish().await;
+    by_size.finish().await;
     writer.finish().await;
 }
 
