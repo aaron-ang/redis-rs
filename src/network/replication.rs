@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ahash::RandomState;
@@ -8,9 +9,9 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use strum::Display;
 use tokio::sync::{mpsc, Notify};
-use tokio::time::{sleep_until, timeout, Instant};
+use tokio::time::{sleep, timeout};
 
-use super::io_threads::ClientConn;
+use super::io_threads::{clock, ClientConn, ConnWriter};
 use super::request::Request;
 
 #[derive(Clone, PartialEq, Display)]
@@ -99,7 +100,7 @@ impl ReplicationHub {
     ///
     /// # Errors
     /// Returns an error if the write fails or stalls.
-    pub async fn write_to_replica(&self, conn: &mut ClientConn, bytes: &[u8]) -> Result<()> {
+    pub async fn write_to_replica(&self, conn: &mut ConnWriter<'_>, bytes: &[u8]) -> Result<()> {
         /// Small enough that a reading replica finishes each piece well
         /// within the timeout.
         const PIECE: usize = 64 * 1024;
@@ -184,7 +185,8 @@ impl ReplicationHub {
     /// sent: forward the stream to it and record its acknowledgements.
     ///
     /// # Errors
-    /// Returns an error if writing to the replica fails.
+    /// Returns an error if writing to the replica fails, if it sends
+    /// nothing for the replica timeout, or if the hub drops it.
     pub async fn run_replica(
         &self,
         conn: &mut ClientConn,
@@ -200,39 +202,51 @@ impl ReplicationHub {
         result
     }
 
-    async fn forward(&self, conn: &mut ClientConn, id: usize, mut feed: ReplicaFeed) -> Result<()> {
-        let mut acks = Vec::new();
-        // Replicas acknowledge every second, as in Redis, where anything a
-        // replica sends counts as a sign of life.
-        let mut deadline = Instant::now() + self.timeout;
-        loop {
-            tokio::select! {
-                // What arrived during a long write is read before the
-                // deadline is checked, and the deadline before more writes,
-                // so a steady stream cannot hide a silent replica.
-                biased;
-                read = conn.read_requests(&mut acks) => {
-                    if let Err(e) = read {
-                        eprintln!("Error reading ACK: {e}");
-                        return Ok(());
-                    }
-                    deadline = Instant::now() + self.timeout;
-                    self.record_acks(id, &acks);
+    async fn forward(&self, conn: &mut ClientConn, id: usize, feed: ReplicaFeed) -> Result<()> {
+        let ReplicaFeed { mut rx, state } = feed;
+        let (mut reader, mut writer) = conn.split();
+        // As in Redis, any bytes a replica sends are a sign of life, even
+        // the newlines it sends while it loads its snapshot. It also
+        // acknowledges every second.
+        let Ok(heard) = reader.track_reads() else {
+            // Closed already, like a read error below.
+            return Ok(());
+        };
+        let reading = async {
+            let mut acks = Vec::new();
+            loop {
+                if let Err(e) = reader.read_requests(&mut acks).await {
+                    eprintln!("Error reading ACK: {e}");
+                    return;
                 }
-                () = sleep_until(deadline) => {
-                    bail!("Replica timed out: nothing received for {:?}", self.timeout);
-                }
-                maybe_msg = feed.rx.recv() => {
-                    let Some(msg) = maybe_msg else {
-                        return Ok(());
-                    };
-                    feed.state.queued.set(feed.state.queued.get() - msg.len());
-                    tokio::select! {
-                        written = self.write_to_replica(conn, &msg) => written?,
-                        () = feed.state.dropped.notified() => bail!("Replica dropped: too much queued"),
-                    }
-                }
+                self.record_acks(id, &acks);
             }
+        };
+        let silence = async {
+            let limit = u64::try_from(self.timeout.as_nanos()).unwrap_or(u64::MAX);
+            loop {
+                let silent = clock().saturating_sub(heard.load(Ordering::Relaxed));
+                if silent >= limit {
+                    return;
+                }
+                sleep(Duration::from_nanos(limit - silent)).await;
+            }
+        };
+        let writing = async {
+            while let Some(msg) = rx.recv().await {
+                state.queued.set(state.queued.get() - msg.len());
+                self.write_to_replica(&mut writer, &msg).await?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            // What arrived is read before the deadline is checked, which
+            // holds during a write too, as reads do not wait for writes.
+            biased;
+            () = reading => Ok(()),
+            () = silence => bail!("Replica timed out: nothing received for {:?}", self.timeout),
+            () = state.dropped.notified() => bail!("Replica dropped: too much queued"),
+            written = writing => written,
         }
     }
 
