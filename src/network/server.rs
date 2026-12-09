@@ -18,7 +18,6 @@ use tokio::{
     net::TcpListener,
     time::{timeout, Duration},
 };
-use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
 use crate::data::{
@@ -33,6 +32,7 @@ use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 use super::args::{arg_str, check_arity, name_arity_error, parse_score, Args};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{clock, ClientConn, IoThreads};
+use super::pubsub::{Event, Subscriber};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
@@ -54,7 +54,7 @@ enum ClientMode {
         aborted: bool,
     },
     Subscribed {
-        subscriptions: StreamMap<String, BroadcastStream<String>>,
+        subscriber: Subscriber,
     },
 }
 
@@ -68,6 +68,9 @@ enum Response {
     Static(&'static [u8]),
     /// Several top-level replies, e.g. one per channel for SUBSCRIBE.
     Many(Vec<Value>),
+    /// Encoded messages a subscriber had waiting, then the reply that
+    /// ended some of its subscriptions.
+    Messages(Vec<u8>, Box<Response>),
     /// One array of replies, for EXEC.
     Array(Vec<Response>),
     /// The reply of a command inside EXEC that appended to the AOF.
@@ -108,6 +111,10 @@ impl Response {
                 for value in &values {
                     out.push_value(value);
                 }
+            }
+            Response::Messages(messages, reply) => {
+                out.extend_from_slice(&messages);
+                reply.encode(out, aof_error);
             }
             Response::Array(replies) => {
                 out.push_array_header(replies.len());
@@ -266,17 +273,14 @@ impl Server {
     pub async fn handle_conn(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
-            let read = if let ClientMode::Subscribed { subscriptions } = &mut self.mode {
+            let read = if let ClientMode::Subscribed { subscriber } = &self.mode {
                 // Also forward messages from subscribed channels.
                 tokio::select! {
-                    Some((channel, msg)) = subscriptions.next() => {
-                        if let Ok(msg) = msg {
-                            let response = Value::Array(vec![
-                                Value::Bulk("message".into()),
-                                Value::Bulk(channel),
-                                Value::Bulk(msg),
-                            ]);
-                            self.conn.write_value(&response).await?;
+                    event = subscriber.next() => {
+                        // One chunk at a time, so requests are still read
+                        // while messages keep coming.
+                        if !self.forward_messages(&event, 1).await? {
+                            return Ok(());
                         }
                         continue;
                     }
@@ -288,6 +292,14 @@ impl Server {
             if let Err(e) = read {
                 self.report_read_error(&e).await;
                 break;
+            }
+            // Messages published before these requests were read go first,
+            // as Redis has already added them to the client's output.
+            if let ClientMode::Subscribed { subscriber } = &self.mode {
+                let queued = subscriber.queued();
+                if !self.forward_messages(&Event::Ready, queued).await? {
+                    return Ok(());
+                }
             }
 
             if requests.len() > 1 {
@@ -340,10 +352,58 @@ impl Server {
             // Before the batch ends, so the next is parsed with the
             // limits for a client that has authenticated, or not.
             self.conn.state().set_authenticated(self.authenticated);
-            self.conn.finish_batch(&mut out, &mut requests).await?;
+            if let ClientMode::Subscribed { subscriber } = &self.mode {
+                // A subscriber closed while its replies wait is closed now.
+                tokio::select! {
+                    finished = self.conn.finish_batch(&mut out, &mut requests) => {
+                        finished?;
+                        subscriber.replies_written();
+                    }
+                    () = subscriber.closed() => {
+                        self.forward_messages(&Event::Closed, 0).await?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                self.conn.finish_batch(&mut out, &mut requests).await?;
+            }
             self.response_buf = out;
         }
         Ok(())
+    }
+
+    /// Write chunks of the messages waiting for this subscriber until at
+    /// least `bytes` have gone, or none wait, unless `event` or a message
+    /// closes it, as passing its output limit does. Return whether the
+    /// connection stays open.
+    async fn forward_messages(&mut self, event: &Event, bytes: usize) -> Result<bool> {
+        let ClientMode::Subscribed { subscriber } = &self.mode else {
+            return Ok(true);
+        };
+        if let Event::Ready = event {
+            let mut left = bytes;
+            while !subscriber.is_closed() {
+                let chunk = if left == 0 {
+                    Vec::new()
+                } else {
+                    subscriber.take()
+                };
+                if chunk.is_empty() {
+                    return Ok(true);
+                }
+                let written = tokio::select! {
+                    written = self.conn.write_all(&chunk) => written,
+                    () = subscriber.closed() => break,
+                };
+                subscriber.written();
+                written?;
+                left = left.saturating_sub(chunk.len());
+            }
+        }
+        eprintln!("Client closed for overcoming of output buffer limits");
+        // As Redis frees the client, without writing what is queued.
+        self.conn.abort();
+        Ok(false)
     }
 
     /// Flush the AOF, then encode the held replies into `out`, so no reply
@@ -1097,26 +1157,23 @@ impl Server {
         let channels = args.bulks_from(0)?;
 
         if !matches!(self.mode, ClientMode::Subscribed { .. }) {
-            self.mode = ClientMode::Subscribed {
-                subscriptions: StreamMap::new(),
-            };
+            let subscriber =
+                Subscriber::new(Rc::clone(&self.config.pubsub), self.conn.unwritten_check());
+            self.mode = ClientMode::Subscribed { subscriber };
         }
-        let ClientMode::Subscribed { subscriptions } = &mut self.mode else {
+        let ClientMode::Subscribed { subscriber } = &mut self.mode else {
             unreachable!()
         };
 
         let mut replies = Vec::new();
         for channel in channels {
             // Already-subscribed channels are confirmed again, as Redis does.
-            if !subscriptions.contains_key(channel) {
-                let broadcast_rx = self.config.pubsub.subscribe(channel);
-                subscriptions.insert(channel.to_string(), BroadcastStream::new(broadcast_rx));
-            }
+            subscriber.subscribe(channel);
 
             let response = Value::Array(vec![
                 Value::Bulk("subscribe".into()),
                 Value::Bulk(channel.into()),
-                Value::Integer(i64::try_from(subscriptions.len()).unwrap_or(i64::MAX)),
+                Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
             ]);
             replies.push(response);
         }
@@ -1132,7 +1189,7 @@ impl Server {
 
     // UNSUBSCRIBE [channel [channel ...]]
     fn handle_unsubscribe(&mut self, args: &[Bytes]) -> Result<Response> {
-        let ClientMode::Subscribed { subscriptions } = &mut self.mode else {
+        let ClientMode::Subscribed { subscriber } = &mut self.mode else {
             return Ok(Value::Array(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::Null,
@@ -1144,7 +1201,7 @@ impl Server {
         let channels = args.bulks_from(0)?;
 
         let target_channels: Vec<String> = if channels.is_empty() {
-            subscriptions.keys().cloned().collect()
+            subscriber.channels().to_vec()
         } else {
             channels
                 .iter()
@@ -1154,20 +1211,35 @@ impl Server {
 
         let mut replies = Vec::new();
         for channel in target_channels {
-            subscriptions.remove(&channel);
+            subscriber.unsubscribe(&channel);
             let response = Value::Array(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::Bulk(channel),
-                Value::Integer(i64::try_from(subscriptions.len()).unwrap_or(i64::MAX)),
+                Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
             ]);
             replies.push(response);
         }
 
-        if subscriptions.is_empty() {
+        if subscriber.is_closed() {
+            // Closed for its output limit while this ran: it must not
+            // live on, least of all as a client that is not subscribed.
+            eprintln!("Client closed for overcoming of output buffer limits");
+            self.conn.abort();
+            self.hung_up = true;
+            return Ok(Response::Many(Vec::new()));
+        }
+        // Messages published before this ran go out ahead of its reply, as
+        // Redis already has them in the output buffer, so none arrives
+        // from a channel after the reply that ends its subscription.
+        let messages = subscriber.take_all();
+        if subscriber.channels().is_empty() {
             self.mode = ClientMode::Normal;
         }
-
-        Ok(Response::Many(replies))
+        if messages.is_empty() {
+            return Ok(Response::Many(replies));
+        }
+        let replies = Box::new(Response::Many(replies));
+        Ok(Response::Messages(messages, replies))
     }
 
     /// As in Redis with `replica-read-only yes`: a replica's data comes
