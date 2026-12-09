@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+};
 
 use ahash::RandomState;
 
@@ -74,6 +79,8 @@ pub struct Config {
     pub appendfsync: String,
     pub role: ReplicaType,
     pub replicaof: Option<String>,
+    /// On a replica, whether its link to the leader is up.
+    pub leader_link_up: Rc<Cell<bool>>,
     pub store: Rc<Store>,
     pub replication: Rc<ReplicationHub>,
     pub pubsub: Rc<PubSub>,
@@ -118,6 +125,7 @@ impl Config {
             store,
             role,
             replicaof,
+            leader_link_up: Rc::default(),
             replication: Rc::default(),
             pubsub: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),
