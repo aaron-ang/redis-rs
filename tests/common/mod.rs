@@ -50,6 +50,14 @@ pub fn start_server_with_encoding_held(hold: Arc<Mutex<()>>) -> u16 {
     })
 }
 
+/// Start a replica of the server on `leader_port` that gives up on a sync
+/// after `timeout` without hearing from the leader.
+pub fn start_replica_with_repl_timeout(leader_port: u16, timeout: Duration) -> u16 {
+    start(Some(leader_port), move |config| {
+        config.replication = Rc::new(ReplicationHub::new(timeout));
+    })
+}
+
 /// Start a server, letting `setup` change its config on the server's thread.
 fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
@@ -75,16 +83,8 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
                 leader_port.map(|p| format!("127.0.0.1 {p}")),
             );
             setup(&mut config);
-            if let Some(leader_port) = leader_port {
-                let leader = tokio::net::TcpStream::connect(("127.0.0.1", leader_port))
-                    .await
-                    .unwrap();
-                let mut follower = Follower::new(port, store, leader);
-                tokio::task::spawn_local(async move {
-                    if let Err(e) = follower.handle_conn().await {
-                        eprintln!("Replica stopped: {e:?}");
-                    }
-                });
+            if leader_port.is_some() {
+                tokio::task::spawn_local(Follower::new(&config).unwrap().run());
             }
             let _ = serve(listener, config, io_threads()).await;
         });

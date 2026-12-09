@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -299,6 +299,12 @@ impl ReplicationHub {
         });
     }
 
+    /// How long a replication link may make no progress: `repl-timeout`.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     #[must_use]
     pub fn offset(&self) -> usize {
         self.offset.get()
@@ -478,16 +484,7 @@ impl ReplicationHub {
                 self.record_acks(id, &acks);
             }
         };
-        let silence = async {
-            let limit = u64::try_from(self.timeout.as_nanos()).unwrap_or(u64::MAX);
-            loop {
-                let silent = clock().saturating_sub(heard.load(Ordering::Relaxed));
-                if silent >= limit {
-                    return;
-                }
-                sleep(Duration::from_nanos(limit - silent)).await;
-            }
-        };
+        let silence = silence(&heard, self.timeout);
         let writing = async {
             while let Some(msg) = rx.recv().await {
                 state.queued.set(state.queued.get() - msg.len());
@@ -524,6 +521,19 @@ impl ReplicationHub {
             replica.acked = replica.acked.max(offset);
         }
         self.acked.notify_waiters();
+    }
+}
+
+/// Complete once nothing has been heard for `limit`: `heard` holds the
+/// [`clock`] time bytes last arrived on the link.
+pub(super) async fn silence(heard: &AtomicU64, limit: Duration) {
+    let limit = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+    loop {
+        let silent = clock().saturating_sub(heard.load(Ordering::Relaxed));
+        if silent >= limit {
+            return;
+        }
+        sleep(Duration::from_nanos(limit - silent)).await;
     }
 }
 

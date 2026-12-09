@@ -1,14 +1,20 @@
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use resp::Value;
 use tokio::{net::TcpStream, time};
 
+use crate::config::Config;
 use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
 use super::aof::AofWriter;
 use super::connection::Connection;
+use super::io_threads::clock;
+use super::replication::silence;
 use super::request::Request;
 use super::server::{self, StoreCommands};
 
@@ -20,10 +26,23 @@ const ACK_INTERVAL: time::Duration = time::Duration::from_secs(1);
 /// as Redis' replication cron retries a failed handshake every second.
 const PING_RETRY: time::Duration = time::Duration::from_secs(1);
 
+/// How long to wait before connecting again once the link to the leader
+/// fails or closes, as Redis' replication cron reconnects every second.
+const RECONNECT_DELAY: time::Duration = time::Duration::from_secs(1);
+
 pub struct Follower {
     port: u16,
+    /// Leader host and port, from `replicaof`.
+    leader_addr: (String, u16),
     store: Rc<Store>,
-    leader: Connection,
+    /// Whether the link to the leader is synced and open, for
+    /// `master_link_status` in `INFO`.
+    link_up: Rc<Cell<bool>>,
+    /// How long connecting and syncing may go without hearing from the
+    /// leader: the server's replication timeout.
+    timeout: time::Duration,
+    /// Replication ID the leader last sent, once a sync has given one.
+    replid: Option<String>,
     /// Replication offset at the start of the current batch of requests.
     offset: usize,
     /// Database the leader last selected. Only database 0 is kept.
@@ -33,59 +52,128 @@ pub struct Follower {
 }
 
 impl Follower {
-    pub fn new(port: u16, store: Rc<Store>, leader_stream: TcpStream) -> Self {
+    /// A replica of the leader in `config.replicaof`.
+    ///
+    /// # Errors
+    /// Returns an error if `replicaof` is missing or not `<host> <port>`.
+    pub fn new(config: &Config) -> Result<Self> {
+        let replicaof = config.replicaof.as_deref().context("No replicaof set")?;
+        let leader_addr = parse_replicaof(replicaof)?;
         // Expired keys stay until the leader's `DEL`, as in Redis. Set here,
         // before any client runs, rather than once the task starts.
-        store.set_expiry_mode(ExpiryMode::Hide);
-        Self {
-            port,
-            store,
-            leader: Connection::new(leader_stream),
+        config.store.set_expiry_mode(ExpiryMode::Hide);
+        Ok(Self {
+            port: config.port,
+            leader_addr,
+            store: Rc::clone(&config.store),
+            link_up: Rc::clone(&config.leader_link_up),
+            timeout: config.replication.timeout(),
+            replid: None,
             offset: 0,
             db: 0,
-            aof: None,
+            aof: config.aof.clone(),
+        })
+    }
+
+    /// Replicate the leader for as long as the server runs. Whenever the
+    /// link fails or closes, connect again a second later and resync, as a
+    /// Redis replica does. Clients keep reading the store meanwhile.
+    pub async fn run(mut self) {
+        loop {
+            if let Err(e) = self.replicate().await {
+                eprintln!("Lost the link to the leader: {e:?}");
+            }
+            self.link_up.set(false);
+            time::sleep(RECONNECT_DELAY).await;
         }
     }
 
-    /// Log the leader's commands to `aof`, as a Redis replica writes the
-    /// replication stream to its AOF.
-    #[must_use]
-    pub fn with_aof(mut self, aof: Option<Rc<AofWriter>>) -> Self {
-        self.aof = aof;
-        self
-    }
-
-    /// # Errors
-    /// Returns an error if the connection to the leader fails or closes.
-    pub async fn handle_conn(&mut self) -> Result<()> {
-        self.connect_to_leader().await?;
+    /// Connect, sync, and apply the leader's stream until the link fails.
+    /// Connecting and syncing give up once the leader sends nothing for the
+    /// replication timeout, as Redis' `repl-timeout` does, so a leader that
+    /// stalls without closing is tried again.
+    async fn replicate(&mut self) -> Result<()> {
+        let limit = self.timeout;
+        let (host, port) = &self.leader_addr;
+        let stream = time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
+            .await
+            .context("Timed out connecting to the leader")?
+            .context("Connecting to the leader")?;
+        let mut leader = Connection::new(stream);
+        // Any byte is progress, even the newlines a Redis leader sends
+        // while it prepares a snapshot.
+        let heard = Arc::new(AtomicU64::new(clock()));
+        leader.split().0.track_reads(Arc::clone(&heard));
+        let resynced = tokio::select! {
+            synced = self.connect_to_leader(&mut leader) => synced?,
+            () = silence(&heard, limit) => {
+                bail!("Timed out syncing with the leader: nothing received for {limit:?}");
+            }
+        };
+        if let Some(replid) = resynced {
+            // Local work, so outside the deadline for hearing the leader.
+            self.restart_aof().await?;
+            // Only now may a later sync continue from this one: an AOF left
+            // on the old dataset must be restarted by another full resync,
+            // never extended by a partial one.
+            self.replid = Some(replid);
+        }
+        self.link_up.set(true);
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
         loop {
             tokio::select! {
-                read = self.leader.read_requests(&mut requests) => {
+                read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
+                    let start = self.offset;
                     let mut result = Ok(());
                     for request in &requests {
-                        result = self.process_request(request).await;
+                        result = self.process_request(&mut leader, start, request).await;
                         if result.is_err() {
                             break;
                         }
+                        // Past each request once it is applied, so a resync
+                        // after a failure later in the batch asks for the
+                        // rest, and applies none of it twice.
+                        self.offset = start + request.offset() + request.raw().len();
                     }
                     // Even if the link fails, the writes applied are logged.
                     self.flush_aof();
                     result?;
-                    self.offset += consumed;
+                    self.offset = start + consumed;
                 }
-                _ = ack.tick() => self.send_ack(self.offset).await?,
+                _ = ack.tick() => send_ack(&mut leader, self.offset).await?,
             }
         }
     }
 
-    async fn process_request(&mut self, request: &Request) -> Result<()> {
-        match server::extract_command(request)? {
+    /// Apply one request from a batch that started at offset `start`.
+    /// Only a failure to answer the leader is an error: a command that
+    /// fails is logged and skipped, as in Redis, since a resync would only
+    /// replay it.
+    async fn process_request(
+        &mut self,
+        leader: &mut Connection,
+        start: usize,
+        request: &Request,
+    ) -> Result<()> {
+        // Logged by name only, as Redis does: the arguments may hold data.
+        let name = String::from_utf8_lossy(request.name());
+        match server::extract_command(request) {
             // The acknowledged offset excludes the GETACK itself, as in Redis.
-            Command::ReplConf => self.send_ack(self.offset + request.offset()).await,
+            Ok(Command::ReplConf) => return send_ack(leader, start + request.offset()).await,
+            Ok(command) => {
+                if let Err(e) = self.apply(command, request) {
+                    eprintln!("Error applying {name} from the leader: {e}");
+                }
+            }
+            Err(_) => eprintln!("Unknown command {name} from the leader"),
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, command: Command, request: &Request) -> Result<()> {
+        match command {
             Command::Select => {
                 let db = request.args().first().context("SELECT without an index")?;
                 self.db = std::str::from_utf8(db)?.parse()?;
@@ -112,76 +200,72 @@ impl Follower {
         }
     }
 
-    async fn connect_to_leader(&mut self) -> Result<()> {
-        self.ping_leader().await?;
+    /// Handshake and PSYNC. Return the leader's replication ID after a
+    /// full resync, for `replicate` to adopt once the AOF is restarted.
+    async fn connect_to_leader(&mut self, leader: &mut Connection) -> Result<Option<String>> {
+        ping_leader(leader).await?;
         let port = self.port.to_string();
-        self.command(&["REPLCONF", "listening-port", &port], "OK")
-            .await?;
+        command(leader, &["REPLCONF", "listening-port", &port], "OK").await?;
         // Without `capa eof`, a Redis leader sends a length-prefixed RDB
         // rather than a diskless stream.
-        self.command(&["REPLCONF", "capa", "psync2"], "OK").await?;
-        self.full_resync().await
+        command(leader, &["REPLCONF", "capa", "psync2"], "OK").await?;
+        self.psync(leader).await
     }
 
-    /// PING the leader until it answers PONG. An error reply, such as
-    /// `MISCONF` while its AOF cannot be written, is retried a second
-    /// later, for as long as it lasts, as a Redis replica retries its
-    /// handshake.
-    async fn ping_leader(&mut self) -> Result<()> {
-        loop {
-            self.send(&["PING"]).await?;
-            let reply = self.leader.read_line().await?;
-            if reply == "+PONG" {
-                return Ok(());
-            }
-            if !reply.starts_with('-') {
-                bail!("Unexpected reply to PING: {reply}");
-            }
-            eprintln!("Error reply to PING from leader: {reply}");
-            time::sleep(PING_RETRY).await;
-        }
-    }
-
-    /// Send a command and wait for the expected simple-string reply.
-    async fn command(&mut self, parts: &[&str], expected: &str) -> Result<()> {
-        self.send(parts).await?;
-        let reply = self.leader.read_line().await?;
-        if reply.strip_prefix('+') != Some(expected) {
-            bail!("Unexpected reply to {}: {reply}", parts[0]);
-        }
-        Ok(())
-    }
-
-    async fn send(&mut self, parts: &[&str]) -> Result<()> {
-        let value = Value::Array(parts.iter().map(|p| Value::Bulk((*p).into())).collect());
-        self.leader.write_value(&value).await
-    }
-
-    /// PSYNC, then load the leader's snapshot. Commands sent after it stay
-    /// buffered for `handle_conn`.
-    async fn full_resync(&mut self) -> Result<()> {
-        self.send(&["PSYNC", "?", "-1"]).await?;
-        let reply = self.leader.read_line().await?;
-        let offset = match reply.split_ascii_whitespace().collect::<Vec<_>>()[..] {
-            ["+FULLRESYNC", _, offset] => offset.parse().context("Invalid PSYNC offset")?,
-            _ => bail!("Unexpected reply to PSYNC: {reply}"),
+    /// PSYNC, asking to continue from the offset reached so far once a sync
+    /// has given a replication ID. On a full resync, load the leader's
+    /// snapshot and return its replication ID. Commands sent after the
+    /// reply stay buffered.
+    async fn psync(&mut self, leader: &mut Connection) -> Result<Option<String>> {
+        // Like Redis, which asks for the first byte it does not have.
+        let (replid, offset) = match &self.replid {
+            Some(replid) => (replid.clone(), (self.offset + 1).to_string()),
+            None => ("?".to_owned(), "-1".to_owned()),
         };
-        let rdb = self.leader.read_rdb().await?;
-        self.store.load_rdb(&rdb)?;
-        // The old AOF holds the dataset the snapshot replaced. The new base
-        // is the dataset as loaded, without the databases it dropped, and
-        // is encoded off the command thread.
-        if let Some(aof) = self.aof.clone() {
-            let snapshot = self.store.snapshot();
-            let rdb = tokio::task::spawn_blocking(move || {
-                snapshot.into_rdb(&std::sync::atomic::AtomicBool::new(false))
-            })
-            .await??;
-            aof.restart_from_rdb(&rdb)
-                .context("Cannot start the AOF from the leader's snapshot")?;
+        send(leader, &["PSYNC", &replid, &offset]).await?;
+        let reply = leader.read_line().await?;
+        match reply.split_ascii_whitespace().collect::<Vec<_>>()[..] {
+            ["+FULLRESYNC", replid, offset] => {
+                let offset = offset.parse().context("Invalid PSYNC offset")?;
+                // From here the data and the AOF no longer match the old
+                // stream, so a failure must lead to another full resync.
+                self.replid = None;
+                let rdb = leader.read_rdb().await?;
+                self.store.load_rdb(&rdb)?;
+                self.offset = offset;
+                // A new stream starts in database 0.
+                self.db = 0;
+                return Ok(Some(replid.to_owned()));
+            }
+            // The stream goes on from the offset asked for, in the database
+            // it was in, and so does the AOF, as in Redis.
+            ["+CONTINUE"] => {}
+            // The leader's ID changed, as after a failover, but its offsets
+            // did not.
+            ["+CONTINUE", replid] => self.replid = Some(replid.to_owned()),
+            _ => bail!("Unexpected reply to PSYNC: {reply}"),
         }
-        self.offset = offset;
-        Ok(())
+        Ok(None)
+    }
+
+    /// After a full resync, start the AOF again from the dataset as
+    /// loaded: the old AOF holds the dataset the snapshot replaced. The
+    /// new base leaves out the databases the replica dropped, and is
+    /// encoded off the command thread.
+    ///
+    /// A failure drops the link, and the next attempt, a second later,
+    /// makes another full resync, which restarts the AOF again. Redis
+    /// instead exits after ten tries a second apart; retrying keeps the
+    /// replica serving reads while, for example, a full disk is cleared.
+    async fn restart_aof(&self) -> Result<()> {
+        let Some(aof) = self.aof.clone() else {
+            return Ok(());
+        };
+        let snapshot = self.store.snapshot();
+        let rdb = tokio::task::spawn_blocking(move || snapshot.into_rdb(&AtomicBool::new(false)))
+            .await??;
+        aof.restart_from_rdb(&rdb)
+            .context("Cannot start the AOF from the leader's snapshot")
     }
 
     /// Buffer a command from the leader for the AOF, as received. The
@@ -201,15 +285,84 @@ impl Follower {
             let _ = aof.flush();
         }
     }
+}
 
-    async fn send_ack(&mut self, offset: usize) -> Result<()> {
-        let offset = offset.to_string();
-        self.send(&["REPLCONF", "ACK", &offset]).await
+/// PING the leader until it answers PONG. An error reply, such as
+/// `MISCONF` while its AOF cannot be written, is retried a second later,
+/// for as long as it lasts, as a Redis replica retries its handshake.
+async fn ping_leader(leader: &mut Connection) -> Result<()> {
+    loop {
+        send(leader, &["PING"]).await?;
+        let reply = leader.read_line().await?;
+        if reply == "+PONG" {
+            return Ok(());
+        }
+        if !reply.starts_with('-') {
+            bail!("Unexpected reply to PING: {reply}");
+        }
+        eprintln!("Error reply to PING from leader: {reply}");
+        time::sleep(PING_RETRY).await;
+    }
+}
+
+/// Send a command and wait for the expected simple-string reply.
+async fn command(leader: &mut Connection, parts: &[&str], expected: &str) -> Result<()> {
+    send(leader, parts).await?;
+    let reply = leader.read_line().await?;
+    if reply.strip_prefix('+') != Some(expected) {
+        bail!("Unexpected reply to {}: {reply}", parts[0]);
+    }
+    Ok(())
+}
+
+async fn send(leader: &mut Connection, parts: &[&str]) -> Result<()> {
+    let value = Value::Array(parts.iter().map(|p| Value::Bulk((*p).into())).collect());
+    leader.write_value(&value).await
+}
+
+async fn send_ack(leader: &mut Connection, offset: usize) -> Result<()> {
+    let offset = offset.to_string();
+    send(leader, &["REPLCONF", "ACK", &offset]).await
+}
+
+/// Parse `replicaof`: `<host> <port>`. An IPv6 host may be bracketed.
+fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
+    let mut parts = replicaof.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(host), Some(port)) => {
+            let port = port.parse().context("Invalid replicaof port")?;
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            Ok((host.to_owned(), port))
+        }
+        _ => bail!("Invalid replicaof format"),
     }
 }
 
 impl StoreCommands for Follower {
     fn store(&self) -> &Store {
         &self.store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_replicaof;
+
+    #[test]
+    fn replicaof_takes_a_host_and_a_port() {
+        for (replicaof, host) in [
+            ("localhost 6379", "localhost"),
+            ("127.0.0.1 6379", "127.0.0.1"),
+            ("::1 6379", "::1"),
+            ("[::1] 6379", "::1"),
+        ] {
+            let parsed = parse_replicaof(replicaof).unwrap();
+            assert_eq!(parsed, (host.to_owned(), 6379), "{replicaof}");
+        }
+        assert!(parse_replicaof("localhost").is_err());
+        assert!(parse_replicaof("localhost port").is_err());
     }
 }
