@@ -463,6 +463,24 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
     client.finish().await;
 }
 
+/// With `always`, a duplicate `XADD` names the entry of the write before
+/// it, so when that write cannot be written, it gets the error too.
+#[tokio::test]
+async fn always_replies_misconf_to_a_duplicate_of_a_failed_xadd() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(client.call(&["PING"]).await, simple("PONG"));
+    sink.allow(0);
+    let xadd: &[&str] = &["XADD", "s", "IDMP", "p", "i", "*", "f", "v"];
+    client.send_many(&[xadd, xadd, &["PING"]]).await;
+    client
+        .expect_raw(format!("-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"))
+        .await;
+    client.finish().await;
+}
+
 /// With `always`, a blocked `BLPOP` whose pop cannot be written gets the
 /// error, as it would popping at once, and the push that served it too.
 #[tokio::test]

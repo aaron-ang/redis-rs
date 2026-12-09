@@ -6,6 +6,7 @@ use std::{cmp::Ordering, collections::VecDeque, fmt, str::FromStr, sync::Arc, ti
 
 use anyhow::{bail, Result};
 
+use super::idmp::Idmp;
 use crate::types::RedisError;
 
 /// The most entries a chunk holds. A first write after a snapshot copies a
@@ -29,6 +30,10 @@ pub struct StreamRecord {
     chunks: VecDeque<Arc<Chunk>>,
     len: usize,
     last_entry_id: StreamEntryId,
+    /// The idempotent producers of `XADD ... IDMP`, shared with clones
+    /// until written; `None` for a stream that never used them, which
+    /// holds `Idmp::default()`.
+    idmp: Option<Arc<Idmp>>,
 }
 
 impl StreamRecord {
@@ -37,6 +42,7 @@ impl StreamRecord {
             chunks: VecDeque::new(),
             len: 0,
             last_entry_id: StreamEntryId::default(),
+            idmp: None,
         }
     }
 
@@ -103,6 +109,55 @@ impl StreamRecord {
         self.add(id.parse()?, values)
     }
 
+    /// The stream's idempotent producers, if it ever had any.
+    pub(super) fn idmp(&self) -> Option<&Idmp> {
+        self.idmp.as_deref()
+    }
+
+    pub(super) fn set_idmp(&mut self, idmp: Idmp) {
+        self.idmp = Some(Arc::new(idmp));
+    }
+
+    /// The entry `pid` already added with `iid`, which `XADD ... IDMP`
+    /// returns instead of appending, counted as a duplicate. IIDs that have
+    /// expired at `now_ms`, if given, are dropped first.
+    pub fn idmp_duplicate(
+        &mut self,
+        pid: &[u8],
+        iid: &[u8],
+        now_ms: Option<u64>,
+    ) -> Option<StreamEntryId> {
+        let idmp = self.idmp.as_mut()?;
+        if let Some(now_ms) = now_ms.filter(|&now| idmp.expires_by(now)) {
+            Arc::make_mut(idmp).expire(now_ms);
+        }
+        let id = idmp.find(pid, iid)?;
+        Arc::make_mut(idmp).count_duplicate();
+        Some(id)
+    }
+
+    /// Records that `pid` appended `id` with `iid`, after dropping the IIDs
+    /// that have expired at `now_ms`.
+    pub fn idmp_record(&mut self, pid: &[u8], iid: &[u8], id: StreamEntryId, now_ms: u64) {
+        let idmp = Arc::make_mut(self.idmp.get_or_insert_with(Arc::default));
+        idmp.expire(now_ms);
+        idmp.record(pid, iid, id);
+    }
+
+    /// `XCFGSET`: see `Idmp::configure`. Returns whether anything changed.
+    pub fn idmp_configure(&mut self, duration: Option<u64>, max_size: Option<u64>) -> bool {
+        let current = self.idmp.as_deref();
+        let (now_duration, now_max_size) = current.map_or(
+            (super::idmp::DEFAULT_DURATION, super::idmp::DEFAULT_MAX_SIZE),
+            |idmp| (idmp.duration(), idmp.max_size()),
+        );
+        if duration.is_none_or(|d| d == now_duration) && max_size.is_none_or(|m| m == now_max_size)
+        {
+            return false;
+        }
+        Arc::make_mut(self.idmp.get_or_insert_with(Arc::default)).configure(duration, max_size)
+    }
+
     /// Appends an entry whose ID is after every other.
     fn push(&mut self, id: StreamEntryId, fields: StreamFields) {
         match self.chunks.back_mut() {
@@ -138,7 +193,7 @@ impl StreamRecord {
     }
 
     /// The ID of the oldest entry still in the stream.
-    fn first_id(&self) -> Option<StreamEntryId> {
+    pub(super) fn first_id(&self) -> Option<StreamEntryId> {
         Some(self.chunks.front()?.first()?.0)
     }
 
@@ -528,6 +583,40 @@ pub struct AddTrimArgs {
     pub trim: Option<Trim>,
     /// The index of the trim's threshold, which follows its `~` or `=`.
     pub trim_arg: usize,
+    /// `XADD`'s `IDMP pid iid` or `IDMPAUTO pid`.
+    pub idmp: Option<IdmpArg>,
+}
+
+/// The producer `XADD` names with `IDMP` or `IDMPAUTO`, and the IID it
+/// gives with `IDMP`; `None` for `IDMPAUTO`, which derives the IID from
+/// the entry's fields and values.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IdmpArg {
+    pub pid: String,
+    pub iid: Option<String>,
+}
+
+impl IdmpArg {
+    /// `IDMPAUTO`'s producer ID, or `IDMP`'s producer ID and IID.
+    ///
+    /// # Errors
+    /// Returns Redis' error for an empty one.
+    fn parse(args: &[&str]) -> Result<Self> {
+        match *args {
+            [""] => bail!(RedisError::IdmpAutoEmptyProducer),
+            [pid] => Ok(Self {
+                pid: pid.to_owned(),
+                iid: None,
+            }),
+            ["", _] => bail!(RedisError::IdmpEmptyProducer),
+            [_, ""] => bail!(RedisError::IdmpEmptyIid),
+            [pid, iid] => Ok(Self {
+                pid: pid.to_owned(),
+                iid: Some(iid.to_owned()),
+            }),
+            _ => unreachable!("IDMP takes two arguments, IDMPAUTO one"),
+        }
+    }
 }
 
 impl AddTrimArgs {
@@ -536,9 +625,8 @@ impl AddTrimArgs {
     /// the leader or the AOF, which takes any `LIMIT` and ignores it, since
     /// the trim it carries was rewritten to be exact.
     ///
-    /// `IDMP` and `IDMPAUTO`, which need idempotency tracking this server
-    /// does not have, are not options here, so `XADD` reads them as the ID
-    /// and fails.
+    /// `IDMP` and `IDMPAUTO` require an ID of `*`, except from the leader
+    /// or the AOF, which receive the ID the leader appended with.
     ///
     /// # Errors
     /// Returns the errors Redis does, in its order.
@@ -549,6 +637,7 @@ impl AddTrimArgs {
             no_mkstream: false,
             trim: None,
             trim_arg: 0,
+            idmp: None,
         };
         let mut approx = false;
         let mut limit = 0;
@@ -602,10 +691,20 @@ impl AddTrimArgs {
                 refs = Some(RefStrategy::Acked);
             } else if xadd && is("nomkstream") {
                 parsed.no_mkstream = true;
+            } else if xadd && ((is("idmpauto") && more > 0) || (is("idmp") && more >= 2)) {
+                if parsed.idmp.is_some() {
+                    bail!(RedisError::IdmpGivenTwice);
+                }
+                let taken = if is("idmpauto") { 1 } else { 2 };
+                parsed.idmp = Some(IdmpArg::parse(&args[i + 1..=i + taken])?);
+                i += taken;
             } else if xadd {
                 // An ID, or else not an option.
                 parsed.id_pos = i;
                 parsed.id = Some(args[i].parse()?);
+                if parsed.idmp.is_some() && !args[i].starts_with('*') && !obey {
+                    bail!(RedisError::IdmpExplicitId);
+                }
                 break;
             } else {
                 bail!(RedisError::SyntaxError);
@@ -697,7 +796,7 @@ fn parse_id(s: &str, missing_seq: u64, strict: bool, seq_star: bool) -> Result<P
 }
 
 /// `s` up to its first NUL, where Redis, reading it as a C string, stops.
-pub(super) fn until_nul(s: &str) -> &str {
+pub(crate) fn until_nul(s: &str) -> &str {
     s.split('\0').next().unwrap_or_default()
 }
 
@@ -1014,7 +1113,6 @@ mod tests {
         let errors = [
             ("k keepref keepref * f v", INVALID_ID),
             ("k maxlen", INVALID_ID),
-            ("k idmp a b * f v", INVALID_ID),
             (
                 "k maxlen ~ * f v",
                 "ERR value is not an integer or out of range",
@@ -1053,6 +1151,75 @@ mod tests {
                 "{args}"
             );
         }
+    }
+
+    #[test]
+    fn xadd_idmp_options_parse_as_redis() {
+        let idmp = |pid: &str, iid: Option<&str>| {
+            Some(IdmpArg {
+                pid: pid.into(),
+                iid: iid.map(Into::into),
+            })
+        };
+        let p = parse_args("k IdMp p i * f v", true, false).unwrap();
+        assert_eq!((p.id_pos, p.idmp), (4, idmp("p", Some("i"))));
+        let p = parse_args("k nomkstream idmpauto p maxlen 1 * f v", true, false).unwrap();
+        assert_eq!((p.id_pos, p.idmp), (6, idmp("p", None)));
+        // `IDMP` takes the next two arguments, whatever they are.
+        let p = parse_args("k idmp * * * f v", true, false).unwrap();
+        assert_eq!((p.id_pos, p.idmp), (4, idmp("*", Some("*"))));
+        // The leader and the AOF send the ID the leader appended.
+        let p = parse_args("k idmp p i 5-1 f v", true, true).unwrap();
+        assert_eq!(p.id, Some(XAddId::Exact(id(5, 1))));
+
+        let errors = [
+            (
+                "k idmp p i 1-1 f v",
+                "ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs",
+            ),
+            (
+                "k idmpauto p 5-* f v",
+                "ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs",
+            ),
+            (
+                "k idmp  i * f v",
+                "ERR syntax error, IDMP requires a non-empty producer ID",
+            ),
+            (
+                "k idmp p  * f v",
+                "ERR syntax error, IDMP requires a non-empty idempotent ID",
+            ),
+            (
+                "k idmpauto  * f v",
+                "ERR syntax error, IDMPAUTO requires a non-empty producer ID",
+            ),
+            (
+                "k idmp p i idmp p j * f v",
+                "ERR syntax error, IDMP/IDMPAUTO specified multiple times",
+            ),
+            (
+                "k idmpauto p idmp p i * f v",
+                "ERR syntax error, IDMP/IDMPAUTO specified multiple times",
+            ),
+            // Too few arguments left to be options, so read as the ID.
+            ("k idmp p", INVALID_ID),
+            ("k idmpauto", INVALID_ID),
+            // `IDMP p *` takes `*` as the IID, then `f` as the ID.
+            ("k idmp p * f v", INVALID_ID),
+            ("k idmp p i *a f v", INVALID_ID),
+        ];
+        for (args, expected) in errors {
+            assert_eq!(
+                parse_args(args, true, false).unwrap_err(),
+                expected,
+                "{args}"
+            );
+        }
+        // Not options of `XTRIM`.
+        assert_eq!(
+            parse_args("k idmpauto p maxlen 1", false, false).unwrap_err(),
+            "ERR syntax error"
+        );
     }
 
     #[test]

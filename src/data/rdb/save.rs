@@ -12,13 +12,17 @@ use anyhow::{Context, Result};
 
 use super::{
     AUX, EOF, EXPIRETIME_MS, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS, TYPE_LIST,
-    TYPE_STREAM_LISTPACKS, TYPE_STRING, TYPE_ZSET_2,
+    TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING, TYPE_ZSET_2,
 };
+use crate::data::idmp::Idmp;
 use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
 use crate::data::{Entry, Value};
 
-/// Version 11 is the newest that every type written here belongs to.
+/// Version 11 is the newest that every type written here belongs to, but
+/// for a stream with idempotent-producer state, which needs a type that
+/// only Redis 8.6 and later read. Redis checks only that the version is
+/// not newer than its own, so the header can stay at 11.
 const HEADER: &[u8] = b"REDIS0011";
 
 /// Limits on one stream node, as Redis' defaults `stream-node-max-entries`
@@ -54,6 +58,7 @@ pub(in crate::data) fn save(
             Value::String(_) => TYPE_STRING,
             Value::List(_) => TYPE_LIST,
             Value::SortedSet(_) => TYPE_ZSET_2,
+            Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
             Value::Stream(_) => TYPE_STREAM_LISTPACKS,
         };
         w.write_all(&[value_type])?;
@@ -111,8 +116,18 @@ fn write_sorted_set(w: &mut impl Write, set: &SortedSetRecord) -> Result<()> {
     Ok(())
 }
 
+/// The stream's idempotent-producer state, unless it is what a stream that
+/// never used it holds, which the older stream type implies.
+fn idmp_state(stream: &StreamRecord) -> Option<&Idmp> {
+    stream.idmp().filter(|idmp| !idmp.is_default())
+}
+
 /// Nodes keyed by their first entry's ID, then the length, the last ID, and
-/// no consumer groups.
+/// no consumer groups. A stream with idempotent-producer state is written
+/// as type `TYPE_STREAM_LISTPACKS_4`, which also holds the first ID, the
+/// greatest deleted ID and the count of entries ever added: here the
+/// oldest entry's ID, `0-0` and the length, as Redis assumes when it loads
+/// the older type. Then come every IID the state holds.
 fn write_stream(w: &mut impl Write, stream: &StreamRecord) -> Result<()> {
     let entries: Vec<_> = stream.entries().collect();
     let mut nodes = Vec::new();
@@ -129,10 +144,48 @@ fn write_stream(w: &mut impl Write, stream: &StreamRecord) -> Result<()> {
         write_string(w, &node)?;
     }
     write_len(w, entries.len())?;
-    let (ms, seq) = stream.last_entry_id().parts();
+    write_id(w, stream.last_entry_id())?;
+    let idmp = idmp_state(stream);
+    if idmp.is_some() {
+        write_id(w, stream.first_id().unwrap_or_default())?;
+        write_id(w, StreamEntryId::default())?;
+        write_len(w, entries.len())?;
+    }
+    write_len(w, 0)?;
+    if let Some(idmp) = idmp {
+        write_idmp(w, idmp)?;
+    }
+    Ok(())
+}
+
+fn write_id(w: &mut impl Write, id: StreamEntryId) -> Result<()> {
+    let (ms, seq) = id.parts();
     write_u64(w, ms)?;
-    write_u64(w, seq)?;
-    write_len(w, 0)
+    write_u64(w, seq)
+}
+
+/// As Redis' `rdbSaveStreamIdmpEntries` and the fields around it: the
+/// configuration, each producer's IIDs with their entries, oldest first,
+/// then the counters. Unlike Redis, which drops the IIDs that have expired
+/// by the clock, every IID still held is written: a replica, whose IIDs
+/// expire by the leader's entries, still finds one the clock expired, and
+/// a replica synced from its snapshot must find it too. Redis drops them
+/// as it loads.
+fn write_idmp(w: &mut impl Write, idmp: &Idmp) -> Result<()> {
+    write_u64(w, idmp.duration())?;
+    write_u64(w, idmp.max_size())?;
+    let producers = idmp.producers();
+    write_len(w, producers.len())?;
+    for (pid, iids) in producers {
+        write_string(w, pid)?;
+        write_len(w, iids.len())?;
+        for (iid, id) in iids {
+            write_string(w, iid)?;
+            write_id(w, id)?;
+        }
+    }
+    write_u64(w, idmp.added())?;
+    write_u64(w, idmp.duplicates())
 }
 
 /// The listpack of one node, holding entries from the start of `entries`

@@ -53,7 +53,7 @@ fn expiring_rdb(at: SystemTime) -> Vec<u8> {
         for id in ids {
             let fields = vec![("f".to_owned(), "v".to_owned())];
             store
-                .xadd_with(key, id.parse().unwrap(), fields, false, None)
+                .xadd_with(key, id.parse().unwrap(), fields, false, None, None)
                 .unwrap();
         }
     }

@@ -12,7 +12,7 @@ mod save;
 
 pub(super) use save::save;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -22,6 +22,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 
 use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64, read_utf8};
 use self::packed::{listpack, ziplist, Element};
+use super::idmp::{self, Idmp};
 use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord};
@@ -256,10 +257,15 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
         read_len(r)? == 0,
         "stream consumer groups are not supported"
     );
+    let mut stream = StreamRecord::from_entries(entries, last_id)?;
     if value_type >= TYPE_STREAM_LISTPACKS_4 {
-        skip_idempotency_records(r)?;
+        let idmp = read_idmp(r)?;
+        // Redis writes this section for every stream, used or not.
+        if !idmp.is_default() {
+            stream.set_idmp(idmp);
+        }
     }
-    StreamRecord::from_entries(entries, last_id)
+    Ok(stream)
 }
 
 fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {
@@ -322,21 +328,48 @@ fn read_stream_node(
     Ok(())
 }
 
-/// Idempotent-producer (IDMP) records only deduplicate `XADD`s with
-/// an IID, which redis-rs does not implement, so they are read and dropped.
-fn skip_idempotency_records<R: Read>(r: &mut R) -> Result<()> {
-    let _duration = read_u64(r)?;
-    let _max_entries = read_u64(r)?;
+/// A stream's idempotent producers (IDMP), as Redis' `rdbLoadStreamIdmpEntries`
+/// reads them: the configuration, each producer's IIDs with their entries,
+/// then the counters.
+///
+/// Unlike Redis, IIDs that have expired by the clock are kept: they expire
+/// by the rule of the writes that follow, the clock for a client's and the
+/// entries' time for the leader's or the AOF's. A replica loading its
+/// leader's snapshot, or the base of an AOF, must keep every IID the
+/// leader still had then, however long the transfer took, or it would
+/// append an entry for a duplicate the leader then sends.
+fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
+    let duration = read_u64(r)?;
+    let max_size = read_u64(r)?;
+    ensure!(
+        idmp::DURATION_RANGE.contains(&duration),
+        "Stream IDMP duration {duration} out of range"
+    );
+    ensure!(
+        idmp::MAX_SIZE_RANGE.contains(&max_size),
+        "Stream IDMP maxsize {max_size} out of range"
+    );
+    let mut producers = Vec::new();
+    let mut seen = HashSet::new();
     for _ in 0..read_len(r)? {
-        read_bytes(r)?; // Producer ID.
+        let pid = read_bytes(r)?;
+        // As Redis, which fails to insert the producer a second time.
+        ensure!(seen.insert(pid.clone()), "Stream IDMP producer repeated");
+        let mut iids = Vec::new();
         for _ in 0..read_len(r)? {
-            read_bytes(r)?; // IID.
-            read_stream_id(r)?;
+            iids.push((read_bytes(r)?, read_stream_id(r)?));
+        }
+        producers.push((pid, iids));
+    }
+    let added = read_u64(r)?;
+    let duplicates = read_u64(r)?;
+    let mut idmp = Idmp::with_config(duration, max_size, added, duplicates);
+    for (pid, iids) in producers {
+        for (iid, id) in iids {
+            idmp.load(&pid, &iid, id);
         }
     }
-    let _iids_added = read_u64(r)?;
-    let _iids_duplicates = read_u64(r)?;
-    Ok(())
+    Ok(idmp)
 }
 
 #[cfg(test)]
@@ -453,6 +486,67 @@ mod tests {
             .xrange(StreamEntryId::default(), StreamEntryId::MAX, false)
             .is_empty());
         assert_eq!(s3.last_entry_id(), StreamEntryId::new(5, 1));
+    }
+
+    /// Written by redis-server 8.12; see `tests/fixtures/make-idmp-rdb.sh`.
+    const IDMP: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/redis-8.12-idmp.rdb"
+    ));
+
+    /// What the IDMP fixture holds, however it was loaded.
+    fn check_idmp_fixture(entries: &HashMap<String, Entry>) {
+        let s = stream(entries, "s");
+        assert_eq!(s.len(), 6);
+        let idmp = s.idmp().expect("s has IDMP state");
+        assert_eq!((idmp.duration(), idmp.max_size()), (1, 50));
+        assert_eq!((idmp.added(), idmp.duplicates()), (4, 1));
+        let future = |seq| StreamEntryId::new(4_000_000_000_000, seq);
+        // The IID stamped with the clock when the file was written is
+        // kept, to expire on the next write.
+        let old = idmp.find(b"old", b"i0").expect("old/i0 is kept");
+        assert!(old.parts().0 < 4_000_000_000_000);
+        assert!(idmp.expires_by(idmp::now_ms()));
+        assert_eq!(idmp.find(b"p1", b"i1"), Some(future(1)));
+        assert_eq!(idmp.find(b"p1", b"i2"), Some(future(2)));
+        // `IDMPAUTO`'s IID matches Redis', in any order of the pairs.
+        let iid = idmp::auto_iid([(&b"b"[..], &b"2"[..]), (b"a", b"1")]);
+        assert_eq!(idmp.find(b"p2", &iid), Some(future(3)));
+        assert_eq!(idmp.producers().len(), 3);
+
+        let t = stream(entries, "t");
+        let idmp = t.idmp().expect("t has IDMP config");
+        assert_eq!((idmp.duration(), idmp.max_size()), (100, 7));
+        assert_eq!(idmp.producers().len(), 0);
+    }
+
+    #[test]
+    fn loads_idempotent_producers_from_redis() {
+        let entries = load(IDMP).unwrap();
+        check_idmp_fixture(&entries);
+        // A stream that never used IDMP holds no state.
+        let all = load(ALL_TYPES).unwrap();
+        assert!(stream(&all, "s1").idmp().is_none());
+    }
+
+    #[test]
+    fn a_repeated_idmp_producer_is_corrupt() {
+        // Duration and maxsize 1, then two producers "p", each with IID
+        // "i" at 1-0, then both counters 0.
+        let producer = [1, b'p', 1, 1, b'i', 1, 0];
+        let section = [&[1, 1, 2][..], &producer, &producer, &[0, 0]].concat();
+        assert!(read_idmp(&mut &section[..]).is_err());
+        let section = [&[1, 1, 1][..], &producer, &[0, 0]].concat();
+        let idmp = read_idmp(&mut &section[..]).unwrap();
+        assert_eq!(idmp.find(b"p", b"i"), Some(StreamEntryId::new(1, 0)));
+    }
+
+    #[test]
+    fn idempotent_producers_round_trip() {
+        let entries = load(IDMP).unwrap();
+        let mut rdb = Vec::new();
+        save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e)), None).unwrap();
+        check_idmp_fixture(&load(&rdb[..]).unwrap());
     }
 
     #[test]

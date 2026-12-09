@@ -10,7 +10,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use super::db::Value;
+use super::{db::Value, idmp::Idmp};
 
 /// Values that cost more than this many frees to drop go to the helper
 /// thread. Below it, the hand-off costs about as much as the drop. This is
@@ -108,7 +108,7 @@ pub(super) fn free_effort(value: &Value) -> usize {
         Value::String(_) => 1,
         Value::List(list) => list.len(),
         Value::SortedSet(set) => usize::try_from(set.len()).unwrap_or(usize::MAX),
-        Value::Stream(stream) => stream.len(),
+        Value::Stream(stream) => stream.len() + stream.idmp().map_or(0, Idmp::iid_count),
     }
 }
 
