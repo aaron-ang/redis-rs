@@ -278,6 +278,12 @@ async fn idmp_writes_propagate_as_appended() {
 
     c.call(&["XADD", "s", "IDMP", "p", "i", "*", "f", "v"])
         .await;
+    // A transaction holding only a duplicate changes nothing, so, like
+    // any other that writes nothing, it sends nothing.
+    c.call(&["MULTI"]).await;
+    c.call(&["XADD", "s", "IDMP", "p", "i", "*", "f", "v"])
+        .await;
+    assert_eq!(c.call(&["EXEC"]).await, Value::Array(vec![bulk(&id)]));
     c.call(&["XCFGSET", "s", "IDMP-MAXSIZE", "100"]).await;
     c.call(&["XCFGSET", "s", "IDMP-MAXSIZE", "7"]).await;
     // The next frame is the change, not the duplicate or the no-op.
