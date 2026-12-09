@@ -22,9 +22,9 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 use crate::config::Config;
 use crate::data::{ListEffect, Store, StreamValue, XAddId};
 use crate::geo::{encode, is_valid_coordinate};
-use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
+use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
-use super::args::{arg_str, parse_score, Args};
+use super::args::{arg_str, check_arity, name_arity_error, parse_score, Args};
 use super::connection::Connection;
 use super::io_threads::{ClientConn, IoThreads};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
@@ -332,9 +332,16 @@ impl Server {
 
     /// Run one command, turning a failure into an error reply.
     async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
+        let args = request.args();
         let response = match command {
-            Ok(command) => self.process(command, request).await,
-            Err(e) => Err(e),
+            Ok(command) => match check_arity(command, args) {
+                Ok(()) => self
+                    .process(command, request)
+                    .await
+                    .map_err(|e| name_arity_error(e, command, args)),
+                Err(e) => Err(self.reject(Some(command), e)),
+            },
+            Err(e) => Err(self.reject(None, e)),
         };
         // As in Redis, blocked clients are served once the command, or the
         // whole transaction, has run, with what their keys hold then.
@@ -346,6 +353,27 @@ impl Server {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
         })
+    }
+
+    /// Refuse a command that does not exist, or has the wrong number of
+    /// arguments, as Redis' `rejectCommand` does: an open transaction is
+    /// marked to fail at EXEC, and a malformed EXEC discards it.
+    fn reject(&mut self, command: Option<Command>, error: anyhow::Error) -> anyhow::Error {
+        if let ClientMode::Transaction { aborted, .. } = &mut self.mode {
+            *aborted = true;
+        }
+        if command == Some(Command::Exec) {
+            // As Redis' `discardTransaction`: a subscribed client stays so.
+            if matches!(self.mode, ClientMode::Transaction { .. }) {
+                self.mode = ClientMode::Normal;
+                self.conn.set_queued(0);
+            }
+            self.clear_watches();
+            let reason = error.to_string();
+            let reason = reason.strip_prefix("ERR ").unwrap_or(&reason);
+            return anyhow::anyhow!("EXECABORT Transaction discarded because of: {reason}");
+        }
+        error
     }
 
     /// # Errors
@@ -413,11 +441,18 @@ impl Server {
                 Command::Info => self.handle_info().into(),
                 Command::Keys => self.handle_keys(args)?.into(),
                 Command::LLen => self.handle_llen(args)?.into(),
-                Command::LPop => self.handle_lpop(args)?.into(),
+                Command::LPop => {
+                    // Checked only here: replaying an older AOF or leader
+                    // applies an LPOP whose extra arguments were ignored.
+                    if args.len() > 2 {
+                        bail!(RedisError::InvalidArgument)
+                    }
+                    self.handle_lpop(args)?.into()
+                }
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
                 Command::Multi => self.handle_multi().into(),
-                Command::Ping => self.handle_ping(args).into(),
+                Command::Ping => self.handle_ping(args)?.into(),
                 Command::Publish => self.handle_publish(args)?.into(),
                 Command::PSync => Response::Replicate,
                 Command::ReplConf => Value::String("OK".into()).into(),
@@ -621,10 +656,10 @@ impl Server {
                 }
                 Ok(Value::String("OK".into()))
             }
-            _ => bail!(RedisError::UnknownCommand(
-                format!("ACL {subcommand}"),
-                QuotedArgs(vec![subcommand.to_string()])
-            )),
+            _ => bail!(
+                "ERR Unsupported ACL subcommand: {}",
+                quotable(subcommand.as_bytes()).to_ascii_uppercase()
+            ),
         }
     }
 
@@ -654,10 +689,9 @@ impl Server {
 
     // CONFIG GET parameter
     fn handle_config(&self, args: &[Bytes]) -> Result<Value> {
-        args.min_len(2)?;
-        let cmd = Command::from_str(args.bulk(0)?)?;
-        let res = match cmd {
-            Command::Get => {
+        let subcommand = args.bulk(0)?;
+        let res = match subcommand.to_ascii_lowercase().as_str() {
+            "get" => {
                 let name = args.bulk(1)?;
                 let lower = name.to_lowercase();
                 let value = match lower.as_str() {
@@ -689,7 +723,10 @@ impl Server {
                     None => Value::Array(vec![]),
                 }
             }
-            cmd => bail!("Unsupported CONFIG subcommand: {cmd}"),
+            _ => bail!(
+                "ERR Unsupported CONFIG subcommand: {}",
+                quotable(subcommand.as_bytes()).to_ascii_uppercase()
+            ),
         };
         Ok(res)
     }
@@ -743,13 +780,19 @@ impl Server {
     }
 
     // PING [message]
-    fn handle_ping(&self, args: &[Bytes]) -> Value {
+    fn handle_ping(&self, args: &[Bytes]) -> Result<Value> {
+        if args.len() > 1 {
+            bail!(RedisError::InvalidArgument)
+        }
         let message = args.first().map(|msg| Value::BufBulk(msg.to_vec()));
         if matches!(self.mode, ClientMode::Subscribed { .. }) {
             let pong = Value::Bulk("pong".into());
-            Value::Array(vec![pong, message.unwrap_or(Value::Bulk(String::new()))])
+            Ok(Value::Array(vec![
+                pong,
+                message.unwrap_or(Value::Bulk(String::new())),
+            ]))
         } else {
-            message.unwrap_or(Value::String("PONG".into()))
+            Ok(message.unwrap_or(Value::String("PONG".into())))
         }
     }
 
@@ -1234,17 +1277,8 @@ pub fn extract_command(request: &Request) -> Result<Command> {
     if let Some(command) = name.and_then(|name| Command::from_str(name).ok()) {
         return Ok(command);
     }
-    let quoted = QuotedArgs(
-        request
-            .args()
-            .iter()
-            .map(|arg| String::from_utf8_lossy(arg).into_owned())
-            .collect(),
-    );
-    bail!(RedisError::UnknownCommand(
-        String::from_utf8_lossy(request.name()).into_owned(),
-        quoted
-    ))
+    let quoted = QuotedArgs(request.args().iter().map(|arg| quotable(arg)).collect());
+    bail!(RedisError::UnknownCommand(quotable(request.name()), quoted))
 }
 
 /// The key of a `GET` request.

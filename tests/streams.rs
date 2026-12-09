@@ -67,7 +67,7 @@ async fn xadd_checks_the_id_before_the_key_type() {
         assert_eq!(c.call(&["XADD", "s", id, "f", "v"]).await, reply, "{id}");
     }
     // The ID is checked before fields pair up, and they before `0-0`.
-    let arity = err("ERR wrong number of arguments for command");
+    let arity = err("ERR wrong number of arguments for 'xadd' command");
     assert_eq!(
         c.call(&["XADD", "s", "abc", "f", "v", "x"]).await,
         err(INVALID_ID)

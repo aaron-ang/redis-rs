@@ -154,7 +154,7 @@ async fn test_unknown_command_quotes_plain_args() {
     let mut client = Client::connect(common::start_server(None)).await;
     client.send(&["FOO", "a", "b"]).await;
     client
-        .expect_raw("-ERR unknown command 'FOO', with args beginning with: 'a' 'b'\r\n")
+        .expect_raw("-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
         .await;
     client.finish().await;
 }
