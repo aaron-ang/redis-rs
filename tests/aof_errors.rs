@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{bulk, err, ok, simple, Client, Value};
+use common::{bulk, err, int, ok, simple, Client, Value};
 
 use redis_rs::{AofSink, AofWriter, AppendFsync};
 
@@ -209,6 +209,31 @@ async fn reads_do_no_aof_io_while_it_fails() {
     }
     // Only the once-a-second retry may have run meanwhile.
     assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
+    client.finish().await;
+}
+
+/// `EXISTS`, `XLEN` and `XREAD COUNT` are reads: the AOF gets nothing for
+/// them.
+#[tokio::test]
+async fn exists_xlen_and_xread_append_nothing() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
+    assert_eq!(
+        client.call(&["XADD", "s", "1-0", "f", "v"]).await,
+        bulk("1-0")
+    );
+    let before = sink.contents();
+    assert_eq!(client.call(&["EXISTS", "a", "a", "s"]).await, int(3));
+    assert_eq!(client.call(&["XLEN", "s"]).await, int(1));
+    let read = client
+        .call(&["XREAD", "COUNT", "1", "STREAMS", "s", "0"])
+        .await;
+    assert!(matches!(read, Value::Array(_)), "{read:?}");
+    assert_eq!(client.call(&["SET", "z", "1"]).await, ok());
+    assert_eq!(sink.contents(), before + &frame(&["SET", "z", "1"]));
     client.finish().await;
 }
 
@@ -486,7 +511,7 @@ async fn a_blocked_blpop_keeps_a_logged_pop_when_a_later_write_fails() {
 
     let logged = [frame(&["RPUSH", "k", "a"]), frame(&["LPOP", "k"])].concat();
     sink.allow(logged.len());
-    assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, Value::Integer(1));
+    assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
     assert_eq!(
         blocked.replies(2).await,
         [Value::Array(vec![bulk("k"), bulk("a")]), err(MISCONF)]

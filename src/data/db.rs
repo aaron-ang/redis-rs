@@ -819,6 +819,13 @@ impl Store {
         std::mem::take(&mut *self.expired.borrow_mut())
     }
 
+    /// `EXISTS`: how many of `keys` exist and have not expired, counting a
+    /// key once for each time it is named, as Redis does.
+    #[must_use]
+    pub fn exists(&self, keys: &[&str]) -> usize {
+        keys.iter().filter(|key| self.live(key).is_some()).count()
+    }
+
     /// `DEL`: remove `keys`, and return how many existed and had not
     /// expired.
     pub fn del(&self, keys: &[&str]) -> usize {
@@ -1243,19 +1250,24 @@ impl Store {
         }
     }
 
-    /// The entries of the stream at `key` after `start`, or `None` if the
-    /// key is absent or has expired.
+    /// The entries of the stream at `key` after `start`, at most `count`
+    /// of them, or `None` if the key is absent or has expired.
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
-    fn stream_entries_after(&self, key: &str, start: StreamEntryId) -> Result<Option<StreamValue>> {
+    fn stream_entries_after(
+        &self,
+        key: &str,
+        start: StreamEntryId,
+        count: Option<usize>,
+    ) -> Result<Option<StreamValue>> {
         let Some(entry) = self.live(key) else {
             return Ok(None);
         };
         let Value::Stream(stream) = &entry.value else {
             bail!(RedisError::WrongType);
         };
-        Ok(Some(stream.xrange(start, StreamEntryId::MAX, true)))
+        Ok(Some(stream.entries_after(start, count)))
     }
 
     /// The ID an `XREAD` reads after for `start_id`, given the stream's last
@@ -1276,6 +1288,21 @@ impl Store {
             "+" => newest.and_then(StreamEntryId::prev).unwrap_or_default(),
             _ => StreamEntryId::parse_strict(start_id)?,
         })
+    }
+
+    /// `XLEN`: the number of entries in the stream at `key`, or 0 if the
+    /// key is absent or has expired.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-stream value.
+    pub fn xlen(&self, key: &str) -> Result<i64> {
+        let Some(entry) = self.live(key) else {
+            return Ok(0);
+        };
+        let Value::Stream(stream) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        Ok(i64::try_from(stream.len()).unwrap_or(i64::MAX))
     }
 
     /// The entries of the stream at `key` from `start` to `end`, inclusive,
@@ -1303,7 +1330,8 @@ impl Store {
 
     /// The entries of each `(key, start)` in `streams` after its start, in
     /// argument order, leaving out streams with none. A key named twice
-    /// answers once per start, as in Redis.
+    /// answers once per start, as in Redis. Each stream answers with at
+    /// most `count` entries, as `XREAD COUNT` asks.
     ///
     /// `before_wait` runs each time the read is about to block, so the
     /// caller can propagate keys found expired meanwhile.
@@ -1316,6 +1344,7 @@ impl Store {
         &self,
         streams: &[(&'k str, &str)],
         block_option: XReadBlockType,
+        count: Option<usize>,
         mut before_wait: impl FnMut() -> Result<()>,
     ) -> Result<Vec<(&'k str, StreamValue)>> {
         let mut res = Vec::new();
@@ -1338,7 +1367,7 @@ impl Store {
                 }) => {
                     let start =
                         Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?;
-                    (start, Some(stream.xrange(start, StreamEntryId::MAX, true)))
+                    (start, Some(stream.entries_after(start, count)))
                 }
                 Some(_) => bail!(RedisError::WrongType),
                 None => (
@@ -1379,7 +1408,7 @@ impl Store {
                 for &(key, start) in &starts {
                     // A key that no longer holds a stream does not serve
                     // the reader, which stays blocked, as in Redis.
-                    if let Ok(Some(found)) = self.stream_entries_after(key, start) {
+                    if let Ok(Some(found)) = self.stream_entries_after(key, start, count) {
                         if !found.is_empty() {
                             res.push((key, found));
                         }
@@ -1621,6 +1650,23 @@ mod tests {
     }
 
     #[test]
+    fn exists_and_xlen_treat_an_expired_stream_as_missing() {
+        let store = Store::default();
+        store.add_stream_entry("s", "1-0", vec![]).unwrap();
+        store.set("a", Arc::from(&b"v"[..]), None);
+        assert_eq!(store.xlen("s").unwrap(), 1);
+        assert_eq!(store.exists(&["s", "s", "a", "missing"]), 3);
+
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        store.entries.borrow_mut().get_mut("s").unwrap().expiry =
+            Entry::new(Value::List(Arc::default()), past).expiry;
+        assert_eq!(store.exists(&["s", "a"]), 1);
+        assert_eq!(store.xlen("s").unwrap(), 0);
+        // The leader drops it once, and propagates one `DEL`.
+        assert_eq!(store.take_expired(), ["s"]);
+    }
+
+    #[test]
     fn dropping_an_expired_key_notifies_watchers() {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
@@ -1710,6 +1756,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "$")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || {
                                     waits.set(waits.get() + 1);
                                     Ok(())
@@ -2539,6 +2586,7 @@ mod tests {
             .get_bulk_stream_entries(
                 &[("s", "0-0"), ("t", "0"), ("s", "1-1")],
                 XReadBlockType::NoWait,
+                None,
                 || Ok(()),
             )
             .await
@@ -2567,6 +2615,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("e", "0-0"), ("d", "$"), ("e", "1-0"), ("d", "$")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || Ok(()),
                             )
                             .await
@@ -2614,6 +2663,7 @@ mod tests {
                     .get_bulk_stream_entries(
                         &[(key, start)],
                         XReadBlockType::WaitIndefinitely,
+                        None,
                         || Ok(()),
                     )
                     .await
@@ -2669,6 +2719,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "0"), ("t", "0")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || Ok(()),
                             )
                             .await
@@ -2710,6 +2761,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "0")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || Ok(()),
                             )
                             .await
@@ -2776,6 +2828,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("hidden", "0")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || Ok(()),
                             )
                             .await
@@ -2809,6 +2862,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("dup", "0-0"), ("dup", "100-0")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || Ok(()),
                             )
                             .await
@@ -2854,6 +2908,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "$")],
                                 XReadBlockType::WaitIndefinitely,
+                                None,
                                 || Ok(()),
                             )
                             .await
@@ -2906,6 +2961,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("gone", "$")],
                                 XReadBlockType::Wait(Duration::from_millis(50)),
+                                None,
                                 || Ok(()),
                             )
                             .await

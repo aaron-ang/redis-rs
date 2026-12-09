@@ -29,6 +29,9 @@ async fn arity_errors_name_the_command() {
         (&["MULTI", "x"], "multi"),
         (&["XADD", "s", "0-0", "f", "v", "x"], "xadd"),
         (&["CONFIG"], "config"),
+        (&["EXISTS"], "exists"),
+        (&["XLEN"], "xlen"),
+        (&["XLEN", "a", "b"], "xlen"),
     ] {
         assert_eq!(c.call(command).await, arity(name), "{command:?}");
     }
