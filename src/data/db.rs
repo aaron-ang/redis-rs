@@ -1796,7 +1796,7 @@ mod tests {
 
     /// A waiter past its deadline is not served, as Redis times it out
     /// first: the next waiter gets the element.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_waiter_past_its_deadline_is_not_served() {
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
@@ -1807,8 +1807,8 @@ mod tests {
                 });
                 tokio::task::yield_now().await;
                 let other = blocked_pop(&store, &["k"]).await;
-                // Block the thread past the deadline before serving.
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                // Past the deadline before serving, the waiter not yet run.
+                time::advance(Duration::from_millis(20)).await;
                 store.rpush("k", &["a"]).unwrap();
                 store.serve_blocked_lists();
                 assert_eq!(popped(other).await, ("k".to_owned(), "a".to_owned()));
@@ -2020,7 +2020,7 @@ mod tests {
 
     /// A waiter served before its deadline but run only after it still
     /// takes its element, as Redis replies once it serves a client.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_waiter_served_before_its_deadline_takes_its_element() {
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
@@ -2045,8 +2045,8 @@ mod tests {
                 let other = blocked_pop(&store, &["k"]).await;
                 store.rpush("k", &["a"]).unwrap();
                 store.serve_blocked_lists();
-                // Block the thread past the deadline before the waiter runs.
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                // Past the deadline before the waiter runs.
+                time::advance(Duration::from_millis(60)).await;
                 assert_eq!(timed.await.unwrap(), Some(("k".to_owned(), "a".to_owned())));
                 tokio::task::yield_now().await;
                 assert!(!other.is_finished());
