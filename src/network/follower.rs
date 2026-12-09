@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
-use super::aof::{AofWriter, RestartedAof};
+use super::aof::AofWriter;
 use super::connection::Connection;
 use super::io_threads::clock;
 use super::replication::{silence, ReplicationHub};
@@ -58,11 +58,11 @@ pub struct Follower {
 }
 
 /// The files an AOF restart is writing off the command thread.
-type PendingRestart = Pin<Box<dyn Future<Output = Result<RestartedAof>>>>;
+type PendingRestart = Pin<Box<dyn Future<Output = Result<()>>>>;
 
 /// Complete with what the AOF restart in `restart` wrote, once it is
 /// done; never without a restart.
-async fn restarted(restart: &mut Option<(String, PendingRestart)>) -> Result<RestartedAof> {
+async fn restarted(restart: &mut Option<(String, PendingRestart)>) -> Result<()> {
     match restart {
         Some((_, files)) => files.await,
         None => std::future::pending().await,
@@ -115,7 +115,7 @@ impl Follower {
     /// synced link is read, so it is within that deadline too. Once synced,
     /// the leader's pings keep an idle link from timing out.
     async fn replicate(&mut self) -> Result<()> {
-        // A follower cancelled during a restart leaves its worker running.
+        // A follower cancelled during a restart leaves the restart running.
         // Refused before syncing, so the dataset, this server's replicas and
         // the hub stay as they are rather than move to a snapshot whose AOF
         // could not be started.
@@ -390,30 +390,37 @@ impl Follower {
     /// and acknowledged meanwhile, as a Redis replica's is while its AOF
     /// rewrite runs in a child. Returns `None` without an AOF.
     ///
+    /// The restart ends on a task of its own, which switches the writer to
+    /// the new files, so it ends even if this follower's task is dropped
+    /// first, and a later follower may restart the AOF again.
+    ///
     /// A failure drops the link, and the next attempt, a second later,
     /// makes another full resync, which restarts the AOF again. Redis
     /// instead exits after ten tries a second apart; retrying keeps the
     /// replica serving reads while, for example, a full disk is cleared.
     fn begin_aof_restart(&self) -> Result<Option<PendingRestart>> {
-        let Some(aof) = &self.aof else {
+        let Some(aof) = self.aof.clone() else {
             return Ok(None);
         };
         let restart = aof
             .begin_restart(self.store.snapshot())
             .context("Cannot start the AOF from the leader's snapshot")?;
-        Ok(Some(Box::pin(async move {
-            tokio::task::spawn_blocking(move || restart.run()).await?
-        })))
+        let finished = tokio::task::spawn_local(async move {
+            let written = match tokio::task::spawn_blocking(move || restart.run()).await {
+                Ok(written) => written,
+                Err(e) => Err(e.into()),
+            };
+            aof.finish_restart(&written);
+            written.map(drop)
+        });
+        Ok(Some(Box::pin(async move { finished.await? })))
     }
 
     /// End the AOF restart with what it wrote. Only once it succeeds may a
     /// later sync continue from this one, under `replid`: an AOF left on
     /// the old dataset must be restarted by another full resync, never
     /// extended by a partial one. A failure drops the link, as above.
-    fn finish_aof_restart(&mut self, replid: String, written: Result<RestartedAof>) -> Result<()> {
-        if let Some(aof) = &self.aof {
-            aof.finish_restart(&written);
-        }
+    fn finish_aof_restart(&mut self, replid: String, written: Result<()>) -> Result<()> {
         written.context("Cannot start the AOF from the leader's snapshot")?;
         self.replid = Some(replid);
         Ok(())
