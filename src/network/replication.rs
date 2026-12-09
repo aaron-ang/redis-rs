@@ -431,11 +431,12 @@ impl ReplicationHub {
         if replicas.is_empty() && pending.is_none() {
             return;
         }
-        // A copy, so queued messages do not pin the sender's read buffer.
-        let msg = Bytes::copy_from_slice(msg);
         if let Some(pending) = pending.as_mut() {
-            pending.writes.push(&msg);
+            pending.writes.push(msg);
         }
+        // A copy, so queued messages do not pin the sender's read buffer,
+        // made only once a replica takes it.
+        let mut copy = None;
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
             if queued > MAX_QUEUED {
@@ -445,7 +446,8 @@ impl ReplicationHub {
                 return false;
             }
             replica.feed.queued.set(queued);
-            replica.sender.send(msg.clone()).is_ok()
+            let copy = copy.get_or_insert_with(|| Bytes::copy_from_slice(msg));
+            replica.sender.send(copy.clone()).is_ok()
         });
     }
 
