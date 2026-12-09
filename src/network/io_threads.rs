@@ -29,7 +29,7 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
-use super::connection::{self, Connection, InputLimits};
+use super::connection::{self, Connection, InputLimits, QueryBufferLimit};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
@@ -686,6 +686,13 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
             match msg {
                 ToCmd::Batch(id, batch) => {
                     if let Some(batches) = conns.get(&id) {
+                        if batch
+                            .as_ref()
+                            .is_err_and(anyhow::Error::is::<QueryBufferLimit>)
+                        {
+                            // Batches read before it are not run either.
+                            batches.items.borrow_mut().clear();
+                        }
                         batches.push(batch);
                     }
                 }
@@ -969,6 +976,12 @@ async fn run_socket(
                         Read::Ahead(reader.read_ahead().await)
                     }
                 }, if parse || !hung_up => match read {
+                    Read::Batch(Err(e)) | Read::Ahead(Err(e)) if e.is::<QueryBufferLimit>() => {
+                        // As Redis frees such a client, close the socket
+                        // now, without writing what is queued.
+                        outbox.push(ToCmd::Batch(id, Err(e)));
+                        return false;
+                    }
                     Read::Batch(read) => {
                         let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
                         // After a read error, only replies (such as the error) remain.
@@ -1011,7 +1024,7 @@ async fn run_socket(
                     None => {
                         // Write what is queued before closing.
                         to_write.close();
-                        return;
+                        return true;
                     }
                 },
             }
@@ -1046,7 +1059,7 @@ async fn run_socket(
     tokio::select! {
         // Reads first, so a reply queued in this pass is written in it too.
         biased;
-        () = read => write.await,
+        drain = read => if drain { write.await },
         () = &mut write => {}
     }
 }

@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use redis_rs::InputLimits;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MIB: usize = 1024 * 1024;
@@ -33,7 +33,7 @@ async fn send(stream: &mut TcpStream, bytes: &[u8]) {
 }
 
 /// Read until the server closes the connection, failing after 5s.
-async fn read_to_close(stream: &mut TcpStream) -> Vec<u8> {
+async fn read_to_close(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut out = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), async {
         let mut buf = [0u8; 4096];
@@ -208,5 +208,44 @@ async fn config_get_reports_the_limits() {
             read_reply(&mut stream, expected.len()).await,
             expected.as_bytes()
         );
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_is_closed_at_the_limit() {
+    const GETS: usize = 64;
+    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let value = vec![b'x'; 900 * 1024];
+    let mut stream = connect(port).await;
+    send(&mut stream, &request(&[b"SET", b"k", &value])).await;
+    assert_eq!(read_reply(&mut stream, 5).await, b"+OK\r\n");
+    // Far more replies than the socket buffers hold, left unread.
+    let reply_len = format!("${}\r\n", value.len()).len() + value.len() + 2;
+    let mut gets = Vec::new();
+    for _ in 0..GETS {
+        gets.extend_from_slice(&request(&[b"GET", b"k"]));
+    }
+    send(&mut stream, &gets).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Sent on its own task: without I/O threads the server reads it only
+    // once the replies are read.
+    let (mut reader, mut writer) = stream.into_split();
+    let sent = tokio::spawn(async move {
+        let _ = writer
+            .write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nj\r\n$3000000\r\n")
+            .await;
+        let _ = writer.write_all(&vec![b'x'; MIB + 1]).await;
+        writer
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let received = read_to_close(&mut reader).await.len();
+    drop(sent.await.unwrap());
+    if std::env::var("REDIS_RS_TEST_IO_THREADS").is_ok_and(|n| n != "1") {
+        // The I/O thread reads while replies wait, so it sees the limit
+        // and drops the replies still queued, as Redis frees the client.
+        assert!(received < GETS * reply_len, "{received}");
+    } else {
+        // The command thread reads nothing until the replies are written.
+        assert_eq!(received, GETS * reply_len);
     }
 }

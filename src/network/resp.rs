@@ -73,7 +73,9 @@ pub(super) fn parse_len(bytes: &[u8], max: usize) -> Result<Option<usize>, ()> {
     if bytes == b"-1" {
         return Ok(None);
     }
-    if bytes.is_empty() || bytes.len() > MAX_LEN_DIGITS {
+    // Leading zeros are rejected, as Redis' `string2ll` does, so every
+    // accepted header is in the one form any reader parses.
+    if bytes.is_empty() || bytes.len() > MAX_LEN_DIGITS || (bytes[0] == b'0' && bytes.len() > 1) {
         return Err(());
     }
     let mut n = 0usize;
@@ -114,6 +116,9 @@ mod tests {
         assert!(parse_len(b"", 10).is_err());
         assert!(parse_len(b"1x", 10).is_err());
         assert!(parse_len(b"+5", 10).is_err());
+        assert_eq!(parse_len(b"0", 10), Ok(Some(0)));
+        assert!(parse_len(b"05", 10).is_err());
+        assert!(parse_len(b"0000000000005", usize::MAX).is_err());
         assert!(parse_len(b"9999999999999999999", usize::MAX).is_err());
         assert_eq!(
             parse_len(b"999999999999999999", usize::MAX),

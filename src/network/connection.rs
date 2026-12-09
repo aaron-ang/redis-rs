@@ -4,7 +4,7 @@ use std::io::IoSlice;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use resp::Value;
 use tokio::{
@@ -28,6 +28,12 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// is disconnected, as Redis does past `client-query-buffer-limit`: a
 /// close behind those bytes could not be seen.
 pub const MAX_READ_AHEAD: usize = 16 * 1024 * 1024;
+
+/// A connection passed its query buffer limit, so it is closed at once,
+/// without a reply and without running the requests it had buffered.
+#[derive(Debug, thiserror::Error)]
+#[error("Closing client that reached max query buffer length")]
+pub struct QueryBufferLimit;
 
 /// Caps on what a peer may make the server buffer, as Redis'
 /// `proto-max-bulk-len` and `client-query-buffer-limit`.
@@ -279,15 +285,16 @@ impl Input {
 
     fn check_limit(&self) -> Result<()> {
         if self.over_limit {
-            return Err(anyhow!(
-                "Closing client that reached max query buffer length"
-            ));
+            return Err(QueryBufferLimit.into());
         }
         Ok(())
     }
 
     /// See [`Connection::read_ahead`].
     async fn read_ahead(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+        // Before waiting on a full buffer, so a limit passed while a batch
+        // ran is still reported.
+        self.check_limit()?;
         if self.full() {
             std::future::pending::<()>().await;
         }
