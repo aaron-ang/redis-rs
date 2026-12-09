@@ -976,3 +976,133 @@ async fn exists_counts_each_key_named_that_exists() {
     assert_eq!(c.call(&["EXISTS", "e", "e", "a"]).await, int(1));
     c.finish().await;
 }
+
+/// A blocked `XREAD` woken by an entry runs again as Redis runs it, so a
+/// key that holds another type by then fails the whole read with
+/// `WRONGTYPE`, even if another stream has entries for it, and even if
+/// that stream would fill the reply first. A key that changes type and is
+/// then deleted reads as missing.
+#[tokio::test]
+async fn xread_woken_fails_if_a_key_changed_type_meanwhile() {
+    let port = common::start_server(None);
+    let mut writer = Client::connect(port).await;
+    let reads: [&[&str]; 2] = [
+        &["XREAD", "BLOCK", "0", "STREAMS", "a", "b", "0", "0"],
+        &[
+            "XREAD", "MAXCOUNT", "1", "BLOCK", "0", "STREAMS", "b", "a", "0", "0",
+        ],
+    ];
+    for read in reads {
+        let mut reader = Client::connect(port).await;
+        reader.send(read).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(writer.call(&["SET", "a", "x"]).await, ok());
+        assert_eq!(
+            writer.call(&["XADD", "b", "1-1", "f", "v"]).await,
+            bulk("1-1")
+        );
+        assert_eq!(reader.reply().await, err(WRONGTYPE), "{read:?}");
+        assert_eq!(writer.call(&["DEL", "a", "b"]).await, int(2));
+        reader.finish().await;
+    }
+
+    let mut reader = Client::connect(port).await;
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "b", "0", "0"])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(writer.call(&["SET", "a", "x"]).await, ok());
+    assert_eq!(writer.call(&["DEL", "a"]).await, int(1));
+    assert_eq!(
+        writer.call(&["XADD", "b", "1-1", "f", "v"]).await,
+        bulk("1-1")
+    );
+    assert_eq!(
+        reader.reply().await,
+        array(vec![array(vec![bulk("b"), entries(&["1-1"])])])
+    );
+    reader.finish().await;
+    writer.finish().await;
+}
+
+/// As in Redis, a blocked `XREAD` runs again when a key it waits on gets
+/// any entry, even one at or before its start, provided that key still
+/// holds a stream when the reader runs. Then a key of another type fails
+/// the read. A key that gets an entry but holds another type by the time
+/// the reader runs does not wake it.
+#[tokio::test]
+async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
+    let port = common::start_server(None);
+    let mut writer = Client::connect(port).await;
+    let mut reader = Client::connect(port).await;
+
+    // An entry before the start still runs the read again.
+    assert_eq!(
+        writer.call(&["XADD", "a", "1-1", "f", "v"]).await,
+        bulk("1-1")
+    );
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "b", "999-0", "0"])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["MULTI"],
+            &["XADD", "a", "2-1", "f", "v"],
+            &["SET", "b", "x"],
+            &["EXEC"],
+        ])
+        .await;
+    writer.replies(4).await;
+    assert_eq!(reader.reply().await, err(WRONGTYPE));
+    assert_eq!(writer.call(&["DEL", "b"]).await, int(1));
+
+    // With every key a stream, such a read finds nothing and waits again,
+    // for an entry after its start.
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "999-0"])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        writer.call(&["XADD", "a", "3-1", "f", "v"]).await,
+        bulk("3-1")
+    );
+    assert_eq!(
+        writer.call(&["XADD", "a", "1000-1", "f", "v"]).await,
+        bulk("1000-1")
+    );
+    assert_eq!(
+        reader.reply().await,
+        array(vec![array(vec![bulk("a"), entries(&["1000-1"])])])
+    );
+    assert_eq!(writer.call(&["DEL", "a"]).await, int(1));
+
+    // The key that got the entry holds a string when the reader runs, so
+    // the reader keeps waiting: had it run, it would have failed, and that
+    // reply would come before the entry below.
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "0"])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["MULTI"],
+            &["XADD", "a", "1-1", "f", "v"],
+            &["DEL", "a"],
+            &["SET", "a", "x"],
+            &["EXEC"],
+        ])
+        .await;
+    writer.replies(5).await;
+    assert_eq!(writer.call(&["DEL", "a"]).await, int(1));
+    assert_eq!(
+        writer.call(&["XADD", "a", "2-1", "f", "v"]).await,
+        bulk("2-1")
+    );
+    assert_eq!(
+        reader.reply().await,
+        array(vec![array(vec![bulk("a"), entries(&["2-1"])])])
+    );
+    reader.finish().await;
+    writer.finish().await;
+}
