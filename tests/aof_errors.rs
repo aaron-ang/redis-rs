@@ -28,6 +28,8 @@ struct FlakySink {
     sync_fails: Arc<AtomicBool>,
     syncs: Arc<AtomicUsize>,
     writes: Arc<AtomicUsize>,
+    /// Writes to fail before the budget applies again.
+    failing: Arc<AtomicUsize>,
 }
 
 impl FlakySink {
@@ -38,6 +40,7 @@ impl FlakySink {
             sync_fails: Arc::default(),
             syncs: Arc::default(),
             writes: Arc::default(),
+            failing: Arc::default(),
         }
     }
 
@@ -55,6 +58,11 @@ impl FlakySink {
         self.writes.load(Ordering::SeqCst)
     }
 
+    /// Fail the next `writes` writes, whatever the budget.
+    fn fail_writes(&self, writes: usize) {
+        self.failing.store(writes, Ordering::SeqCst);
+    }
+
     /// Take `budget` more bytes, then fail; `usize::MAX` never fails.
     fn allow(&self, budget: usize) {
         self.budget.store(budget, Ordering::SeqCst);
@@ -68,6 +76,12 @@ impl FlakySink {
 impl Write for FlakySink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        let failing = self.failing.load(Ordering::SeqCst);
+        if failing > 0 {
+            self.failing.store(failing - 1, Ordering::SeqCst);
+            // ENOSPC
+            return Err(io::Error::from_raw_os_error(28));
+        }
         let budget = self.budget.load(Ordering::SeqCst);
         let n = budget.min(buf.len());
         if n == 0 {
@@ -537,6 +551,251 @@ async fn a_blocked_blpop_keeps_a_logged_pop_when_a_later_write_fails() {
     assert_eq!(sink.contents(), logged);
 
     sink.allow(usize::MAX);
+    blocked.finish().await;
+    writer.finish().await;
+}
+
+/// As above, for a `BLPOP` that dropped an expired key before it blocked,
+/// whether its `DEL` was written then or only with its pop.
+#[tokio::test]
+async fn a_blocked_blpop_keeps_a_logged_pop_after_an_expiry_del() {
+    for del_written_first in [true, false] {
+        let sink = FlakySink::new();
+        let port = start(&sink, AppendFsync::Always);
+        let mut blocked = Client::connect(port).await;
+        let mut writer = Client::connect(port).await;
+        expired_keys(&mut blocked, &["k"]).await;
+        let before = sink.contents();
+
+        let del = frame(&["DEL", "k"]);
+        sink.allow(if del_written_first { del.len() } else { 0 });
+        blocked
+            .send_many(&[&["BLPOP", "k", "0"], &["SET", "b", "2"]])
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let rest = [frame(&["RPUSH", "k", "a"]), frame(&["LPOP", "k"])].concat();
+        sink.allow(if del_written_first {
+            rest.len()
+        } else {
+            del.len() + rest.len()
+        });
+        assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
+        assert_eq!(
+            blocked.replies(2).await,
+            [Value::Array(vec![bulk("k"), bulk("a")]), err(MISCONF)]
+        );
+        assert_eq!(sink.contents(), [before, del, rest].concat());
+
+        sink.allow(usize::MAX);
+        blocked.finish().await;
+        writer.finish().await;
+    }
+}
+
+/// Set `keys` to expire at once, and wait until they have.
+async fn expired_keys(client: &mut Client, keys: &[&str]) {
+    for key in keys {
+        assert_eq!(client.call(&["SET", key, "v", "PX", "20"]).await, ok());
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+}
+
+/// With `always`, a command whose only effect is the `DEL` of a key found
+/// expired gets the error when that `DEL` cannot be written, as the reply
+/// of a write does: the client saw the key gone, which the AOF may never
+/// hold. Redis exits there instead, as for any failed flush with `always`.
+/// Later writes get `MISCONF` until the AOF can be written.
+#[tokio::test]
+async fn always_replies_misconf_to_a_command_that_only_dropped_expired_keys() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    expired_keys(&mut client, &["a", "b", "c", "e"]).await;
+
+    sink.allow(0);
+    assert_eq!(client.call(&["GET", "a"]).await, err(MISCONF));
+    // Refused before it runs, so it does not drop `b`.
+    assert_eq!(client.call(&["DEL", "b"]).await, err(MISCONF));
+    // A read that drops nothing keeps its reply.
+    assert_eq!(client.call(&["GET", "a"]).await, Value::Null);
+    assert_eq!(client.call(&["GET", "c"]).await, err(MISCONF));
+    // Inside `EXEC`, only the reply of the command that dropped one.
+    client
+        .send_many(&[&["MULTI"], &["GET", "a"], &["GET", "e"], &["EXEC"]])
+        .await;
+    client
+        .expect_raw(format!(
+            "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n$-1\r\n-{MISCONF}\r\n"
+        ))
+        .await;
+
+    sink.allow(usize::MAX);
+    assert_eq!(client.call(&["DEL", "b"]).await, int(0));
+    assert_eq!(client.call(&["SET", "d", "1"]).await, ok());
+    let tail = [
+        frame(&["DEL", "a"]),
+        frame(&["DEL", "c"]),
+        frame(&["DEL", "e"]),
+        frame(&["DEL", "b"]),
+        frame(&["SET", "d", "1"]),
+    ]
+    .concat();
+    assert!(sink.contents().ends_with(&tail), "{}", sink.contents());
+    client.finish().await;
+}
+
+/// With `everysec` or `no`, a failed write leaves the replies as they are,
+/// so a read that dropped an expired key keeps its reply, while later
+/// writes still get `MISCONF` until the AOF can be written.
+#[tokio::test]
+async fn without_always_a_command_that_dropped_expired_keys_keeps_its_reply() {
+    for fsync in [AppendFsync::EverySec, AppendFsync::No] {
+        let sink = FlakySink::new();
+        let port = start(&sink, fsync);
+        let mut client = Client::connect(port).await;
+        expired_keys(&mut client, &["a"]).await;
+
+        sink.allow(0);
+        assert_eq!(client.call(&["GET", "a"]).await, Value::Null);
+        assert_eq!(client.call(&["SET", "b", "1"]).await, err(MISCONF));
+        sink.allow(usize::MAX);
+        assert_eq!(client.call(&["SET", "b", "1"]).await, ok());
+        let tail = [frame(&["DEL", "a"]), frame(&["SET", "b", "1"])].concat();
+        assert!(sink.contents().ends_with(&tail), "{}", sink.contents());
+        client.finish().await;
+    }
+}
+
+/// With `always`, a `BLPOP` that dropped an expired key before it blocked
+/// gets the error when that `DEL` cannot be written, as does any reply
+/// whose command propagated something.
+#[tokio::test]
+async fn always_replies_misconf_to_a_blpop_that_dropped_an_expired_key() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    expired_keys(&mut client, &["k"]).await;
+
+    sink.allow(0);
+    assert_eq!(client.call(&["BLPOP", "k", "0.05"]).await, err(MISCONF));
+    sink.allow(usize::MAX);
+    assert_eq!(client.call(&["BLPOP", "k", "0.01"]).await, Value::NullArray);
+    assert!(sink.contents().ends_with(&frame(&["DEL", "k"])));
+    client.finish().await;
+}
+
+/// With `always`, a `BLPOP` that times out after another client's flush
+/// wrote the `DEL` it sent before it blocked keeps its reply when a write
+/// it pipelined after it fails.
+#[tokio::test]
+async fn a_timed_out_blpop_keeps_its_reply_once_its_expiry_del_is_written() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut blocked = Client::connect(port).await;
+    let mut writer = Client::connect(port).await;
+    expired_keys(&mut blocked, &["k"]).await;
+
+    sink.allow(0);
+    blocked
+        .send_many(&[&["BLPOP", "k", "0.3"], &["SET", "b", "2"]])
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sink.allow(usize::MAX);
+    assert_eq!(writer.call(&["SET", "x", "1"]).await, ok());
+    sink.allow(0);
+    assert_eq!(blocked.replies(2).await, [Value::NullArray, err(MISCONF)]);
+    let tail = [frame(&["DEL", "k"]), frame(&["SET", "x", "1"])].concat();
+    assert!(sink.contents().ends_with(&tail), "{}", sink.contents());
+
+    sink.allow(usize::MAX);
+    blocked.finish().await;
+    writer.finish().await;
+}
+
+/// With `always`, a `BLPOP` whose `DEL` could not be written before it
+/// blocked, nor when it timed out, keeps its reply if the `DEL` is written
+/// before a write it pipelined after it fails: only that write gets the
+/// error.
+#[tokio::test]
+async fn a_timed_out_blpop_keeps_its_reply_when_its_del_lands_before_a_failed_write() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    expired_keys(&mut client, &["k"]).await;
+    let before = sink.contents();
+
+    let del = frame(&["DEL", "k"]);
+    // Before it blocks and when it times out, then `SET`'s check writes
+    // the `DEL`, and the `SET` itself fails.
+    sink.fail_writes(2);
+    sink.allow(del.len());
+    client
+        .send_many(&[&["BLPOP", "k", "0.05"], &["SET", "b", "2"]])
+        .await;
+    assert_eq!(client.replies(2).await, [Value::NullArray, err(MISCONF)]);
+    assert_eq!(sink.contents(), [before, del].concat());
+
+    sink.allow(usize::MAX);
+    client.finish().await;
+}
+
+/// With `always`, an `EXEC` whose block was written by the retry of a
+/// write pipelined after it keeps its replies when that write fails.
+#[tokio::test]
+async fn an_exec_keeps_its_replies_when_its_block_lands_before_a_failed_write() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    expired_keys(&mut client, &["e"]).await;
+    let before = sink.contents();
+
+    // A failed write leaves the AOF failing, so the next write retries.
+    sink.fail_writes(1);
+    assert_eq!(client.call(&["SET", "a", "1"]).await, err(MISCONF));
+    let written = [frame(&["SET", "a", "1"]), frame(&["DEL", "e"])].concat();
+    sink.allow(written.len());
+    client
+        .send_many(&[&["MULTI"], &["GET", "e"], &["EXEC"], &["SET", "b", "2"]])
+        .await;
+    client
+        .expect_raw(format!("+OK\r\n+QUEUED\r\n*1\r\n$-1\r\n-{MISCONF}\r\n"))
+        .await;
+    assert_eq!(sink.contents(), [before, written].concat());
+
+    sink.allow(usize::MAX);
+    client.finish().await;
+}
+
+/// With `always`, a `BLPOP` whose `DEL` failed before it blocked, but was
+/// written by a later flush, gets its element.
+#[tokio::test]
+async fn a_blpop_gets_its_element_once_its_expiry_del_is_written() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut blocked = Client::connect(port).await;
+    let mut writer = Client::connect(port).await;
+    expired_keys(&mut blocked, &["k"]).await;
+
+    sink.allow(0);
+    let attempted = sink.writes();
+    blocked.send(&["BLPOP", "k", "0"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Its `DEL` failed before it blocked.
+    assert!(sink.writes() > attempted);
+    sink.allow(usize::MAX);
+    assert_eq!(writer.call(&["LPUSH", "k", "a"]).await, int(1));
+    assert_eq!(
+        blocked.reply().await,
+        Value::Array(vec![bulk("k"), bulk("a")])
+    );
+    let tail = [
+        frame(&["DEL", "k"]),
+        frame(&["LPUSH", "k", "a"]),
+        frame(&["LPOP", "k"]),
+    ]
+    .concat();
+    assert!(sink.contents().ends_with(&tail), "{}", sink.contents());
     blocked.finish().await;
     writer.finish().await;
 }

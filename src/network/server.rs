@@ -96,7 +96,8 @@ impl From<Value> for Response {
 
 impl Response {
     /// Encode the reply. With `aof_error`, the AOF bytes of the commands
-    /// in EXEC that wrote could not be made durable, so they get the error.
+    /// in EXEC that appended to it could not be made durable, so their
+    /// replies, marked [`Response::Logged`], get the error.
     fn encode(self, out: &mut Reply, aof_error: Option<&Value>) {
         match self {
             Response::Logged(reply) => match aof_error {
@@ -134,9 +135,10 @@ pub struct Server {
     watched_keys: Vec<String>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
-    /// Replies held until the AOF is flushed, each with whether its command
-    /// appended to the AOF. They are encoded once the bytes are written.
-    held: Vec<(Response, bool)>,
+    /// Replies held until the AOF is flushed, each with the AOF mark its
+    /// command must see written, if it appended. They are encoded once the
+    /// bytes are written.
+    held: Vec<(Response, Option<u64>)>,
     /// What this client has sent to replicas and the AOF.
     log: Log,
     /// `EXEC` is running the queued commands, so none may block.
@@ -352,12 +354,15 @@ impl Server {
                         // written, and must be up as the feed starts.
                         if self.leader_link_down() {
                             let error = Value::Error(NOMASTERLINK.to_owned());
-                            self.held.push((error.into(), false));
+                            self.held.push((error.into(), None));
                             continue;
                         }
                         return self.start_replication(&psync).await;
                     }
-                    response => self.held.push((response, self.log.logged)),
+                    response => {
+                        let mark = self.log.logged.then_some(self.log.aof_owed);
+                        self.held.push((response, mark));
+                    }
                 }
             }
             self.release_replies(&mut out);
@@ -423,20 +428,24 @@ impl Server {
     /// Redis writes `aof_buf` before the replies. One flush serves every
     /// command since the last, and a batch that appended nothing does no
     /// AOF I/O. With `appendfsync always`, a failed flush turns the reply
-    /// of each command that appended into the error.
+    /// of each command that appended into the error, unless what it
+    /// appended was written before, by another flush or a retry.
     fn release_replies(&mut self, out: &mut Reply) {
         // Paid once: after an error reply, later batches do not retry it.
         let owed = std::mem::take(&mut self.log.aof_owed);
-        let aof_error = self
-            .config
-            .aof
-            .as_ref()
-            .and_then(|aof| aof.flush_to(owed).err());
+        let aof = self.config.aof.as_deref();
+        let aof_error = aof.and_then(|aof| aof.flush_to(owed).err());
         let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
-        for (response, logged) in self.held.drain(..) {
+        for (response, mark) in self.held.drain(..) {
+            let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {
-                Some(error) if logged => out.push_value(error),
-                _ => response.encode(out, aof_error.as_ref()),
+                // An `EXEC`, the only command that replies `Array`: only
+                // the replies in it that appended.
+                Some(error) if unwritten && matches!(response, Response::Array(_)) => {
+                    response.encode(out, Some(error));
+                }
+                Some(error) if unwritten => out.push_value(error),
+                _ => response.encode(out, None),
             }
         }
     }
@@ -444,6 +453,10 @@ impl Server {
     /// Run one command, turning a failure into an error reply.
     async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
         let args = request.args();
+        // Replies that what is propagated after them must not hold.
+        let is_exec = matches!(command, Ok(Command::Exec));
+        let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
+            || matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let response = match command {
             Ok(command) => match check_arity(command, args) {
                 Ok(()) => self
@@ -458,7 +471,20 @@ impl Server {
         // whole transaction, has run, with what their keys hold then.
         if !self.in_exec {
             self.config.store.serve_blocked_lists();
+            let logged = self.log.logged;
             self.propagate(None);
+            if is_exec {
+                // An `EXEC` reply holds its commands' replies, each marked
+                // on its own, and waits on the block if one is. What
+                // follows the block, such as an element a `BLPOP` that
+                // ended put back, must not turn them all into the error.
+                self.log.logged = logged;
+            } else if pubsub {
+                // A subscribed client's reply carries the messages queued
+                // for it, and nothing it runs there appends: another
+                // client's put-back that it sent must not drop them.
+                self.log.logged = false;
+            }
         }
         response.unwrap_or_else(|e| {
             eprintln!("Error processing command: {e}");
@@ -757,19 +783,26 @@ impl Server {
                 }
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
+                // What `begin_exec` sends for others, before the block,
+                // marks no reply: none of the commands below made it.
                 self.log.begin_exec(&self.config);
+                let mut any_logged = false;
                 for cmd in &commands {
                     self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
                     // Marked per command, so a failed AOF flush errors only
-                    // the replies of the commands that wrote.
+                    // the replies of the commands that appended to it.
                     replies.push(if self.log.logged {
+                        any_logged = true;
                         Response::Logged(Box::new(reply))
                     } else {
                         reply
                     });
                 }
-                self.log.logged = false;
+                // The `EXEC` reply waits on the block, which `end_exec`
+                // appends; if that is not written, only the marked replies
+                // in it get the error (see `release_replies`).
+                self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
                 Ok(Response::Array(replies))
@@ -1329,7 +1362,9 @@ impl Server {
         let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), gone);
         // Dropping the wait before it takes its element puts the element
         // back for other clients.
-        let Some(popped) = unless_closed(&mut self.conn, &mut self.hung_up, popped).await?? else {
+        let popped = unless_closed(&mut self.conn, &mut self.hung_up, popped).await??;
+        self.log.settle_wait(&self.config);
+        let Some(popped) = popped else {
             return Ok((None, false));
         };
         if popped.served {
@@ -1349,6 +1384,10 @@ impl Server {
                 if aof.flush_to(mark).is_err() {
                     self.log.aof_owed = self.log.aof_owed.max(mark);
                     self.log.logged = true;
+                } else {
+                    // The `DEL`s it sent before it blocked came first, so
+                    // they are written too.
+                    self.log.logged = false;
                 }
             }
         }
@@ -1528,7 +1567,10 @@ impl Server {
             limits,
             self.log.before_wait(&self.config),
         );
-        let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await??;
+        let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await?;
+        // Also for a read that fails once woken, such as with `WRONGTYPE`.
+        self.log.settle_wait(&self.config);
+        let entries = entries?;
 
         if entries.is_empty() {
             Ok(Value::NullArray)
@@ -2469,7 +2511,10 @@ pub(super) const EXEC_FRAME: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
 /// watches its connection.
 #[derive(Default)]
 struct Log {
-    /// The running command appended a write to the AOF.
+    /// The running command appended to the AOF, so its reply is held on
+    /// the flush: its write, the `DEL`s of keys it found expired, or
+    /// elements put back that it sent. Pops for blocked clients do not
+    /// count: their own replies wait on them.
     logged: bool,
     /// The AOF mark just after this client's last appended frame, which
     /// must be flushed before the replies that follow it go out. Zero once
@@ -2509,9 +2554,18 @@ impl Log {
         if prefix.is_empty() && frame.is_none() {
             return;
         }
-        // Only a write's reply waits on the flush: a read that only
-        // dropped expired keys still gets its reply if the flush fails.
-        self.logged |= is_write && config.aof.is_some();
+        // The reply is the error if the flush fails for whatever this
+        // command propagated, as for its own write: a client that saw a key
+        // gone must not be told so while the AOF may never hold the `DEL`.
+        // Elements put back count too, whichever client sends them, except
+        // after an `EXEC` or for a subscribed client (see `Server::execute`).
+        // Redis exits instead, so it sends no reply at all. Pops for blocked
+        // clients are left to their own replies (see `Server::handle_blpop`).
+        let returned = lists
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, ListEffect::Returned { .. }));
+        self.logged |= (is_write || !expired.is_empty() || returned) && config.aof.is_some();
         if let Some((block, ops)) = &mut self.exec {
             // Blocked clients are served once `EXEC` ends, as in Redis, so
             // their pops follow the block rather than join it. Nothing else
@@ -2599,15 +2653,41 @@ impl Log {
         start
     }
 
+    /// Once a blocking command's wait ends, release its reply from the
+    /// `DEL`s it sent before waiting if they are written by now, perhaps
+    /// by another client's flush or the retry timer, so a later write in
+    /// its batch that fails does not turn this reply into the error.
+    fn settle_wait(&mut self, config: &Config) {
+        // Inside `EXEC` nothing waits, and `aof_owed` does not yet cover
+        // the block, which is appended when it ends.
+        if self.exec.is_some() {
+            return;
+        }
+        if let Some(aof) = &config.aof {
+            if self.logged && aof.flush_to(self.aof_owed).is_ok() {
+                self.logged = false;
+            }
+        }
+    }
+
     /// What a blocking command runs before each wait: send the `DEL`s for
-    /// keys found expired. No reply follows them, so they are flushed to
-    /// the AOF now, not with the batch's replies.
+    /// keys found expired. No reply follows them yet, so they are flushed
+    /// to the AOF now, not with the batch's replies. Once written, the
+    /// reply no longer depends on them. If that fails, they stay owed, so
+    /// the reply waits on them, and is the error if they still cannot be
+    /// written then.
     fn before_wait<'a>(&'a mut self, config: &'a Config) -> impl FnMut() -> Result<()> + 'a {
         move || {
             self.propagate(config, None);
             if let Some(aof) = &config.aof {
-                // Only a write's reply reports a failure; these stay buffered.
-                let _ = aof.flush_to(std::mem::take(&mut self.aof_owed));
+                let owed = std::mem::take(&mut self.aof_owed);
+                if aof.flush_to(owed).is_err() {
+                    self.aof_owed = owed;
+                } else {
+                    // Written: a later write in this batch that fails
+                    // must not turn this reply into the error.
+                    self.logged = false;
+                }
             }
             Ok(())
         }
