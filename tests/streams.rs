@@ -183,6 +183,46 @@ async fn xread_ids_parse_strictly() {
     c.finish().await;
 }
 
+/// As in Redis, `XREAD` names an odd list of keys and IDs as unbalanced, a
+/// `STREAMS` with nothing after it as a syntax error, and a bad `BLOCK`
+/// timeout as Redis does, before it reads anything.
+#[tokio::test]
+async fn xread_rejects_unbalanced_streams_and_bad_timeouts() {
+    const UNBALANCED: &str = "ERR Unbalanced 'xread' list of streams: \
+        for each stream key an ID, '+', or '$' must be specified.";
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for (cmd, reply) in [
+        (
+            &["XREAD", "STREAMS", "k"][..],
+            "ERR wrong number of arguments for 'xread' command",
+        ),
+        (&["XREAD", "STREAMS", "k", "j", "0"], UNBALANCED),
+        (
+            &["XREAD", "BLOCK", "10", "STREAMS", "k", "j", "0"],
+            UNBALANCED,
+        ),
+        (&["XREAD", "BLOCK", "0", "STREAMS"], "ERR syntax error"),
+        (
+            &["XREAD", "BLOCK", "abc", "STREAMS", "k"],
+            "ERR timeout is not an integer or out of range",
+        ),
+        (
+            &["XREAD", "BLOCK", "05", "STREAMS", "k", "0"],
+            "ERR timeout is not an integer or out of range",
+        ),
+        (
+            &["XREAD", "BLOCK", "-1", "STREAMS", "k", "0"],
+            "ERR timeout is negative",
+        ),
+    ] {
+        assert_eq!(c.call(cmd).await, err(reply), "{cmd:?}");
+    }
+    let block = ["XREAD", "BLOCK", "1", "STREAMS", "k", "0"];
+    assert_eq!(c.call(&block).await, Value::NullArray);
+    c.finish().await;
+}
+
 #[tokio::test]
 async fn xread_plus_reads_the_newest_entry() {
     let port = common::start_server(None);
@@ -372,6 +412,10 @@ async fn xtrim_trims_and_returns_how_many_it_removed() {
             "ERR syntax error",
         ),
         (&["XTRIM", "k", "MAXLEN", "1", "extra"], "ERR syntax error"),
+        (
+            &["XTRIM", "k", "MAXLEN"],
+            "ERR wrong number of arguments for 'xtrim' command",
+        ),
     ] {
         assert_eq!(c.call(cmd).await, err(reply), "{cmd:?}");
     }

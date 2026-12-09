@@ -707,7 +707,7 @@ fn parse_bound(s: &str, missing_seq: u64) -> Result<(StreamEntryId, bool)> {
 
 /// A number as Redis's `string2ll` reads it: an `i64` in canonical form,
 /// with no sign but `-`, no leading zero, and no `-0`.
-fn string2ll(s: &str) -> Option<i64> {
+pub(crate) fn string2ll(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| n.to_string() == s)
 }
 

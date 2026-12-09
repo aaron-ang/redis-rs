@@ -125,6 +125,7 @@ impl Command {
             | Command::XRange
             | Command::XRead
             | Command::XRevRange
+            | Command::XTrim
             | Command::ZAdd
             | Command::ZRange => -4,
             Command::GeoAdd | Command::XAdd => -5,
@@ -281,6 +282,10 @@ pub enum RedisError {
     XTrimWithoutStrategy,
     #[error("ERR syntax error, LIMIT cannot be used without the special ~ option")]
     LimitWithoutApprox,
+    #[error(
+        "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified."
+    )]
+    UnbalancedXRead,
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
     #[error(
@@ -291,6 +296,10 @@ pub enum RedisError {
     InvalidCoordinates(f64, f64),
     #[error("ERR WATCH inside MULTI is not allowed")]
     WatchInsideMulti,
+    #[error("ERR timeout is not an integer or out of range")]
+    TimeoutNotInteger,
+    #[error("ERR timeout is negative")]
+    NegativeTimeout,
 }
 
 #[derive(PartialEq)]
@@ -304,12 +313,12 @@ impl FromStr for XReadBlockType {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "0" => Ok(XReadBlockType::WaitIndefinitely),
-            s => {
-                let ms = s.parse::<u64>()?;
-                Ok(XReadBlockType::Wait(Duration::from_millis(ms)))
-            }
+        // Read as Redis reads a timeout in milliseconds.
+        let ms = crate::data::string2ll(s).ok_or(RedisError::TimeoutNotInteger)?;
+        match u64::try_from(ms) {
+            Ok(0) => Ok(XReadBlockType::WaitIndefinitely),
+            Ok(ms) => Ok(XReadBlockType::Wait(Duration::from_millis(ms))),
+            Err(_) => Err(RedisError::NegativeTimeout.into()),
         }
     }
 }

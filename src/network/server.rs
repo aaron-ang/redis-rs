@@ -473,19 +473,14 @@ impl Server {
                 Command::Unwatch => self.handle_unwatch().into(),
                 Command::Wait => self.handle_wait(args).await?.into(),
                 Command::Watch => self.handle_watch(args)?.into(),
-                Command::XAdd => {
-                    let (reply, frame) = self.handle_xadd(args, false)?;
+                Command::XAdd | Command::XTrim => {
+                    let (reply, frame) = self.handle_stream_write(command, args, false)?;
                     propagate = frame.map(Cow::Owned);
                     reply.into()
                 }
                 Command::XRange => self.handle_xrange(args, false)?.into(),
                 Command::XRead => self.handle_xread(args).await?.into(),
                 Command::XRevRange => self.handle_xrange(args, true)?.into(),
-                Command::XTrim => {
-                    let (reply, frame) = self.handle_xtrim(args, false)?;
-                    propagate = frame.map(Cow::Owned);
-                    reply.into()
-                }
                 Command::ZAdd => self.handle_zadd(args)?.into(),
                 Command::ZCard => self.handle_zcard(args)?.into(),
                 Command::ZRange => self.handle_zrange(args)?.into(),
@@ -1113,7 +1108,9 @@ impl Server {
                         bail!(RedisError::SyntaxError)
                     }
                 }
-                Some(b) if b.eq_ignore_ascii_case(b"streams") => break,
+                // As in Redis, `STREAMS` with nothing after it is not the
+                // option but an unknown word.
+                Some(b) if b.eq_ignore_ascii_case(b"streams") && args_iter.len() > 0 => break,
                 _ => bail!(RedisError::SyntaxError),
             }
         }
@@ -1124,7 +1121,7 @@ impl Server {
 
         let stream_args = args_iter.collect::<Vec<_>>();
         if stream_args.len() % 2 != 0 {
-            bail!(RedisError::InvalidArgument)
+            bail!(RedisError::UnbalancedXRead)
         }
 
         let mid = stream_args.len() / 2;
@@ -1505,6 +1502,20 @@ pub(crate) trait StoreCommands {
         Ok(Value::String("OK".into()))
     }
 
+    // XADD or XTRIM: the reply, and what to propagate.
+    fn handle_stream_write(
+        &self,
+        command: Command,
+        args: &[Bytes],
+        obey: bool,
+    ) -> Result<(Value, Option<Vec<u8>>)> {
+        if command == Command::XAdd {
+            self.handle_xadd(args, obey)
+        } else {
+            self.handle_xtrim(args, obey)
+        }
+    }
+
     // XADD key [NOMKSTREAM] [KEEPREF | DELREF | ACKED]
     //   [MAXLEN | MINID [= | ~] threshold [LIMIT count]] <* | id>
     //   field value [field value ...]
@@ -1730,11 +1741,8 @@ pub(crate) trait StoreCommands {
                 let keys = args[..args.len() - 1].iter().map(arg_str);
                 self.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
             }
-            Command::XAdd => {
-                self.handle_xadd(args, true)?;
-            }
-            Command::XTrim => {
-                self.handle_xtrim(args, true)?;
+            Command::XAdd | Command::XTrim => {
+                self.handle_stream_write(command, args, true)?;
             }
             Command::ZAdd => {
                 self.handle_zadd(args)?;
