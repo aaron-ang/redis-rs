@@ -221,17 +221,30 @@ impl KeptWrites {
     }
 
     /// The bytes after the first `skip`, which must be at most `len`.
-    fn after(&self, mut skip: usize) -> impl Iterator<Item = Bytes> + '_ {
-        let tail = (!self.tail.is_empty()).then(|| Bytes::copy_from_slice(&self.tail));
-        self.chunks
-            .iter()
-            .cloned()
-            .chain(tail)
-            .filter_map(move |chunk| {
-                let from = skip.min(chunk.len());
-                skip -= from;
-                (from < chunk.len()).then(|| chunk.slice(from..))
-            })
+    fn after(&self, skip: usize) -> impl Iterator<Item = Bytes> + '_ {
+        // Every chunk is full, so the first one needed is found at once,
+        // without walking those before it.
+        let whole = (skip / BACKLOG_CHUNK).min(self.chunks.len());
+        let rest = skip - whole * BACKLOG_CHUNK;
+        let (first_from, tail_from) = if whole == self.chunks.len() {
+            (0, rest)
+        } else {
+            (rest, 0)
+        };
+        let chunks = self
+            .chunks
+            .range(whole..)
+            .enumerate()
+            .map(move |(i, chunk)| {
+                if i == 0 {
+                    chunk.slice(first_from..)
+                } else {
+                    chunk.clone()
+                }
+            });
+        let tail =
+            (tail_from < self.tail.len()).then(|| Bytes::copy_from_slice(&self.tail[tail_from..]));
+        chunks.chain(tail)
     }
 
     /// Drop whole chunks from the front while at least `keep` bytes would
@@ -1143,6 +1156,29 @@ mod tests {
             .partial_sync("id", i64::try_from(from + 1).unwrap())
             .unwrap();
         assert_eq!(feed.state.queued.get(), MAX_JOIN_BACKLOG);
+    }
+
+    /// Kept writes give the right bytes from any point: inside a chunk, at
+    /// a chunk's edge, inside the tail, and at the end.
+    #[test]
+    fn kept_writes_resume_from_any_point() {
+        let mut kept = KeptWrites::default();
+        let stream: Vec<u8> = (0..2 * BACKLOG_CHUNK + 100)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        kept.push(&stream);
+        for skip in [
+            0,
+            1,
+            BACKLOG_CHUNK - 1,
+            BACKLOG_CHUNK,
+            2 * BACKLOG_CHUNK,
+            2 * BACKLOG_CHUNK + 50,
+            stream.len(),
+        ] {
+            let rest: Vec<u8> = kept.after(skip).flatten().collect();
+            assert_eq!(rest, stream[skip..], "from {skip}");
+        }
     }
 
     /// A smaller backlog keeps less, so a replica resyncs in full sooner.
