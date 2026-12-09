@@ -184,6 +184,19 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
             .abort_handle(),
         )
     });
+    // As Redis' serverCron, on leaders and replicas alike: expired IDMP
+    // IIDs go even from streams no one writes.
+    let store = Rc::clone(&config.store);
+    let _idmp_expiry = AbortOnDrop(
+        tokio::task::spawn_local(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                ticks.tick().await;
+                store.expire_idmp(idmp::now_ms());
+            }
+        })
+        .abort_handle(),
+    );
     // A replica passes on its leader's pings rather than sending its own,
     // so its replicas count the same offsets.
     let _ping_replicas = (config.role == ReplicaType::Leader).then(|| {
@@ -2051,9 +2064,11 @@ pub(crate) trait StoreCommands {
             None => None,
         };
 
-        // The leader propagates only an entry it appended, which a replica
-        // or the AOF must then append too, even if the stream is missing
-        // there, as after it expired by the replica's clock.
+        // The leader propagates an entry it appended, with its ID, which a
+        // replica or the AOF must then append too, even if the stream is
+        // missing there, as after it expired by the replica's clock. A
+        // Redis leader also propagates a duplicate, with `*`, which
+        // `xadd_with` then applies as a duplicate.
         let no_mkstream = parsed.no_mkstream && !obey;
         let trim = parsed.trim.as_ref();
         let (id, trimmed) =
@@ -2064,9 +2079,8 @@ pub(crate) trait StoreCommands {
                 None => return Ok((Value::Null, None)),
                 Some(XAdded::New { id, trimmed }) => (id, trimmed),
                 // Unlike Redis, which propagates a duplicate as it came,
-                // with `*`, nothing is propagated: a replica that no longer
-                // tracks the IID, as its clock expired it first, would
-                // append an entry of its own.
+                // with `*`, nothing is propagated, so replicas do not count
+                // it in their duplicates.
                 Some(XAdded::Duplicate(id)) => return Ok((Value::Bulk(id.to_string()), None)),
             };
         let id = id.to_string();

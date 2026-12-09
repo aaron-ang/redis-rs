@@ -6,9 +6,10 @@
 //!
 //! An IID expires once its entry's millisecond is `IDMP-DURATION` seconds
 //! in the past, and a producer keeps at most `IDMP-MAXSIZE` IIDs, dropping
-//! its oldest. Redis expires IIDs from a cron; here they expire before
-//! each write that looks them up or adds one, so a producer that stops
-//! writing is still freed by the next IDMP write to its stream.
+//! its oldest. Expired IIDs go before each write that looks them up or
+//! adds one, and, as in Redis' cron, from a pass every second over the
+//! streams that hold any (see `Store::expire_idmp`), so an idle stream
+//! frees them too.
 //!
 //! Copying on write after a snapshot copies a pointer per producer and the
 //! index of their oldest IIDs; a producer's IIDs are copied only when that
@@ -262,6 +263,11 @@ impl Idmp {
                 (&**pid, iids)
             })
             .collect()
+    }
+
+    /// Whether no producer holds an IID: one left with none is removed.
+    pub fn is_empty(&self) -> bool {
+        self.producers.is_empty()
     }
 
     /// How many IIDs every producer holds together.
