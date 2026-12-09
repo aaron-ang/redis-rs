@@ -560,3 +560,78 @@ async fn a_leader_drops_a_silent_replica_after_the_configured_timeout() {
     // Closed by the timeout, not at once.
     assert!(start.elapsed() >= Duration::from_millis(500));
 }
+
+/// A replica logs a transaction from its leader as the leader logs one: the
+/// writes it applied inside `MULTI` and `EXEC` when there are several, a
+/// single write alone, and nothing of a block whose link dropped before
+/// its `EXEC`, which it never applied.
+#[tokio::test]
+async fn a_replica_logs_its_leaders_transactions_wrapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replicaof = format!("127.0.0.1 {}", leader.local_addr().unwrap().port());
+    let (server, mut replica) = start_with(dir.path(), &["--replicaof", &replicaof]).await;
+    let mut conn = Client::from(leader.accept().await.unwrap().0);
+    let mut stream = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 0\r\n".to_vec();
+    stream.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    stream.extend(RDB);
+    conn.raw_write(&stream).await;
+    let blocks: &[&[&str]] = &[
+        &["MULTI"],
+        &["SET", "t1", "x"],
+        &["GET", "t1"],
+        // Only database 0 is kept, so this write is not logged.
+        &["SELECT", "1"],
+        &["SET", "other", "1"],
+        &["SELECT", "0"],
+        &["RPUSH", "t2", "y"],
+        &["EXEC"],
+        &["MULTI"],
+        &["SET", "one", "1"],
+        &["GET", "t1"],
+        &["EXEC"],
+    ];
+    conn.send_many(blocks).await;
+    let applied: usize = blocks.iter().map(|parts| encode(parts).len()).sum();
+    // The link drops inside this one. The GETACK shows that the replica
+    // read it: the offset it acknowledges stops before the block.
+    conn.send_many(&[
+        &["MULTI"],
+        &["SET", "cut", "1"],
+        &["REPLCONF", "GETACK", "*"],
+    ])
+    .await;
+    conn.read_until(&encode(&["REPLCONF", "ACK", &applied.to_string()]))
+        .await;
+    assert_eq!(replica.call(&["GET", "one"]).await, bulk("1"));
+    assert_eq!(replica.call(&["TYPE", "cut"]).await, simple("none"));
+    replica.finish().await;
+    drop(conn);
+    drop(server);
+
+    let aof = std::fs::read(dir.path().join("appendonlydir/appendonly.aof.2.incr.aof")).unwrap();
+    let expected = [
+        encode(&["MULTI"]),
+        encode(&["SET", "t1", "x"]),
+        encode(&["RPUSH", "t2", "y"]),
+        encode(&["EXEC"]),
+        encode(&["SET", "one", "1"]),
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8_lossy(&aof),
+        String::from_utf8_lossy(&expected)
+    );
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "t1"]).await, bulk("x"));
+    assert_eq!(
+        conn.call(&["LRANGE", "t2", "0", "-1"]).await,
+        array(vec![bulk("y")])
+    );
+    assert_eq!(conn.call(&["GET", "one"]).await, bulk("1"));
+    for key in ["other", "cut"] {
+        assert_eq!(conn.call(&["TYPE", key]).await, simple("none"), "{key}");
+    }
+    conn.finish().await;
+}

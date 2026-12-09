@@ -14,11 +14,12 @@ use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
 use super::aof::AofWriter;
+use super::args::check_arity;
 use super::connection::Connection;
 use super::io_threads::clock;
 use super::replication::{silence, ReplicationHub};
 use super::request::Request;
-use super::server::{self, StoreCommands};
+use super::server::{self, StoreCommands, EXEC_FRAME, MULTI_FRAME};
 
 /// How often to report the offset unprompted. Redis replicas do it every
 /// second, and a Redis leader drops a replica that stays silent too long.
@@ -55,6 +56,28 @@ pub struct Follower {
     hub: Rc<ReplicationHub>,
     /// Where the commands from the leader are logged, with `appendonly`.
     aof: Option<Rc<AofWriter>>,
+    /// The leader's open `MULTI` block, queued until its `EXEC`.
+    transaction: Option<Transaction>,
+    /// While a block's `EXEC` runs, the writes it logs and how many, for
+    /// the AOF once it ends (see `exec`).
+    exec_log: Option<(Vec<u8>, usize)>,
+}
+
+/// A `MULTI` block from the leader, queued as Redis queues a master
+/// client's (`queueMultiCommand`) and applied only at its `EXEC`, so
+/// clients never see part of a transaction.
+#[derive(Default)]
+struct Transaction {
+    /// The block's bytes as received, from its `MULTI` on, with skipped
+    /// bytes as newlines. They go on to this server's replicas in one piece
+    /// when the block ends. The hub's offset stays before the block until
+    /// then, so a resync after the link drops asks for all of it again.
+    bytes: Vec<u8>,
+    /// The commands to run at `EXEC`.
+    queued: Vec<Request>,
+    /// An unknown command or a wrong number of arguments was queued, so
+    /// `EXEC` discards the block, as Redis' `flagTransaction` has it.
+    aborted: bool,
 }
 
 /// The files an AOF restart is writing off the command thread.
@@ -90,6 +113,8 @@ impl Follower {
             replid: None,
             hub: Rc::clone(&config.replication),
             aof: config.aof.clone(),
+            transaction: None,
+            exec_log: None,
         })
     }
 
@@ -115,6 +140,10 @@ impl Follower {
     /// synced link is read, so it is within that deadline too. Once synced,
     /// the leader's pings keep an idle link from timing out.
     async fn replicate(&mut self) -> Result<()> {
+        // A block the last link left open is dropped, as Redis'
+        // `replicationCacheMaster` discards the master's transaction. The
+        // offset stayed before its `MULTI`, so the leader sends it again.
+        self.transaction = None;
         // A follower cancelled during a restart leaves the restart running.
         // Refused before syncing, so the dataset, this server's replicas and
         // the hub stay as they are rather than move to a snapshot whose AOF
@@ -195,16 +224,16 @@ impl Follower {
                 }
                 read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
-                    let start = self.hub.offset();
+                    let start = self.received();
                     let mut result = Ok(());
                     for request in &requests {
                         let at = start + request.offset();
                         self.pass_on_skipped(at);
                         // The offset moves past each request once it is
-                        // applied, so a resync after a failure later in the
-                        // batch asks for the rest, and applies none of it
-                        // twice.
-                        result = self.process_request(leader, at, request).await;
+                        // applied, or past a block once its `EXEC` is, so a
+                        // resync after a failure later in the batch asks
+                        // for the rest, and applies none of it twice.
+                        result = self.process_request(leader, request).await;
                         if result.is_err() {
                             break;
                         }
@@ -222,41 +251,82 @@ impl Follower {
         }
     }
 
-    /// Apply one request, which starts at offset `at`, and pass it on to
-    /// this server's own replicas, as Redis'
-    /// `replicationFeedStreamFromMasterStream` does. Only a failure to
-    /// answer the leader is an error: a command that fails is logged and
+    /// The offset of the leader's stream received so far: the hub's
+    /// offset, applied and passed on, and the open block's bytes.
+    fn received(&self) -> usize {
+        self.hub.offset() + self.transaction.as_ref().map_or(0, |t| t.bytes.len())
+    }
+
+    /// Pass `bytes` of the leader's stream on to this server's replicas,
+    /// which moves the hub's offset past them, or hold them with the open
+    /// block until it ends.
+    fn relay(&mut self, bytes: &[u8]) {
+        match &mut self.transaction {
+            Some(transaction) => transaction.bytes.extend_from_slice(bytes),
+            None => self.hub.publish(bytes),
+        }
+    }
+
+    /// Apply one request and pass it on to this server's own replicas, as
+    /// Redis' `replicationFeedStreamFromMasterStream` does. Only a failure
+    /// to answer the leader is an error: a command that fails is logged and
     /// skipped, as in Redis, since a resync would only replay it. It is
     /// still passed on, as Redis does, and fails there too.
     ///
-    /// Unlike Redis, which passes on a transaction only once its `EXEC` has
-    /// run, each request inside a `MULTI` goes on at once, as it is applied
-    /// at once here. A replica of this one that syncs between them starts
-    /// inside the transaction.
-    async fn process_request(
-        &mut self,
-        leader: &mut Connection,
-        at: usize,
-        request: &Request,
-    ) -> Result<()> {
+    /// A `MULTI` block is queued, as Redis queues a master client's, and
+    /// is applied and passed on whole at its `EXEC`.
+    async fn process_request(&mut self, leader: &mut Connection, request: &Request) -> Result<()> {
         // Logged by name only, as Redis does: the arguments may hold data.
         let name = String::from_utf8_lossy(request.name());
-        match server::extract_command(request) {
+        let command = server::extract_command(request);
+        match (command, &mut self.transaction) {
             // The acknowledged offset excludes the GETACK itself, as in
-            // Redis. Passed on, it has this server's replicas acknowledge
-            // to it.
-            Ok(Command::ReplConf) => self.ack(leader, at).await?,
-            Ok(command) => {
+            // Redis, and the open block, which is not applied yet. Passed
+            // on, it has this server's replicas acknowledge to it.
+            (Ok(Command::ReplConf), _) => self.ack(leader, self.hub.offset()).await?,
+            (Ok(Command::Multi), None) => self.transaction = Some(Transaction::default()),
+            (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
+                let mut transaction = self.transaction.take().expect("matched Some");
+                transaction.bytes.extend_from_slice(request.raw());
+                if command == Command::Exec {
+                    self.exec(&transaction, &name);
+                }
+                // Without yielding since the block was applied, as below.
+                self.hub.publish(&transaction.bytes);
+                return Ok(());
+            }
+            // Errors that Redis replies to without marking the block.
+            (Ok(Command::Multi | Command::Watch), Some(_)) => {
+                eprintln!("{name} from the leader inside MULTI: ignored");
+            }
+            (Ok(command @ (Command::Exec | Command::Discard)), None) => {
+                eprintln!("{command} from the leader without MULTI: ignored");
+            }
+            (Ok(command), Some(transaction)) => {
+                if let Err(e) = check_arity(command, request.args()) {
+                    eprintln!("Error queueing {name} from the leader: {e}");
+                    transaction.aborted = true;
+                } else if !transaction.aborted {
+                    // Copied, so the block holds none of the read buffers.
+                    transaction.queued.push(request.detach());
+                }
+            }
+            (Ok(command), None) => {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
             }
-            Err(_) => eprintln!("Unknown command {name} from the leader"),
+            (Err(_), transaction) => {
+                eprintln!("Unknown command {name} from the leader");
+                if let Some(transaction) = transaction {
+                    transaction.aborted = true;
+                }
+            }
         }
         // Without yielding since the command was applied, so a snapshot
         // taken for a replica of this one holds exactly the stream up to the
         // hub's offset.
-        self.hub.publish(request.raw());
+        self.relay(request.raw());
         Ok(())
     }
 
@@ -273,18 +343,50 @@ impl Follower {
         }
     }
 
+    /// Run a block's queued commands, as Redis' `execCommand` does for its
+    /// master client. They go to the AOF as the leader logs an `EXEC` (see
+    /// `server::Log::end_exec`): more than one write inside `MULTI` and
+    /// `EXEC`, so a crash cannot leave part of the block in the file, a
+    /// single write alone, and nothing when none applied.
+    fn exec(&mut self, transaction: &Transaction, name: &str) {
+        if transaction.aborted {
+            eprintln!("{name} from the leader discarded: a command in it failed to queue");
+            return;
+        }
+        self.exec_log = self.aof.is_some().then(|| (MULTI_FRAME.to_vec(), 0));
+        for request in &transaction.queued {
+            // Queued only once known, so this does not fail.
+            if let Ok(command) = server::extract_command(request) {
+                if let Err(e) = self.apply(command, request) {
+                    let name = String::from_utf8_lossy(request.name());
+                    eprintln!("Error applying {name} from the leader: {e}");
+                }
+            }
+        }
+        if let (Some((mut block, ops)), Some(aof)) = (self.exec_log.take(), &self.aof) {
+            match ops {
+                0 => {}
+                1 => aof.append(&block[MULTI_FRAME.len()..]),
+                _ => {
+                    block.extend_from_slice(EXEC_FRAME);
+                    aof.append(&block);
+                }
+            }
+        }
+    }
+
     /// Pass on, up to offset `to`, the bytes the parser skipped: empty
     /// arrays and blank lines, which carry no command. They go as as many
     /// newlines, which also carry none, so this server's replicas count
     /// the same offsets.
-    fn pass_on_skipped(&self, to: usize) {
+    fn pass_on_skipped(&mut self, to: usize) {
         // A fixed buffer, so a long run of skipped bytes needs no buffer
         // as long.
         const NEWLINES: [u8; 4096] = [b'\n'; 4096];
-        let mut skipped = to - self.hub.offset();
+        let mut skipped = to - self.received();
         while skipped > 0 {
             let n = skipped.min(NEWLINES.len());
-            self.hub.publish(&NEWLINES[..n]);
+            self.relay(&NEWLINES[..n]);
             skipped -= n;
         }
     }
@@ -309,11 +411,6 @@ impl Follower {
                 let result = self.dispatch_write(command, request.args());
                 self.store().set_expiry_mode(mode);
                 result
-            }
-            // Logged so that a transaction stays one block in the AOF.
-            Command::Multi | Command::Exec => {
-                self.log(request);
-                Ok(())
             }
             // Reads and PINGs from the leader change nothing on a replica.
             _ => Ok(()),
@@ -426,10 +523,14 @@ impl Follower {
         Ok(())
     }
 
-    /// Buffer a command from the leader for the AOF, as received. The
-    /// expiry `DEL`s the leader sends are logged like any write.
-    fn log(&self, request: &Request) {
-        if let Some(aof) = &self.aof {
+    /// Buffer a command from the leader for the AOF, as received, or with
+    /// the writes of the `EXEC` running. The expiry `DEL`s the leader sends
+    /// are logged like any write.
+    fn log(&mut self, request: &Request) {
+        if let Some((block, ops)) = &mut self.exec_log {
+            block.extend_from_slice(request.raw());
+            *ops += 1;
+        } else if let Some(aof) = &self.aof {
             aof.append(request.raw());
         }
     }
