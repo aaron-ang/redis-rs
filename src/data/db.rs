@@ -172,7 +172,7 @@ impl Snapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExpiryMode {
     /// A leader: an expired key is dropped when accessed, and the leader
-    /// propagates a `DEL` for it (see [`Store::take_expired`]).
+    /// propagates a `DEL` for it (see [`Store::take_list_effects`]).
     #[default]
     Drop,
     /// A replica serving clients: an expired key reads as missing, but
@@ -210,6 +210,13 @@ pub enum ListEffect {
 #[derive(Default)]
 pub struct ListEffects {
     pub effects: Vec<ListEffect>,
+    /// The keys dropped on access because they had expired. As in Redis, a
+    /// leader propagates a `DEL` for each, so that a replica or a replayed
+    /// AOF, whose clock differs, drops them too. Each comes with the number
+    /// of `effects` recorded before it, so the caller sends each `DEL` in
+    /// its place: a list an element went back to may expire before the
+    /// change is sent.
+    pub expired: Vec<(usize, String)>,
     /// The waiters the pops among them were made for, each with the index
     /// of its pop in `effects`.
     served: Vec<(usize, Rc<ListWaiter>)>,
@@ -423,7 +430,7 @@ pub struct Store {
     next_stream_wait: Cell<u64>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     /// Keys dropped on access because they had expired, not yet taken by
-    /// [`Store::take_expired`], each with the number of list changes
+    /// [`Store::take_list_effects`], each with the number of list changes
     /// recorded before it in `list_effects`.
     expired: RefCell<Vec<(usize, String)>>,
     expiry_mode: Cell<ExpiryMode>,
@@ -816,10 +823,14 @@ impl Store {
         pushed.unwrap_or(false)
     }
 
-    /// The list changes made for blocked `BLPOP`s since the last call, for
-    /// the caller to propagate.
+    /// The list changes made for blocked `BLPOP`s, and the keys dropped
+    /// on access because they had expired, since the last call, for the
+    /// caller to propagate (see [`ListEffects::expired`]). Taken together,
+    /// so the place of each key among the changes stays valid.
     pub fn take_list_effects(&self) -> ListEffects {
-        std::mem::take(&mut *self.list_effects.borrow_mut())
+        let mut lists = std::mem::take(&mut *self.list_effects.borrow_mut());
+        lists.expired = std::mem::take(&mut *self.expired.borrow_mut());
+        lists
     }
 
     pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
@@ -890,17 +901,6 @@ impl Store {
             return None;
         }
         Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()
-    }
-
-    /// The keys dropped on access because they had expired, since the last
-    /// call. As in Redis, a leader propagates a `DEL` for each, so that a
-    /// replica or a replayed AOF, whose clock differs, drops them too. Each
-    /// comes with the number of list changes recorded before it, among
-    /// those [`Store::take_list_effects`] returns next, so a caller taking
-    /// both sends each `DEL` in its place: a list an element went back to
-    /// may expire before the change is sent.
-    pub fn take_expired(&self) -> Vec<(usize, String)> {
-        std::mem::take(&mut *self.expired.borrow_mut())
     }
 
     /// `EXISTS`: how many of `keys` exist and have not expired, counting a
@@ -1752,13 +1752,11 @@ mod tests {
         }
     }
 
-    /// The keys [`Store::take_expired`] returns, without their places.
+    /// The expired keys [`Store::take_list_effects`] returns, without
+    /// their places.
     fn expired_keys(store: &Store) -> Vec<String> {
-        store
-            .take_expired()
-            .into_iter()
-            .map(|(_, key)| key)
-            .collect()
+        let expired = store.take_list_effects().expired;
+        expired.into_iter().map(|(_, key)| key).collect()
     }
 
     #[test]
@@ -2380,7 +2378,7 @@ mod tests {
     }
 
     /// [`replay`], with a `DEL` for each key in `expired` (as
-    /// [`Store::take_expired`] returns them) in its place among `effects`.
+    /// [`ListEffects::expired`] holds them) in its place among `effects`.
     fn replay_with_dels(replica: &Store, effects: &[ListEffect], expired: &[(usize, String)]) {
         let del = |index: usize| {
             for (_, key) in expired.iter().filter(|&&(at, _)| at == index) {
@@ -2520,8 +2518,9 @@ mod tests {
         // It expires, and a read drops it, before the change is taken.
         expire_at(&store, 1);
         assert_eq!(store.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
-        let expired = store.take_expired();
-        let effects = store.take_list_effects().effects;
+        let ListEffects {
+            effects, expired, ..
+        } = store.take_list_effects();
         assert_eq!(effects, [returned(0, &["a"])]);
         replay_with_dels(&replica, &effects, &expired);
         assert_eq!(replica.lrange("k", 0, -1).unwrap(), Vec::<String>::new());

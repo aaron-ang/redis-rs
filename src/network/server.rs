@@ -2110,19 +2110,20 @@ struct Log {
 
 impl Log {
     /// Send `frame` to replicas and buffer it for the AOF, after a `DEL` for
-    /// each key the command dropped because it had expired and the list
-    /// changes made for `BLPOP`s (see [`Store::take_list_effects`]). The
+    /// each key dropped because it had expired and the list changes made
+    /// for `BLPOP`s, in the order they happened (see
+    /// [`Store::take_list_effects`]). The
     /// AOF bytes are written by the next flush, before any reply goes out.
     /// A replica's own drops are not recorded: its leader sends the `DEL`s
     /// that count.
     fn propagate(&mut self, config: &Config, frame: Option<Cow<'_, [u8]>>) {
-        let mut expired = config.store.take_expired();
+        // Pops for blocked clients, and elements put back by those that
+        // ended before taking theirs: made before the command's own write.
+        let mut lists = config.store.take_list_effects();
+        let mut expired = std::mem::take(&mut lists.expired);
         if config.role != ReplicaType::Leader {
             expired.clear();
         }
-        // Pops for blocked clients, and elements put back by those that
-        // ended before taking theirs: made before the command's own write.
-        let lists = config.store.take_list_effects();
         // Where each list change ends in the frame, and where the `DEL`s do.
         let mut ends = Vec::with_capacity(lists.effects.len());
         let mut dels_end = 0;
