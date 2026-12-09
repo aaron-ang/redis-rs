@@ -20,7 +20,7 @@ use tokio::{
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
-use crate::data::{ListEffect, Store, StreamValue};
+use crate::data::{ListEffect, Store, StreamValue, XAddId};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
 
@@ -427,8 +427,9 @@ impl Server {
                     propagate = Some(Cow::Owned(xadd_frame(args, &id)));
                     Value::Bulk(id).into()
                 }
-                Command::XRange => self.handle_xrange(args)?.into(),
+                Command::XRange => self.handle_xrange(args, false)?.into(),
                 Command::XRead => self.handle_xread(args).await?.into(),
+                Command::XRevRange => self.handle_xrange(args, true)?.into(),
                 Command::ZAdd => self.handle_zadd(args)?.into(),
                 Command::ZCard => self.handle_zcard(args)?.into(),
                 Command::ZRange => self.handle_zrange(args)?.into(),
@@ -951,23 +952,22 @@ impl Server {
     }
 
     // XRANGE key start end
-    fn handle_xrange(&self, args: &[Bytes]) -> Result<Value> {
+    // XREVRANGE key end start (`rev`)
+    fn handle_xrange(&self, args: &[Bytes], rev: bool) -> Result<Value> {
         args.exact_len(3)?;
         let key = args.bulk(0)?;
-        let start = args.bulk(1)?;
-        let end = args.bulk(2)?;
+        let (start, end) = if rev {
+            (args.bulk(2)?, args.bulk(1)?)
+        } else {
+            (args.bulk(1)?, args.bulk(2)?)
+        };
 
         let stream_entries = self
             .config
             .store
-            .get_range_stream_entries(key, start, end)?;
-
-        if stream_entries.is_empty() {
-            Ok(Value::Null)
-        } else {
-            let values = build_stream_entry_list(&stream_entries);
-            Ok(Value::Array(values))
-        }
+            .get_range_stream_entries(key, start, end, rev)?;
+        // An empty range, or a missing key, is an empty array, as in Redis.
+        Ok(Value::Array(build_stream_entry_list(&stream_entries)))
     }
 
     // XREAD [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
@@ -1357,9 +1357,12 @@ pub(crate) trait StoreCommands {
 
     // XADD key <* | id> field value [field value ...]
     fn handle_xadd(&self, args: &[Bytes]) -> Result<String> {
-        args.min_len(2)?;
+        // Redis checks the argument count first, then the ID, then that
+        // fields and values pair up, then `0-0`, and only then the key's
+        // type.
+        args.min_len(4)?;
         let key = args.bulk(0)?;
-        let entry_id = args.bulk(1)?;
+        let entry_id: XAddId = args.bulk(1)?.parse()?;
         let values = args[2..]
             .chunks(2)
             .map(|pair| match pair {
@@ -1368,11 +1371,11 @@ pub(crate) trait StoreCommands {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        if values.is_empty() {
-            bail!(RedisError::InvalidArgument)
+        if entry_id.is_zero() {
+            bail!(RedisError::XAddIdTooSmall)
         }
 
-        let id = self.store().add_stream_entry(key, entry_id, values)?;
+        let id = self.store().xadd(key, entry_id, values)?;
         Ok(id.to_string())
     }
 
