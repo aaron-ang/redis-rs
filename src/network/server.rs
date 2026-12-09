@@ -56,6 +56,8 @@ enum Response {
     Many(Vec<Value>),
     /// One array of replies, for EXEC.
     Array(Vec<Response>),
+    /// The reply of a command inside EXEC that appended to the AOF.
+    Logged(Box<Response>),
     /// No reply: the connection becomes a replication stream (PSYNC).
     Replicate,
 }
@@ -67,8 +69,14 @@ impl From<Value> for Response {
 }
 
 impl Response {
-    fn encode(self, out: &mut Reply) {
+    /// Encode the reply. With `aof_error`, the AOF bytes of the commands
+    /// in EXEC that wrote could not be made durable, so they get the error.
+    fn encode(self, out: &mut Reply, aof_error: Option<&Value>) {
         match self {
+            Response::Logged(reply) => match aof_error {
+                Some(error) => out.push_value(error),
+                None => reply.encode(out, None),
+            },
             Response::Value(value) => out.push_value(&value),
             Response::Bulk(value) => out.push_bulk_shared(value),
             Response::Static(bytes) => out.extend_from_slice(bytes),
@@ -80,7 +88,7 @@ impl Response {
             Response::Array(replies) => {
                 out.push_array_header(replies.len());
                 for reply in replies {
-                    reply.encode(out);
+                    reply.encode(out, aof_error);
                 }
             }
             Response::Replicate => unreachable!("PSYNC is handled before encoding"),
@@ -96,6 +104,16 @@ pub struct Server {
     watched_keys: Vec<String>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
+    /// Replies held until the AOF is flushed, each with whether its command
+    /// appended to the AOF. They are encoded once the bytes are written.
+    held: Vec<(Response, bool)>,
+    /// The running command appended a write to the AOF.
+    logged: bool,
+    /// The AOF mark just after this client's last appended frame, which
+    /// must be flushed before the replies that follow it go out. Zero once
+    /// a flush has tried, so a failure is reported once, not retried by
+    /// each later batch.
+    aof_owed: u64,
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.
     write_offset: usize,
@@ -181,6 +199,9 @@ impl Server {
             watched_keys: Vec::new(),
             dirty: Rc::default(),
             response_buf: Reply::default(),
+            held: Vec::new(),
+            logged: false,
+            aof_owed: 0,
             write_offset: 0,
             in_exec: false,
         }
@@ -240,23 +261,50 @@ impl Server {
             let mut out = std::mem::take(&mut self.response_buf);
             for request in &requests {
                 let command = extract_command(request);
-                if !out.is_empty() && command.as_ref().is_ok_and(|c| c.may_block()) {
+                if !self.held.is_empty() && command.as_ref().is_ok_and(|c| c.may_block()) {
                     // Earlier pipelined replies must not wait for this one.
+                    self.release_replies(&mut out);
                     self.conn.write_reply(&mut out).await?;
                 }
+                self.logged = false;
                 match self.execute(command, request).await {
                     Response::Replicate => {
                         // Earlier replies must reach the replica before the RDB transfer.
+                        self.release_replies(&mut out);
                         self.conn.write_reply(&mut out).await?;
                         return self.start_replication().await;
                     }
-                    response => response.encode(&mut out),
+                    response => self.held.push((response, self.logged)),
                 }
             }
+            self.release_replies(&mut out);
             self.conn.finish_batch(&mut out, &mut requests).await?;
             self.response_buf = out;
         }
         Ok(())
+    }
+
+    /// Flush the AOF, then encode the held replies into `out`, so no reply
+    /// reaches the client before its command's AOF bytes are written, as
+    /// Redis writes `aof_buf` before the replies. One flush serves every
+    /// command since the last, and a batch that appended nothing does no
+    /// AOF I/O. With `appendfsync always`, a failed flush turns the reply
+    /// of each command that appended into the error.
+    fn release_replies(&mut self, out: &mut Reply) {
+        // Paid once: after an error reply, later batches do not retry it.
+        let owed = std::mem::take(&mut self.aof_owed);
+        let aof_error = self
+            .config
+            .aof
+            .as_ref()
+            .and_then(|aof| aof.flush_to(owed).err());
+        let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
+        for (response, logged) in self.held.drain(..) {
+            match &aof_error {
+                Some(error) if logged => out.push_value(error),
+                _ => response.encode(out, aof_error.as_ref()),
+            }
+        }
     }
 
     /// Run one command, turning a failure into an error reply.
@@ -313,7 +361,7 @@ impl Server {
                         let (keys, timeout) = blpop_args(args)?;
                         let store = Rc::clone(&self.config.store);
                         // Send the `DEL`s for keys found expired before each wait.
-                        store.blpop(&keys, timeout, || self.propagate(None)).await?
+                        store.blpop(&keys, timeout, self.before_wait()).await?
                     };
                     // As in Redis, replicas see the pop that happened, or nothing.
                     propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
@@ -381,14 +429,16 @@ impl Server {
         }
         .await;
 
-        self.propagate(propagate.filter(|_| response.is_ok()))?;
+        self.propagate(propagate.filter(|_| response.is_ok()));
         response
     }
 
-    /// Send `frame` to replicas and the AOF, after a `DEL` for each key the
-    /// command dropped because it had expired. A replica's own drops are
-    /// not recorded: its leader sends the `DEL`s that count.
-    fn propagate(&mut self, frame: Option<Cow<'_, [u8]>>) -> Result<()> {
+    /// Send `frame` to replicas and buffer it for the AOF, after a `DEL` for
+    /// each key the command dropped because it had expired. The AOF bytes
+    /// are written by the next flush, before any reply goes out. A
+    /// replica's own drops are not recorded: its leader sends the `DEL`s
+    /// that count.
+    fn propagate(&mut self, frame: Option<Cow<'_, [u8]>>) {
         let mut expired = self.config.store.take_expired();
         if self.config.role != ReplicaType::Leader {
             expired.clear();
@@ -401,21 +451,33 @@ impl Server {
                 Cow::Owned(dels)
             }
             Some(frame) => frame,
-            None => return Ok(()),
+            None => return,
         };
         if self.config.role == ReplicaType::Leader {
             self.config.replication.publish(&frame);
             self.write_offset = self.config.replication.offset();
         }
         if let Some(aof) = &self.config.aof {
-            let appended = aof.append(&frame);
-            // A read that only dropped expired keys still gets its reply:
-            // the `DEL`s stay buffered for the AOF.
-            if is_write {
-                appended?;
-            }
+            aof.append(&frame);
+            self.aof_owed = aof.appended();
+            // Only a write's reply waits on the flush: a read that only
+            // dropped expired keys still gets its reply if the flush fails.
+            self.logged |= is_write;
         }
-        Ok(())
+    }
+
+    /// What a blocking command runs before each wait: send the `DEL`s for
+    /// keys found expired. No reply follows them, so they are flushed to
+    /// the AOF now, not with the batch's replies.
+    fn before_wait(&mut self) -> impl FnMut() -> Result<()> + '_ {
+        || {
+            self.propagate(None);
+            if let Some(aof) = &self.config.aof {
+                // Only a write's reply reports a failure; these stay buffered.
+                let _ = aof.flush_to(std::mem::take(&mut self.aof_owed));
+            }
+            Ok(())
+        }
     }
 
     // GET key
@@ -469,8 +531,17 @@ impl Server {
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
                 for cmd in &commands {
-                    replies.push(Box::pin(self.execute(extract_command(cmd), cmd)).await);
+                    self.logged = false;
+                    let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
+                    // Marked per command, so a failed AOF flush errors only
+                    // the replies of the commands that wrote.
+                    replies.push(if self.logged {
+                        Response::Logged(Box::new(reply))
+                    } else {
+                        reply
+                    });
                 }
+                self.logged = false;
                 self.in_exec = false;
                 Ok(Response::Array(replies))
             }
@@ -924,7 +995,7 @@ impl Server {
         let store = Rc::clone(&self.config.store);
         // Send the `DEL`s for streams found expired before each wait.
         let entries = store
-            .get_bulk_stream_entries(&streams, block_option, || self.propagate(None))
+            .get_bulk_stream_entries(&streams, block_option, self.before_wait())
             .await?;
 
         if entries.is_empty() {

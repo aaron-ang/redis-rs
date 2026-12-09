@@ -89,7 +89,7 @@ fn setup_reads_binary_values_and_ignores_truncated_tail() {
     assert_eq!(commands[0].args(), [&b"k"[..], b"\xff\x00"]);
 
     // The torn tail is cut, so the next command starts a clean frame.
-    writer.append(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    writer.append(b"*1\r\n$4\r\nPING\r\n");
     drop(writer);
     let (_writer, commands) = AofWriter::setup(
         tmp.path(),
@@ -123,9 +123,7 @@ fn setup_reuses_existing_manifest_incr_filename() {
         AppendFsync::Always,
     )
     .unwrap();
-    writer
-        .append(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
-        .unwrap();
+    writer.append(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
     drop(writer);
 
     let written = fs::read(aof_dir.join(random_incr)).unwrap();
@@ -167,10 +165,9 @@ fn append_concatenates_multiple_commands() {
     )
     .unwrap();
 
-    writer
-        .append(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
-        .unwrap();
-    writer.append(b"*2\r\n$4\r\nINCR\r\n$1\r\na\r\n").unwrap();
+    writer.append(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n");
+    writer.append(b"*2\r\n$4\r\nINCR\r\n$1\r\na\r\n");
+    writer.flush().unwrap();
     drop(writer);
 
     let contents = fs::read(
@@ -241,7 +238,7 @@ fn everysec_appends_through_the_writer() {
         AppendFsync::EverySec,
     )
     .unwrap();
-    writer.append(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    writer.append(b"*1\r\n$4\r\nPING\r\n");
     drop(writer);
 
     let incr = tmp.path().join("appendonlydir/appendonly.aof.1.incr.aof");
