@@ -1130,6 +1130,9 @@ async fn write_queued(
                 stalled.set(false);
                 replies.set(replies.get() - 1);
                 reply_written.notify_one();
+                // Out of the write, so other sockets on this thread still
+                // get their turn while this one takes reply after reply.
+                tokio::task::consume_budget().await;
                 written
             }
             // Never sent to a client whose replies are limited, which only
