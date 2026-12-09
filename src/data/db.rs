@@ -6,7 +6,10 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::SystemTime,
 };
 
@@ -27,15 +30,21 @@ use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord, StreamValue};
 
+/// A stored value. Every variant is behind an `Arc`, so a snapshot (see
+/// [`Store::snapshot`]) copies a pointer per key instead of the data. The
+/// containers are copy-on-write: a write to one that a snapshot still
+/// shares clones it first (see `ValueVariant::from_value_mut`). The `Arc`s
+/// also keep map buckets, which mostly hold strings, one cache line.
+#[derive(Clone)]
 pub enum Value {
     /// Shared so replies can send it without copying.
     String(Arc<[u8]>),
-    // Boxed so that map buckets, which mostly hold strings, stay one cache line.
-    Stream(Box<StreamRecord>),
-    List(VecDeque<String>),
-    SortedSet(Box<SortedSetRecord>),
+    Stream(Arc<StreamRecord>),
+    List(Arc<VecDeque<String>>),
+    SortedSet(Arc<SortedSetRecord>),
 }
 
+#[derive(Clone)]
 pub struct Entry {
     pub(super) value: Value,
     /// Unix milliseconds, the resolution Redis keeps. Half the size of an
@@ -53,14 +62,14 @@ impl Entry {
 
     pub(super) fn new_stream() -> Self {
         Entry {
-            value: Value::Stream(Box::new(StreamRecord::new())),
+            value: Value::Stream(Arc::new(StreamRecord::new())),
             expiry: None,
         }
     }
 
     pub(super) fn new_sorted_set() -> Self {
         Entry {
-            value: Value::SortedSet(Box::new(SortedSetRecord::new())),
+            value: Value::SortedSet(Arc::new(SortedSetRecord::new())),
             expiry: None,
         }
     }
@@ -108,6 +117,36 @@ type ListWaiters = VecDeque<(u64, mpsc::Sender<String>)>;
 /// removes its own without scanning the others. IDs increase, so the map
 /// keeps the order the reads blocked in.
 type StreamWaiters = BTreeMap<u64, (StreamEntryId, StreamSender)>;
+
+/// The keyspace at one moment (see [`Store::snapshot`]). It shares its
+/// values with the store, and is `Send`, so it can be encoded on another
+/// thread while the command thread goes on serving clients, as Redis'
+/// forked child writes its snapshot. Values freed by dropping it are freed
+/// on the thread that drops it.
+pub struct Snapshot(Vec<(Key, Entry)>);
+
+impl Snapshot {
+    /// The snapshot as an RDB file. It takes time in proportion to the
+    /// data, so a leader runs it off the command thread. Each value is let
+    /// go once written, so a later write to it need not copy it. Setting
+    /// `cancelled` stops it between keys and lets go of the rest.
+    ///
+    /// # Errors
+    /// Returns an error if a stream ID does not fit the RDB format, or if
+    /// it was cancelled.
+    pub fn into_rdb(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+        let mut rdb = Vec::new();
+        let entries = self
+            .0
+            .into_iter()
+            .take_while(|_| !cancelled.load(Ordering::Relaxed));
+        rdb::save(&mut rdb, entries)?;
+        if cancelled.load(Ordering::Relaxed) {
+            bail!("Snapshot cancelled");
+        }
+        Ok(rdb)
+    }
+}
 
 /// How expired keys are treated, as in Redis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -337,20 +376,20 @@ impl Store {
         }
     }
 
-    /// The whole dataset as an RDB file, as a leader sends on a full
-    /// resync. Expired keys are kept with their expiry, for the replica to
-    /// drop when the leader's `DEL` arrives.
-    ///
-    /// # Errors
-    /// Returns an error if a stream ID does not fit the RDB format.
-    pub fn to_rdb(&self) -> Result<Vec<u8>> {
-        let mut rdb = Vec::new();
-        let entries = self.entries.borrow();
-        rdb::save(
-            &mut rdb,
-            entries.iter().map(|(key, entry)| (key.as_str(), entry)),
-        )?;
-        Ok(rdb)
+    /// The whole dataset as it is now, as a leader sends on a full resync.
+    /// It copies a key and a pointer per entry, not the values, so it is
+    /// cheap enough to take on the command thread; writes after it leave it
+    /// unchanged. Expired keys are kept with their expiry, for the replica
+    /// to drop when the leader's `DEL` arrives.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(
+            self.entries
+                .borrow()
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect(),
+        )
     }
 
     #[must_use]
@@ -1034,6 +1073,16 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
+        // Removing nothing must not copy a set that a snapshot shares.
+        if let Some(Entry {
+            value: Value::SortedSet(set),
+            ..
+        }) = self.live(key).as_deref()
+        {
+            if members.iter().all(|member| set.score(member).is_none()) {
+                return Ok(0);
+            }
+        }
         self.with_value_get_mut(key, |s: &mut SortedSetRecord| {
             let removed = s.remove(members);
             Ok((removed, removed > 0))
@@ -1211,7 +1260,7 @@ mod tests {
         let (popped, failed, read) = (watch("popped"), watch("failed"), watch("read"));
         for key in ["popped", "failed", "read"] {
             store.entries.borrow_mut().get_mut(key).unwrap().expiry =
-                Entry::new(Value::List(VecDeque::new()), past).expiry;
+                Entry::new(Value::List(Arc::default()), past).expiry;
         }
 
         assert_eq!(store.lpop("popped", 1).unwrap(), Vec::<String>::new());
@@ -1464,7 +1513,7 @@ mod tests {
     async fn a_snapshot_after_a_push_keeps_waiters_in_order() {
         let leader = Store::default();
         leader.rpush("k", &["s"]).unwrap();
-        let rdb = leader.to_rdb().unwrap();
+        let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -1732,7 +1781,7 @@ mod tests {
             .add_stream_entry("t", "1-1", vec![("f".into(), "v".into())])
             .unwrap();
         leader.rpush("l", &["a"]).unwrap();
-        let rdb = leader.to_rdb().unwrap();
+        let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
@@ -1780,7 +1829,7 @@ mod tests {
         leader
             .add_stream_entry("s", "1-1", vec![("f".into(), "v".into())])
             .unwrap();
-        let rdb = leader.to_rdb().unwrap();
+        let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
@@ -1841,7 +1890,7 @@ mod tests {
                 add("exp", "1-1");
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
                 store.entries.borrow_mut().get_mut("exp").unwrap().expiry =
-                    Entry::new(Value::List(VecDeque::new()), past).expiry;
+                    Entry::new(Value::List(Arc::default()), past).expiry;
                 let read = read_after(&store, "exp", "0", || add("exp", "1-1")).await;
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
 
@@ -1849,7 +1898,7 @@ mod tests {
                 // before the leader's `DEL`, wakes no one. Its recreation does.
                 add("hidden", "1-1");
                 store.entries.borrow_mut().get_mut("hidden").unwrap().expiry =
-                    Entry::new(Value::List(VecDeque::new()), past).expiry;
+                    Entry::new(Value::List(Arc::default()), past).expiry;
                 store.set_expiry_mode(ExpiryMode::Hide);
                 let reader = tokio::task::spawn_local({
                     let store = Rc::clone(&store);
@@ -1927,7 +1976,7 @@ mod tests {
                 add("s", "1-1");
                 let soon = Some(SystemTime::now() + std::time::Duration::from_secs(60));
                 store.entries.borrow_mut().get_mut("s").unwrap().expiry =
-                    Entry::new(Value::List(VecDeque::new()), soon).expiry;
+                    Entry::new(Value::List(Arc::default()), soon).expiry;
                 store.set_expiry_mode(ExpiryMode::Hide);
                 let reader = tokio::task::spawn_local({
                     let store = Rc::clone(&store);
@@ -1948,7 +1997,7 @@ mod tests {
                 store.set_expiry_mode(ExpiryMode::Hide);
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
                 store.entries.borrow_mut().get_mut("s").unwrap().expiry =
-                    Entry::new(Value::List(VecDeque::new()), past).expiry;
+                    Entry::new(Value::List(Arc::default()), past).expiry;
                 tokio::task::yield_now().await;
                 assert!(!reader.is_finished());
                 assert_eq!(store.db_size(), 1);
@@ -2011,7 +2060,7 @@ mod tests {
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
         store.zadd("z", &[(1.0, "m")]).unwrap();
         store.entries.borrow_mut().get_mut("z").unwrap().expiry =
-            Entry::new(Value::List(VecDeque::new()), past).expiry;
+            Entry::new(Value::List(Arc::default()), past).expiry;
 
         store.set_expiry_mode(ExpiryMode::Hide);
         assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
@@ -2051,7 +2100,10 @@ mod tests {
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
         store.entries.borrow_mut().insert(
             Key::from("l"),
-            Entry::new(Value::List(VecDeque::from(["a".to_owned()])), past),
+            Entry::new(
+                Value::List(Arc::new(VecDeque::from(["a".to_owned()]))),
+                past,
+            ),
         );
 
         store.set_expiry_mode(ExpiryMode::Hide);
@@ -2099,7 +2151,9 @@ mod tests {
     }
 
     fn big_list() -> Value {
-        Value::List((0..=LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect())
+        Value::List(Arc::new(
+            (0..=LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect(),
+        ))
     }
 
     fn insert(store: &Store, key: &str, value: Value, expiry: Option<NonZeroU64>) {
@@ -2125,7 +2179,9 @@ mod tests {
     #[test]
     fn small_values_are_freed_inline() {
         let store = Store::default();
-        let small = Value::List((0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect());
+        let small = Value::List(Arc::new(
+            (0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect(),
+        ));
         insert(&store, "k", small, None);
         store.set("k", Arc::from(&b"v"[..]), None);
         store.set("k", Arc::from(&b"w"[..]), None);
@@ -2196,5 +2252,139 @@ mod tests {
         store.flushall();
         assert_eq!(store.db_size(), 0);
         assert!(!store.lazy_free.is_started());
+    }
+
+    /// Every value as a comparable string, by key.
+    fn dump(entries: &HashMap<String, Entry>) -> Vec<(String, String)> {
+        let mut out: Vec<_> = entries
+            .iter()
+            .map(|(key, entry)| {
+                let value = match &entry.value {
+                    Value::String(s) => String::from_utf8_lossy(s).into_owned(),
+                    Value::List(list) => format!("{list:?}"),
+                    Value::SortedSet(set) => format!("{:?}", set.range(0, -1)),
+                    Value::Stream(stream) => format!(
+                        "{:?}",
+                        stream
+                            .entries()
+                            .map(|(id, fields)| (id.parts(), fields.clone()))
+                            .collect::<Vec<_>>()
+                    ),
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_data_from_when_it_was_taken() {
+        let store = Store::default();
+        store.set("s", Arc::from(&b"1"[..]), None);
+        store.rpush("l", &["a", "b"]).unwrap();
+        store.zadd("z", &[(1.0, "m"), (2.0, "n")]).unwrap();
+        store
+            .add_stream_entry("x", "1-1", vec![("f".into(), "v".into())])
+            .unwrap();
+        store.set("gone", Arc::from(&b"v"[..]), None);
+        let before = dump(
+            &rdb::load(&store.snapshot().into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap(),
+        );
+
+        let snapshot = store.snapshot();
+        store.incr("s").unwrap();
+        store.rpush("l", &["c"]).unwrap();
+        store.lpop("l", 1).unwrap();
+        store.zadd("z", &[(3.0, "m")]).unwrap();
+        store.zrem("z", &["n"]).unwrap();
+        store
+            .add_stream_entry("x", "2-1", vec![("f".into(), "w".into())])
+            .unwrap();
+        store.del(&["gone"]);
+        store.set("new", Arc::from(&b"v"[..]), None);
+        let taken =
+            dump(&rdb::load(&snapshot.into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap());
+        assert_eq!(taken, before);
+
+        // The store itself has every write.
+        assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b", "c"]);
+        assert_eq!(store.zrange("z", 0, -1).unwrap(), ["m"]);
+        assert!(store.with_string("s", |v| **v.unwrap() == *b"2").unwrap());
+        assert_eq!(store.db_size(), 5);
+    }
+
+    #[test]
+    fn a_snapshot_shares_values_instead_of_copying_them() {
+        let store = Store::default();
+        insert(&store, "l", big_list(), None);
+        let snapshot = store.snapshot();
+        let entries = store.entries.borrow();
+        let (Value::List(stored), Value::List(taken)) =
+            (&entries["l"].value, &snapshot.0[0].1.value)
+        else {
+            panic!("l is not a list")
+        };
+        assert!(Arc::ptr_eq(stored, taken));
+    }
+
+    #[test]
+    fn removing_nothing_does_not_copy_a_shared_set() {
+        let store = Store::default();
+        store.zadd("z", &[(1.0, "m")]).unwrap();
+        let snapshot = store.snapshot();
+        assert_eq!(store.zrem("z", &["absent"]).unwrap(), 0);
+        let entries = store.entries.borrow();
+        let (Value::SortedSet(stored), Value::SortedSet(taken)) =
+            (&entries["z"].value, &snapshot.0[0].1.value)
+        else {
+            panic!("z is not a sorted set")
+        };
+        assert!(Arc::ptr_eq(stored, taken));
+    }
+
+    #[test]
+    fn a_cancelled_snapshot_stops() {
+        let store = Store::default();
+        store.set("k", Arc::from(&b"v"[..]), None);
+        assert!(store.snapshot().into_rdb(&AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn a_snapshot_can_move_to_another_thread() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<Snapshot>();
+    }
+
+    /// Prints how long a full resync holds the command thread, against how
+    /// long encoding takes elsewhere. Run it with
+    /// `cargo test --release --lib -- --ignored --nocapture snapshot_stall`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn snapshot_stall() {
+        let store = Store::default();
+        let value: Arc<[u8]> = Arc::from(&b"a value of moderate size"[..]);
+        for i in 0..1_000_000 {
+            store.set(&format!("key:{i}"), Arc::clone(&value), None);
+        }
+        let items: Vec<String> = (0..1_000_000).map(|i| format!("item{i}")).collect();
+        let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+        store.rpush("list", &refs).unwrap();
+        let members: Vec<(f64, &str)> = (0..).map(f64::from).zip(refs.iter().copied()).collect();
+        store.zadd("zset", &members).unwrap();
+
+        let start = Instant::now();
+        let snapshot = store.snapshot();
+        eprintln!("snapshot, on the command thread: {:?}", start.elapsed());
+        let start = Instant::now();
+        store.rpush("list", &["x"]).unwrap();
+        eprintln!("first write to a shared list: {:?}", start.elapsed());
+        let start = Instant::now();
+        let rdb = snapshot.into_rdb(&AtomicBool::new(false)).unwrap();
+        eprintln!(
+            "encoding, off it: {:?} for {} bytes",
+            start.elapsed(),
+            rdb.len()
+        );
     }
 }

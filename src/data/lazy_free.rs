@@ -162,7 +162,7 @@ mod tests {
     fn small_values_drop_inline() {
         let lazy_free = LazyFree::default();
         let list: VecDeque<String> = (0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect();
-        lazy_free.free_value(Value::List(list));
+        lazy_free.free_value(Value::List(Arc::new(list)));
         lazy_free.free_value(Value::String(Arc::from(vec![0u8; 1 << 20])));
         assert!(!lazy_free.is_started());
     }
@@ -177,9 +177,9 @@ mod tests {
             stream.xadd("*", vec![("f".into(), "v".into())]).unwrap();
         }
         for value in [
-            Value::List(list),
-            Value::SortedSet(Box::new(set)),
-            Value::Stream(Box::new(stream)),
+            Value::List(Arc::new(list)),
+            Value::SortedSet(Arc::new(set)),
+            Value::Stream(Arc::new(stream)),
         ] {
             let lazy_free = LazyFree::default();
             lazy_free.free_value(value);
