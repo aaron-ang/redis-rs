@@ -156,44 +156,75 @@ impl StreamRecord {
         StreamValue(result)
     }
 
+    /// The ID an `XADD` with `entry_id` appends with: `*` for the current
+    /// time, `ms-*` for the next sequence number in millisecond `ms`, or an
+    /// explicit ID, which `validate_entry_id` then checks.
+    ///
+    /// # Errors
+    /// In Redis's order, after parsing: `XAddIdTooSmall` for an explicit
+    /// `0-0`; then `XAddStreamExhausted` for any ID once the last ID is the
+    /// largest possible; then `XAddIdInvalidSequence` for an `ms-*` whose
+    /// millisecond is before the last ID's, or equal to it while the last
+    /// sequence number is already the largest possible.
     fn generate_entry_id(&self, entry_id: &str) -> Result<StreamEntryId> {
-        if entry_id == "*" {
-            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-            let mut ts_ms = u64::try_from(now.as_millis())?;
-            let seq_num = match ts_ms.cmp(&self.last_entry_id.ts_ms) {
-                Ordering::Less | Ordering::Equal => {
-                    ts_ms = self.last_entry_id.ts_ms;
-                    self.last_entry_id.seq_no + 1
-                }
-                Ordering::Greater => 0,
-            };
-            return Ok(StreamEntryId::new(ts_ms, seq_num));
+        enum Requested {
+            Now,
+            NextIn(u64),
+            Exact(StreamEntryId),
         }
 
-        let (ts_str, seq_no_str) = entry_id
-            .split_once('-')
-            .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidEntryId))?;
-
-        if seq_no_str == "*" {
-            let ts_ms = ts_str.parse::<u64>()?;
-            match ts_ms.cmp(&self.last_entry_id.ts_ms) {
-                Ordering::Less => anyhow::bail!(RedisError::XAddIdInvalidSequence),
-                Ordering::Equal => Ok(StreamEntryId::new(ts_ms, self.last_entry_id.seq_no + 1)),
-                Ordering::Greater => Ok(StreamEntryId::new(ts_ms, 0)),
-            }
+        let requested = if entry_id == "*" {
+            Requested::Now
         } else {
-            entry_id.parse()
+            let (ts_str, seq_no_str) = entry_id
+                .split_once('-')
+                .ok_or_else(|| anyhow::anyhow!(RedisError::InvalidEntryId))?;
+            if seq_no_str == "*" {
+                Requested::NextIn(ts_str.parse()?)
+            } else {
+                Requested::Exact(entry_id.parse()?)
+            }
+        };
+        if matches!(requested, Requested::Exact(id) if id == StreamEntryId::default()) {
+            anyhow::bail!(RedisError::XAddIdTooSmall);
+        }
+        let last = self.last_entry_id;
+        if last == StreamEntryId::MAX {
+            anyhow::bail!(RedisError::XAddStreamExhausted);
+        }
+
+        match requested {
+            Requested::Now => {
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+                let ts_ms = u64::try_from(now.as_millis())?;
+                if ts_ms > last.ts_ms {
+                    Ok(StreamEntryId::new(ts_ms, 0))
+                } else {
+                    // The clock is not past the last ID, so the new ID comes
+                    // right after it, in the next millisecond if the last
+                    // sequence number is the largest possible.
+                    last.next()
+                        .ok_or_else(|| anyhow::anyhow!(RedisError::XAddStreamExhausted))
+                }
+            }
+            Requested::NextIn(ts_ms) => match ts_ms.cmp(&last.ts_ms) {
+                Ordering::Less => anyhow::bail!(RedisError::XAddIdInvalidSequence),
+                // Unlike `*`, `ms-*` never moves on to the next millisecond.
+                Ordering::Equal => last
+                    .seq_no
+                    .checked_add(1)
+                    .map(|seq_no| StreamEntryId::new(ts_ms, seq_no))
+                    .ok_or_else(|| anyhow::anyhow!(RedisError::XAddIdInvalidSequence)),
+                Ordering::Greater => Ok(StreamEntryId::new(ts_ms, 0)),
+            },
+            Requested::Exact(id) => Ok(id),
         }
     }
 
     fn validate_entry_id(&mut self, entry_id: StreamEntryId) -> Result<()> {
+        // `generate_entry_id` already rejected `0-0`.
         if entry_id <= self.last_entry_id {
-            let err_msg = if entry_id == StreamEntryId::default() {
-                RedisError::XAddIdTooSmall
-            } else {
-                RedisError::XAddIdInvalidSequence
-            };
-            anyhow::bail!(err_msg);
+            anyhow::bail!(RedisError::XAddIdInvalidSequence);
         }
         self.last_entry_id = entry_id;
         Ok(())
@@ -235,6 +266,16 @@ impl StreamEntryId {
     pub(super) fn offset(self, ms: u64, seq: u64) -> Option<Self> {
         let id = Self::new(self.ts_ms.checked_add(ms)?, self.seq_no.wrapping_add(seq));
         (id >= self).then_some(id)
+    }
+
+    /// The ID right after this one, as Redis's `streamIncrID`: the next
+    /// sequence number, or the first of the next millisecond if the sequence
+    /// number is the largest possible; `None` after `MAX`.
+    fn next(self) -> Option<Self> {
+        match self.seq_no.checked_add(1) {
+            Some(seq_no) => Some(Self::new(self.ts_ms, seq_no)),
+            None => Some(Self::new(self.ts_ms.checked_add(1)?, 0)),
+        }
     }
 
     /// The millisecond time and sequence number.
@@ -462,6 +503,95 @@ mod tests {
         assert!(stream.xadd("18446744073709551616-0", fields()).is_err());
         assert!(stream.xadd("18446744073709551616-*", fields()).is_err());
         assert!(stream.xadd("18446744073709551615-1", fields()).is_ok());
+    }
+
+    /// The Redis error message of a failed `XADD`.
+    fn xadd_err(stream: &mut StreamRecord, id: &str) -> String {
+        let fields = vec![("f".to_owned(), "v".to_owned())];
+        stream.xadd(id, fields).unwrap_err().to_string()
+    }
+
+    const TOP_ITEM: &str =
+        "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+    const EXHAUSTED: &str =
+        "ERR The stream has exhausted the last possible ID, unable to add more items";
+    const ZERO: &str = "ERR The ID specified in XADD must be greater than 0-0";
+
+    #[test]
+    fn auto_sequence_after_the_largest_sequence_number_is_rejected() {
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let mut stream = StreamRecord::new();
+        let top = format!("5-{}", u64::MAX);
+        stream.xadd(&top, fields()).unwrap();
+        assert_eq!(xadd_err(&mut stream, "5-*"), TOP_ITEM);
+        assert_eq!(xadd_err(&mut stream, "4-*"), TOP_ITEM);
+        assert_eq!(xadd_err(&mut stream, &top), TOP_ITEM);
+        assert_eq!(
+            stream.xadd("6-*", fields()).unwrap(),
+            StreamEntryId::new(6, 0)
+        );
+        assert_eq!(stream.len(), 2);
+    }
+
+    #[test]
+    fn auto_id_after_the_largest_sequence_number_moves_to_the_next_millisecond() {
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let mut stream = StreamRecord::new();
+        // A millisecond far past the clock, so `*` builds on the last ID.
+        let ms = u64::MAX - 1;
+        stream
+            .xadd(&format!("{ms}-{}", u64::MAX), fields())
+            .unwrap();
+        assert_eq!(
+            stream.xadd("*", fields()).unwrap(),
+            StreamEntryId::new(u64::MAX, 0)
+        );
+        assert_eq!(
+            stream.xadd("*", fields()).unwrap(),
+            StreamEntryId::new(u64::MAX, 1)
+        );
+        assert_eq!(xadd_err(&mut stream, &format!("{ms}-*")), TOP_ITEM);
+    }
+
+    #[test]
+    fn a_stream_at_the_largest_id_is_exhausted() {
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let mut stream = StreamRecord::new();
+        let max = StreamEntryId::MAX.to_string();
+        stream.xadd(&max, fields()).unwrap();
+        for id in ["*", &format!("{}-*", u64::MAX), "0-*", "1-1", &max] {
+            assert_eq!(xadd_err(&mut stream, id), EXHAUSTED, "{id}");
+        }
+        // Redis checks for `0-0` first.
+        assert_eq!(xadd_err(&mut stream, "0-0"), ZERO);
+        assert_eq!(stream.len(), 1);
+        assert_eq!(stream.last_entry_id(), StreamEntryId::MAX);
+    }
+
+    #[test]
+    fn next_id_carries_into_the_millisecond() {
+        assert_eq!(
+            StreamEntryId::new(5, 1).next(),
+            Some(StreamEntryId::new(5, 2))
+        );
+        assert_eq!(
+            StreamEntryId::new(5, u64::MAX).next(),
+            Some(StreamEntryId::new(6, 0))
+        );
+        assert_eq!(StreamEntryId::MAX.next(), None);
+    }
+
+    #[test]
+    fn xadd_zero_id_errors_match_redis() {
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let mut stream = StreamRecord::new();
+        assert_eq!(xadd_err(&mut stream, "0-0"), ZERO);
+        assert_eq!(
+            stream.xadd("0-*", fields()).unwrap(),
+            StreamEntryId::new(0, 1)
+        );
+        assert_eq!(xadd_err(&mut stream, "0-0"), ZERO);
+        assert_eq!(xadd_err(&mut stream, "0-1"), TOP_ITEM);
     }
 
     #[test]
