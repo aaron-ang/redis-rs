@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,12 +46,53 @@ struct Replica {
     online: bool,
 }
 
+/// A new random replication ID: 40 hex digits, as Redis makes one for each
+/// server start. A leader that restarts with other data then has another
+/// ID, so no replica, nor a replica's replica, continues its old stream on
+/// the new data.
+fn new_replid() -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = Sha256::new();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    seed.update(now.unwrap_or_default().as_nanos().to_le_bytes());
+    seed.update(std::process::id().to_le_bytes());
+    // Keyed at random, and differently for each hub in the process.
+    let keyed = std::collections::hash_map::RandomState::new().build_hasher();
+    seed.update(keyed.finish().to_le_bytes());
+    seed.finalize()[..20]
+        .iter()
+        .fold(String::with_capacity(40), |mut id, byte| {
+            let _ = write!(id, "{byte:02x}");
+            id
+        })
+}
+
 /// Shared by the hub and the task that forwards a replica's stream.
 #[derive(Default)]
 struct FeedState {
     queued: Cell<usize>,
     /// Interrupts the forwarding task once the replica is dropped.
     dropped: Notify,
+    /// Why the hub dropped the replica, once it has.
+    reason: Cell<&'static str>,
+}
+
+impl FeedState {
+    /// Interrupt the replica's task, which then fails with `reason`.
+    fn drop_replica(&self, reason: &'static str) {
+        self.reason.set(reason);
+        // A permit, so a task not yet waiting still sees it.
+        self.dropped.notify_one();
+    }
+
+    /// Completes once the hub drops the replica, with the error to end its
+    /// task with.
+    async fn dropped(&self) -> anyhow::Error {
+        self.dropped.notified().await;
+        anyhow!("Replica dropped: {}", self.reason.get())
+    }
 }
 
 /// The stream queued for one replica.
@@ -61,9 +102,10 @@ pub struct ReplicaFeed {
 }
 
 impl ReplicaFeed {
-    /// Completes once the hub drops this replica for queueing too much.
-    pub async fn dropped(&self) {
-        self.state.dropped.notified().await;
+    /// Completes once the hub drops this replica, for queueing too much or
+    /// so that it syncs again, with the error to end its task with.
+    pub async fn dropped(&self) -> anyhow::Error {
+        self.state.dropped().await
     }
 }
 
@@ -143,21 +185,109 @@ impl Drop for SharedSnapshot {
     }
 }
 
-/// The snapshot being encoded, and the writes published since it was
-/// taken, which a replica that joins it must apply after it.
-struct PendingSync {
-    snapshot: Weak<SharedSnapshot>,
-    /// The writes, in chunks of about `BACKLOG_CHUNK` bytes, so a replica
-    /// that joins takes a few chunks rather than one message per write.
-    chunks: Vec<Bytes>,
+/// A stretch of the replication stream, in chunks of about `BACKLOG_CHUNK`
+/// bytes, so a replica sent it takes a few chunks rather than one message
+/// per write.
+#[derive(Default)]
+struct KeptWrites {
+    chunks: VecDeque<Bytes>,
     /// The writes after the last chunk.
     tail: Vec<u8>,
     /// Bytes in `chunks` and `tail`.
     len: usize,
 }
 
-/// Bytes per chunk of a pending snapshot's backlog.
+/// Bytes per chunk of kept writes.
 const BACKLOG_CHUNK: usize = 64 * 1024;
+
+impl KeptWrites {
+    fn push(&mut self, msg: &[u8]) {
+        self.len += msg.len();
+        self.tail.extend_from_slice(msg);
+        if self.tail.len() >= BACKLOG_CHUNK {
+            self.chunks
+                .push_back(Bytes::from(std::mem::take(&mut self.tail)));
+        }
+    }
+
+    /// The bytes after the first `skip`, which must be at most `len`.
+    fn after(&self, mut skip: usize) -> impl Iterator<Item = Bytes> + '_ {
+        let tail = (!self.tail.is_empty()).then(|| Bytes::copy_from_slice(&self.tail));
+        self.chunks
+            .iter()
+            .cloned()
+            .chain(tail)
+            .filter_map(move |chunk| {
+                let from = skip.min(chunk.len());
+                skip -= from;
+                (from < chunk.len()).then(|| chunk.slice(from..))
+            })
+    }
+
+    /// Drop whole chunks from the front while at least `keep` bytes would
+    /// stay, and return how many bytes were dropped.
+    fn trim(&mut self, keep: usize) -> usize {
+        let mut dropped = 0;
+        while let Some(front) = self.chunks.front() {
+            if self.len - front.len() < keep {
+                break;
+            }
+            self.len -= front.len();
+            dropped += front.len();
+            self.chunks.pop_front();
+        }
+        dropped
+    }
+}
+
+/// The snapshot being encoded, and the writes published since it was
+/// taken, which a replica that joins it must apply after it.
+struct PendingSync {
+    snapshot: Weak<SharedSnapshot>,
+    writes: KeptWrites,
+}
+
+/// How much of the stream a replica keeps for its own replicas to continue
+/// from, at least: Redis' default `repl-backlog-size`.
+const BACKLOG_SIZE: usize = 1024 * 1024;
+
+/// The latest stretch of the replication stream, from which a replica that
+/// reconnects may continue, as Redis' replication backlog.
+struct Backlog {
+    /// The replication offset just before the first byte kept.
+    start: usize,
+    writes: KeptWrites,
+}
+
+impl Backlog {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            writes: KeptWrites::default(),
+        }
+    }
+
+    fn push(&mut self, msg: &[u8]) {
+        self.writes.push(msg);
+        self.start += self.writes.trim(BACKLOG_SIZE);
+    }
+
+    /// The stream after offset `offset` and its length, if all of it is
+    /// kept.
+    fn after(&self, offset: usize) -> Option<(impl Iterator<Item = Bytes> + '_, usize)> {
+        let skip = offset.checked_sub(self.start)?;
+        let len = self.writes.len.checked_sub(skip)?;
+        Some((self.writes.after(skip), len))
+    }
+}
+
+/// The replication ID a replica had before its leader's changed, as Redis'
+/// `replid2`: its own replicas may still continue under it.
+struct PreviousId {
+    id: String,
+    /// The offset the stream under it ended at.
+    end: usize,
+}
 
 /// The most a replica joining a snapshot may start with queued, so it has
 /// room for the writes made while its snapshot is sent.
@@ -167,25 +297,8 @@ impl PendingSync {
     fn new(snapshot: &Rc<SharedSnapshot>) -> Self {
         Self {
             snapshot: Rc::downgrade(snapshot),
-            chunks: Vec::new(),
-            tail: Vec::new(),
-            len: 0,
+            writes: KeptWrites::default(),
         }
-    }
-
-    fn push(&mut self, msg: &[u8]) {
-        self.len += msg.len();
-        self.tail.extend_from_slice(msg);
-        if self.tail.len() >= BACKLOG_CHUNK {
-            self.chunks
-                .push(Bytes::from(std::mem::take(&mut self.tail)));
-        }
-    }
-
-    /// The writes since the snapshot, for a replica that joins it.
-    fn backlog(&self) -> impl Iterator<Item = Bytes> + '_ {
-        let tail = (!self.tail.is_empty()).then(|| Bytes::copy_from_slice(&self.tail));
-        self.chunks.iter().cloned().chain(tail)
     }
 
     /// The snapshot, if a replica may still join it: while some replica
@@ -202,14 +315,29 @@ pub struct ReplicationHub {
     timeout: Duration,
     next_id: Cell<usize>,
     replicas: RefCell<HashMap<usize, Replica, RandomState>>,
-    /// Bytes of the replication stream so far: `master_repl_offset`.
+    /// The replication ID of the stream: `master_replid`. On a replica,
+    /// its leader's, adopted at each full resync.
+    replid: RefCell<String>,
+    /// The ID before the leader's last changed, on a replica.
+    previous_id: RefCell<Option<PreviousId>>,
+    /// Bytes of the replication stream so far: `master_repl_offset`. On a
+    /// replica, the leader's stream it has applied.
     offset: Cell<usize>,
+    /// On a replica, the end of the stream it has applied, from which its
+    /// own replicas may continue. A leader keeps none, so its replicas
+    /// always resync in full.
+    backlog: RefCell<Option<Backlog>>,
     /// Wakes `WAIT` callers when a replica acknowledges.
     acked: Notify,
     /// The snapshot that replicas asking for a full resync now share.
     pending: RefCell<Option<PendingSync>>,
     /// Snapshots encoded so far: `rdb_saves`.
     rdb_saves: Cell<usize>,
+    /// The database the stream is in at its current offset. On a leader, 0,
+    /// as it sends no `SELECT`; on a replica, the one its leader selected
+    /// last. A snapshot records it, as Redis' `repl-stream-db`, since a
+    /// replica of this one starts the stream after it in that database.
+    stream_db: Cell<u64>,
     /// Held by a test to hold up every snapshot encoding until it lets go.
     encoding_hold: Option<Arc<Mutex<()>>>,
 }
@@ -228,10 +356,14 @@ impl ReplicationHub {
             timeout,
             next_id: Cell::default(),
             replicas: RefCell::default(),
+            replid: RefCell::new(new_replid()),
+            previous_id: RefCell::default(),
             offset: Cell::default(),
+            backlog: RefCell::default(),
             acked: Notify::default(),
             pending: RefCell::default(),
             rdb_saves: Cell::default(),
+            stream_db: Cell::default(),
             encoding_hold: None,
         }
     }
@@ -264,16 +396,21 @@ impl ReplicationHub {
         Ok(())
     }
 
-    /// Append an already RESP-encoded command to the replication stream and
-    /// forward it to every replica.
+    /// Append part of the replication stream to it and forward it to every
+    /// replica: on a leader, an already RESP-encoded command; on a replica,
+    /// each request its leader sent, as received, and as many newlines as
+    /// the bytes of the empty arrays and blank lines it skipped.
     pub fn publish(&self, msg: &[u8]) {
         self.offset.set(self.offset.get() + msg.len());
+        if let Some(backlog) = self.backlog.borrow_mut().as_mut() {
+            backlog.push(msg);
+        }
         let mut pending = self.pending.borrow_mut();
         // A replica joining later would soon be dropped for queueing too
         // much, so it had better take a snapshot of its own.
         if pending
             .as_ref()
-            .is_some_and(|p| p.joinable().is_none() || p.len + msg.len() > MAX_JOIN_BACKLOG)
+            .is_some_and(|p| p.joinable().is_none() || p.writes.len + msg.len() > MAX_JOIN_BACKLOG)
         {
             *pending = None;
         }
@@ -284,14 +421,14 @@ impl ReplicationHub {
         // A copy, so queued messages do not pin the sender's read buffer.
         let msg = Bytes::copy_from_slice(msg);
         if let Some(pending) = pending.as_mut() {
-            pending.push(&msg);
+            pending.writes.push(&msg);
         }
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
             if queued > MAX_QUEUED {
                 eprintln!("Dropping replica {id}: more than {MAX_QUEUED} bytes queued");
                 // Also stops a write the replica is not reading.
-                replica.feed.dropped.notify_one();
+                replica.feed.drop_replica("too much queued");
                 return false;
             }
             replica.feed.queued.set(queued);
@@ -308,6 +445,87 @@ impl ReplicationHub {
     #[must_use]
     pub fn offset(&self) -> usize {
         self.offset.get()
+    }
+
+    /// The replication ID of the stream: `master_replid`.
+    #[must_use]
+    pub fn replid(&self) -> String {
+        self.replid.borrow().clone()
+    }
+
+    /// The database the stream is in at the current offset.
+    #[must_use]
+    pub fn stream_db(&self) -> u64 {
+        self.stream_db.get()
+    }
+
+    /// On a replica, record the database its leader's stream is now in.
+    pub fn set_stream_db(&self, db: u64) {
+        self.stream_db.set(db);
+    }
+
+    /// On a replica that is about to load a new leader's snapshot: drop its
+    /// own replicas, so they resync too, and its backlog, which holds a
+    /// stream they could no longer continue, as Redis'
+    /// `replicationAttachToNewMaster`.
+    pub fn attach_to_new_leader(&self) {
+        self.disconnect_replicas("its leader sent a new snapshot");
+        *self.backlog.borrow_mut() = None;
+    }
+
+    /// On a replica that has loaded its leader's snapshot: take on the
+    /// leader's replication ID and offset, and keep a backlog from there,
+    /// so its own replicas share both and may later continue.
+    pub fn adopt(&self, replid: &str, offset: usize) {
+        replid.clone_into(&mut self.replid.borrow_mut());
+        *self.previous_id.borrow_mut() = None;
+        self.offset.set(offset);
+        *self.backlog.borrow_mut() = Some(Backlog::new(offset));
+    }
+
+    /// On a replica whose leader continued its stream under a new ID: take
+    /// it on, keeping the old one valid up to the current offset, and drop
+    /// its own replicas so they learn the new ID, as Redis does. They may
+    /// continue under either.
+    pub fn change_replid(&self, replid: &str) {
+        let old = self.replid.replace(replid.to_owned());
+        *self.previous_id.borrow_mut() = Some(PreviousId {
+            id: old,
+            end: self.offset.get(),
+        });
+        self.disconnect_replicas("its leader changed its replication ID");
+    }
+
+    /// Drop every replica, as Redis' `disconnectSlaves`.
+    fn disconnect_replicas(&self, reason: &'static str) {
+        *self.pending.borrow_mut() = None;
+        for (id, replica) in self.replicas.borrow_mut().drain() {
+            eprintln!("Dropping replica {id}: {reason}");
+            replica.feed.drop_replica(reason);
+        }
+    }
+
+    /// Add a replica that asks to continue the stream under `replid` from
+    /// `psync_offset`, the first byte it does not have, if the backlog
+    /// still holds the stream from there, as Redis'
+    /// `masterTryPartialResynchronization`. Return its ID and its feed,
+    /// which starts with the rest of the stream, as `run_replica` takes.
+    #[must_use]
+    pub fn partial_sync(&self, replid: &str, psync_offset: i64) -> Option<(usize, ReplicaFeed)> {
+        // It has every byte before the one it asks for.
+        let has = usize::try_from(psync_offset.checked_sub(1)?).ok()?;
+        let known = *self.replid.borrow() == replid
+            || self
+                .previous_id
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.id == replid && has <= p.end);
+        if !known {
+            return None;
+        }
+        let backlog = self.backlog.borrow();
+        let (rest, len) = backlog.as_ref()?.after(has)?;
+        Some(self.register(rest, len))
     }
 
     #[must_use]
@@ -344,17 +562,17 @@ impl ReplicationHub {
     /// takes one now. Either way the feed holds every write after the
     /// snapshot's offset, even before the snapshot has been sent.
     ///
-    /// Only a hub that publishes every write to the store may `share`: a
-    /// replica serving its own replicas applies its leader's writes without
-    /// publishing them, so a replica joining its snapshot would miss them.
+    /// Sharing relies on every change to the store being published: on a
+    /// replica, the follower publishes each request from its leader as it
+    /// applies it.
     pub fn full_sync(
         &self,
-        share: bool,
         snapshot: impl FnOnce() -> Snapshot,
     ) -> (usize, ReplicaFeed, Rc<SharedSnapshot>) {
         let hold = self.encoding_hold.clone();
-        self.full_sync_with(share, || {
-            let snapshot = snapshot();
+        let stream_db = self.stream_db.get();
+        self.full_sync_with(|| {
+            let snapshot = snapshot().in_stream_db(stream_db);
             move |cancelled: &AtomicBool| {
                 if let Some(hold) = hold {
                     drop(hold.lock());
@@ -368,19 +586,14 @@ impl ReplicationHub {
     /// encodes the snapshot on the blocking pool, so tests can hold it up.
     fn full_sync_with<E>(
         &self,
-        share: bool,
         encoder: impl FnOnce() -> E,
     ) -> (usize, ReplicaFeed, Rc<SharedSnapshot>)
     where
         E: FnOnce(&AtomicBool) -> Result<Vec<u8>> + Send + 'static,
     {
         let pending = self.pending.borrow();
-        if let Some((shared, pending)) = pending
-            .as_ref()
-            .filter(|_| share)
-            .and_then(|p| Some((p.joinable()?, p)))
-        {
-            let (id, feed) = self.register(pending.backlog(), pending.len);
+        if let Some((shared, pending)) = pending.as_ref().and_then(|p| Some((p.joinable()?, p))) {
+            let (id, feed) = self.register(pending.writes.after(0), pending.writes.len);
             return (id, feed, shared);
         }
         drop(pending);
@@ -389,9 +602,7 @@ impl ReplicationHub {
         // offset and none after it.
         let shared = SharedSnapshot::encode(encoder(), self.offset.get());
         self.rdb_saves.set(self.rdb_saves.get() + 1);
-        if share {
-            *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
-        }
+        *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
         (id, feed, shared)
     }
 
@@ -498,7 +709,7 @@ impl ReplicationHub {
             biased;
             () = reading => Ok(()),
             () = silence => bail!("Replica timed out: nothing received for {:?}", self.timeout),
-            () = state.dropped.notified() => bail!("Replica dropped: too much queued"),
+            e = state.dropped() => Err(e),
             written = writing => written,
         }
     }
@@ -571,11 +782,10 @@ mod tests {
         let hub = ReplicationHub::default();
         hub.publish(b"before");
         let (gate, encoder) = gated(b"rdb");
-        let (_, mut first, first_snapshot) = hub.full_sync_with(true, || encoder);
+        let (_, mut first, first_snapshot) = hub.full_sync_with(|| encoder);
         hub.publish(b"one");
-        let (_, mut second, second_snapshot) = hub.full_sync_with(true, || -> Encoder {
-            panic!("a second snapshot was taken")
-        });
+        let (_, mut second, second_snapshot) =
+            hub.full_sync_with(|| -> Encoder { panic!("a second snapshot was taken") });
         hub.publish(b"two");
 
         assert_eq!(hub.rdb_saves(), 1);
@@ -596,12 +806,12 @@ mod tests {
     async fn a_long_backlog_reaches_a_joining_replica_in_chunks() {
         let hub = ReplicationHub::default();
         let (gate, encoder) = gated(b"rdb");
-        let (_, mut first, _snapshot) = hub.full_sync_with(true, || encoder);
+        let (_, mut first, _snapshot) = hub.full_sync_with(|| encoder);
         let writes: Vec<String> = (0..20_000).map(|i| format!("write{i};")).collect();
         for write in &writes {
             hub.publish(write.as_bytes());
         }
-        let (_, mut second, _) = hub.full_sync_with(true, || -> Encoder { panic!("not shared") });
+        let (_, mut second, _) = hub.full_sync_with(|| -> Encoder { panic!("not shared") });
         hub.publish(b"after");
         gate.send(()).unwrap();
 
@@ -612,24 +822,99 @@ mod tests {
         assert_eq!(queued(&mut first), expected.as_bytes());
     }
 
-    /// A hub that may not share takes a snapshot per replica, each at the
-    /// offset of the moment it was asked for.
-    #[tokio::test]
-    async fn a_hub_that_may_not_share_takes_a_snapshot_each() {
+    /// A leader keeps no backlog, so a replica cannot continue from it.
+    #[test]
+    fn a_leader_hub_never_continues() {
         let hub = ReplicationHub::default();
-        let (first_gate, encoder) = gated(b"first");
-        let (_, _first, first_snapshot) = hub.full_sync_with(false, || encoder);
         hub.publish(b"write");
-        let (second_gate, encoder) = gated(b"second");
-        let (_, mut second, second_snapshot) = hub.full_sync_with(false, || encoder);
-        first_gate.send(()).unwrap();
-        second_gate.send(()).unwrap();
+        assert!(hub.partial_sync(&hub.replid(), 1).is_none());
+        assert!(hub.partial_sync(&hub.replid(), 6).is_none());
+    }
 
-        assert_eq!(hub.rdb_saves(), 2);
-        assert_eq!(first_snapshot.offset(), 0);
-        assert_eq!(second_snapshot.offset(), b"write".len());
-        assert_eq!(queued(&mut second), b"");
-        assert_eq!(&second_snapshot.rdb().await.unwrap()[..], b"second");
+    /// A replica's hub continues a stream under its ID from any offset its
+    /// backlog still holds, starting the feed with the rest of it.
+    #[test]
+    fn a_replica_hub_continues_from_its_backlog() {
+        let hub = ReplicationHub::default();
+        hub.adopt("id", 100);
+        hub.publish(b"one");
+        hub.publish(b"two");
+
+        // It has the bytes up to 101, and asks for the next.
+        let (_, mut feed) = hub.partial_sync("id", 102).unwrap();
+        assert_eq!(queued(&mut feed), b"netwo");
+        assert_eq!(feed.state.queued.get(), b"netwo".len());
+        // Up to date: nothing to send but what comes next.
+        let (_, mut feed) = hub.partial_sync("id", 107).unwrap();
+        hub.publish(b"three");
+        assert_eq!(queued(&mut feed), b"three");
+
+        // Before the backlog, past the end, another ID, or a full resync.
+        assert!(hub.partial_sync("id", 100).is_none());
+        assert!(hub.partial_sync("id", 113).is_none());
+        assert!(hub.partial_sync("other", 102).is_none());
+        assert!(hub.partial_sync("?", -1).is_none());
+    }
+
+    /// The backlog keeps at least `BACKLOG_SIZE` bytes, dropping older
+    /// chunks, so a replica too far behind resyncs in full.
+    #[test]
+    fn the_backlog_drops_what_is_too_old() {
+        let hub = ReplicationHub::default();
+        hub.adopt("id", 0);
+        let write = vec![b'x'; 1000];
+        for _ in 0..(3 * BACKLOG_SIZE / write.len()) {
+            hub.publish(&write);
+        }
+        let end = hub.offset();
+        assert!(hub.partial_sync("id", 1).is_none());
+        let from = end - BACKLOG_SIZE;
+        let (_, mut feed) = hub
+            .partial_sync("id", i64::try_from(from + 1).unwrap())
+            .unwrap();
+        assert_eq!(queued(&mut feed).len(), BACKLOG_SIZE);
+    }
+
+    /// When the leader's ID changes, a replica's own replicas are dropped,
+    /// and may continue under the old ID up to where it ended, or under the
+    /// new one.
+    #[tokio::test]
+    async fn a_changed_id_drops_replicas_and_keeps_the_old_one() {
+        let hub = ReplicationHub::default();
+        hub.adopt("old", 0);
+        hub.publish(b"abc");
+        let (_, feed) = hub.partial_sync("old", 4).unwrap();
+        hub.change_replid("new");
+        assert_eq!(hub.num_replicas(), 0);
+        assert!(feed.dropped().await.to_string().contains("replication ID"));
+        hub.publish(b"def");
+
+        assert_eq!(hub.replid(), "new");
+        assert!(hub.partial_sync("old", 2).is_some());
+        assert!(hub.partial_sync("old", 4).is_some());
+        // The stream after the change is not the old ID's.
+        assert!(hub.partial_sync("old", 5).is_none());
+        assert!(hub.partial_sync("new", 5).is_some());
+    }
+
+    /// Before loading a new leader's snapshot, a replica drops its own
+    /// replicas and its backlog; once loaded, it takes on the leader's ID
+    /// and offset, and continues only from there.
+    #[tokio::test]
+    async fn a_new_leader_drops_replicas_and_the_backlog() {
+        let hub = ReplicationHub::default();
+        hub.adopt("old", 0);
+        hub.publish(b"abc");
+        let (_, feed) = hub.partial_sync("old", 1).unwrap();
+        hub.attach_to_new_leader();
+        assert_eq!(hub.num_replicas(), 0);
+        assert!(feed.dropped().await.to_string().contains("new snapshot"));
+        assert!(hub.partial_sync("old", 4).is_none());
+
+        hub.adopt("new", 500);
+        assert_eq!((hub.replid(), hub.offset()), ("new".to_owned(), 500));
+        assert!(hub.partial_sync("old", 4).is_none());
+        assert!(hub.partial_sync("new", 501).is_some());
     }
 
     /// Once a snapshot is encoded, a replica asking for a full resync gets
@@ -638,13 +923,13 @@ mod tests {
     async fn a_replica_after_the_encoding_gets_a_new_snapshot() {
         let hub = ReplicationHub::default();
         let (gate, encoder) = gated(b"old");
-        let (_, _first, first_snapshot) = hub.full_sync_with(true, || encoder);
+        let (_, _first, first_snapshot) = hub.full_sync_with(|| encoder);
         gate.send(()).unwrap();
         first_snapshot.rdb().await.unwrap();
         hub.publish(b"write");
 
         let (gate, encoder) = gated(b"new");
-        let (_, mut second, second_snapshot) = hub.full_sync_with(true, || encoder);
+        let (_, mut second, second_snapshot) = hub.full_sync_with(|| encoder);
         gate.send(()).unwrap();
         assert_eq!(hub.rdb_saves(), 2);
         assert_eq!(second_snapshot.offset(), b"write".len());
@@ -664,7 +949,7 @@ mod tests {
             cancelled.send(flag.load(Ordering::Relaxed)).unwrap();
             Ok(Vec::new())
         });
-        let (id, _feed, snapshot) = hub.full_sync_with(true, || encoder);
+        let (id, _feed, snapshot) = hub.full_sync_with(|| encoder);
         hub.unregister(id);
         drop(snapshot);
         gate.send(()).unwrap();
@@ -673,7 +958,7 @@ mod tests {
 
         hub.publish(b"write");
         let (gate, encoder) = gated(b"rdb");
-        let (_, _feed, snapshot) = hub.full_sync_with(true, || encoder);
+        let (_, _feed, snapshot) = hub.full_sync_with(|| encoder);
         gate.send(()).unwrap();
         assert_eq!(hub.rdb_saves(), 2);
         assert_eq!(snapshot.offset(), b"write".len());

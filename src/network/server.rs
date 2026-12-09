@@ -35,8 +35,6 @@ use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
 
-pub const REPL_ID: &str = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
-
 /// How often a replica waiting for its snapshot is sent a newline, as
 /// Redis' replication cron does while it prepares one. More often under a
 /// replication timeout short enough to need it.
@@ -72,7 +70,14 @@ enum Response {
     /// The reply of a command inside EXEC that appended to the AOF.
     Logged(Box<Response>),
     /// No reply: the connection becomes a replication stream (PSYNC).
-    Replicate,
+    Replicate(Psync),
+}
+
+/// What a replica asked for with `PSYNC <replid> <offset>`.
+struct Psync {
+    replid: String,
+    /// The first byte of the stream it does not have, or -1.
+    offset: i64,
 }
 
 impl From<Value> for Response {
@@ -104,7 +109,7 @@ impl Response {
                     reply.encode(out, aof_error);
                 }
             }
-            Response::Replicate => unreachable!("PSYNC is handled before encoding"),
+            Response::Replicate(_) => unreachable!("PSYNC is handled before encoding"),
         }
     }
 }
@@ -295,11 +300,11 @@ impl Server {
                     return Ok(());
                 }
                 match response {
-                    Response::Replicate => {
+                    Response::Replicate(psync) => {
                         // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
                         self.conn.write_reply(&mut out).await?;
-                        return self.start_replication().await;
+                        return self.start_replication(&psync).await;
                     }
                     response => self.held.push((response, self.log.logged)),
                 }
@@ -464,7 +469,7 @@ impl Server {
                 Command::Multi => self.handle_multi().into(),
                 Command::Ping => self.handle_ping(args)?.into(),
                 Command::Publish => self.handle_publish(args)?.into(),
-                Command::PSync => Response::Replicate,
+                Command::PSync => self.handle_psync(args)?,
                 Command::ReplConf => Value::String("OK".into()).into(),
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Select => handle_select(args)?.into(),
@@ -763,10 +768,13 @@ impl Server {
             }
             ReplicaType::Follower => "\r\nmaster_link_status:down",
         };
+        // On a replica, the ID and offset of the leader's stream it has
+        // applied, which its own replicas share.
         let value = format!(
-            "role:{}{link}\r\nmaster_replid:{REPL_ID}\r\nmaster_repl_offset:{}\r\n\
+            "role:{}{link}\r\nmaster_replid:{}\r\nmaster_repl_offset:{}\r\n\
              connected_slaves:{}\r\nrdb_saves:{}",
             self.config.role,
+            self.config.replication.replid(),
             self.config.replication.offset(),
             self.config.replication.num_replicas(),
             self.config.replication.rdb_saves()
@@ -823,20 +831,55 @@ impl Server {
         ))
     }
 
-    /// PSYNC: send a full resync, then stream write commands to this
-    /// connection, which is now a replica, until it closes.
-    async fn start_replication(&mut self) -> Result<()> {
+    // PSYNC replid offset
+    fn handle_psync(&self, args: &[Bytes]) -> Result<Response> {
+        // As in Redis: a replica serves no replica of its own while it has
+        // no synced link to its leader, as what it would send could not
+        // follow from its leader's stream.
+        if self.config.role == ReplicaType::Follower && !self.config.leader_link_up.get() {
+            bail!("NOMASTERLINK Can't SYNC while not connected with my master");
+        }
+        Ok(Response::Replicate(Psync {
+            replid: args.bulk(0)?.to_owned(),
+            offset: args
+                .bulk(1)?
+                .parse()
+                .map_err(|_| RedisError::InvalidInteger)?,
+        }))
+    }
+
+    /// PSYNC: continue the stream from the backlog if the replica may, or
+    /// send a full resync, then stream the writes to this connection, which
+    /// is now a replica, until it closes.
+    async fn start_replication(&mut self, psync: &Psync) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        // A leader publishes every write; a replica applies its leader's
-        // writes without publishing them, so its replicas cannot share.
-        let share = self.config.role == ReplicaType::Leader;
-        let (id, feed, snapshot) = hub.full_sync(share, || self.config.store.snapshot());
+        if let Some((id, feed)) = hub.partial_sync(&psync.replid, psync.offset) {
+            // As Redis replies to a replica that knows PSYNC v2, as ours do.
+            let reply = format!("+CONTINUE {}\r\n", hub.replid());
+            let (_, mut writer) = self.conn.split();
+            let sent = tokio::select! {
+                sent = hub.write_to_replica(&mut writer, reply.as_bytes()) => sent,
+                e = feed.dropped() => Err(e),
+            };
+            if let Err(e) = sent {
+                hub.unregister(id);
+                self.conn.abort();
+                return Err(e);
+            }
+            let result = hub.run_replica(&mut self.conn, id, feed).await;
+            self.conn.abort();
+            return result;
+        }
+        let (id, feed, snapshot) = hub.full_sync(|| self.config.store.snapshot());
+        // The ID the snapshot's offset counts in. Should it change, the hub
+        // drops this replica.
+        let replid = hub.replid();
         // Stop if the hub drops the replica meanwhile, so the writes queued
         // behind the snapshot are freed, and encoding stops unless another
         // replica waits for it.
         let sent = tokio::select! {
-            sent = self.send_snapshot(&snapshot) => sent,
-            () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
+            sent = self.send_snapshot(&replid, &snapshot) => sent,
+            e = feed.dropped() => Err(e),
         };
         // Sent, so the encoded snapshot is freed once no replica needs it.
         drop(snapshot);
@@ -856,11 +899,11 @@ impl Server {
 
     /// Reply FULLRESYNC at once, as Redis does, then wait for `snapshot` to
     /// be encoded, off the command thread, and send it.
-    async fn send_snapshot(&mut self, snapshot: &SharedSnapshot) -> Result<()> {
+    async fn send_snapshot(&mut self, replid: &str, snapshot: &SharedSnapshot) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
         let mut msg = Vec::new();
         encode_into(
-            &Value::String(format!("FULLRESYNC {REPL_ID} {}", snapshot.offset())),
+            &Value::String(format!("FULLRESYNC {replid} {}", snapshot.offset())),
             &mut msg,
         );
         // A replica that stops reading is dropped, so its snapshot does not
@@ -1053,6 +1096,16 @@ impl Server {
     // WAIT numreplicas timeout
     async fn handle_wait(&mut self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
+        // As in Redis. A replica writes nothing of its own to wait for, and
+        // the `GETACK` below would break its stream, which must stay its
+        // leader's byte for byte.
+        if self.config.role != ReplicaType::Leader {
+            bail!(
+                "ERR WAIT cannot be used with replica instances. Please also note that since \
+                 Redis 4.0 if a replica is configured to be writable (which is not the default) \
+                 writes to replicas are just local and are not propagated."
+            );
+        }
         let num_replicas: usize = args.bulk(0)?.parse()?;
         let timeout_ms: u64 = args.bulk(1)?.parse()?;
         let hub = &self.config.replication;
