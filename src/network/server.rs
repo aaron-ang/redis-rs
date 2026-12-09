@@ -852,6 +852,12 @@ impl Server {
                     )),
                     "stream-idmp-duration" => Some(Value::Bulk(idmp::DEFAULT_DURATION.to_string())),
                     "stream-idmp-maxsize" => Some(Value::Bulk(idmp::DEFAULT_MAX_SIZE.to_string())),
+                    "repl-backlog-size" => Some(Value::Bulk(
+                        self.config.replication.backlog_size().to_string(),
+                    )),
+                    "repl-backlog-ttl" => Some(Value::Bulk(
+                        self.config.replication.backlog_ttl().as_secs().to_string(),
+                    )),
                     _ => None,
                 };
                 match value {
@@ -901,14 +907,22 @@ impl Server {
         let aof_rewrite = self.config.aof.as_ref().is_some_and(|aof| aof.restarting());
         // On a replica, the ID and offset of the leader's stream it has
         // applied, which its own replicas share.
+        let hub = &self.config.replication;
+        let backlog = hub.backlog_status();
         let value = format!(
             "role:{}{link}\r\nmaster_replid:{}\r\nmaster_repl_offset:{}\r\n\
+             repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\n\
+             repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n\
              connected_slaves:{}\r\nrdb_saves:{}\r\naof_rewrite_in_progress:{}",
             self.config.role,
-            self.config.replication.replid(),
-            self.config.replication.offset(),
-            self.config.replication.num_replicas(),
-            self.config.replication.rdb_saves(),
+            hub.replid(),
+            hub.offset(),
+            u8::from(backlog.active),
+            backlog.size,
+            backlog.first_byte_offset,
+            backlog.histlen,
+            hub.num_replicas(),
+            hub.rdb_saves(),
             u8::from(aof_rewrite)
         );
         Value::Bulk(value)

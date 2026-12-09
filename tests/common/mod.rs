@@ -14,8 +14,9 @@ use std::{
 
 pub use resp::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{Notify, Semaphore},
     task::LocalSet,
     time::{timeout_at, Instant},
 };
@@ -104,6 +105,15 @@ pub fn start_server_from_aof(dir: PathBuf) -> u16 {
     })
 }
 
+/// Start a leader whose backlog keeps at least `size` bytes.
+pub fn start_server_with_backlog(size: usize) -> u16 {
+    start_server_with_hub(None, move || {
+        let hub = ReplicationHub::default();
+        let ttl = hub.backlog_ttl();
+        hub.with_backlog(size, ttl)
+    })
+}
+
 /// Start a leader that limits client input to `limits`.
 pub fn start_server_with_input_limits(limits: InputLimits) -> u16 {
     start(None, move |config| config.input_limits = limits)
@@ -155,6 +165,30 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
 /// suite again with it set to cover the threaded socket path.
 fn io_threads() -> usize {
     std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().expect("a thread count"))
+}
+
+/// Forward connections on a new port to `target`, each once it takes a
+/// permit from `gate`. Notifying `cut` closes every connection open so far;
+/// new ones are still accepted.
+pub async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            let (cut, gate) = (Arc::clone(&cut), Arc::clone(&gate));
+            tokio::spawn(async move {
+                let notified = cut.notified();
+                gate.acquire().await.unwrap().forget();
+                let mut outbound = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+                tokio::select! {
+                    _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    () = notified => {}
+                }
+            });
+        }
+    });
+    port
 }
 
 /// How long a client waits for bytes before the test fails.

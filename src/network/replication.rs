@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::RandomState;
 use anyhow::{anyhow, bail, Result};
@@ -257,28 +257,39 @@ struct PendingSync {
     writes: KeptWrites,
 }
 
-/// How much of the stream a replica keeps for its own replicas to continue
-/// from, at least: Redis' default `repl-backlog-size`.
+/// How much of the stream the backlog keeps, at least, unless set
+/// otherwise: Redis' default `repl-backlog-size`.
 const BACKLOG_SIZE: usize = 1024 * 1024;
+
+/// The smallest backlog, to which Redis raises a smaller
+/// `repl-backlog-size`.
+const MIN_BACKLOG_SIZE: usize = 16 * 1024;
+
+/// How long a leader keeps its backlog once it has no replicas, unless set
+/// otherwise: Redis' default `repl-backlog-ttl`.
+const BACKLOG_TTL: Duration = Duration::from_hours(1);
 
 /// The latest stretch of the replication stream, from which a replica that
 /// reconnects may continue, as Redis' replication backlog.
 struct Backlog {
     /// The replication offset just before the first byte kept.
     start: usize,
+    /// How many bytes to keep, at least.
+    size: usize,
     writes: KeptWrites,
 }
 
 impl Backlog {
-    fn new(start: usize) -> Self {
+    fn new(start: usize, size: usize) -> Self {
         Self {
             start,
+            size,
             writes: KeptWrites::default(),
         }
     }
 
     fn push(&mut self, msg: &[u8]) {
-        if let Some(skip) = msg.len().checked_sub(BACKLOG_SIZE) {
+        if let Some(skip) = msg.len().checked_sub(self.size) {
             // It alone fills the backlog, so only its end is copied.
             self.start += self.writes.len + skip;
             self.writes = KeptWrites::default();
@@ -286,7 +297,7 @@ impl Backlog {
             return;
         }
         self.writes.push(msg);
-        self.start += self.writes.trim(BACKLOG_SIZE);
+        self.start += self.writes.trim(self.size);
     }
 
     /// The stream after offset `offset` and its length, if all of it is
@@ -296,6 +307,20 @@ impl Backlog {
         let len = self.writes.len.checked_sub(skip)?;
         Some((self.writes.after(skip), len))
     }
+}
+
+/// The backlog's state, as `INFO` reports it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BacklogStatus {
+    /// Whether there is a backlog: `repl_backlog_active`.
+    pub active: bool,
+    /// How many bytes it keeps, at least: `repl_backlog_size`.
+    pub size: usize,
+    /// The offset of its first byte, counted from 1, or 0 with no backlog:
+    /// `repl_backlog_first_byte_offset`.
+    pub first_byte_offset: usize,
+    /// How many bytes it holds: `repl_backlog_histlen`.
+    pub histlen: usize,
 }
 
 /// The replication ID a replica had before its leader's changed, as Redis'
@@ -342,10 +367,20 @@ pub struct ReplicationHub {
     /// Bytes of the replication stream so far: `master_repl_offset`. On a
     /// replica, the leader's stream it has applied.
     offset: Cell<usize>,
-    /// On a replica, the end of the stream it has applied, from which its
-    /// own replicas may continue. A leader keeps none, so its replicas
-    /// always resync in full.
+    /// The end of the stream, from which a replica may continue. A leader
+    /// keeps one from its first replica on, as Redis does, until it has had
+    /// none for `backlog_ttl`. A replica keeps one from its first sync on.
     backlog: RefCell<Option<Backlog>>,
+    /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
+    backlog_size: usize,
+    /// How long a leader keeps its backlog with no replicas, or forever if
+    /// `None`: `repl-backlog-ttl`.
+    backlog_ttl: Option<Duration>,
+    /// Since when a leader that has a backlog has had no replicas.
+    no_replicas_since: Cell<Option<Instant>>,
+    /// Whether this hub serves a replica, whose backlog is kept whether or
+    /// not it has replicas of its own, as Redis does.
+    follows_leader: Cell<bool>,
     /// Wakes `WAIT` callers when a replica acknowledges.
     acked: Notify,
     /// The snapshot that replicas asking for a full resync now share.
@@ -380,6 +415,10 @@ impl ReplicationHub {
             previous_id: RefCell::default(),
             offset: Cell::default(),
             backlog: RefCell::default(),
+            backlog_size: BACKLOG_SIZE,
+            backlog_ttl: Some(BACKLOG_TTL),
+            no_replicas_since: Cell::default(),
+            follows_leader: Cell::default(),
             acked: Notify::default(),
             pending: RefCell::default(),
             rdb_saves: Cell::default(),
@@ -429,6 +468,7 @@ impl ReplicationHub {
             // The time the tick was due, so a late wake-up does not put
             // off the next `PING` by a tick.
             let now = ticks.tick().await;
+            self.expire_backlog();
             if self.offset() != seen {
                 last_io = now;
             } else if self.num_replicas() > 0 && now.duration_since(last_io) >= period {
@@ -446,6 +486,76 @@ impl ReplicationHub {
     pub fn with_encoding_held(mut self, hold: Arc<Mutex<()>>) -> Self {
         self.encoding_hold = Some(hold);
         self
+    }
+
+    /// This hub, with a backlog that keeps at least `size` bytes, or
+    /// `MIN_BACKLOG_SIZE` if more, and that a leader frees once it has had
+    /// no replicas for `ttl`, or never if `ttl` is zero, as Redis'
+    /// `repl-backlog-size` and `repl-backlog-ttl`.
+    #[must_use]
+    pub fn with_backlog(mut self, size: usize, ttl: Duration) -> Self {
+        self.backlog_size = size.max(MIN_BACKLOG_SIZE);
+        self.backlog_ttl = (!ttl.is_zero()).then_some(ttl);
+        self
+    }
+
+    /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
+    #[must_use]
+    pub fn backlog_size(&self) -> usize {
+        self.backlog_size
+    }
+
+    /// How long a leader keeps its backlog with no replicas, zero for
+    /// forever: `repl-backlog-ttl`.
+    #[must_use]
+    pub fn backlog_ttl(&self) -> Duration {
+        self.backlog_ttl.unwrap_or_default()
+    }
+
+    /// The state of the backlog, as `INFO` reports it.
+    #[must_use]
+    pub fn backlog_status(&self) -> BacklogStatus {
+        self.expire_backlog();
+        let backlog = self.backlog.borrow();
+        BacklogStatus {
+            active: backlog.is_some(),
+            size: self.backlog_size,
+            // Counted from 1, as Redis counts it.
+            first_byte_offset: backlog.as_ref().map_or(0, |b| b.start + 1),
+            histlen: backlog.as_ref().map_or(0, |b| b.writes.len),
+        }
+    }
+
+    /// On a leader that has had no replicas for the backlog's TTL, free
+    /// the backlog, as Redis' replication cron does. Checked on each tick
+    /// of the leader's ping timer, and whenever the backlog is used or
+    /// reported, so no one sees it after the TTL.
+    ///
+    /// Unlike Redis, the ID stays. Redis stops counting the offset without
+    /// a backlog, so under the same ID a later backlog could hold writes at
+    /// offsets an old replica has other writes at. Here the offset counts
+    /// every write, so an offset under this ID always names one point in
+    /// one stream, and a replica within a later backlog has every byte
+    /// before it.
+    fn expire_backlog(&self) {
+        let (Some(ttl), Some(since)) = (self.backlog_ttl, self.no_replicas_since.get()) else {
+            return;
+        };
+        if !self.follows_leader.get() && since.elapsed() > ttl {
+            eprintln!("Freeing the replication backlog after {ttl:?} without replicas");
+            *self.backlog.borrow_mut() = None;
+            self.no_replicas_since.set(None);
+        }
+    }
+
+    /// Start the backlog's TTL if the last replica has gone.
+    fn note_replicas_gone(&self) {
+        if self.replicas.borrow().is_empty()
+            && self.no_replicas_since.get().is_none()
+            && self.backlog.borrow().is_some()
+        {
+            self.no_replicas_since.set(Some(Instant::now()));
+        }
     }
 
     /// Write `bytes` to a replica, failing if it takes none of them for
@@ -473,6 +583,7 @@ impl ReplicationHub {
     /// the bytes of the empty arrays and blank lines it skipped.
     pub fn publish(&self, msg: &[u8]) {
         self.offset.set(self.offset.get() + msg.len());
+        self.expire_backlog();
         if let Some(backlog) = self.backlog.borrow_mut().as_mut() {
             backlog.push(msg);
         }
@@ -507,6 +618,8 @@ impl ReplicationHub {
             let copy = copy.get_or_insert_with(|| Bytes::copy_from_slice(msg));
             replica.sender.send(copy.clone()).is_ok()
         });
+        drop(replicas);
+        self.note_replicas_gone();
     }
 
     /// How long a replication link may make no progress: `repl-timeout`.
@@ -542,6 +655,7 @@ impl ReplicationHub {
     /// stream they could no longer continue, as Redis'
     /// `replicationAttachToNewMaster`.
     pub fn attach_to_new_leader(&self) {
+        self.follows_leader.set(true);
         self.disconnect_replicas("its leader sent a new snapshot");
         *self.backlog.borrow_mut() = None;
     }
@@ -550,10 +664,11 @@ impl ReplicationHub {
     /// leader's replication ID and offset, and keep a backlog from there,
     /// so its own replicas share both and may later continue.
     pub fn adopt(&self, replid: &str, offset: usize) {
+        self.follows_leader.set(true);
         replid.clone_into(&mut self.replid.borrow_mut());
         *self.previous_id.borrow_mut() = None;
         self.offset.set(offset);
-        *self.backlog.borrow_mut() = Some(Backlog::new(offset));
+        *self.backlog.borrow_mut() = Some(Backlog::new(offset, self.backlog_size));
     }
 
     /// On a replica whose leader continued its stream under a new ID: take
@@ -576,6 +691,7 @@ impl ReplicationHub {
             eprintln!("Dropping replica {id}: {reason}");
             replica.feed.drop_replica(reason);
         }
+        self.note_replicas_gone();
     }
 
     /// Add a replica that asks to continue the stream under `replid` from
@@ -596,6 +712,7 @@ impl ReplicationHub {
         if !known {
             return None;
         }
+        self.expire_backlog();
         let backlog = self.backlog.borrow();
         let (rest, len) = backlog.as_ref()?.after(has)?;
         Some(self.register(rest, len))
@@ -664,6 +781,7 @@ impl ReplicationHub {
     where
         E: FnOnce(&AtomicBool) -> Result<Vec<u8>> + Send + 'static,
     {
+        self.create_backlog();
         let pending = self.pending.borrow();
         if let Some((shared, pending)) = pending.as_ref().and_then(|p| Some((p.joinable()?, p))) {
             let (id, feed) = self.register(pending.writes.after(0), pending.writes.len);
@@ -677,6 +795,22 @@ impl ReplicationHub {
         self.rdb_saves.set(self.rdb_saves.get() + 1);
         *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
         (id, feed, shared)
+    }
+
+    /// Start a backlog at the current offset, if there is none, as Redis'
+    /// `createReplicationBacklogIfNeeded` does when a leader gets its first
+    /// replica, so replicas may continue from then on.
+    ///
+    /// Redis also takes a new replication ID then, since it counts the
+    /// offset only while it has a backlog. Here the offset counts every
+    /// write, so the stream under the ID needs no new start: see
+    /// [`expire_backlog`](Self::expire_backlog).
+    fn create_backlog(&self) {
+        self.expire_backlog();
+        let mut backlog = self.backlog.borrow_mut();
+        if backlog.is_none() {
+            *backlog = Some(Backlog::new(self.offset.get(), self.backlog_size));
+        }
     }
 
     /// Add a replica whose feed starts with `backlog`, of `len` bytes.
@@ -696,6 +830,7 @@ impl ReplicationHub {
             queued: Cell::new(len),
             ..FeedState::default()
         });
+        self.no_replicas_since.set(None);
         self.replicas.borrow_mut().insert(
             id,
             Replica {
@@ -714,6 +849,7 @@ impl ReplicationHub {
     /// its handle goes, so the writes kept for it are freed here.
     pub fn unregister(&self, id: usize) {
         self.replicas.borrow_mut().remove(&id);
+        self.note_replicas_gone();
         self.drop_stale_sync();
     }
 
@@ -895,13 +1031,105 @@ mod tests {
         assert_eq!(queued(&mut first), expected.as_bytes());
     }
 
-    /// A leader keeps no backlog, so a replica cannot continue from it.
-    #[test]
-    fn a_leader_hub_never_continues() {
+    /// A leader keeps no backlog until its first replica, as Redis does,
+    /// and from then on continues a replica's stream from where it left
+    /// off, under the same ID, but not from before the backlog began.
+    #[tokio::test]
+    async fn a_leader_keeps_a_backlog_from_its_first_replica() {
         let hub = ReplicationHub::default();
+        let replid = hub.replid();
         hub.publish(b"write");
-        assert!(hub.partial_sync(&hub.replid(), 1).is_none());
+        assert!(hub.partial_sync(&replid, 1).is_none());
+        assert!(hub.partial_sync(&replid, 6).is_none());
+        let none = BacklogStatus {
+            active: false,
+            size: BACKLOG_SIZE,
+            first_byte_offset: 0,
+            histlen: 0,
+        };
+        assert_eq!(hub.backlog_status(), none);
+
+        let (gate, encoder) = gated(b"rdb");
+        let (id, _feed, snapshot) = hub.full_sync_with(|| encoder);
+        gate.send(()).unwrap();
+        assert_eq!(snapshot.offset(), 5);
+        assert_eq!(hub.replid(), replid);
+        let started = BacklogStatus {
+            active: true,
+            size: BACKLOG_SIZE,
+            first_byte_offset: 6,
+            histlen: 0,
+        };
+        assert_eq!(hub.backlog_status(), started);
+        hub.publish(b"more");
+        hub.unregister(id);
+
+        // The replica had the snapshot, and asks for the byte after it.
+        let (_, mut feed) = hub.partial_sync(&replid, 6).unwrap();
+        assert_eq!(queued(&mut feed), b"more");
+        assert!(hub.partial_sync(&replid, 5).is_none());
+        assert!(hub.partial_sync(&replid, 1).is_none());
+        assert_eq!(hub.backlog_status().histlen, 4);
+    }
+
+    /// A leader frees its backlog once it has had no replicas for the TTL,
+    /// so a replica that comes back later resyncs in full. The TTL starts
+    /// only once the last replica has gone.
+    #[tokio::test]
+    async fn a_leader_frees_its_backlog_after_the_ttl_without_replicas() {
+        let ttl = Duration::from_millis(50);
+        let hub = ReplicationHub::default().with_backlog(0, ttl);
+        assert_eq!(hub.backlog_size(), MIN_BACKLOG_SIZE);
+        let (gate, encoder) = gated(b"rdb");
+        let (first, _feed, _snapshot) = hub.full_sync_with(|| encoder);
+        gate.send(()).unwrap();
+        let (second, _second) = hub.partial_sync(&hub.replid(), 1).unwrap();
+        hub.unregister(first);
+        std::thread::sleep(2 * ttl);
+        hub.publish(b"write");
+        assert!(hub.backlog_status().active, "a replica is still there");
+
+        hub.unregister(second);
+        // Within the TTL, a replica may still continue.
+        let (third, _third) = hub.partial_sync(&hub.replid(), 1).unwrap();
+        hub.unregister(third);
+        std::thread::sleep(2 * ttl);
+        assert!(!hub.backlog_status().active);
         assert!(hub.partial_sync(&hub.replid(), 6).is_none());
+    }
+
+    /// A TTL of zero keeps a leader's backlog for ever, and a replica's
+    /// backlog is kept whatever the TTL, as in Redis.
+    #[test]
+    fn a_backlog_without_ttl_or_on_a_replica_is_kept() {
+        let ttl = Duration::from_millis(10);
+        let leader = ReplicationHub::default().with_backlog(BACKLOG_SIZE, Duration::ZERO);
+        assert_eq!(leader.backlog_ttl(), Duration::ZERO);
+        leader.create_backlog();
+        leader.note_replicas_gone();
+        let replica = ReplicationHub::default().with_backlog(BACKLOG_SIZE, ttl);
+        replica.adopt("id", 0);
+        replica.note_replicas_gone();
+        std::thread::sleep(2 * ttl);
+        assert!(leader.backlog_status().active);
+        assert!(replica.backlog_status().active);
+        assert!(replica.partial_sync("id", 1).is_some());
+    }
+
+    /// A smaller backlog keeps less, so a replica resyncs in full sooner.
+    #[test]
+    fn the_backlog_keeps_its_configured_size() {
+        let size = 100 * 1024;
+        let hub = ReplicationHub::default().with_backlog(size, BACKLOG_TTL);
+        hub.adopt("id", 0);
+        let write = vec![b'x'; 1000];
+        for _ in 0..1000 {
+            hub.publish(&write);
+        }
+        let status = hub.backlog_status();
+        assert!(status.histlen >= size && status.histlen < size + BACKLOG_CHUNK);
+        assert_eq!(status.first_byte_offset + status.histlen, hub.offset() + 1);
+        assert!(hub.partial_sync("id", 1).is_none());
     }
 
     /// A replica's hub continues a stream under its ID from any offset its
