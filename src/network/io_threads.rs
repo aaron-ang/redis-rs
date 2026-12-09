@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
+use bytes::Bytes;
 use resp::Value;
 use tokio::{
     net::TcpStream,
@@ -44,14 +45,15 @@ type ConnId = u64;
 
 type Map<V> = HashMap<ConnId, V, RandomState>;
 
-/// Pushed bytes (not replies) that may wait unwritten on an I/O thread
-/// before the sender waits too. Replies need no limit: a socket reads no
-/// more requests while replies to it wait. A subscriber's messages wait
-/// on the command thread meanwhile, where they count toward its output
-/// limit with these: see `pubsub`.
+/// Bytes that may wait unwritten on an I/O thread before a sender that
+/// pushes more waits too. Replies need no limit: a socket reads no more
+/// requests while replies to it wait. A subscriber, which is read on
+/// while its output waits, does not wait to push: its unwritten output
+/// counts toward its own limit instead, which closes it: see `pubsub`.
 const MAX_UNWRITTEN: usize = 8 * 1024 * 1024;
 
-/// Pushed bytes not yet written, shared by both ends of a connection.
+/// Bytes pushed or replied that are not yet written, shared by both ends
+/// of a connection.
 #[derive(Default)]
 struct Unwritten {
     bytes: AtomicUsize,
@@ -491,7 +493,7 @@ impl ClientConn {
                 reply.clear();
             }
             ClientConn::Threaded(conn) => {
-                conn.send(ToSocket::Reply(std::mem::take(reply), Vec::new()))?;
+                conn.send_reply(std::mem::take(reply), Vec::new())?;
             }
         }
         Ok(())
@@ -510,10 +512,9 @@ impl ClientConn {
         match self {
             ClientConn::Direct(_) if reply.is_empty() => Ok(()),
             ClientConn::Direct(_) => self.write_reply(reply).await,
-            ClientConn::Threaded(conn) => conn.send(ToSocket::Reply(
-                std::mem::take(reply),
-                std::mem::take(requests),
-            )),
+            ClientConn::Threaded(conn) => {
+                conn.send_reply(std::mem::take(reply), std::mem::take(requests))
+            }
         }
     }
 
@@ -536,6 +537,18 @@ impl ClientConn {
         match self {
             ClientConn::Direct(conn) => conn.write_all(bytes).await,
             ClientConn::Threaded(conn) => conn.push(bytes.to_vec()).await,
+        }
+    }
+
+    /// Write `parts` without waiting, behind what is queued, for a client
+    /// whose output is limited: see [`ClientState::output_limited`].
+    ///
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub fn write_now(&mut self, parts: &[Bytes]) -> Result<()> {
+        match self {
+            ClientConn::Direct(conn) => conn.write_now(parts),
+            ClientConn::Threaded(conn) => conn.push_now(parts.concat()),
         }
     }
 
@@ -587,15 +600,18 @@ impl ClientConn {
         }
     }
 
-    /// For a threaded connection, a check of how many pushed bytes its I/O
-    /// thread has not yet written. A direct connection writes them before
-    /// its writes complete, so it has none.
-    pub fn unwritten_check(&self) -> Option<Box<dyn Fn() -> usize>> {
+    /// A check of how many bytes written without waiting the socket has
+    /// not taken yet, or, on the threaded path, of how many bytes pushed
+    /// or replied its I/O thread has not yet written.
+    pub fn unwritten_check(&self) -> Box<dyn Fn() -> usize> {
         match self {
-            ClientConn::Direct(_) => None,
+            ClientConn::Direct(conn) => {
+                let unsent = conn.unsent_len();
+                Box::new(move || unsent.load(Ordering::Acquire))
+            }
             ClientConn::Threaded(conn) => {
                 let unwritten = Arc::clone(&conn.unwritten);
-                Some(Box::new(move || unwritten.bytes.load(Ordering::Acquire)))
+                Box::new(move || unwritten.bytes.load(Ordering::Acquire))
             }
         }
     }
@@ -675,12 +691,25 @@ impl ThreadedConn {
         Ok(())
     }
 
-    /// Send bytes that answer no request, waiting while too many are unwritten.
-    async fn push(&self, bytes: Vec<u8>) -> Result<()> {
+    /// Send a reply, counted as unwritten until it is written.
+    fn send_reply(&self, reply: Reply, requests: Vec<Request>) -> Result<()> {
+        self.unwritten
+            .bytes
+            .fetch_add(reply.len(), Ordering::AcqRel);
+        self.send(ToSocket::Reply(reply, requests))
+    }
+
+    /// Send bytes that answer no request, without waiting.
+    fn push_now(&self, bytes: Vec<u8>) -> Result<()> {
         self.unwritten
             .bytes
             .fetch_add(bytes.len(), Ordering::AcqRel);
-        self.send(ToSocket::Bytes(bytes))?;
+        self.send(ToSocket::Bytes(bytes))
+    }
+
+    /// Send bytes that answer no request, waiting while too many are unwritten.
+    async fn push(&self, bytes: Vec<u8>) -> Result<()> {
+        self.push_now(bytes)?;
         while self.unwritten.bytes.load(Ordering::Acquire) > MAX_UNWRITTEN {
             if self.unwritten.closed.load(Ordering::Acquire) {
                 bail!("Connection closed");
@@ -991,11 +1020,11 @@ async fn run_socket(
     let to_write = Queue::default();
     // Replies queued or being written. No more requests are parsed while
     // replies wait, so a client that does not read them cannot grow them
-    // without bound, unless its replies are limited: then, as Redis keeps
-    // reading it, it is closed once they pass the limit. Pushed bytes are
-    // bounded by `MAX_UNWRITTEN`.
+    // without bound, unless its output is limited: then, as Redis keeps
+    // reading it, it is closed once its output passes the limit. Pushed
+    // bytes are bounded by `MAX_UNWRITTEN`, or by that limit.
     let replies = Cell::new(0_usize);
-    // The reply being written waits for the socket to take it.
+    // The reply or bytes being written wait for the socket to take them.
     let stalled = Cell::new(false);
     let reply_written = Notify::new();
     let read = async {
@@ -1115,7 +1144,7 @@ async fn run_socket(
 
 /// Write what the socket task queues until the queue closes or a write
 /// fails, counting down `replies` and `unwritten` as they go out. Sets
-/// `stalled` while a reply waits for the socket to take it, and tells
+/// `stalled` while a write waits for the socket to take it, and tells
 /// `reply_written` when that starts, as well as when a reply is written.
 async fn write_queued(
     to_write: &Queue<ToSocket>,
@@ -1128,34 +1157,17 @@ async fn write_queued(
     while let Some(msg) = to_write.recv().await {
         let written = match msg {
             ToSocket::Reply(reply, _requests) => {
-                // Unconstrained, so a socket with room takes the write at
-                // once: it is pending only while the socket is full.
-                let write = tokio::task::unconstrained(writer.write_reply(&reply));
-                let mut write = std::pin::pin!(write);
-                let written = poll_fn(|cx| {
-                    let poll = std::future::Future::poll(write.as_mut(), cx);
-                    if poll.is_pending() && !stalled.replace(true) {
-                        reply_written.notify_one();
-                    }
-                    poll
-                })
-                .await;
-                stalled.set(false);
+                let written = watch_stall(writer.write_reply(&reply), stalled, reply_written).await;
+                written_out(unwritten, reply.len());
                 replies.set(replies.get() - 1);
                 reply_written.notify_one();
-                // Out of the write, so other sockets on this thread still
-                // get their turn while this one takes reply after reply.
-                tokio::task::consume_budget().await;
                 written
             }
-            // Never sent to a client whose replies are limited, which only
-            // a stalled reply lets be read on: see `run_socket`.
+            // A subscriber's messages, among others: a stalled write
+            // lets it be read on, as its output is limited.
             ToSocket::Bytes(bytes) => {
-                let written = writer.write_all(&bytes).await;
-                let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
-                if before > MAX_UNWRITTEN {
-                    unwritten.drained.notify_one();
-                }
+                let written = watch_stall(writer.write_all(&bytes), stalled, reply_written).await;
+                written_out(unwritten, bytes.len());
                 written
             }
             // Handled as they arrive, never queued.
@@ -1164,6 +1176,40 @@ async fn write_queued(
         if written.is_err() {
             return;
         }
+        // Out of the write, so other sockets on this thread still get
+        // their turn while this one takes write after write.
+        tokio::task::consume_budget().await;
+    }
+}
+
+/// Run `write`, setting `stalled` while it waits for the socket and
+/// telling `stall` once that starts.
+async fn watch_stall<T>(
+    write: impl std::future::Future<Output = T>,
+    stalled: &Cell<bool>,
+    stall: &Notify,
+) -> T {
+    // Unconstrained, so a socket with room takes the write at once: it is
+    // pending only while the socket is full.
+    let write = tokio::task::unconstrained(write);
+    let mut write = std::pin::pin!(write);
+    let written = poll_fn(|cx| {
+        let poll = std::future::Future::poll(write.as_mut(), cx);
+        if poll.is_pending() && !stalled.replace(true) {
+            stall.notify_one();
+        }
+        poll
+    })
+    .await;
+    stalled.set(false);
+    written
+}
+
+/// Count down `len` written bytes, waking a sender that waits for them.
+fn written_out(unwritten: &Unwritten, len: usize) {
+    let before = unwritten.bytes.fetch_sub(len, Ordering::AcqRel);
+    if before > MAX_UNWRITTEN && before - len <= MAX_UNWRITTEN {
+        unwritten.drained.notify_one();
     }
 }
 

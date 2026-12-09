@@ -271,7 +271,15 @@ impl Server {
         eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let reply = Value::Error(format!("ERR {parse_error}"));
-            let _ = self.conn.write_value(&reply).await;
+            if let ClientMode::Subscribed { subscriber } = &self.mode {
+                // Its limit still closes a subscriber that does not read.
+                tokio::select! {
+                    _ = self.conn.write_value(&reply) => {}
+                    () = subscriber.closed() => self.conn.abort(),
+                }
+            } else {
+                let _ = self.conn.write_value(&reply).await;
+            }
         }
     }
 
@@ -291,9 +299,9 @@ impl Server {
                 // Also forward messages from subscribed channels.
                 tokio::select! {
                     event = subscriber.next() => {
-                        // One chunk at a time, so requests are still read
-                        // while messages keep coming.
-                        if !self.forward_messages(&event, 1).await? {
+                        // Handed over without waiting, so requests are
+                        // still read while the socket takes them.
+                        if !self.forward_messages(&event)? {
                             return Ok(());
                         }
                         continue;
@@ -309,11 +317,8 @@ impl Server {
             }
             // Messages published before these requests were read go first,
             // as Redis has already added them to the client's output.
-            if let ClientMode::Subscribed { subscriber } = &self.mode {
-                let queued = subscriber.queued();
-                if !self.forward_messages(&Event::Ready, queued).await? {
-                    return Ok(());
-                }
+            if !self.forward_messages(&Event::Ready)? {
+                return Ok(());
             }
 
             if requests.len() > 1 {
@@ -367,54 +372,41 @@ impl Server {
             }
             self.release_replies(&mut out);
             // Before the batch ends, so the next is parsed with the
-            // limits for a client that has authenticated, or not.
+            // limits for a client that has authenticated, or not, and its
+            // output waits for the socket if it is subscribed.
             self.conn.state().set_authenticated(self.authenticated);
+            let subscribed = matches!(self.mode, ClientMode::Subscribed { .. });
+            self.conn.state().set_subscribed(subscribed);
+            // Handed over without waiting for a subscriber.
+            self.conn.finish_batch(&mut out, &mut requests).await?;
             if let ClientMode::Subscribed { subscriber } = &self.mode {
-                // A subscriber closed while its replies wait is closed now.
-                tokio::select! {
-                    finished = self.conn.finish_batch(&mut out, &mut requests) => {
-                        finished?;
-                        subscriber.replies_written();
-                    }
-                    () = subscriber.closed() => {
-                        self.forward_messages(&Event::Closed, 0).await?;
-                        return Ok(());
-                    }
+                subscriber.replies_written();
+                // As Redis checks the limit once it adds replies.
+                if subscriber.check() {
+                    self.forward_messages(&Event::Closed)?;
+                    return Ok(());
                 }
-            } else {
-                self.conn.finish_batch(&mut out, &mut requests).await?;
             }
             self.response_buf = out;
         }
         Ok(())
     }
 
-    /// Write chunks of the messages waiting for this subscriber until at
-    /// least `bytes` have gone, or none wait, unless `event` or a message
-    /// closes it, as passing its output limit does. Return whether the
-    /// connection stays open.
-    async fn forward_messages(&mut self, event: &Event, bytes: usize) -> Result<bool> {
+    /// Hand the messages waiting for this subscriber to the connection,
+    /// which writes them without waiting, unless `event` closes it, as
+    /// passing its output limit does. Return whether the connection stays
+    /// open.
+    fn forward_messages(&mut self, event: &Event) -> Result<bool> {
         let ClientMode::Subscribed { subscriber } = &self.mode else {
             return Ok(true);
         };
         if let Event::Ready = event {
-            let mut left = bytes;
-            while !subscriber.is_closed() {
-                let chunk = if left == 0 {
-                    Vec::new()
-                } else {
-                    subscriber.take()
-                };
-                if chunk.is_empty() {
-                    return Ok(true);
+            if !subscriber.is_closed() {
+                let messages = subscriber.take();
+                if !messages.is_empty() {
+                    self.conn.write_now(&messages)?;
                 }
-                let written = tokio::select! {
-                    written = self.conn.write_all(&chunk) => written,
-                    () = subscriber.closed() => break,
-                };
-                subscriber.written();
-                written?;
-                left = left.saturating_sub(chunk.len());
+                return Ok(true);
             }
         }
         eprintln!("Client closed for overcoming of output buffer limits");
@@ -1221,8 +1213,10 @@ impl Server {
         let channels = args.bulks_from(0)?;
 
         if !matches!(self.mode, ClientMode::Subscribed { .. }) {
-            let subscriber =
-                Subscriber::new(Rc::clone(&self.config.pubsub), self.conn.unwritten_check());
+            let subscriber = Subscriber::new(
+                Rc::clone(&self.config.pubsub),
+                Some(self.conn.unwritten_check()),
+            );
             self.mode = ClientMode::Subscribed { subscriber };
         }
         let ClientMode::Subscribed { subscriber } = &mut self.mode else {

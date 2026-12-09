@@ -14,6 +14,7 @@ use tokio::{
     time::{sleep_until, Duration, Instant},
 };
 
+use super::output_limit::OutputLimit;
 use super::resp::encode_into;
 
 /// Output a subscriber may have waiting before it is closed at once.
@@ -26,14 +27,15 @@ const SOFT_LIMIT: usize = 8 * 1024 * 1024;
 /// once it has been there for longer.
 const SOFT_LIMIT_TIME: Duration = Duration::from_secs(60);
 
+const LIMIT: OutputLimit = OutputLimit {
+    hard: HARD_LIMIT,
+    soft: SOFT_LIMIT,
+    soft_time: SOFT_LIMIT_TIME,
+};
+
 /// How often a subscriber past `SOFT_LIMIT` is checked again while nothing
 /// is published to it, as Redis' `clientsCron` checks each client.
 const SOFT_LIMIT_CHECK: Duration = Duration::from_secs(1);
-
-/// Most bytes [`Subscriber::take`] returns at once, beyond the message
-/// that passes it, so the bytes a direct connection has written leave
-/// the count as they go.
-const TAKE_CHUNK: usize = 256 * 1024;
 
 #[derive(Default)]
 pub struct PubSub {
@@ -107,12 +109,9 @@ struct Outbox {
     queue: RefCell<VecDeque<Bytes>>,
     /// Bytes in `queue`.
     queued: Cell<usize>,
-    /// Bytes taken from `queue` that the connection is writing itself.
-    writing: Cell<usize>,
     /// Bytes taken from `queue` into the replies of the batch being run.
     held: Cell<usize>,
-    /// For a connection whose writes are queued elsewhere, the bytes
-    /// handed over that are not yet written.
+    /// The bytes the connection has taken that its socket has not.
     unwritten: Option<Box<dyn Fn() -> usize>>,
     /// When the output was first seen at or past `SOFT_LIMIT`, since
     /// which it has stayed there, as Redis' `obuf_soft_limit_reached_time`.
@@ -125,14 +124,17 @@ struct Outbox {
 }
 
 impl Outbox {
-    /// Output waiting for the subscriber: what its socket has not taken.
-    /// Unlike Redis, messages sent with the replies of a batch stop
-    /// counting once a connection whose writes are queued elsewhere has
-    /// handed those replies over. They are fewer than the limit, past
-    /// which the subscriber was already closed.
+    /// Output waiting for the subscriber: what its socket has not taken,
+    /// replies included.
     fn pending(&self) -> usize {
         let unwritten = self.unwritten.as_ref().map_or(0, |unwritten| unwritten());
-        self.queued.get() + self.writing.get() + self.held.get() + unwritten
+        self.queued.get() + self.held.get() + unwritten
+    }
+
+    /// Take every message waiting, encoded.
+    fn drain(&self) -> Vec<Bytes> {
+        self.queued.set(0);
+        self.queue.borrow_mut().drain(..).collect()
     }
 
     fn push(&self, message: Bytes, now: Instant) {
@@ -184,23 +186,9 @@ impl Outbox {
     }
 }
 
-/// Whether output of `pending` bytes is past the limits, as Redis'
-/// `checkClientOutputBufferLimits`, updating `soft_since` as it does.
+/// Whether output of `pending` bytes is past the pubsub limits.
 fn over_limit(pending: usize, soft_since: &Cell<Option<Instant>>, now: Instant) -> bool {
-    if pending >= HARD_LIMIT {
-        return true;
-    }
-    if pending < SOFT_LIMIT {
-        soft_since.set(None);
-        return false;
-    }
-    match soft_since.get() {
-        None => {
-            soft_since.set(Some(now));
-            false
-        }
-        Some(since) => now.duration_since(since) > SOFT_LIMIT_TIME,
-    }
+    LIMIT.exceeded(pending, soft_since, now)
 }
 
 /// One client's subscriptions. Dropping it unsubscribes it from all.
@@ -212,15 +200,14 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
-    /// A subscriber to no channel yet. `unwritten`, for a connection whose
-    /// writes are queued elsewhere, reports the bytes handed over that are
-    /// not yet written, which count toward its limit.
+    /// A subscriber to no channel yet. `unwritten` reports the bytes its
+    /// connection has taken that the socket has not, which count toward
+    /// its limit.
     #[must_use]
     pub fn new(pubsub: Rc<PubSub>, unwritten: Option<Box<dyn Fn() -> usize>>) -> Self {
         let outbox = Rc::new(Outbox {
             queue: RefCell::default(),
             queued: Cell::new(0),
-            writing: Cell::new(0),
             held: Cell::new(0),
             unwritten,
             soft_since: Cell::new(None),
@@ -268,12 +255,6 @@ impl Subscriber {
         }
     }
 
-    /// Bytes of the messages waiting.
-    #[must_use]
-    pub fn queued(&self) -> usize {
-        self.outbox.queued.get()
-    }
-
     /// Whether the subscriber was closed for its output limit.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -287,31 +268,11 @@ impl Subscriber {
         }
     }
 
-    /// Take messages waiting, encoded, to be written: those that fill
-    /// [`TAKE_CHUNK`], or all if fewer. Unless the connection's writes are
-    /// queued elsewhere, they count toward the limit until
-    /// [`Subscriber::written`].
+    /// Take every message waiting, encoded, to be handed to the
+    /// connection at once, which counts them until its socket takes them.
     #[must_use]
-    pub fn take(&self) -> Vec<u8> {
-        let outbox = &self.outbox;
-        let mut queue = outbox.queue.borrow_mut();
-        let mut bytes = Vec::with_capacity(outbox.queued.get().min(TAKE_CHUNK));
-        while bytes.len() < TAKE_CHUNK {
-            let Some(message) = queue.pop_front() else {
-                break;
-            };
-            bytes.extend_from_slice(&message);
-        }
-        outbox.queued.set(outbox.queued.get() - bytes.len());
-        if outbox.unwritten.is_none() {
-            outbox.writing.set(bytes.len());
-        }
-        bytes
-    }
-
-    /// The bytes last taken have been written, or handed over.
-    pub fn written(&self) {
-        self.outbox.writing.set(0);
+    pub fn take(&self) -> Vec<Bytes> {
+        self.outbox.drain()
     }
 
     /// Take every message waiting, encoded, to go out with the replies of
@@ -319,20 +280,22 @@ impl Subscriber {
     /// [`Subscriber::replies_written`].
     #[must_use]
     pub fn take_all(&self) -> Vec<u8> {
-        let outbox = &self.outbox;
-        let mut bytes = Vec::with_capacity(outbox.queued.get());
-        for message in outbox.queue.borrow_mut().drain(..) {
-            bytes.extend_from_slice(&message);
-        }
-        outbox.queued.set(0);
-        outbox.held.set(outbox.held.get() + bytes.len());
+        let bytes = self.outbox.drain().concat();
+        let held = &self.outbox.held;
+        held.set(held.get() + bytes.len());
         bytes
     }
 
     /// The replies of the batch, and the messages taken into them, have
-    /// been written, or handed over.
+    /// been handed to the connection.
     pub fn replies_written(&self) {
         self.outbox.held.set(0);
+    }
+
+    /// Close the subscriber if its output is past the limit, as Redis
+    /// checks once it adds replies, and return whether it is closed.
+    pub fn check(&self) -> bool {
+        self.outbox.check(Instant::now())
     }
 }
 
@@ -425,7 +388,7 @@ mod tests {
         assert!(subscriber.is_closed());
         // Counted until its connection drops it, but sent nothing.
         assert_eq!(pubsub.publish("ch", "c"), 1);
-        assert_eq!(subscriber.take(), Vec::<u8>::new());
+        assert_eq!(subscriber.take(), Vec::<bytes::Bytes>::new());
         drop(subscriber);
         assert_eq!(pubsub.publish("ch", "d"), 0);
     }

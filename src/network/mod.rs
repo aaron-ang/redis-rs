@@ -4,6 +4,7 @@ mod command;
 mod connection;
 mod follower;
 mod io_threads;
+mod output_limit;
 mod pubsub;
 mod replication;
 pub(crate) mod reply;

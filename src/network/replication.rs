@@ -15,6 +15,7 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use crate::data::Snapshot;
 
 use super::io_threads::{clock, ClientConn, ConnWriter};
+use super::output_limit::OutputLimit;
 use super::request::Request;
 
 #[derive(Clone, PartialEq, Display)]
@@ -25,9 +26,18 @@ pub enum ReplicaType {
     Follower,
 }
 
-/// Bytes queued for one replica beyond which it is dropped, like Redis'
+/// Bytes queued for one replica at which it is dropped, like Redis'
 /// default `client-output-buffer-limit replica` hard limit.
 const MAX_QUEUED: usize = 256 * 1024 * 1024;
+
+/// Redis' default `client-output-buffer-limit replica 256mb 64mb 60`. The
+/// soft limit is checked as the stream grows, which the leader's `PING`s
+/// make it do while it is idle.
+const REPLICA_LIMIT: OutputLimit = OutputLimit {
+    hard: MAX_QUEUED,
+    soft: 64 * 1024 * 1024,
+    soft_time: Duration::from_secs(60),
+};
 
 /// How long a replica may go without taking any of what is written to it,
 /// or once online without sending anything, before it is dropped: Redis'
@@ -77,6 +87,9 @@ fn new_replid() -> String {
 #[derive(Default)]
 struct FeedState {
     queued: Cell<usize>,
+    /// When `queued` was first seen at or past the soft limit, since
+    /// which it has stayed there.
+    soft_since: Cell<Option<tokio::time::Instant>>,
     /// Interrupts the forwarding task once the replica is dropped.
     dropped: Notify,
     /// Why the hub dropped the replica, once it has.
@@ -621,10 +634,13 @@ impl ReplicationHub {
         // A copy, so queued messages do not pin the sender's read buffer,
         // made only once a replica takes it.
         let mut copy = None;
+        let now = tokio::time::Instant::now();
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
-            if queued > MAX_QUEUED {
-                eprintln!("Dropping replica {id}: more than {MAX_QUEUED} bytes queued");
+            if REPLICA_LIMIT.exceeded(queued, &replica.feed.soft_since, now) {
+                eprintln!(
+                    "Dropping replica {id}: {queued} bytes queued, past its output buffer limit"
+                );
                 // Also stops a write the replica is not reading.
                 replica.feed.drop_replica("too much queued");
                 return false;
@@ -1353,6 +1369,26 @@ mod tests {
         gate.send(()).unwrap();
         assert_eq!(hub.rdb_saves(), 2);
         assert_eq!(snapshot.offset(), b"write".len());
+    }
+
+    /// As Redis' `client-output-buffer-limit replica 256mb 64mb 60`: a
+    /// replica that stays at or past 64 MiB queued for more than 60
+    /// seconds is dropped, though it never reaches 256 MiB.
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_past_the_soft_limit_for_over_a_minute_is_dropped() {
+        let hub = ReplicationHub::default();
+        let (_, feed) = hub.register([], 0);
+        let write = vec![b'x'; 1024 * 1024];
+        for _ in 0..64 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 0);
+        drop(feed);
     }
 
     /// A leader pings its replicas only once the stream has carried
