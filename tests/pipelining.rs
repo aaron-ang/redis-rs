@@ -534,3 +534,166 @@ async fn test_xread_answers_each_stream_argument() {
         expected
     );
 }
+
+/// Block a client in `BLPOP k 0`, followed by `then`, and close it.
+async fn close_while_blocked(port: u16, then: &[Value]) {
+    let mut blocked = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(&mut blocked, &[build_command(&["BLPOP", "k", "0"])]).await;
+    send_pipeline(&mut blocked, then).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    drop(blocked);
+    // Long enough for the server to see the close.
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+}
+
+/// Push to `k` from a new client and pop it back: the value must still be
+/// there, not taken by a `BLPOP` whose client is gone.
+async fn push_then_pop(port: u16) -> String {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(&mut stream, &[build_command(&["RPUSH", "k", "v"])]).await;
+    let mut reply = read_exact_reply(&mut stream, ":1\r\n".len()).await;
+    // Separately, so a waiter woken by the push would run first.
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    send_pipeline(&mut stream, &[build_command(&["LPOP", "k"])]).await;
+    reply.extend(read_exact_reply(&mut stream, "$1\r\nv\r\n".len()).await);
+    String::from_utf8(reply).unwrap()
+}
+
+#[tokio::test]
+async fn test_blpop_of_a_closed_client_takes_nothing() {
+    let port = common::start_server(None);
+    close_while_blocked(port, &[]).await;
+    assert_eq!(push_then_pop(port).await, ":1\r\n$1\r\nv\r\n");
+}
+
+#[tokio::test]
+async fn test_blpop_behind_an_unread_reply_of_a_closed_client_takes_nothing() {
+    let port = common::start_server(None);
+    let mut setter = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let value = "x".repeat(32 * 1024 * 1024);
+    send_pipeline(&mut setter, &[build_command(&["SET", "big", &value])]).await;
+    assert_eq!(read_exact_reply(&mut setter, 5).await, b"+OK\r\n");
+
+    // A reply too large to write while the client does not read it, then
+    // a blocked command: the close must still be seen behind both.
+    let mut blocked = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(
+        &mut blocked,
+        &[
+            build_command(&["GET", "big"]),
+            build_command(&["BLPOP", "k", "0"]),
+        ],
+    )
+    .await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    let (_reader, writer) = blocked.into_split();
+    drop(writer);
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    assert_eq!(push_then_pop(port).await, ":1\r\n$1\r\nv\r\n");
+}
+
+#[tokio::test]
+async fn test_blpop_of_a_closed_client_with_pipelined_requests_takes_nothing() {
+    let port = common::start_server(None);
+    close_while_blocked(port, &[build_command(&["SET", "after", "1"])]).await;
+    assert_eq!(push_then_pop(port).await, ":1\r\n$1\r\nv\r\n");
+
+    // As in Redis, requests sent after the blocked one are not run.
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(&mut stream, &[build_command(&["GET", "after"])]).await;
+    assert_eq!(read_exact_reply(&mut stream, 5).await, b"$-1\r\n");
+}
+
+#[tokio::test]
+async fn test_blpop_of_a_client_that_sends_much_and_closes_takes_nothing() {
+    let port = common::start_server(None);
+    let mut blocked = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(&mut blocked, &[build_command(&["BLPOP", "k", "0"])]).await;
+    // More than the server reads ahead of a blocked command, so a close
+    // behind it cannot be seen; the server drops the client instead, as
+    // Redis does past its query buffer limit.
+    let value = "x".repeat(17 * 1024 * 1024);
+    let (mut reader, mut writer) = blocked.into_split();
+    let write = tokio::spawn(async move {
+        let _ = writer
+            .write_all(&build_command(&["SET", "big", &value]).encode())
+            .await;
+        drop(writer);
+    });
+    let mut buf = [0; 64];
+    let closed = tokio::time::timeout(tokio::time::Duration::from_secs(5), reader.read(&mut buf))
+        .await
+        .expect("the server kept the client");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    write.await.unwrap();
+    assert_eq!(push_then_pop(port).await, ":1\r\n$1\r\nv\r\n");
+}
+
+#[tokio::test]
+async fn test_blpop_of_a_client_that_sends_garbage_and_closes_takes_nothing() {
+    let port = common::start_server(None);
+    // A malformed request after the blocked one must not hide the close.
+    let mut blocked = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(&mut blocked, &[build_command(&["BLPOP", "k", "0"])]).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    send_raw(&mut blocked, "*x\r\n").await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    drop(blocked);
+    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    assert_eq!(push_then_pop(port).await, ":1\r\n$1\r\nv\r\n");
+}
+
+#[tokio::test]
+async fn test_xread_without_block_runs_before_a_half_close() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    send_pipeline(
+        &mut stream,
+        &[
+            build_command(&["XREAD", "STREAMS", "missing", "0-0"]),
+            build_command(&["SET", "after", "1"]),
+        ],
+    )
+    .await;
+    stream.shutdown().await.unwrap();
+    let expected = "*-1\r\n+OK\r\n";
+    assert_eq!(
+        read_exact_reply(&mut stream, expected.len()).await,
+        expected.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn test_requests_sent_before_a_half_close_are_run() {
+    let port = common::start_server(None);
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let writes: Vec<_> = (0..1000)
+        .map(|i| build_command(&["SET", &format!("key{i}"), "v"]))
+        .collect();
+    send_pipeline(&mut stream, &writes).await;
+    // The server sees the close while it still runs the requests, which
+    // it must finish and answer.
+    stream.shutdown().await.unwrap();
+    assert_eq!(
+        read_exact_reply(&mut stream, writes.len() * 5).await,
+        "+OK\r\n".repeat(writes.len()).as_bytes()
+    );
+}

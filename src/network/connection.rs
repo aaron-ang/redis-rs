@@ -22,6 +22,13 @@ use super::resp::{encode_into, find_crlf};
 /// `PROTO_IOBUF_LEN`.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
+/// Unparsed bytes read ahead of the requests being run, beyond which
+/// `read_ahead` stops reading, so a client cannot make the server buffer
+/// without bound. A client blocked in a command that sends this much more
+/// is disconnected, as Redis does past `client-query-buffer-limit`: a
+/// close behind those bytes could not be seen.
+pub const MAX_READ_AHEAD: usize = 16 * 1024 * 1024;
+
 pub struct Connection {
     stream: TcpStream,
     input: Input,
@@ -78,6 +85,28 @@ impl Connection {
     /// Cancel-safe.
     async fn fill_buffer(&mut self) -> Result<()> {
         self.input.fill(&mut self.stream).await
+    }
+
+    /// Read more bytes into the buffer, for `read_requests` to parse later,
+    /// so a close is noticed while earlier requests still run. Never
+    /// completes once the buffer is full. Cancel-safe.
+    ///
+    /// # Errors
+    /// Returns an error once the peer closes the connection or it fails.
+    pub async fn read_ahead(&mut self) -> Result<()> {
+        self.input.read_ahead(&mut self.stream).await
+    }
+
+    /// Whether `MAX_READ_AHEAD` bytes are buffered.
+    pub fn read_ahead_full(&self) -> bool {
+        self.input.full()
+    }
+
+    /// Complete once the peer closes the connection or it fails, keeping
+    /// what it sends meanwhile for `read_requests`, or once the buffer is
+    /// full. Cancel-safe.
+    pub async fn closed(&mut self) {
+        while !self.read_ahead_full() && self.read_ahead().await.is_ok() {}
     }
 
     /// Replace `out` with every complete request currently buffered, reading
@@ -171,6 +200,18 @@ impl Input {
         Ok(())
     }
 
+    /// See [`Connection::read_ahead`].
+    async fn read_ahead(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+        if self.full() {
+            std::future::pending::<()>().await;
+        }
+        self.fill(stream).await
+    }
+
+    fn full(&self) -> bool {
+        self.buffer.len() >= MAX_READ_AHEAD
+    }
+
     /// See [`Connection::read_requests`].
     async fn read_requests(
         &mut self,
@@ -204,6 +245,19 @@ impl Reader<'_> {
     /// Returns an error if the connection closes or fails, or for malformed RESP.
     pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
         self.input.read_requests(&mut self.stream, out).await
+    }
+
+    /// See [`Connection::read_ahead`]. Cancel-safe.
+    ///
+    /// # Errors
+    /// Returns an error once the peer closes the connection or it fails.
+    pub async fn read_ahead(&mut self) -> Result<()> {
+        self.input.read_ahead(&mut self.stream).await
+    }
+
+    /// Whether `MAX_READ_AHEAD` bytes are buffered.
+    pub fn read_ahead_full(&self) -> bool {
+        self.input.full()
     }
 
     /// From now on, set `heard` to [`clock`] whenever bytes arrive, even
