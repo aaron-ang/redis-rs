@@ -35,7 +35,8 @@ pub const MAX_READ_AHEAD: usize = 16 * 1024 * 1024;
 /// pass that limit, so a client is not closed for sending small requests
 /// faster than they are answered, which Redis allows. One that does not
 /// read its replies stops being read here, as an authenticated one does at
-/// `MAX_READ_AHEAD`; Redis would close it for the replies it holds.
+/// `MAX_READ_AHEAD`; Redis would close it for the replies it holds. The
+/// replies to one read are limited apart: see `UNAUTHENTICATED_OUTPUT_BUFFER`.
 const UNAUTHENTICATED_READ_AHEAD: usize = 256 * 1024;
 
 /// A connection passed its query buffer limit, so it is closed at once,
@@ -80,6 +81,20 @@ impl Default for InputLimits {
 /// whatever [`InputLimits::query_buffer`] is, as in Redis'
 /// `readQueryFromClient`.
 const UNAUTHENTICATED_QUERY_BUFFER: usize = 1024 * 1024;
+
+/// Reply bytes a client that has not authenticated may have waiting at
+/// once, as Redis' 16 KiB reply buffer: the first reply that does not fit
+/// goes to its reply list, and `checkClientOutputBufferLimits` closes such
+/// a client once that list holds more than 1024 bytes, which its first
+/// block of at least 16 KiB always does.
+const UNAUTHENTICATED_OUTPUT_BUFFER: usize = 16 * 1024;
+
+/// A client that has not authenticated passed
+/// [`UNAUTHENTICATED_OUTPUT_BUFFER`], so it is closed at once, without the
+/// reply that passed it.
+#[derive(Debug, thiserror::Error)]
+#[error("Client closed for overcoming of output buffer limits")]
+pub struct OutputBufferLimit;
 
 /// What the command thread tells the reader of a client connection, which
 /// may run on an I/O thread.
@@ -150,6 +165,14 @@ struct Input {
     /// about to drop (for `EXEC`), so only the buffer is checked; the
     /// command thread checks the queue itself as it grows.
     batches_out: usize,
+    /// While the client has not authenticated: the bytes left of the
+    /// input Redis would have read in one go with the request being
+    /// answered. Redis writes replies only between reads, so the replies
+    /// to all the requests of one read wait together.
+    read_left: usize,
+    /// Reply bytes to the requests parsed from that read so far, which
+    /// may not pass [`UNAUTHENTICATED_OUTPUT_BUFFER`].
+    read_replies: usize,
 }
 
 /// The reading end of a [`Connection`], which can read while its
@@ -200,6 +223,8 @@ impl Connection {
                 state,
                 over_limit: false,
                 batches_out: 0,
+                read_left: 0,
+                read_replies: 0,
             },
         }
     }
@@ -313,7 +338,12 @@ impl Connection {
         Ok(())
     }
 
+    /// # Errors
+    /// Returns [`OutputBufferLimit`], writing nothing, if a client that
+    /// has not authenticated passes its limit; otherwise an error if the
+    /// connection fails.
     pub async fn write_reply(&mut self, reply: &Reply) -> Result<()> {
+        self.input.count_reply(reply)?;
         write_reply(&mut self.stream, reply).await
     }
 
@@ -401,10 +431,15 @@ impl Input {
         out.clear();
         // Requests buffered before the limit was passed are not run either.
         self.check_limit()?;
-        self.parser.set_authenticated(self.state.authenticated());
+        let authenticated = self.state.authenticated();
+        self.parser.set_authenticated(authenticated);
         loop {
+            let buffered = self.buffer.len();
             let consumed = self.parser.split(&mut self.buffer, out)?;
             if !out.is_empty() {
+                if !authenticated {
+                    self.count_request(buffered, consumed);
+                }
                 let skipped = std::mem::take(&mut self.skipped);
                 if skipped > 0 {
                     // Earlier reads held only empty arrays.
@@ -415,8 +450,53 @@ impl Input {
                 return Ok(skipped + consumed);
             }
             self.skipped += consumed;
+            // Redis' last read ends with what is buffered, the start of a
+            // request at most, and it would have written every reply
+            // before the next.
+            self.read_left = self.buffer.len();
             self.fill(stream).await?;
         }
+    }
+
+    /// Note that a client that has not authenticated sent a request of
+    /// `consumed` bytes, from the front of `buffered`. Once the bytes of
+    /// Redis' last read are used up, or the request runs past them, so
+    /// that Redis would have read its end later, the request ends in a
+    /// later read, and the replies before it count as written. Each read
+    /// takes up to `READ_BUFFER_SIZE` of the bytes buffered after the one
+    /// before, as Redis' `readlen`.
+    fn count_request(&mut self, buffered: usize, consumed: usize) {
+        if consumed <= self.read_left {
+            self.read_left -= consumed;
+            return;
+        }
+        // The bytes of the request after the last read, and those buffered.
+        let mut rest = consumed - self.read_left;
+        let mut after = buffered - self.read_left;
+        loop {
+            let read = after.min(READ_BUFFER_SIZE);
+            if rest <= read {
+                self.read_left = read - rest;
+                break;
+            }
+            rest -= read;
+            after -= read;
+        }
+        self.read_replies = 0;
+    }
+
+    /// Count `reply` against the limit of a client that has not
+    /// authenticated. One that has, by the request it answers too, has no
+    /// such limit, as Redis checks after the command has run.
+    fn count_reply(&mut self, reply: &Reply) -> Result<()> {
+        if self.state.authenticated() {
+            return Ok(());
+        }
+        self.read_replies = self.read_replies.saturating_add(reply.len());
+        if self.read_replies > UNAUTHENTICATED_OUTPUT_BUFFER {
+            return Err(OutputBufferLimit.into());
+        }
+        Ok(())
     }
 }
 
@@ -470,6 +550,15 @@ impl Reader<'_> {
         self.input.check_limit()
     }
 
+    /// Count `reply`, before it is written, against the limit of a client
+    /// that has not authenticated.
+    ///
+    /// # Errors
+    /// Returns [`OutputBufferLimit`] if the reply takes the client past it.
+    pub fn count_reply(&mut self, reply: &Reply) -> Result<()> {
+        self.input.count_reply(reply)
+    }
+
     /// From now on, set `heard` to [`clock`] whenever bytes arrive, even
     /// ones that make no request, such as a keepalive newline.
     pub fn track_reads(&mut self, heard: Arc<AtomicU64>) {
@@ -517,9 +606,23 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        ClientState, Connection, InputLimits, UNAUTHENTICATED_QUERY_BUFFER,
-        UNAUTHENTICATED_READ_AHEAD,
+        ClientState, Connection, InputLimits, OutputBufferLimit, Reply, READ_BUFFER_SIZE,
+        UNAUTHENTICATED_QUERY_BUFFER, UNAUTHENTICATED_READ_AHEAD,
     };
+
+    const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+    const NOAUTH: &[u8] = b"-NOAUTH Authentication required.\r\n";
+
+    /// Parse the next request of a client that has not authenticated, and
+    /// count a `NOAUTH` reply to it.
+    async fn answer(conn: &mut Connection) -> anyhow::Result<()> {
+        let mut out = Vec::new();
+        conn.read_requests(&mut out).await?;
+        assert_eq!(out.len(), 1);
+        let mut reply = Reply::default();
+        reply.extend_from_slice(NOAUTH);
+        conn.input.count_reply(&reply)
+    }
 
     const LIMIT: usize = 1024 * 1024;
 
@@ -623,6 +726,110 @@ mod tests {
         state.set_authenticated(true);
         reader.batch_sent();
         assert!(reader.may_parse());
+    }
+
+    #[tokio::test]
+    async fn the_replies_to_one_read_may_fill_only_redis_reply_buffer() {
+        // 481 replies take 16354 bytes, and 482 pass 16384.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let bytes = PING.repeat(482);
+        peer.write_all(&bytes).await.unwrap();
+        // All buffered before the first is parsed, as one read.
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        for _ in 0..481 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_in_a_later_read_starts_a_new_one() {
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = PING.repeat(481);
+        bytes.extend_from_slice(&PING[..6]);
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        for _ in 0..481 {
+            answer(&mut conn).await.unwrap();
+        }
+        // Its end arrives while the last reply is out, as an I/O thread
+        // reads ahead, but Redis would have written the replies first.
+        peer.write_all(&PING[6..]).await.unwrap();
+        buffer(&mut conn, PING.len()).await.unwrap();
+        answer(&mut conn).await.unwrap();
+    }
+
+    /// An `ECHO` request of `len` bytes in all.
+    fn echo(len: usize) -> Vec<u8> {
+        let framing = b"*2\r\n$4\r\nECHO\r\n$\r\n\r\n".len();
+        let arg = (0..len)
+            .find(|arg| framing + arg.to_string().len() + arg == len)
+            .unwrap();
+        format!("*2\r\n$4\r\nECHO\r\n${arg}\r\n{}\r\n", "x".repeat(arg)).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_read_that_ends_a_request_holds_only_what_follows_the_last() {
+        // The first read ends 2000 bytes into the second request, so the
+        // next holds those and 481 PINGs: 482 replies pass 16384 bytes.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = echo(8000);
+        bytes.extend(echo(READ_BUFFER_SIZE + 2000 - 8000));
+        bytes.extend(PING.repeat(481));
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        for _ in 0..482 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_request_read_in_parts_starts_the_read_that_ends_it() {
+        // The first 15000 bytes of a request are read before its end, so
+        // the next read holds its last 1000 and 481 PINGs: 482 replies
+        // pass 16384 bytes.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = echo(16000);
+        let rest = bytes.split_off(15000);
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        let send_rest = async {
+            // Once the parser waits for the end.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut rest = rest;
+            rest.extend(PING.repeat(481));
+            peer.write_all(&rest).await.unwrap();
+        };
+        let (answered, ()) = tokio::join!(answer(&mut conn), send_rest);
+        answered.unwrap();
+        buffer(&mut conn, 481 * PING.len()).await.unwrap();
+        for _ in 0..480 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_request_longer_than_a_read_ends_in_a_later_one() {
+        // 24034 bytes, so the second read holds its last 7650 and 481
+        // PINGs: 482 replies pass 16384 bytes.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let arg = "x".repeat(12000);
+        let mut bytes =
+            format!("*3\r\n$4\r\nECHO\r\n$12000\r\n{arg}\r\n$12000\r\n{arg}\r\n").into_bytes();
+        assert_eq!(bytes.len(), 24034);
+        bytes.extend(PING.repeat(481));
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        for _ in 0..481 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
     }
 
     #[tokio::test]

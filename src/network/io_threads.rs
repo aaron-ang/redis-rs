@@ -29,7 +29,9 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
-use super::connection::{self, ClientState, Connection, InputLimits, QueryBufferLimit};
+use super::connection::{
+    self, ClientState, Connection, InputLimits, OutputBufferLimit, QueryBufferLimit,
+};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
@@ -437,7 +439,7 @@ async fn flush<T>(outbox: Rc<Outbox<T>>) {
 /// A client connection as the command thread sees it.
 pub enum ClientConn {
     /// The command thread owns the socket.
-    Direct(Connection),
+    Direct(Box<Connection>),
     /// An I/O thread owns the socket.
     Threaded(ThreadedConn),
 }
@@ -708,10 +710,9 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
             match msg {
                 ToCmd::Batch(id, batch) => {
                     if let Some(batches) = conns.get(&id) {
-                        if batch
-                            .as_ref()
-                            .is_err_and(anyhow::Error::is::<QueryBufferLimit>)
-                        {
+                        if batch.as_ref().is_err_and(|e| {
+                            e.is::<QueryBufferLimit>() || e.is::<OutputBufferLimit>()
+                        }) {
                             // Batches read before it are not run either.
                             batches.items.borrow_mut().clear();
                         }
@@ -1039,6 +1040,12 @@ async fn run_socket(
                     Some(ToSocket::Credit) => credit = true,
                     Some(ToSocket::TrackReads(heard)) => reader.track_reads(heard),
                     Some(ToSocket::Reply(reply, requests)) => {
+                        if let Err(e) = reader.count_reply(&reply) {
+                            // As Redis frees such a client, close the socket
+                            // now, without writing this reply or those queued.
+                            outbox.push(ToCmd::Batch(id, Err(e)));
+                            return false;
+                        }
                         // Only the reply that ends a batch carries its
                         // requests, which are never empty.
                         if !requests.is_empty() {
