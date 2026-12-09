@@ -126,6 +126,10 @@ struct Outbox {
 
 impl Outbox {
     /// Output waiting for the subscriber: what its socket has not taken.
+    /// Unlike Redis, messages sent with the replies of a batch stop
+    /// counting once a connection whose writes are queued elsewhere has
+    /// handed those replies over. They are fewer than the limit, past
+    /// which the subscriber was already closed.
     fn pending(&self) -> usize {
         let unwritten = self.unwritten.as_ref().map_or(0, |unwritten| unwritten());
         self.queued.get() + self.writing.get() + self.held.get() + unwritten
