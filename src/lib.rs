@@ -2,6 +2,7 @@ mod config;
 mod data;
 mod geo;
 mod network;
+mod pattern;
 mod types;
 
 pub use config::{AofOptions, Config};

@@ -6,10 +6,10 @@ use std::{
 };
 
 use anyhow::Result;
-use strum::{Display, EnumString};
+use strum::{Display, EnumString, VariantArray};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, VariantArray)]
 #[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
 pub enum Command {
     Acl,
@@ -145,7 +145,7 @@ impl Command {
     /// Whether the first argument names a subcommand.
     #[must_use]
     pub fn has_subcommands(self) -> bool {
-        matches!(self, Command::Acl | Command::Config)
+        matches!(self, Command::Acl | Command::Cmd | Command::Config)
     }
 
     /// The full name and arity of a subcommand, as Redis has them. Every
@@ -155,13 +155,25 @@ impl Command {
     pub fn subcommand(self, name: &[u8]) -> Option<(&'static str, i32)> {
         let prefix = match self {
             Command::Acl => "acl|",
+            Command::Cmd => "command|",
             Command::Config => "config|",
             _ => return None,
         };
-        SUBCOMMANDS.iter().copied().find(|(full, _)| {
-            full.strip_prefix(prefix)
-                .is_some_and(|sub| sub.as_bytes().eq_ignore_ascii_case(name))
-        })
+        SUBCOMMANDS
+            .iter()
+            .find(|(full, ..)| {
+                full.strip_prefix(prefix)
+                    .is_some_and(|sub| sub.as_bytes().eq_ignore_ascii_case(name))
+            })
+            .map(|&(full, arity, _)| (full, arity))
+    }
+
+    /// The full names of the subcommands implemented here, as `config|get`.
+    pub fn implemented_subcommands() -> impl Iterator<Item = &'static str> {
+        SUBCOMMANDS
+            .iter()
+            .filter(|&&(.., implemented)| implemented)
+            .map(|&(full, ..)| full)
     }
 
     /// Whether the command can wait for other clients or replicas.
@@ -171,32 +183,39 @@ impl Command {
     }
 }
 
+/// Redis' subcommands of [`Command::has_subcommands`] commands, with
+/// their arities and whether they are implemented here.
+const SUBCOMMANDS: &[(&str, i32, bool)] = &[
+    ("acl|cat", -2, false),
+    ("acl|deluser", -3, false),
+    ("acl|dryrun", -4, false),
+    ("acl|genpass", -2, false),
+    ("acl|getuser", 3, true),
+    ("acl|help", 2, false),
+    ("acl|list", 2, false),
+    ("acl|load", 2, false),
+    ("acl|log", -2, false),
+    ("acl|save", 2, false),
+    ("acl|setuser", -3, true),
+    ("acl|users", 2, false),
+    ("acl|whoami", 2, true),
+    ("command|count", 2, true),
+    ("command|docs", -2, false),
+    ("command|getkeys", -3, false),
+    ("command|getkeysandflags", -3, false),
+    ("command|help", 2, false),
+    ("command|info", -2, false),
+    ("command|list", -2, true),
+    ("config|get", -3, true),
+    ("config|help", 2, false),
+    ("config|resetstat", 2, false),
+    ("config|rewrite", 2, false),
+    ("config|set", -4, false),
+];
+
 /// The arguments an unknown command is quoted with, formatted as Redis
 /// does: each in quotes and followed by a space, stopping once 128 bytes
 /// are written. Empty when there are none.
-/// Redis' subcommands of [`Command::has_subcommands`] commands, with
-/// their arities.
-const SUBCOMMANDS: &[(&str, i32)] = &[
-    ("acl|cat", -2),
-    ("acl|deluser", -3),
-    ("acl|dryrun", -4),
-    ("acl|genpass", -2),
-    ("acl|getuser", 3),
-    ("acl|help", 2),
-    ("acl|list", 2),
-    ("acl|load", 2),
-    ("acl|log", -2),
-    ("acl|save", 2),
-    ("acl|setuser", -3),
-    ("acl|users", 2),
-    ("acl|whoami", 2),
-    ("config|get", -3),
-    ("config|help", 2),
-    ("config|resetstat", 2),
-    ("config|rewrite", 2),
-    ("config|set", -4),
-];
-
 #[derive(Debug)]
 pub struct QuotedArgs(pub Vec<String>);
 
@@ -301,7 +320,8 @@ pub enum RedisError {
         "ERR Can't execute '{0}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
     )]
     CommandWithoutSubscribe(Command),
-    #[error("ERR invalid longitude,latitude pair {0},{1}")]
+    /// Six decimals, as Redis' `%f`.
+    #[error("ERR invalid longitude,latitude pair {0:.6},{1:.6}")]
     InvalidCoordinates(f64, f64),
     #[error("ERR WATCH inside MULTI is not allowed")]
     WatchInsideMulti,
@@ -311,6 +331,8 @@ pub enum RedisError {
     NegativeTimeout,
     #[error("ERR timeout is out of range")]
     TimeoutOutOfRange,
+    #[error("ERR resulting score is not a number (NaN)")]
+    NanScore,
 }
 
 #[derive(PartialEq)]

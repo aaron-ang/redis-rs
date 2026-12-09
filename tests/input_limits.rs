@@ -360,6 +360,13 @@ async fn a_pipelined_auth_lifts_the_limits_for_the_requests_after_it() {
     );
     client.finish().await;
 
+    // So does the password alone, which authenticates the default user.
+    let mut client = Client::connect(port).await;
+    client.send_many(&[&["AUTH", "pw"], &["ECHO", &big]]).await;
+    assert_eq!(client.reply().await, ok());
+    assert_eq!(client.reply().await, bulk(&big));
+    client.finish().await;
+
     // A failed AUTH lifts nothing.
     let mut client = Client::connect(port).await;
     client
