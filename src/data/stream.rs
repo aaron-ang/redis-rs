@@ -1,41 +1,70 @@
-use std::{cmp::Ordering, collections::BTreeMap, fmt, str::FromStr, time::SystemTime};
+//! A stream stored in shared chunks, so that copying it on write (see
+//! `ValueVariant::from_value_mut`) costs a pointer per chunk plus the last
+//! chunk, not the whole stream, as with `ListRecord`.
+
+use std::{cmp::Ordering, fmt, str::FromStr, sync::Arc, time::SystemTime};
 
 use anyhow::Result;
 
 use crate::types::RedisError;
 
+/// The most entries a chunk holds. A first write after a snapshot copies a
+/// pointer per chunk and the entries of the last chunk, so this balances
+/// the two.
+const CHUNK: usize = 128;
+
+type Chunk = Vec<(StreamEntryId, StreamFields)>;
+
+/// A stream's entries, in ID order, in chunks that clones share until one
+/// is written.
+///
+/// Entries are only appended, so every chunk but the last is full and no
+/// chunk is empty. A lookup by ID binary-searches the chunks by their last
+/// ID, then the entries of one chunk.
 #[derive(Clone)]
 pub struct StreamRecord {
-    value: StreamValue,
+    chunks: Vec<Arc<Chunk>>,
+    len: usize,
     last_entry_id: StreamEntryId,
 }
 
 impl StreamRecord {
     pub fn new() -> Self {
         Self {
-            value: StreamValue(BTreeMap::new()),
+            chunks: Vec::new(),
+            len: 0,
             last_entry_id: StreamEntryId::default(),
         }
     }
 
-    /// A stream restored from a snapshot. `last_entry_id` may be past the
-    /// newest entry if entries were deleted, so new IDs keep increasing.
+    /// A stream restored from a snapshot, from its entries in increasing ID
+    /// order. `last_entry_id` may be past the newest entry if entries were
+    /// deleted, so new IDs keep increasing. A `last_entry_id` before the
+    /// newest entry, as only a damaged file could hold, is raised to it, so
+    /// that an `XADD` cannot append an ID out of order.
     pub(super) fn from_entries(
-        entries: BTreeMap<StreamEntryId, StreamFields>,
+        entries: impl IntoIterator<Item = (StreamEntryId, StreamFields)>,
         last_entry_id: StreamEntryId,
     ) -> Self {
-        Self {
-            value: StreamValue(entries),
-            last_entry_id,
+        let mut stream = Self::new();
+        for (id, fields) in entries {
+            debug_assert!(stream.last_id().is_none_or(|last| last < id));
+            stream.push(id, fields);
         }
+        stream.last_entry_id = stream
+            .last_id()
+            .map_or(last_entry_id, |id| id.max(last_entry_id));
+        stream
     }
 
     pub fn len(&self) -> usize {
-        self.value.0.len()
+        self.len
     }
 
-    pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (&StreamEntryId, &StreamFields)> {
-        self.value.0.iter()
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&StreamEntryId, &StreamFields)> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().map(|(id, fields)| (id, fields)))
     }
 
     pub fn last_entry_id(&self) -> StreamEntryId {
@@ -46,23 +75,77 @@ impl StreamRecord {
         let entry_id = self.generate_entry_id(entry_id_str)?;
         self.validate_entry_id(entry_id)?;
 
-        self.value.0.insert(entry_id, values);
+        self.push(entry_id, values);
         Ok(entry_id)
     }
 
+    /// Appends an entry whose ID is after every other.
+    fn push(&mut self, id: StreamEntryId, fields: StreamFields) {
+        match self.chunks.last_mut() {
+            Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push((id, fields)),
+            _ => {
+                // A stream that already filled a chunk is likely to fill
+                // this one too, so it gets room for a full chunk at once; a
+                // new stream starts small.
+                let mut chunk = if self.chunks.is_empty() {
+                    Chunk::new()
+                } else {
+                    Chunk::with_capacity(CHUNK)
+                };
+                chunk.push((id, fields));
+                self.chunks.push(Arc::new(chunk));
+            }
+        }
+        self.len += 1;
+    }
+
+    /// How many of this stream's chunks `other` does not share.
+    #[cfg(test)]
+    fn chunks_not_shared_with(&self, other: &Self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|chunk| !other.chunks.iter().any(|theirs| Arc::ptr_eq(chunk, theirs)))
+            .count()
+    }
+
+    /// The ID of the newest entry still in the stream.
+    fn last_id(&self) -> Option<StreamEntryId> {
+        Some(self.chunks.last()?.last()?.0)
+    }
+
+    /// Copies of the entries from `start` to `end`, inclusive, leaving out
+    /// `start` itself if `start_exclusive`.
     pub fn xrange(
         &self,
         start: StreamEntryId,
         end: StreamEntryId,
         start_exclusive: bool,
     ) -> StreamValue {
-        let result: BTreeMap<StreamEntryId, StreamFields> = self
-            .value
-            .0
-            .range(start..=end)
-            .filter(|&(id, _)| !start_exclusive || *id > start)
-            .map(|(id, value)| (*id, value.clone()))
-            .collect();
+        let before = |id: StreamEntryId| {
+            if start_exclusive {
+                id <= start
+            } else {
+                id < start
+            }
+        };
+        // No chunk is empty, so each has a last entry.
+        let first = self
+            .chunks
+            .partition_point(|chunk| chunk.last().is_some_and(|&(id, _)| before(id)));
+        let mut result = Vec::new();
+        for (i, chunk) in self.chunks[first..].iter().enumerate() {
+            let from = if i == 0 {
+                chunk.partition_point(|&(id, _)| before(id))
+            } else {
+                0
+            };
+            let entries = &chunk[from..];
+            let to = entries.partition_point(|&(id, _)| id <= end);
+            result.extend_from_slice(&entries[..to]);
+            if to < entries.len() {
+                break;
+            }
+        }
         StreamValue(result)
     }
 
@@ -114,8 +197,9 @@ impl StreamRecord {
 /// them in order, duplicates included, and never looks one up by name.
 pub type StreamFields = Vec<(String, String)>;
 
+/// Entries copied out of a stream, in ID order.
 #[derive(Clone)]
-pub struct StreamValue(BTreeMap<StreamEntryId, StreamFields>);
+pub struct StreamValue(Vec<(StreamEntryId, StreamFields)>);
 
 impl StreamValue {
     pub fn is_empty(&self) -> bool {
@@ -123,7 +207,7 @@ impl StreamValue {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&StreamEntryId, &StreamFields)> {
-        self.0.iter()
+        self.0.iter().map(|(id, fields)| (id, fields))
     }
 }
 
@@ -204,7 +288,154 @@ impl FromStr for StreamEntryId {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+
+    /// Every chunk but the last is full, none is empty, and `len` adds up.
+    fn check(stream: &StreamRecord) {
+        let final_chunk = stream.chunks.len().saturating_sub(1);
+        for (i, chunk) in stream.chunks.iter().enumerate() {
+            assert!(!chunk.is_empty() && chunk.len() <= CHUNK);
+            if i != final_chunk {
+                assert_eq!(chunk.len(), CHUNK);
+            }
+        }
+        assert_eq!(
+            stream.chunks.iter().map(|c| c.len()).sum::<usize>(),
+            stream.len
+        );
+    }
+
+    fn ids(value: &StreamValue) -> Vec<StreamEntryId> {
+        value.iter().map(|(id, _)| *id).collect()
+    }
+
+    #[test]
+    fn behaves_like_a_sorted_map() {
+        let mut stream = StreamRecord::new();
+        let mut model = BTreeMap::new();
+        // A fixed pseudo-random walk of IDs, with gaps in both parts, long
+        // enough to fill many chunks.
+        let mut seed: u32 = 1;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            u64::from(seed >> 16)
+        };
+        let (mut ms, mut seq) = (1, 0);
+        for i in 0..3000 {
+            if next() % 3 == 0 {
+                ms += next() % 4 + 1;
+                seq = next() % 3;
+            } else {
+                seq += next() % 3 + 1;
+            }
+            let id = StreamEntryId::new(ms, seq);
+            let fields = vec![("i".to_owned(), i.to_string())];
+            assert_eq!(stream.xadd(&id.to_string(), fields.clone()).unwrap(), id);
+            model.insert(id, fields);
+            check(&stream);
+        }
+        assert_eq!(stream.len(), model.len());
+        assert!(stream.entries().eq(model.iter()));
+
+        // Bounds on, between and past entries, both inclusive and not.
+        let mut bounds: Vec<StreamEntryId> = model.keys().step_by(7).copied().collect();
+        bounds.extend(
+            model
+                .keys()
+                .step_by(11)
+                .map(|id| StreamEntryId::new(id.ts_ms, id.seq_no + 1)),
+        );
+        bounds.extend([
+            StreamEntryId::default(),
+            StreamEntryId::MAX,
+            StreamEntryId::new(ms + 1, 0),
+        ]);
+        for (i, &start) in bounds.iter().enumerate().step_by(3) {
+            for &end in bounds.iter().skip(i % 13).step_by(29) {
+                for exclusive in [false, true] {
+                    let expected: Vec<StreamEntryId> = if start <= end {
+                        model
+                            .range(start..=end)
+                            .map(|(&id, _)| id)
+                            .filter(|&id| !(exclusive && id == start))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let got = stream.xrange(start, end, exclusive);
+                    assert_eq!(ids(&got), expected, "{start}..={end} exclusive={exclusive}");
+                    assert!(got.iter().all(|(id, fields)| model[id] == *fields));
+                }
+            }
+        }
+        // Starts past the newest entry find nothing.
+        let newest = *model.keys().next_back().unwrap();
+        for start in [newest, StreamEntryId::new(ms + 1, 0), StreamEntryId::MAX] {
+            for exclusive in [false, true] {
+                let got = stream.xrange(start, StreamEntryId::MAX, exclusive);
+                let expected = if start == newest && !exclusive {
+                    vec![newest]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(ids(&got), expected, "{start}.. exclusive={exclusive}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_copies_only_the_last_chunk_of_a_shared_stream() {
+        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let mut stream = StreamRecord::new();
+        for i in 1..=10 * CHUNK + 5 {
+            stream.xadd(&format!("{i}-0"), fields()).unwrap();
+        }
+        let shared = stream.clone();
+        stream.xadd("*", fields()).unwrap();
+        // Only the last chunk, which had room, was copied.
+        assert_eq!(stream.chunks_not_shared_with(&shared), 1);
+        assert_eq!(shared.chunks_not_shared_with(&stream), 1);
+        assert_eq!(shared.len(), 10 * CHUNK + 5);
+        assert_eq!(stream.len(), 10 * CHUNK + 6);
+
+        // A full last chunk stays shared, and the write starts a new one.
+        for _ in 0..CHUNK - 6 {
+            stream.xadd("*", fields()).unwrap();
+        }
+        check(&stream);
+        let shared = stream.clone();
+        stream.xadd("*", fields()).unwrap();
+        assert_eq!(stream.chunks_not_shared_with(&shared), 1);
+        assert_eq!(shared.chunks_not_shared_with(&stream), 0);
+        check(&stream);
+    }
+
+    #[test]
+    fn from_entries_keeps_a_last_id_past_the_newest_entry() {
+        let entries = (1..=300).map(|i| (StreamEntryId::new(i, 0), vec![]));
+        let mut stream = StreamRecord::from_entries(entries, StreamEntryId::new(500, 0));
+        check(&stream);
+        assert_eq!(stream.len(), 300);
+        assert!(stream.xadd("400-0", vec![]).is_err());
+        assert!(stream.xadd("500-1", vec![]).is_ok());
+        let tail = stream.xrange(StreamEntryId::new(299, 0), StreamEntryId::MAX, true);
+        assert_eq!(
+            ids(&tail),
+            [StreamEntryId::new(300, 0), StreamEntryId::new(500, 1)]
+        );
+    }
+
+    #[test]
+    fn from_entries_raises_a_last_id_before_the_newest_entry() {
+        let entries = (1..=300).map(|i| (StreamEntryId::new(i, 0), vec![]));
+        let mut stream = StreamRecord::from_entries(entries, StreamEntryId::new(100, 0));
+        assert_eq!(stream.last_entry_id(), StreamEntryId::new(300, 0));
+        assert!(stream.xadd("200-0", vec![]).is_err());
+        assert!(stream.xadd("300-1", vec![]).is_ok());
+        check(&stream);
+    }
 
     #[test]
     fn xadd_keeps_field_order_and_duplicates() {

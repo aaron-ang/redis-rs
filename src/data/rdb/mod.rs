@@ -213,6 +213,8 @@ fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
 }
 
 fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
+    // Sorted here, since `from_entries` takes entries in ID order and a
+    // file need not hold its nodes in order.
     let mut entries = BTreeMap::new();
     for _ in 0..read_len(r)? {
         let master = read_bytes(r)?;
