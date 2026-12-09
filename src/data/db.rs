@@ -1809,7 +1809,7 @@ mod tests {
         assert_eq!(store.exists(&["s", "a"]), 1);
         assert_eq!(store.xlen("s").unwrap(), 0);
         // The leader drops it once, and propagates one `DEL`.
-        assert_eq!(store.take_expired(), ["s"]);
+        assert_eq!(expired_keys(&store), ["s"]);
     }
 
     #[test]
