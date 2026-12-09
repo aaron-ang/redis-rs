@@ -369,14 +369,15 @@ fn keys_from_specs(spec: &CommandSpec, argv: &[Bytes]) -> Option<Vec<Key>> {
             BeginSearch::Index(index) => i64::from(index),
             BeginSearch::Keyword { keyword, startfrom } => {
                 // Forward up to the next-to-last word, or back down to the
-                // second: a keyword is followed by a key.
+                // second: a keyword is followed by a key. As in Redis, a
+                // `startfrom` of 0 starts past the end and finds nothing.
                 let startfrom = i64::from(startfrom);
-                let found = if startfrom > 0 {
-                    (startfrom..words - 1).find(|&i| word_is(argv, i, keyword))
-                } else {
-                    (2..=(words + startfrom).min(words - 1))
+                let found = match startfrom {
+                    1.. => (startfrom..words - 1).find(|&i| word_is(argv, i, keyword)),
+                    ..0 => (2..=words + startfrom)
                         .rev()
-                        .find(|&i| word_is(argv, i, keyword))
+                        .find(|&i| word_is(argv, i, keyword)),
+                    0 => None,
                 };
                 // Without the keyword, the spec has no keys.
                 match found {
