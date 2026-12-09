@@ -459,15 +459,20 @@ impl Input {
     /// Note that a client that has not authenticated sent a request of
     /// `consumed` bytes, from the front of `buffered`. Once the bytes of
     /// Redis' last read are used up, or the request runs past them, so
-    /// that Redis would have read its end later, the request starts a new
-    /// read, of up to `READ_BUFFER_SIZE` of the bytes buffered, as Redis'
-    /// `readlen`, and the replies before it count as written.
+    /// that Redis would have read its end later, the request ends in a new
+    /// read, and the replies before it count as written. That read takes
+    /// up to `READ_BUFFER_SIZE` of the bytes buffered after the last one,
+    /// as Redis' `readlen`.
     fn count_request(&mut self, buffered: usize, consumed: usize) {
         if consumed > self.read_left {
-            self.read_left = buffered.min(READ_BUFFER_SIZE);
+            // The bytes of the request in the last read, if any.
+            let carried = self.read_left;
+            let read = (buffered - carried).min(READ_BUFFER_SIZE);
+            self.read_left = read.saturating_sub(consumed - carried);
             self.read_replies = 0;
+        } else {
+            self.read_left -= consumed;
         }
-        self.read_left = self.read_left.saturating_sub(consumed);
     }
 
     /// Count `reply` against the limit of a client that has not
@@ -591,7 +596,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        ClientState, Connection, InputLimits, OutputBufferLimit, Reply,
+        ClientState, Connection, InputLimits, OutputBufferLimit, Reply, READ_BUFFER_SIZE,
         UNAUTHENTICATED_QUERY_BUFFER, UNAUTHENTICATED_READ_AHEAD,
     };
 
@@ -743,6 +748,32 @@ mod tests {
         peer.write_all(&PING[6..]).await.unwrap();
         buffer(&mut conn, PING.len()).await.unwrap();
         answer(&mut conn).await.unwrap();
+    }
+
+    /// An `ECHO` request of `len` bytes in all.
+    fn echo(len: usize) -> Vec<u8> {
+        let framing = b"*2\r\n$4\r\nECHO\r\n$\r\n\r\n".len();
+        let arg = (0..len)
+            .find(|arg| framing + arg.to_string().len() + arg == len)
+            .unwrap();
+        format!("*2\r\n$4\r\nECHO\r\n${arg}\r\n{}\r\n", "x".repeat(arg)).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_read_that_ends_a_request_holds_only_what_follows_the_last() {
+        // The first read ends 2000 bytes into the second request, so the
+        // next holds those and 481 PINGs: 482 replies pass 16384 bytes.
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = echo(8000);
+        bytes.extend(echo(READ_BUFFER_SIZE + 2000 - 8000));
+        bytes.extend(PING.repeat(481));
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        for _ in 0..482 {
+            answer(&mut conn).await.unwrap();
+        }
+        let e = answer(&mut conn).await.unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
     }
 
     #[tokio::test]
