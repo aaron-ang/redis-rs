@@ -550,3 +550,29 @@ async fn a_pipelined_auth_lifts_the_output_limit_for_the_requests_after_it() {
     client.finish().await;
     admin.finish().await;
 }
+
+#[tokio::test]
+async fn an_unauthenticated_client_that_does_not_read_is_closed() {
+    let (port, admin) = start_with_password().await;
+    // Requests sent apart, each with fewer replies than one read may
+    // hold, never read: as Redis keeps reading them, the replies pile up
+    // behind the full socket until they pass 16 KiB, and it closes the
+    // client. A small receive buffer keeps what the kernel holds small.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let pings = common::encode(&["PING"]).repeat(50);
+    let mut closed = false;
+    for _ in 0..2000 {
+        let write = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&pings))
+            .await
+            .expect("the server stopped reading without closing the connection");
+        if write.is_err() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(closed, "the connection is still open");
+    admin.finish().await;
+}
