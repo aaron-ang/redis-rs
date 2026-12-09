@@ -46,9 +46,9 @@ type Map<V> = HashMap<ConnId, V, RandomState>;
 
 /// Pushed bytes (not replies) that may wait unwritten on an I/O thread
 /// before the sender waits too. Replies need no limit: a socket reads no
-/// more requests while replies to it wait. Matches the soft limit in
-/// Redis' `client-output-buffer-limit pubsub 32mb 8mb 60`, but the sender
-/// waits with no time limit instead of disconnecting the client.
+/// more requests while replies to it wait. A subscriber's messages wait
+/// on the command thread meanwhile, where they count toward its output
+/// limit with these: see `pubsub`.
 const MAX_UNWRITTEN: usize = 8 * 1024 * 1024;
 
 /// Pushed bytes not yet written, shared by both ends of a connection.
@@ -583,6 +583,19 @@ impl ClientConn {
             ClientConn::Threaded(conn) => {
                 let batches = Rc::clone(&conn.batches);
                 Box::new(move || batches.has_gone())
+            }
+        }
+    }
+
+    /// For a threaded connection, a check of how many pushed bytes its I/O
+    /// thread has not yet written. A direct connection writes them before
+    /// its writes complete, so it has none.
+    pub fn unwritten_check(&self) -> Option<Box<dyn Fn() -> usize>> {
+        match self {
+            ClientConn::Direct(_) => None,
+            ClientConn::Threaded(conn) => {
+                let unwritten = Arc::clone(&conn.unwritten);
+                Some(Box::new(move || unwritten.bytes.load(Ordering::Acquire)))
             }
         }
     }
