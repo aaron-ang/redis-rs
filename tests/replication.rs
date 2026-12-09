@@ -1964,3 +1964,155 @@ async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
     replica.finish().await;
     restored.finish().await;
 }
+
+/// A replica queues a `MULTI` block from its leader until its `EXEC`, as a
+/// Redis replica does. When the link drops inside the block, clients see
+/// none of it, and the replica asks to continue from just before its
+/// `MULTI`, so the leader sends the whole block again.
+#[tokio::test]
+async fn a_transaction_cut_short_applies_only_once_resent_whole() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut replica = Client::connect(replica_port).await;
+    let first = encode(&["SET", "a", "1"]);
+    let mut conn = full_resync(&leader, &first).await;
+    // The GETACK that `full_resync` sent counts too.
+    let before = 100 + first.len() + encode(&["REPLCONF", "GETACK", "*"]).len();
+
+    let block = [
+        encode(&["MULTI"]),
+        encode(&["SET", "t1", "x"]),
+        encode(&["RPUSH", "t2", "y"]),
+        // ZADDs go as received, options included, and apply in order.
+        encode(&["ZADD", "z", "1", "a"]),
+        encode(&["ZADD", "z", "XX", "GT", "CH", "5", "a"]),
+        encode(&["ZADD", "z", "NX", "9", "a", "2", "b"]),
+        encode(&["EXEC"]),
+    ]
+    .concat();
+    let exec_len = encode(&["EXEC"]).len();
+    conn.raw_write(&block[..block.len() - exec_len]).await;
+    // Once the replica has seen the close, it has read all that came first.
+    drop(conn);
+    wait_for_link_status(&mut replica, "master_link_status:down").await;
+    for key in ["t1", "t2", "z"] {
+        assert_eq!(replica.call(&["TYPE", key]).await, simple("none"), "{key}");
+    }
+    assert_eq!(
+        info_field(&mut replica, "master_repl_offset").await,
+        before.to_string()
+    );
+
+    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica reconnects")
+        .unwrap();
+    let mut conn = Client::from(conn);
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+CONTINUE 0123\r\n".to_vec();
+    burst.extend(&block);
+    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.raw_write(&burst).await;
+    conn.read_until(&encode(&["PSYNC", "0123", &(before + 1).to_string()]))
+        .await;
+    let ack = (before + block.len()).to_string();
+    conn.read_until(&encode(&["REPLCONF", "ACK", &ack])).await;
+    assert_eq!(replica.call(&["GET", "t1"]).await, bulk("x"));
+    assert_eq!(
+        replica.call(&["LRANGE", "t2", "0", "-1"]).await,
+        array(vec![bulk("y")])
+    );
+    assert_eq!(replica.call(&["ZSCORE", "z", "a"]).await, bulk("5"));
+    assert_eq!(replica.call(&["ZSCORE", "z", "b"]).await, bulk("2"));
+    replica.finish().await;
+}
+
+/// While a block is open, a replica acknowledges, reports and passes on
+/// only the stream up to its `MULTI`, as a Redis replica's applied offset
+/// stays there. Its replicas then never sync inside a transaction: one
+/// that syncs meanwhile starts before the block, and all get the whole
+/// block once its `EXEC` arrives, with offsets that match along the chain.
+/// A block with an unknown command is discarded at `EXEC`, as Redis
+/// discards a transaction that failed to queue, and a block that ends in
+/// `DISCARD` applies nothing. Both are still passed on.
+#[tokio::test]
+async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut replica = Client::connect(replica_port).await;
+    let first = encode(&["SET", "foo", "bar"]);
+    let mut conn = full_resync(&leader, &first).await;
+    let before = 100 + first.len() + encode(&["REPLCONF", "GETACK", "*"]).len();
+    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    assert_eq!(wait_for_key(&mut sub, "foo").await, bulk("bar"));
+
+    // The GETACK shows that the replica has read the start of the block.
+    // It answers at once, with the offset before the block, which the
+    // write ahead of it makes one no earlier ACK carries. Leaders send
+    // none inside a block: here it serves only as a sync point.
+    let mut start = encode(&["SET", "marker", "1"]);
+    let open = (before + start.len()).to_string();
+    start.extend(encode(&["MULTI"]));
+    start.extend(encode(&["SET", "t1", "x"]));
+    start.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.raw_write(&start).await;
+    conn.read_until(&encode(&["REPLCONF", "ACK", &open])).await;
+    assert_eq!(replica.call(&["TYPE", "t1"]).await, simple("none"));
+    assert_eq!(info_field(&mut replica, "master_repl_offset").await, open);
+    let mut late = Client::connect(common::start_server(Some(replica_port))).await;
+    assert_eq!(wait_for_key(&mut late, "marker").await, bulk("1"));
+    assert_eq!(info_field(&mut late, "master_repl_offset").await, open);
+    assert_eq!(late.call(&["TYPE", "t1"]).await, simple("none"));
+
+    let mut rest = Vec::new();
+    for parts in [
+        &["SET", "t2", "y"][..],
+        // Applied at `EXEC`, and still in effect after it.
+        &["SELECT", "1"],
+        &["EXEC"],
+        &["SET", "in1", "x"],
+        &["SELECT", "0"],
+        // Fails to queue, so its block changes nothing anywhere.
+        &["MULTI"],
+        &["SET", "t3", "z"],
+        &["NOSUCHCOMMAND"],
+        &["EXEC"],
+        &["MULTI"],
+        &["SET", "t4", "w"],
+        &["DISCARD"],
+        // A malformed `EXEC` ends its block unapplied, and a malformed
+        // `MULTI` opens none.
+        &["MULTI"],
+        &["SET", "t5", "v"],
+        &["EXEC", "extra"],
+        &["MULTI", "extra"],
+        &["SET", "t6", "v"],
+        // A wrong number of arguments, or a command Redis never queues,
+        // fails the whole block.
+        &["MULTI"],
+        &["SET", "t7"],
+        &["SET", "t8", "v"],
+        &["EXEC"],
+        &["MULTI"],
+        &["SET", "t9", "v"],
+        &["PSYNC", "?", "-1"],
+        &["EXEC"],
+        &["SET", "after", "1"],
+    ] {
+        rest.extend(encode(parts));
+    }
+    conn.raw_write(&rest).await;
+    let end = (before + start.len() + rest.len()).to_string();
+    for server in [&mut replica, &mut sub, &mut late] {
+        assert_eq!(wait_for_key(server, "after").await, bulk("1"));
+        assert_eq!(server.call(&["GET", "t1"]).await, bulk("x"));
+        assert_eq!(server.call(&["GET", "t2"]).await, bulk("y"));
+        assert_eq!(server.call(&["GET", "t6"]).await, bulk("v"));
+        for key in ["in1", "t3", "t4", "t5", "t7", "t8", "t9"] {
+            assert_eq!(server.call(&["TYPE", key]).await, simple("none"), "{key}");
+        }
+        wait_for_info(server, "master_repl_offset", &end).await;
+    }
+    replica.finish().await;
+    sub.finish().await;
+    late.finish().await;
+}

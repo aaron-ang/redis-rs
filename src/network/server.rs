@@ -2206,7 +2206,9 @@ fn changes_frame(
 }
 
 /// `MULTI`, RESP-encoded.
-const MULTI_FRAME: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
+pub(super) const MULTI_FRAME: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
+/// `EXEC`, RESP-encoded.
+pub(super) const EXEC_FRAME: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
 
 /// What a client has sent to replicas and the AOF. Apart from the rest
 /// of [`Server`], so a blocked command can propagate while it also
@@ -2320,7 +2322,7 @@ impl Log {
                 self.send(config, &block[MULTI_FRAME.len()..]);
             }
             _ => {
-                block.extend_from_slice(b"*1\r\n$4\r\nEXEC\r\n");
+                block.extend_from_slice(EXEC_FRAME);
                 self.send(config, &block);
             }
         }
