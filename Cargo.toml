@@ -16,7 +16,6 @@ itoa = "1.0.18"
 ordered-float = "5.1.0"
 resp = "1.0.3"
 sha2 = "0.10.9"
-skiplist = "0.6.0"
 smallvec = "1.15"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.18"

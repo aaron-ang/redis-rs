@@ -1,7 +1,11 @@
-use std::collections::HashMap;
+//! A sorted set as a `RankTree` of entries in score order and a map from
+//! member to score. Both share their structure with clones, so the first
+//! write to a set that a snapshot holds copies a path in each, not the
+//! whole set.
 
 use ordered_float::OrderedFloat;
-use skiplist::OrderedSkipList;
+
+use super::{rank_tree::RankTree, shard_map::ShardMap};
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Entry {
@@ -9,34 +13,15 @@ struct Entry {
     member: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SortedSetRecord {
-    by_score: OrderedSkipList<Entry>,
-    by_member: HashMap<String, OrderedFloat<f64>>,
-}
-
-// `OrderedSkipList` is not `Clone`; inserting the entries rebuilds it. It
-// starts from `new`, since `with_capacity` caps its levels at the current
-// size and would slow the set as it grows.
-impl Clone for SortedSetRecord {
-    fn clone(&self) -> Self {
-        let mut by_score = OrderedSkipList::new();
-        for entry in &self.by_score {
-            by_score.insert(entry.clone());
-        }
-        Self {
-            by_score,
-            by_member: self.by_member.clone(),
-        }
-    }
+    by_score: RankTree<Entry>,
+    by_member: ShardMap<OrderedFloat<f64>>,
 }
 
 impl SortedSetRecord {
     pub fn new() -> Self {
-        Self {
-            by_score: OrderedSkipList::new(),
-            by_member: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn len(&self) -> i64 {
@@ -44,33 +29,21 @@ impl SortedSetRecord {
     }
 
     pub fn add(&mut self, member: &str, score: f64) -> bool {
-        let member_str = member.to_string();
-        let score_of = OrderedFloat(score);
-
-        match self.by_member.get(&member_str) {
-            Some(&old_score) if old_score == score_of => false,
-            Some(&old_score) => {
-                let old_entry = Entry {
-                    score: old_score,
-                    member: member_str.clone(),
-                };
-                self.by_score.remove(&old_entry);
-                self.by_score.insert(Entry {
-                    score: score_of,
-                    member: member_str.clone(),
-                });
-                self.by_member.insert(member_str, score_of);
-                false
-            }
-            None => {
-                self.by_score.insert(Entry {
-                    score: score_of,
-                    member: member_str.clone(),
-                });
-                self.by_member.insert(member_str, score_of);
-                true
-            }
+        let score = OrderedFloat(score);
+        let old = self.by_member.get(member).copied();
+        if old == Some(score) {
+            return false;
         }
+        let member = member.to_string();
+        let mut entry = Entry { score, member };
+        if let Some(old) = old {
+            let new = std::mem::replace(&mut entry.score, old);
+            self.by_score.remove(&entry);
+            entry.score = new;
+        }
+        self.by_member.insert(entry.member.clone(), score);
+        self.by_score.insert(entry);
+        old.is_none()
     }
 
     pub fn remove(&mut self, members: &[&str]) -> i64 {
@@ -89,63 +62,58 @@ impl SortedSetRecord {
             .unwrap_or(i64::MAX)
     }
 
+    /// The members from index `start` to `end` inclusive, where negative
+    /// indices count from the end. As in Redis, a start before the first
+    /// member is clamped to it, but an end before it selects nothing.
     pub fn range(&self, start: i64, end: i64) -> Vec<String> {
-        let len = self.by_score.len();
-
-        if len == 0 {
-            return Vec::new();
-        }
-
-        let start = Self::normalize(start, len);
-        let mut end = Self::normalize(end, len);
-
-        if start >= len {
-            return Vec::new();
-        }
-
-        end = end.min(len - 1);
-
+        let len = i64::try_from(self.by_score.len()).unwrap_or(i64::MAX);
+        let from_end = |idx: i64| {
+            if idx < 0 {
+                idx.saturating_add(len)
+            } else {
+                idx
+            }
+        };
+        let start = from_end(start).max(0);
+        let end = from_end(end).min(len - 1);
         if start > end {
             return Vec::new();
         }
-
+        let (Ok(start), Ok(count)) = (usize::try_from(start), usize::try_from(end - start + 1))
+        else {
+            return Vec::new();
+        };
         self.by_score
-            .index_range(start..end + 1)
+            .iter_from(start)
+            .take(count)
             .map(|e| e.member.clone())
             .collect()
     }
 
-    fn normalize(idx: i64, len: usize) -> usize {
-        if idx < 0 {
-            let len_i64 = i64::try_from(len).unwrap_or(i64::MAX);
-            usize::try_from((idx + len_i64).max(0)).unwrap_or(0)
-        } else {
-            usize::try_from(idx).unwrap_or(usize::MAX)
-        }
-    }
-
     pub fn rank(&self, member: &str) -> Option<i64> {
         let score = *self.by_member.get(member)?;
-        let key = Entry {
-            score,
-            member: member.to_string(),
-        };
-        self.by_score
-            .index_of(&key)
-            .and_then(|i| i64::try_from(i).ok())
+        let rank = self
+            .by_score
+            .count_below(|e| (e.score, e.member.as_str()) < (score, member));
+        i64::try_from(rank).ok()
     }
 
     pub fn score(&self, member: &str) -> Option<f64> {
         self.by_member.get(member).map(|s| s.into_inner())
     }
 
-    pub fn members(&self) -> impl Iterator<Item = &str> {
-        self.by_member.keys().map(String::as_str)
+    /// The members and their scores, in score order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.by_score
+            .iter_from(0)
+            .map(|e| (e.member.as_str(), e.score.into_inner()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeSet, HashMap};
+
     use super::*;
 
     #[test]
@@ -178,5 +146,121 @@ mod tests {
 
         assert_eq!(sorted_set.range(-2, -1), vec!["b", "c"]);
         assert_eq!(sorted_set.range(0, -2), vec!["a", "b"]);
+        assert_eq!(sorted_set.range(-10, 0), vec!["a"]);
+        // An end before the first member selects nothing, as in Redis.
+        assert_eq!(sorted_set.range(0, -4), Vec::<String>::new());
+        assert_eq!(sorted_set.range(-10, -5), Vec::<String>::new());
+    }
+
+    /// The members whose scores lie in `min..=max`, in order.
+    fn range_by_score(set: &SortedSetRecord, min: f64, max: f64) -> Vec<String> {
+        let start = set.by_score.count_below(|e| e.score < OrderedFloat(min));
+        let end = set.by_score.count_below(|e| e.score <= OrderedFloat(max));
+        set.by_score
+            .iter_from(start)
+            .take(end.saturating_sub(start))
+            .map(|e| e.member.clone())
+            .collect()
+    }
+
+    #[test]
+    fn behaves_like_an_ordered_set_and_a_map() {
+        type Model = (BTreeSet<(OrderedFloat<f64>, String)>, HashMap<String, f64>);
+        fn add((by_score, by_member): &mut Model, member: &str, score: f64) -> bool {
+            let old = by_member.insert(member.to_owned(), score);
+            if let Some(old) = old {
+                by_score.remove(&(OrderedFloat(old), member.to_owned()));
+            }
+            by_score.insert((OrderedFloat(score), member.to_owned()));
+            old.is_none()
+        }
+        fn remove((by_score, by_member): &mut Model, member: &str) -> bool {
+            let old = by_member.remove(member);
+            if let Some(old) = old {
+                by_score.remove(&(OrderedFloat(old), member.to_owned()));
+            }
+            old.is_some()
+        }
+
+        let mut set = SortedSetRecord::new();
+        let mut model = Model::default();
+        // A fixed pseudo-random mix of adds, score updates and removes.
+        // Scores come from a small range so that many members tie and
+        // order by name.
+        let mut seed: u32 = 11;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) % n
+        };
+        for step in 0..40_000 {
+            let member = format!("m{}", next(8_000));
+            let score = f64::from(next(500)) / 4.0;
+            if next(3) == 0 {
+                assert_eq!(set.remove(&[&member]) == 1, remove(&mut model, &member));
+            } else {
+                assert_eq!(set.add(&member, score), add(&mut model, &member, score));
+            }
+            assert_eq!(usize::try_from(set.len()).unwrap(), model.0.len());
+            if step % 2_000 != 0 {
+                continue;
+            }
+            set.by_score.check();
+            let ordered: Vec<String> = model.0.iter().map(|(_, m)| m.clone()).collect();
+            assert!(set
+                .entries()
+                .eq(model.0.iter().map(|(s, m)| (m.as_str(), s.into_inner()))));
+            for (rank, member) in ordered.iter().enumerate().step_by(53) {
+                assert_eq!(set.rank(member), Some(i64::try_from(rank).unwrap()));
+                assert_eq!(set.score(member), model.1.get(member).copied());
+            }
+            assert_eq!(set.rank("absent"), None);
+            let len = i64::try_from(ordered.len()).unwrap();
+            for _ in 0..20 {
+                let start = i64::from(next(9_000)) - 4_500;
+                let end = i64::from(next(9_000)) - 4_500;
+                let (from, to) = (start.max(-len), end.min(len - 1));
+                let from = usize::try_from(if from < 0 { from + len } else { from }).unwrap();
+                let to = if to < 0 { to + len } else { to };
+                let expected = match usize::try_from(to) {
+                    Ok(to) if from <= to => &ordered[from..=to],
+                    _ => &[],
+                };
+                assert_eq!(set.range(start, end), expected);
+            }
+            for _ in 0..20 {
+                let min = f64::from(next(500)) / 4.0;
+                let max = min + f64::from(next(40)) / 4.0;
+                let expected: Vec<String> = model
+                    .0
+                    .range((OrderedFloat(min), String::new())..)
+                    .take_while(|(s, _)| s.into_inner() <= max)
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                assert_eq!(range_by_score(&set, min, max), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_shared_set_copies_a_path() {
+        let mut set = SortedSetRecord::new();
+        for i in 0..100_000 {
+            set.add(&format!("m{i}"), f64::from(i));
+        }
+        let shared = set.clone();
+        set.add("new", 0.5);
+        set.add("m10", -1.0);
+        set.remove(&["m20"]);
+        // Three writes to the tree and three to the map, each copying a
+        // path or a shard and its group, with room for rebalancing.
+        assert!(set.by_score.nodes_not_shared_with(&shared.by_score) <= 12 * set.by_score.depth());
+        assert!(set.by_member.parts_not_shared_with(&shared.by_member) <= 9);
+        assert_eq!(shared.len(), 100_000);
+        assert_eq!(shared.rank("m10"), Some(10));
+        assert_eq!(shared.score("m20"), Some(20.0));
+        assert_eq!(shared.score("new"), None);
+        assert_eq!(set.rank("m10"), Some(0));
+        assert_eq!(set.score("m20"), None);
+        assert_eq!(set.range(0, 2), ["m10", "m0", "new"]);
     }
 }
