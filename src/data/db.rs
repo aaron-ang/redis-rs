@@ -2478,4 +2478,43 @@ mod tests {
             }
         });
     }
+
+    /// Prints what stream commands cost with no snapshot holding the
+    /// stream. Run it with
+    /// `cargo test --release --lib -- --ignored --nocapture stream_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn stream_cost() {
+        const N: u32 = 1_000_000;
+        fn time(what: &str, ops: u32, f: impl FnOnce()) {
+            let start = Instant::now();
+            f();
+            eprintln!("{what}: {:?} per call", start.elapsed() / ops);
+        }
+        let store = Store::default();
+        let ids: Vec<String> = (1..=N).map(|i| format!("{i}-1")).collect();
+        time("XADD of one entry", N, || {
+            for id in &ids {
+                let fields = vec![("field".to_owned(), "value".to_owned())];
+                store.add_stream_entry("s", id, fields).unwrap();
+            }
+        });
+        time("XRANGE of 100 entries", N / 10, || {
+            for _ in 0..N / 10 {
+                store.get_range_stream_entries("s", "-", "100-1").unwrap();
+            }
+        });
+        time("XRANGE of 100 entries from the middle", N / 10, || {
+            for _ in 0..N / 10 {
+                store
+                    .get_range_stream_entries("s", "500000", "500099-1")
+                    .unwrap();
+            }
+        });
+        time("XRANGE of the last entry", N, || {
+            for _ in 0..N {
+                store.get_range_stream_entries("s", "1000000", "+").unwrap();
+            }
+        });
+    }
 }
