@@ -506,6 +506,11 @@ impl XReadBudget {
         {
             return false;
         }
+        // Only `MAXSIZE` reads the bytes, so skip the walk over the fields
+        // without it.
+        if self.limits.max_size.is_none() {
+            return true;
+        }
         self.bytes += array_len(2)
             + bulk_len(id.text_len())
             + array_len(fields.len() * 2)
