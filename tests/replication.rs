@@ -360,8 +360,8 @@ async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
     replica.read_until(&encode(&["DEL", "x"])).await;
 }
 
-/// A blocked `BLPOP` that wakes to find its key expired sends the `DEL`
-/// before it waits again.
+/// Serving a blocked `BLPOP` from a key that has expired sends the `DEL`
+/// and leaves the client blocked.
 #[tokio::test]
 async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
     let leader_port = common::start_server(None);
@@ -395,6 +395,110 @@ async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
     let mut expected = encode(&["SET", "k", "v", "PXAT", "1"]);
     expected.extend(encode(&["DEL", "k"]));
     replica.read_until(&expected).await;
+    // The element went with the key, so the client stays blocked.
+    sleep(Duration::from_millis(100)).await;
+    assert!(blocked.try_read().is_err(), "BLPOP replied");
+    writer.finish().await;
+}
+
+/// A client served while blocked waits in `WAIT` for its own pop, though
+/// the client whose push served it sent that pop.
+#[tokio::test]
+async fn wait_after_a_served_blpop_covers_its_pop() {
+    let leader_port = common::start_server(None);
+    // Never acknowledges anything.
+    let _replica = fake_replica(leader_port).await;
+    let mut blocked = Client::connect(leader_port).await;
+    let mut writer = Client::connect(leader_port).await;
+
+    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    blocked.send(&["BLPOP", "k", "0"]).await;
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
+    assert_eq!(blocked.reply().await, array(vec![bulk("k"), bulk("a")]));
+    assert_eq!(blocked.call(&["WAIT", "1", "100"]).await, int(0));
+    blocked.finish().await;
+    writer.finish().await;
+}
+
+/// The client whose push served a blocked `BLPOP` waits in `WAIT` for its
+/// own write only, not for the pop sent after it for the other client.
+#[tokio::test]
+async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut blocked = Client::connect(leader_port).await;
+    let mut writer = Client::connect(leader_port).await;
+
+    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    blocked.send(&["BLPOP", "k", "0"]).await;
+    sleep(Duration::from_millis(50)).await;
+    let before = repl_offset(&mut writer).await;
+    let before: usize = before["master_repl_offset:".len()..].parse().unwrap();
+    let push = encode(&["RPUSH", "k", "a"]);
+    assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
+    assert_eq!(blocked.reply().await, array(vec![bulk("k"), bulk("a")]));
+
+    // Acknowledges the push, not the pop after it.
+    let acked = (before + push.len()).to_string();
+    replica
+        .raw_write(&encode(&["REPLCONF", "ACK", &acked]))
+        .await;
+    assert_eq!(writer.call(&["WAIT", "1", "2000"]).await, int(1));
+    assert_eq!(blocked.call(&["WAIT", "1", "100"]).await, int(0));
+    blocked.finish().await;
+    writer.finish().await;
+}
+
+/// Blocked `BLPOP`s are served once a transaction ends, oldest first, with
+/// what their keys hold then, as in Redis: `B`, woken by `x` mid-way, does
+/// not take the element meant for `A`. Each pop reaches the replica as an
+/// `LPOP` right after the transaction's writes.
+#[tokio::test]
+async fn blocked_clients_are_served_in_order_once_a_transaction_ends() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut a = Client::connect(leader_port).await;
+    let mut b = Client::connect(leader_port).await;
+    let mut writer = Client::connect(leader_port).await;
+    for client in [&mut a, &mut b] {
+        assert_eq!(client.call(&["PING"]).await, simple("PONG"));
+    }
+
+    a.send(&["BLPOP", "k", "0"]).await;
+    sleep(Duration::from_millis(50)).await;
+    b.send(&["BLPOP", "x", "k", "0"]).await;
+    sleep(Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["MULTI"],
+            &["RPUSH", "x", "v"],
+            &["LPOP", "x"],
+            &["RPUSH", "k", "a", "b"],
+            &["EXEC"],
+        ])
+        .await;
+    assert_eq!(
+        writer.replies(5).await,
+        [
+            ok(),
+            simple("QUEUED"),
+            simple("QUEUED"),
+            simple("QUEUED"),
+            array(vec![int(1), bulk("v"), int(2)])
+        ]
+    );
+
+    assert_eq!(a.reply().await, array(vec![bulk("k"), bulk("a")]));
+    assert_eq!(b.reply().await, array(vec![bulk("k"), bulk("b")]));
+
+    let mut expected = encode(&["RPUSH", "k", "a", "b"]);
+    expected.extend(encode(&["LPOP", "k"]));
+    expected.extend(encode(&["LPOP", "k"]));
+    replica.read_until(&expected).await;
+    for client in [a, b, writer] {
+        client.finish().await;
+    }
 }
 
 #[tokio::test]
