@@ -47,9 +47,11 @@ pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
 const MAX_LEN_DIGITS: usize = 18;
 /// Lowest length Redis' `string2ll` accepts: a `long long`'s minimum.
 const MIN_LEN: &[u8] = b"-9223372036854775808";
-/// Longest valid `*<len>\r\n` / `$<len>\r\n` line, set by the lowest
-/// count. Longer input without a CRLF can never parse.
-pub(super) const MAX_HEADER_LEN: usize = 1 + MIN_LEN.len() + 2;
+/// Longest valid `*<len>\r\n` / `$<len>\r\n` line with a length of zero
+/// or more. Longer input without a CRLF can never parse.
+pub(super) const MAX_HEADER_LEN: usize = 1 + MAX_LEN_DIGITS + 2;
+/// Longest valid header line with a negative length, set by the lowest.
+pub(super) const MAX_NEGATIVE_HEADER_LEN: usize = 1 + MIN_LEN.len() + 2;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("Protocol error: {0}")]

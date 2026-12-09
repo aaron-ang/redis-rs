@@ -7,7 +7,7 @@
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 
-use super::resp::{find_crlf, parse_len, ParseError, MAX_HEADER_LEN};
+use super::resp::{find_crlf, parse_len, ParseError, MAX_HEADER_LEN, MAX_NEGATIVE_HEADER_LEN};
 
 /// Requests with up to this many arguments (including the command name)
 /// keep their argument list inline, without a heap allocation.
@@ -300,7 +300,12 @@ fn parse_header(
         }
     }
     let Some(line_end) = find_crlf(&rest[1..]) else {
-        if rest.len() >= MAX_HEADER_LEN {
+        let max_len = if rest.get(1) == Some(&b'-') {
+            MAX_NEGATIVE_HEADER_LEN
+        } else {
+            MAX_HEADER_LEN
+        };
+        if rest.len() >= max_len {
             return Err(ParseError("too big header"));
         }
         return Ok(None);
@@ -534,6 +539,12 @@ mod tests {
     fn oversized_header_without_crlf_is_rejected() {
         let mut input = b"*".to_vec();
         input.resize(MAX_HEADER_LEN, b'1');
+        assert!(split(&input).0.is_err());
+        // Only a negative length may be longer.
+        let mut input = b"*-".to_vec();
+        input.resize(MAX_HEADER_LEN, b'1');
+        assert_eq!(split(&input).0, Ok(0));
+        input.resize(MAX_NEGATIVE_HEADER_LEN, b'1');
         assert!(split(&input).0.is_err());
     }
 }
