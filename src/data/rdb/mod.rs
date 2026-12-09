@@ -14,6 +14,7 @@ pub(super) use save::save;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -139,18 +140,18 @@ pub(super) fn load<R: Read>(mut r: R) -> Result<HashMap<String, Entry>> {
 fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
     Ok(match value_type {
         TYPE_STRING => Value::String(read_string(r)?),
-        TYPE_LIST => Value::List(
+        TYPE_LIST => Value::List(Arc::new(
             (0..read_len(r)?)
                 .map(|_| read_utf8(r))
                 .collect::<Result<_>>()?,
-        ),
-        TYPE_LIST_ZIPLIST => Value::List(utf8_all(ziplist(&read_bytes(r)?)?)?),
+        )),
+        TYPE_LIST_ZIPLIST => Value::List(Arc::new(utf8_all(ziplist(&read_bytes(r)?)?)?)),
         TYPE_LIST_QUICKLIST => {
             let mut list = VecDeque::new();
             for _ in 0..read_len(r)? {
                 list.extend(utf8_all(ziplist(&read_bytes(r)?)?)?);
             }
-            Value::List(list)
+            Value::List(Arc::new(list))
         }
         TYPE_LIST_QUICKLIST_2 => {
             let mut list = VecDeque::new();
@@ -161,7 +162,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
             }
-            Value::List(list)
+            Value::List(Arc::new(list))
         }
         TYPE_ZSET | TYPE_ZSET_2 => {
             let mut set = SortedSetRecord::new();
@@ -174,15 +175,15 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
                 };
                 set.add(&member, score);
             }
-            Value::SortedSet(Box::new(set))
+            Value::SortedSet(Arc::new(set))
         }
-        TYPE_ZSET_ZIPLIST => Value::SortedSet(Box::new(sorted_set(ziplist(&read_bytes(r)?)?)?)),
-        TYPE_ZSET_LISTPACK => Value::SortedSet(Box::new(sorted_set(listpack(&read_bytes(r)?)?)?)),
+        TYPE_ZSET_ZIPLIST => Value::SortedSet(Arc::new(sorted_set(ziplist(&read_bytes(r)?)?)?)),
+        TYPE_ZSET_LISTPACK => Value::SortedSet(Arc::new(sorted_set(listpack(&read_bytes(r)?)?)?)),
         TYPE_STREAM_LISTPACKS
         | TYPE_STREAM_LISTPACKS_2
         | TYPE_STREAM_LISTPACKS_3
         | TYPE_STREAM_LISTPACKS_4
-        | TYPE_STREAM_LISTPACKS_5 => Value::Stream(Box::new(read_stream(r, value_type)?)),
+        | TYPE_STREAM_LISTPACKS_5 => Value::Stream(Arc::new(read_stream(r, value_type)?)),
         2 | 11 | 20 | 34 | 35 => bail!("sets are not supported"),
         4 | 9 | 13 | 16 | 22..=25 | 29..=32 => bail!("hashes are not supported"),
         other => bail!("RDB value type {other} is not supported"),

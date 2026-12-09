@@ -18,7 +18,7 @@ use tokio::{
 use tokio_stream::{wrappers::BroadcastStream, StreamExt, StreamMap};
 
 use crate::config::Config;
-use crate::data::{Store, StreamValue};
+use crate::data::{Snapshot, Store, StreamValue};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{Command, QuotedArgs, RedisError, XReadBlockType};
 
@@ -746,15 +746,12 @@ impl Server {
         let (id, offset, feed) = hub.register();
         // Taken before anything yields, so it holds every write up to
         // `offset` and none after it.
-        let rdb = self.config.store.to_rdb();
-        let sent = match rdb {
-            // Stop writing if the hub drops the replica meanwhile, so the
-            // snapshot and the writes queued behind it are freed.
-            Ok(rdb) => tokio::select! {
-                sent = self.send_snapshot(offset, rdb) => sent,
-                () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
-            },
-            Err(e) => Err(e),
+        let snapshot = self.config.store.snapshot();
+        // Stop if the hub drops the replica meanwhile, so the snapshot and
+        // the writes queued behind it are freed.
+        let sent = tokio::select! {
+            sent = self.encode_and_send_snapshot(offset, snapshot) => sent,
+            () = feed.dropped() => Err(anyhow::anyhow!("Replica dropped: too much queued")),
         };
         if let Err(e) = sent {
             hub.unregister(id);
@@ -768,6 +765,13 @@ impl Server {
         // hub, which ends its feed without an error: none needs the rest.
         self.conn.abort();
         result
+    }
+
+    /// Encode `snapshot` on a blocking-pool thread, so the command thread
+    /// serves other clients meanwhile, then send it.
+    async fn encode_and_send_snapshot(&mut self, offset: usize, snapshot: Snapshot) -> Result<()> {
+        let rdb = tokio::task::spawn_blocking(move || snapshot.into_rdb()).await??;
+        self.send_snapshot(offset, rdb).await
     }
 
     async fn send_snapshot(&mut self, offset: usize, rdb: Vec<u8>) -> Result<()> {

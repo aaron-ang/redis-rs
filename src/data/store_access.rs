@@ -18,6 +18,8 @@ use super::stream::StreamRecord;
 /// Maps a `Value` variant to the inner value type it holds.
 pub(super) trait ValueVariant: Sized {
     fn default_entry() -> Entry;
+    /// The inner value, for writing. A container that a snapshot still
+    /// shares is cloned first, so the snapshot keeps the old one.
     fn from_value_mut(r: &mut Value) -> Result<&mut Self>;
     /// Whether the key should be deleted, as Redis deletes an emptied
     /// list or sorted set. Streams and strings are never deleted this way.
@@ -28,11 +30,11 @@ pub(super) trait ValueVariant: Sized {
 
 impl ValueVariant for VecDeque<String> {
     fn default_entry() -> Entry {
-        Entry::new(Value::List(VecDeque::new()), None)
+        Entry::new(Value::List(Arc::default()), None)
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
         match r {
-            Value::List(list) => Ok(list),
+            Value::List(list) => Ok(Arc::make_mut(list)),
             _ => bail!(RedisError::WrongType),
         }
     }
@@ -47,7 +49,7 @@ impl ValueVariant for SortedSetRecord {
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
         match r {
-            Value::SortedSet(s) => Ok(s.as_mut()),
+            Value::SortedSet(s) => Ok(Arc::make_mut(s)),
             _ => bail!(RedisError::WrongType),
         }
     }
@@ -74,7 +76,7 @@ impl ValueVariant for StreamRecord {
     }
     fn from_value_mut(r: &mut Value) -> Result<&mut Self> {
         match r {
-            Value::Stream(s) => Ok(s.as_mut()),
+            Value::Stream(s) => Ok(Arc::make_mut(s)),
             _ => bail!(RedisError::WrongType),
         }
     }

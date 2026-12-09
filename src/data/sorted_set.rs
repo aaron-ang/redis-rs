@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ordered_float::OrderedFloat;
 use skiplist::OrderedSkipList;
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Entry {
     score: OrderedFloat<f64>,
     member: String,
@@ -13,6 +13,20 @@ struct Entry {
 pub struct SortedSetRecord {
     by_score: OrderedSkipList<Entry>,
     by_member: HashMap<String, OrderedFloat<f64>>,
+}
+
+// `OrderedSkipList` is not `Clone`; inserting the entries in order rebuilds it.
+impl Clone for SortedSetRecord {
+    fn clone(&self) -> Self {
+        let mut by_score = OrderedSkipList::with_capacity(self.by_score.len());
+        for entry in &self.by_score {
+            by_score.insert(entry.clone());
+        }
+        Self {
+            by_score,
+            by_member: self.by_member.clone(),
+        }
+    }
 }
 
 impl SortedSetRecord {

@@ -568,6 +568,47 @@ async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
     assert!(read_to_close(&mut replica).await < keys * value.len());
 }
 
+/// The leader encodes a full resync's snapshot off the command thread, so
+/// it serves other clients while the snapshot is still being written.
+#[tokio::test]
+async fn clients_are_served_while_a_snapshot_encodes() {
+    let leader_port = common::start_server(None);
+    let mut client = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    // Enough elements that encoding them takes far longer than a PING.
+    let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
+    let push: Vec<&str> = ["RPUSH", "big"]
+        .into_iter()
+        .chain(items.iter().map(String::as_str))
+        .collect();
+    for _ in 0..200 {
+        assert!(request(&mut client, &push).await.starts_with(':'));
+    }
+
+    let mut replica = TcpStream::connect(("127.0.0.1", leader_port))
+        .await
+        .unwrap();
+    replica
+        .write_all(&encode(&["PSYNC", "?", "-1"]))
+        .await
+        .unwrap();
+    // Let the leader start the resync before the PING arrives.
+    sleep(Duration::from_millis(20)).await;
+    let start = Instant::now();
+    assert_eq!(request(&mut client, &["PING"]).await, "+PONG\r\n");
+    let ping = start.elapsed();
+    // The leader sends FULLRESYNC once the snapshot is encoded, so nothing
+    // has reached the replica yet.
+    let mut buf = [0; 64];
+    let early = replica.try_read(&mut buf);
+    assert!(
+        matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the snapshot was encoded before the PING was served ({ping:?}): {early:?}"
+    );
+    read_until(&mut replica, b"FULLRESYNC").await;
+}
+
 #[tokio::test]
 async fn a_replica_that_never_acknowledges_is_dropped() {
     let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);

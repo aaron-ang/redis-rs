@@ -5,6 +5,7 @@
 //! scores, and a stream as listpack nodes. The checksum is zero, which
 //! Redis reads as "saved without a checksum" and does not verify.
 
+use std::borrow::Borrow;
 use std::io::Write;
 
 use anyhow::{Context, Result};
@@ -25,15 +26,17 @@ const HEADER: &[u8] = b"REDIS0011";
 const STREAM_NODE_ENTRIES: usize = 100;
 const STREAM_NODE_BYTES: usize = 4096;
 
-/// Write every key in `entries`, with its expiry, as database 0.
-pub(in crate::data) fn save<'a>(
+/// Write every key in `entries`, with its expiry, as database 0. Owned
+/// entries drop as soon as they are written.
+pub(in crate::data) fn save(
     w: &mut impl Write,
-    entries: impl IntoIterator<Item = (&'a str, &'a Entry)>,
+    entries: impl IntoIterator<Item = (impl AsRef<str>, impl Borrow<Entry>)>,
 ) -> Result<()> {
     w.write_all(HEADER)?;
     w.write_all(&[SELECTDB])?;
     write_len(w, 0)?;
     for (key, entry) in entries {
+        let (key, entry) = (key.as_ref(), entry.borrow());
         if let Some(expiry) = entry.expiry {
             w.write_all(&[EXPIRETIME_MS])?;
             w.write_all(&expiry.get().to_le_bytes())?;
@@ -50,7 +53,7 @@ pub(in crate::data) fn save<'a>(
             Value::String(s) => write_string(w, s)?,
             Value::List(list) => {
                 write_len(w, list.len())?;
-                for item in list {
+                for item in list.iter() {
                     write_string(w, item.as_bytes())?;
                 }
             }
@@ -319,17 +322,17 @@ mod tests {
             (
                 "l".to_owned(),
                 Entry::new(
-                    Value::List(VecDeque::from(["a".into(), long.clone()])),
+                    Value::List(Arc::new(VecDeque::from(["a".into(), long.clone()]))),
                     None,
                 ),
             ),
             (
                 "z".to_owned(),
-                Entry::new(Value::SortedSet(Box::new(set)), None),
+                Entry::new(Value::SortedSet(Arc::new(set)), None),
             ),
             (
                 "x".to_owned(),
-                Entry::new(Value::Stream(Box::new(stream.clone())), None),
+                Entry::new(Value::Stream(Arc::new(stream.clone())), None),
             ),
         ]);
 
@@ -344,7 +347,7 @@ mod tests {
         let Value::List(list) = &loaded["l"].value else {
             panic!("l is not a list")
         };
-        assert_eq!(list, &["a".to_owned(), long.clone()]);
+        assert_eq!(&**list, &["a".to_owned(), long.clone()]);
         let Value::SortedSet(z) = &loaded["z"].value else {
             panic!("z is not a sorted set")
         };
@@ -370,7 +373,7 @@ mod tests {
         }
         let entries = HashMap::from([(
             "x".to_owned(),
-            Entry::new(Value::Stream(Box::new(stream.clone())), None),
+            Entry::new(Value::Stream(Arc::new(stream.clone())), None),
         )]);
         let Value::Stream(x) = &round_trip(&entries)["x"].value else {
             panic!("x is not a stream")
