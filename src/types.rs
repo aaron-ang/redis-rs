@@ -126,6 +126,8 @@ pub enum RedisError {
     XAddIdTooSmall,
     #[error("ERR The ID specified in XADD is equal or smaller than the target stream top item")]
     XAddIdInvalidSequence,
+    #[error("ERR The stream has exhausted the last possible ID, unable to add more items")]
+    XAddStreamExhausted,
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
     #[error(
