@@ -32,7 +32,7 @@ use tokio::{
 use super::connection::{self, Connection};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::encode_into;
+use super::resp::{encode_into, ParseError};
 
 /// A batch of parsed requests and the bytes they took, or the read error
 /// that ended the connection.
@@ -97,6 +97,12 @@ enum ToSocket {
 /// From an I/O thread to the command thread.
 enum ToCmd {
     Batch(ConnId, Batch),
+    /// The peer closed the socket, or it failed, while batches it sent
+    /// before may still be on their way.
+    HungUp(ConnId),
+    /// Whether the peer has sent `MAX_READ_AHEAD` bytes beyond the batches
+    /// already parsed, sent when that changes.
+    Full(ConnId, bool),
     /// The socket closed or failed.
     Closed(ConnId),
 }
@@ -125,6 +131,12 @@ impl Signal {
 struct Queue<T> {
     items: RefCell<VecDeque<T>>,
     closed: Cell<bool>,
+    /// For a connection's batches: the peer has gone, though batches it
+    /// sent before may still be queued or on their way.
+    hung_up: Cell<bool>,
+    /// For a connection's batches: the peer sent too much beyond the
+    /// batches already parsed, as last reported by the I/O thread.
+    full: Cell<bool>,
     signal: Signal,
 }
 
@@ -133,6 +145,8 @@ impl<T> Default for Queue<T> {
         Self {
             items: RefCell::default(),
             closed: Cell::new(false),
+            hung_up: Cell::new(false),
+            full: Cell::new(false),
             signal: Signal::default(),
         }
     }
@@ -146,6 +160,16 @@ impl<T> Queue<T> {
 
     fn close(&self) {
         self.closed.set(true);
+        self.signal.wake();
+    }
+
+    fn hang_up(&self) {
+        self.hung_up.set(true);
+        self.signal.wake();
+    }
+
+    fn set_full(&self, full: bool) {
+        self.full.set(full);
         self.signal.wake();
     }
 
@@ -163,6 +187,33 @@ impl<T> Queue<T> {
             Poll::Pending
         })
         .await
+    }
+}
+
+impl Queue<Batch> {
+    /// Complete once the peer has gone: the queue is closed or hung up, or
+    /// holds a failed read that ends it. A malformed request does not
+    /// count: as in Redis, it is answered once the requests before it run.
+    /// Also completes once the peer has sent too much beyond the running
+    /// batch, as `Connection::closed` does. Cancel-safe.
+    async fn gone(&self) {
+        let lost = |batch: &Batch| {
+            batch
+                .as_ref()
+                .is_err_and(|e| e.downcast_ref::<ParseError>().is_none())
+        };
+        poll_fn(|cx| {
+            if self.closed.get()
+                || self.hung_up.get()
+                || self.full.get()
+                || self.items.borrow().iter().any(lost)
+            {
+                return Poll::Ready(());
+            }
+            self.signal.register(cx.waker());
+            Poll::Pending
+        })
+        .await;
     }
 }
 
@@ -487,6 +538,15 @@ impl ClientConn {
         }
     }
 
+    /// Complete once the peer closes the connection or it fails, without
+    /// losing requests it sent before. Cancel-safe.
+    pub async fn closed(&mut self) {
+        match self {
+            ClientConn::Direct(conn) => conn.closed().await,
+            ClientConn::Threaded(conn) => conn.batches.gone().await,
+        }
+    }
+
     /// Drop what is still queued for the socket on its I/O thread, such as
     /// a snapshot a peer that stopped reading would never take, and close
     /// it there; what the kernel already buffered is still sent. Dropping
@@ -611,6 +671,16 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
                 ToCmd::Batch(id, batch) => {
                     if let Some(batches) = conns.get(&id) {
                         batches.push(batch);
+                    }
+                }
+                ToCmd::HungUp(id) => {
+                    if let Some(batches) = conns.get(&id) {
+                        batches.hang_up();
+                    }
+                }
+                ToCmd::Full(id, full) => {
+                    if let Some(batches) = conns.get(&id) {
+                        batches.set_full(full);
                     }
                 }
                 ToCmd::Closed(id) => {
@@ -810,6 +880,14 @@ async fn run_io_thread(
     }
 }
 
+/// What one read of a socket on its I/O thread produced.
+enum Read {
+    /// The next batch of requests, and the bytes they took.
+    Batch(Result<usize>),
+    /// Bytes buffered ahead of the batch the command thread holds.
+    Ahead(Result<()>),
+}
+
 /// Serve one socket on an I/O thread until it fails or the command thread
 /// drops its end.
 async fn run_socket(
@@ -834,18 +912,48 @@ async fn run_socket(
     let reply_written = Notify::new();
     let read = async {
         let mut batch = Vec::new();
-        // Only the latest batch is read ahead; the rest waits in the socket.
+        // Only the latest batch is parsed ahead; later bytes are only
+        // buffered, so a close is noticed while the command thread runs it.
         let mut credit = true;
         let mut reading = true;
+        let mut hung_up = false;
+        let mut full = false;
         loop {
             tokio::select! {
-                read = reader.read_requests(&mut batch), if reading && credit && replies.get() == 0 => {
-                    let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
-                    // After a read error, only replies (such as the error) remain.
-                    reading = msg.is_ok();
-                    credit = false;
-                    outbox.push(ToCmd::Batch(id, msg));
-                }
+                // One future, as both reads need the reader.
+                read = async {
+                    if credit {
+                        Read::Batch(reader.read_requests(&mut batch).await)
+                    } else {
+                        Read::Ahead(reader.read_ahead().await)
+                    }
+                // After a read error, nothing more is parsed, but a close is
+                // still watched for, so a command blocked before the error
+                // ends.
+                }, if (reading && credit && replies.get() == 0) || (!credit && !hung_up) => match read {
+                    Read::Batch(read) => {
+                        let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
+                        // After a read error, only replies (such as the error) remain.
+                        reading = msg.is_ok();
+                        credit = false;
+                        outbox.push(ToCmd::Batch(id, msg));
+                        if full && !reader.read_ahead_full() {
+                            full = false;
+                            outbox.push(ToCmd::Full(id, false));
+                        }
+                    }
+                    Read::Ahead(Ok(())) => {
+                        if !full && reader.read_ahead_full() {
+                            full = true;
+                            outbox.push(ToCmd::Full(id, true));
+                        }
+                    }
+                    Read::Ahead(Err(_)) => {
+                        // Requests already buffered are still parsed and run.
+                        hung_up = true;
+                        outbox.push(ToCmd::HungUp(id));
+                    }
+                },
                 () = reply_written.notified(), if replies.get() > 0 => {}
                 msg = inbox.recv() => match msg {
                     Some(ToSocket::Credit) => credit = true,

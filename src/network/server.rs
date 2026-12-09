@@ -1,12 +1,14 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    future::{poll_fn, Future},
     rc::Rc,
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::Poll,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -110,18 +112,12 @@ pub struct Server {
     /// Replies held until the AOF is flushed, each with whether its command
     /// appended to the AOF. They are encoded once the bytes are written.
     held: Vec<(Response, bool)>,
-    /// The running command appended a write to the AOF.
-    logged: bool,
-    /// The AOF mark just after this client's last appended frame, which
-    /// must be flushed before the replies that follow it go out. Zero once
-    /// a flush has tried, so a failure is reported once, not retried by
-    /// each later batch.
-    aof_owed: u64,
-    /// Replication offset just after this client's last propagated write,
-    /// which `WAIT` waits for, as Redis' `woff`.
-    write_offset: usize,
+    /// What this client has sent to replicas and the AOF.
+    log: Log,
     /// `EXEC` is running the queued commands, so none may block.
     in_exec: bool,
+    /// The client closed the connection while a command waited.
+    hung_up: bool,
 }
 
 /// Aborts a task once dropped, so it ends with the scope that started it.
@@ -203,10 +199,9 @@ impl Server {
             dirty: Rc::default(),
             response_buf: Reply::default(),
             held: Vec::new(),
-            logged: false,
-            aof_owed: 0,
-            write_offset: 0,
+            log: Log::default(),
             in_exec: false,
+            hung_up: false,
         }
     }
 
@@ -269,15 +264,22 @@ impl Server {
                     self.release_replies(&mut out);
                     self.conn.write_reply(&mut out).await?;
                 }
-                self.logged = false;
-                match self.execute(command, request).await {
+                self.log.logged = false;
+                let response = self.execute(command, request).await;
+                if self.hung_up {
+                    // As in Redis, a client that is gone gets no replies,
+                    // and the requests it sent after are not run. Replies
+                    // before a blocking command are sent before it runs.
+                    return Ok(());
+                }
+                match response {
                     Response::Replicate => {
                         // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
                         self.conn.write_reply(&mut out).await?;
                         return self.start_replication().await;
                     }
-                    response => self.held.push((response, self.logged)),
+                    response => self.held.push((response, self.log.logged)),
                 }
             }
             self.release_replies(&mut out);
@@ -295,7 +297,7 @@ impl Server {
     /// of each command that appended into the error.
     fn release_replies(&mut self, out: &mut Reply) {
         // Paid once: after an error reply, later batches do not retry it.
-        let owed = std::mem::take(&mut self.aof_owed);
+        let owed = std::mem::take(&mut self.log.aof_owed);
         let aof_error = self
             .config
             .aof
@@ -357,15 +359,7 @@ impl Server {
                 Command::Acl => self.handle_acl(args)?.into(),
                 Command::Auth => self.handle_auth(args)?.into(),
                 Command::BLPop => {
-                    // Inside EXEC, as in Redis, it does not wait.
-                    let popped = if self.in_exec {
-                        self.blpop_now(args)?
-                    } else {
-                        let (keys, timeout) = blpop_args(args)?;
-                        let store = Rc::clone(&self.config.store);
-                        // Send the `DEL`s for keys found expired before each wait.
-                        store.blpop(&keys, timeout, self.before_wait()).await?
-                    };
+                    let popped = self.handle_blpop(args).await?;
                     // As in Redis, replicas see the pop that happened, or nothing.
                     propagate = popped.as_ref().map(|(key, _)| Cow::Owned(lpop_frame(key)));
                     match popped {
@@ -436,51 +430,9 @@ impl Server {
         response
     }
 
-    /// Send `frame` to replicas and buffer it for the AOF, after a `DEL` for
-    /// each key the command dropped because it had expired. The AOF bytes
-    /// are written by the next flush, before any reply goes out. A
-    /// replica's own drops are not recorded: its leader sends the `DEL`s
-    /// that count.
+    /// See [`Log::propagate`].
     fn propagate(&mut self, frame: Option<Cow<'_, [u8]>>) {
-        let mut expired = self.config.store.take_expired();
-        if self.config.role != ReplicaType::Leader {
-            expired.clear();
-        }
-        let is_write = frame.is_some();
-        let frame = match frame {
-            _ if !expired.is_empty() => {
-                let mut dels = del_frame(&expired);
-                dels.extend_from_slice(frame.as_deref().unwrap_or_default());
-                Cow::Owned(dels)
-            }
-            Some(frame) => frame,
-            None => return,
-        };
-        if self.config.role == ReplicaType::Leader {
-            self.config.replication.publish(&frame);
-            self.write_offset = self.config.replication.offset();
-        }
-        if let Some(aof) = &self.config.aof {
-            aof.append(&frame);
-            self.aof_owed = aof.appended();
-            // Only a write's reply waits on the flush: a read that only
-            // dropped expired keys still gets its reply if the flush fails.
-            self.logged |= is_write;
-        }
-    }
-
-    /// What a blocking command runs before each wait: send the `DEL`s for
-    /// keys found expired. No reply follows them, so they are flushed to
-    /// the AOF now, not with the batch's replies.
-    fn before_wait(&mut self) -> impl FnMut() -> Result<()> + '_ {
-        || {
-            self.propagate(None);
-            if let Some(aof) = &self.config.aof {
-                // Only a write's reply reports a failure; these stay buffered.
-                let _ = aof.flush_to(std::mem::take(&mut self.aof_owed));
-            }
-            Ok(())
-        }
+        self.log.propagate(&self.config, frame);
     }
 
     // GET key
@@ -534,17 +486,17 @@ impl Server {
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
                 for cmd in &commands {
-                    self.logged = false;
+                    self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
                     // Marked per command, so a failed AOF flush errors only
                     // the replies of the commands that wrote.
-                    replies.push(if self.logged {
+                    replies.push(if self.log.logged {
                         Response::Logged(Box::new(reply))
                     } else {
                         reply
                     });
                 }
-                self.logged = false;
+                self.log.logged = false;
                 self.in_exec = false;
                 Ok(Response::Array(replies))
             }
@@ -921,6 +873,21 @@ impl Server {
         Ok(Value::String("OK".into()))
     }
 
+    // BLPOP key [key ...] timeout
+    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<Option<(String, String)>> {
+        // Inside EXEC, as in Redis, it does not wait.
+        if self.in_exec {
+            return self.blpop_now(args);
+        }
+        let (keys, timeout) = blpop_args(args)?;
+        let store = Rc::clone(&self.config.store);
+        // Send the `DEL`s for keys found expired before each wait.
+        let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config));
+        // Dropping the wait before it pops leaves the elements for other
+        // clients.
+        unless_closed(&mut self.conn, &mut self.hung_up, popped).await?
+    }
+
     // WAIT numreplicas timeout
     async fn handle_wait(&mut self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
@@ -928,7 +895,7 @@ impl Server {
         let timeout_ms: u64 = args.bulk(1)?.parse()?;
         let hub = &self.config.replication;
         // This client's writes must be acknowledged, not later ones.
-        let target = self.write_offset;
+        let target = self.log.write_offset;
         let count = |hub: &ReplicationHub| i64::try_from(hub.num_acked(target)).unwrap_or(i64::MAX);
         // Inside EXEC, as in Redis, report the count without waiting.
         if self.in_exec || hub.num_acked(target) >= num_replicas {
@@ -941,12 +908,15 @@ impl Server {
                 hub.ack_received().await;
             }
         };
-        // A timeout of 0 waits forever, as in Redis.
-        if timeout_ms == 0 {
-            enough.await;
-        } else {
-            let _ = timeout(Duration::from_millis(timeout_ms), enough).await;
-        }
+        let waited = async {
+            // A timeout of 0 waits forever, as in Redis.
+            if timeout_ms == 0 {
+                enough.await;
+            } else {
+                let _ = timeout(Duration::from_millis(timeout_ms), enough).await;
+            }
+        };
+        unless_closed(&mut self.conn, &mut self.hung_up, waited).await?;
         Ok(Value::Integer(count(hub)))
     }
 
@@ -1012,9 +982,12 @@ impl Server {
 
         let store = Rc::clone(&self.config.store);
         // Send the `DEL`s for streams found expired before each wait.
-        let entries = store
-            .get_bulk_stream_entries(&streams, block_option, self.before_wait())
-            .await?;
+        let read = store.get_bulk_stream_entries(
+            &streams,
+            block_option,
+            self.log.before_wait(&self.config),
+        );
+        let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await??;
 
         if entries.is_empty() {
             Ok(Value::NullArray)
@@ -1535,5 +1508,99 @@ pub(crate) trait StoreCommands {
 impl StoreCommands for Server {
     fn store(&self) -> &Store {
         &self.config.store
+    }
+}
+
+/// What a client has sent to replicas and the AOF. Apart from the rest
+/// of [`Server`], so a blocked command can propagate while it also
+/// watches its connection.
+#[derive(Default)]
+struct Log {
+    /// The running command appended a write to the AOF.
+    logged: bool,
+    /// The AOF mark just after this client's last appended frame, which
+    /// must be flushed before the replies that follow it go out. Zero once
+    /// a flush has tried, so a failure is reported once, not retried by
+    /// each later batch.
+    aof_owed: u64,
+    /// Replication offset just after this client's last propagated write,
+    /// which `WAIT` waits for, as Redis' `woff`.
+    write_offset: usize,
+}
+
+impl Log {
+    /// Send `frame` to replicas and buffer it for the AOF, after a `DEL` for
+    /// each key the command dropped because it had expired. The AOF bytes
+    /// are written by the next flush, before any reply goes out. A
+    /// replica's own drops are not recorded: its leader sends the `DEL`s
+    /// that count.
+    fn propagate(&mut self, config: &Config, frame: Option<Cow<'_, [u8]>>) {
+        let mut expired = config.store.take_expired();
+        if config.role != ReplicaType::Leader {
+            expired.clear();
+        }
+        let is_write = frame.is_some();
+        let frame = match frame {
+            _ if !expired.is_empty() => {
+                let mut dels = del_frame(&expired);
+                dels.extend_from_slice(frame.as_deref().unwrap_or_default());
+                Cow::Owned(dels)
+            }
+            Some(frame) => frame,
+            None => return,
+        };
+        if config.role == ReplicaType::Leader {
+            config.replication.publish(&frame);
+            self.write_offset = config.replication.offset();
+        }
+        if let Some(aof) = &config.aof {
+            aof.append(&frame);
+            self.aof_owed = aof.appended();
+            // Only a write's reply waits on the flush: a read that only
+            // dropped expired keys still gets its reply if the flush fails.
+            self.logged |= is_write;
+        }
+    }
+
+    /// What a blocking command runs before each wait: send the `DEL`s for
+    /// keys found expired. No reply follows them, so they are flushed to
+    /// the AOF now, not with the batch's replies.
+    fn before_wait<'a>(&'a mut self, config: &'a Config) -> impl FnMut() -> Result<()> + 'a {
+        move || {
+            self.propagate(config, None);
+            if let Some(aof) = &config.aof {
+                // Only a write's reply reports a failure; these stay buffered.
+                let _ = aof.flush_to(std::mem::take(&mut self.aof_owed));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Run `wait` unless the client closes `conn` while it blocks. Then the
+/// wait is dropped, with the registrations it holds, `hung_up` is set and
+/// this fails, as Redis unblocks a client whose socket closes.
+async fn unless_closed<T>(
+    conn: &mut ClientConn,
+    hung_up: &mut bool,
+    wait: impl Future<Output = T>,
+) -> Result<T> {
+    let mut wait = std::pin::pin!(wait);
+    // A command that need not block, such as `XREAD` without `BLOCK` or
+    // `BLPOP` on a non-empty list, completes even for a client that has
+    // closed its side. Its reply may then be lost, as in Redis, which also
+    // runs a request before it finds that the socket is gone.
+    if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
+        return Ok(done);
+    }
+    tokio::select! {
+        // A close seen first wins over a wake-up, so a client that closes
+        // while blocked takes nothing.
+        biased;
+        () = conn.closed() => {
+            *hung_up = true;
+            bail!("Client closed the connection")
+        }
+        done = &mut wait => Ok(done),
     }
 }
