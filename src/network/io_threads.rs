@@ -930,30 +930,29 @@ async fn run_socket(
                 // After a read error, nothing more is parsed, but a close is
                 // still watched for, so a command blocked before the error
                 // ends.
-                }, if (reading && credit && replies.get() == 0) || (!credit && !hung_up) => match read {
-                    Read::Batch(read) => {
-                        let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
-                        // After a read error, only replies (such as the error) remain.
-                        reading = msg.is_ok();
-                        credit = false;
-                        outbox.push(ToCmd::Batch(id, msg));
-                        if full && !reader.read_ahead_full() {
-                            full = false;
-                            outbox.push(ToCmd::Full(id, false));
+                }, if (reading && credit && replies.get() == 0) || (!credit && !hung_up) => {
+                    match read {
+                        Read::Batch(read) => {
+                            let msg = read.map(|consumed| (std::mem::take(&mut batch), consumed));
+                            // After a read error, only replies (such as the error) remain.
+                            reading = msg.is_ok();
+                            credit = false;
+                            outbox.push(ToCmd::Batch(id, msg));
+                        }
+                        Read::Ahead(Ok(())) => {}
+                        Read::Ahead(Err(_)) => {
+                            // Requests already buffered are still parsed and run.
+                            hung_up = true;
+                            outbox.push(ToCmd::HungUp(id));
                         }
                     }
-                    Read::Ahead(Ok(())) => {
-                        if !full && reader.read_ahead_full() {
-                            full = true;
-                            outbox.push(ToCmd::Full(id, true));
-                        }
+                    // After any read: a batch can leave a full buffer behind
+                    // it, and `read_ahead` never completes once it is full.
+                    if full != reader.read_ahead_full() {
+                        full = !full;
+                        outbox.push(ToCmd::Full(id, full));
                     }
-                    Read::Ahead(Err(_)) => {
-                        // Requests already buffered are still parsed and run.
-                        hung_up = true;
-                        outbox.push(ToCmd::HungUp(id));
-                    }
-                },
+                }
                 () = reply_written.notified(), if replies.get() > 0 => {}
                 msg = inbox.recv() => match msg {
                     Some(ToSocket::Credit) => credit = true,
