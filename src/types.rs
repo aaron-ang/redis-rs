@@ -52,6 +52,7 @@ pub enum Command {
     Wait,
     Watch,
     XAdd,
+    XCfgSet,
     XLen,
     XRange,
     XRead,
@@ -80,6 +81,7 @@ impl Command {
                 | Command::RPush
                 | Command::Set
                 | Command::XAdd
+                | Command::XCfgSet
                 | Command::XTrim
                 | Command::ZAdd
                 | Command::ZRem
@@ -122,7 +124,8 @@ impl Command {
             | Command::GeoPos
             | Command::LPop
             | Command::Subscribe
-            | Command::Watch => -2,
+            | Command::Watch
+            | Command::XCfgSet => -2,
             Command::BLPop
             | Command::LPush
             | Command::PSync
@@ -310,6 +313,27 @@ pub enum RedisError {
     XTrimWithoutStrategy,
     #[error("ERR syntax error, LIMIT cannot be used without the special ~ option")]
     LimitWithoutApprox,
+    #[error("ERR syntax error, IDMP/IDMPAUTO specified multiple times")]
+    IdmpGivenTwice,
+    #[error("ERR syntax error, IDMP requires a non-empty producer ID")]
+    IdmpEmptyProducer,
+    #[error("ERR syntax error, IDMP requires a non-empty idempotent ID")]
+    IdmpEmptyIid,
+    #[error("ERR syntax error, IDMPAUTO requires a non-empty producer ID")]
+    IdmpAutoEmptyProducer,
+    #[error("ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs")]
+    IdmpExplicitId,
+    #[error("ERR no such key")]
+    NoSuchKey,
+    #[error("ERR At least one parameter must be specified")]
+    XCfgSetWithoutParameter,
+    /// The parameter, as Redis spells it in the error.
+    #[error("ERR {0} specified multiple times")]
+    XCfgSetGivenTwice(&'static str),
+    #[error("ERR IDMP-DURATION must be between 1 and 86400 seconds")]
+    IdmpDurationRange,
+    #[error("ERR IDMP-MAXSIZE must be between 1 and 10000 entries")]
+    IdmpMaxSizeRange,
     #[error(
         "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$' must be specified."
     )]

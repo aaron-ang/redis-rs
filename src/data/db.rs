@@ -25,6 +25,7 @@ use crate::geo::{decode, get_distance};
 use crate::pattern::string_match;
 use crate::types::{RedisError, XReadBlockType};
 
+use super::idmp;
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
@@ -32,6 +33,18 @@ use super::sorted_set::{NanScore, SortedSetRecord, ZAddOnly, ZAddOutcome, ZAddRu
 use super::stream::{
     until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
 };
+
+/// What an `XADD` did.
+#[derive(Debug)]
+pub enum XAdded {
+    /// Appended the entry with this ID, and then trimmed this much.
+    New {
+        id: StreamEntryId,
+        trimmed: Option<Trimmed>,
+    },
+    /// Found the IID already added, by this entry, so appended nothing.
+    Duplicate(StreamEntryId),
+}
 
 /// A stored value. Every variant is behind an `Arc`, so a snapshot (see
 /// [`Store::snapshot`]) copies a pointer per key instead of the data. The
@@ -1246,7 +1259,10 @@ impl Store {
     }
 
     /// `XADD` with its options: unless the stream exists, `None` if
-    /// `no_mkstream`; otherwise the new ID, and what `trim` then removed.
+    /// `no_mkstream`; otherwise what it did. `idmp` is the producer and IID
+    /// of `IDMP` or `IDMPAUTO`: for an ID of `*`, an IID the producer
+    /// already added returns that entry instead of appending. An explicit
+    /// ID, which only the leader or the AOF sends with them, always appends.
     ///
     /// # Errors
     /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
@@ -1257,17 +1273,39 @@ impl Store {
         values: StreamFields,
         no_mkstream: bool,
         trim: Option<&Trim>,
-    ) -> Result<Option<(StreamEntryId, Option<Trimmed>)>> {
+        idmp: Option<(&[u8], &[u8])>,
+    ) -> Result<Option<XAdded>> {
+        // Applying the leader's writes or the AOF, IIDs expire by the time
+        // of the entries appended, which is the leader's clock when it
+        // appended them, so they expire as they did there, and a duplicate
+        // the leader found is found here too, however late it is applied.
+        // An entry the leader dated ahead of its clock does not count past
+        // the clock here, which is about the leader's when it is applied
+        // live, so a stream dated ahead does not expire IIDs early.
+        let replaying = self.expiry_mode() == ExpiryMode::Ignore;
         let add = |stream: &mut StreamRecord| {
+            let clock = (!replaying).then(idmp::now_ms);
+            if let Some((pid, iid)) = idmp.filter(|_| entry_id == XAddId::Auto) {
+                if let Some(id) = stream.idmp_duplicate(pid, iid, clock) {
+                    // As in Redis, a duplicate does not count as a change
+                    // for `WATCH`.
+                    return Ok((Some(XAdded::Duplicate(id)), false));
+                }
+            }
             let id = stream.add(entry_id, values)?;
-            Ok((Some((id, trim.map(|trim| stream.trim(trim)))), true))
+            if let Some((pid, iid)) = idmp {
+                let clock = clock.unwrap_or_else(|| id.parts().0.min(idmp::now_ms()));
+                stream.idmp_record(pid, iid, id, clock);
+            }
+            let trimmed = trim.map(|trim| stream.trim(trim));
+            Ok((Some(XAdded::New { id, trimmed }), true))
         };
         let added = if no_mkstream {
             self.with_value_get_mut(key, add)?
         } else {
             self.with_value_mut(key, add)?
         };
-        if let Some((id, _)) = &added {
+        if let Some(XAdded::New { id, .. }) = &added {
             // A replica may append the leader's entry to a stream that
             // expired here but whose `DEL` has not arrived, or the stream
             // may expire before a woken reader runs. Either way the reader
@@ -1275,6 +1313,22 @@ impl Store {
             self.notify_stream_waiters(key, *id);
         }
         Ok(added)
+    }
+
+    /// `XCFGSET`: applies `params`, the `IDMP-DURATION` and `IDMP-MAXSIZE`
+    /// given or the error parsing them, to the stream at `key`. The key is
+    /// looked up first, as in Redis, so a missing key or one of another
+    /// type takes precedence over a bad parameter. Returns whether anything
+    /// changed. As in Redis, a change does not count for `WATCH`.
+    ///
+    /// # Errors
+    /// Returns `NoSuchKey`, `WrongType`, or the error in `params`.
+    pub fn xcfgset(&self, key: &str, params: Result<(Option<u64>, Option<u64>)>) -> Result<bool> {
+        let changed = self.with_value_get_mut(key, |stream: &mut StreamRecord| {
+            let (duration, max_size) = params?;
+            Ok((Some(stream.idmp_configure(duration, max_size)), false))
+        })?;
+        changed.ok_or_else(|| RedisError::NoSuchKey.into())
     }
 
     /// `XTRIM`: trims the stream at `key`, if there is one.
@@ -1300,10 +1354,10 @@ impl Store {
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
-        let added = self.xadd_with(key, entry_id.parse()?, values, false, None)?;
-        added
-            .map(|(id, _)| id)
-            .ok_or_else(|| anyhow::anyhow!("XADD creates a missing stream"))
+        match self.xadd_with(key, entry_id.parse()?, values, false, None, None)? {
+            Some(XAdded::New { id, .. }) => Ok(id),
+            _ => bail!("XADD creates a missing stream"),
+        }
     }
 
     /// `XRANGE` from bounds as it takes them.

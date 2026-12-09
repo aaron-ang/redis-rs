@@ -1,4 +1,5 @@
 mod db;
+pub(crate) mod idmp;
 mod lazy_free;
 mod list;
 mod rank_tree;
@@ -8,7 +9,7 @@ mod sorted_set;
 mod store_access;
 mod stream;
 
-pub use db::{Entry, ExpiryMode, ListEffect, Snapshot, Store, Value};
+pub use db::{Entry, ExpiryMode, ListEffect, Snapshot, Store, Value, XAdded};
 pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
-pub(crate) use stream::string2ll;
-pub use stream::{parse_range_count, AddTrimArgs, StreamEntryId, StreamValue, Trimmed};
+pub use stream::{parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed};
+pub(crate) use stream::{string2ll, until_nul};
