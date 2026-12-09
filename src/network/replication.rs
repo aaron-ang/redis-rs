@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use strum::Display;
 use tokio::sync::{mpsc, watch, Notify};
-use tokio::time::{sleep, timeout};
+use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::data::Snapshot;
 
@@ -33,6 +33,10 @@ const MAX_QUEUED: usize = 256 * 1024 * 1024;
 /// or once online without sending anything, before it is dropped: Redis'
 /// default `repl-timeout`.
 pub const REPL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a leader's stream to its replicas may carry nothing before it
+/// sends them a `PING`: Redis' default `repl-ping-replica-period`.
+pub const REPL_PING_PERIOD: Duration = Duration::from_secs(10);
 
 /// A connected replica, as the leader sees it.
 struct Replica {
@@ -326,6 +330,8 @@ impl PendingSync {
 pub struct ReplicationHub {
     /// Like `REPL_TIMEOUT`, which it is unless set for tests.
     timeout: Duration,
+    /// Like `REPL_PING_PERIOD`, which it is unless set otherwise.
+    ping_period: Duration,
     next_id: Cell<usize>,
     replicas: RefCell<HashMap<usize, Replica, RandomState>>,
     /// The replication ID of the stream: `master_replid`. On a replica,
@@ -367,6 +373,7 @@ impl ReplicationHub {
     pub fn new(timeout: Duration) -> Self {
         Self {
             timeout,
+            ping_period: REPL_PING_PERIOD,
             next_id: Cell::default(),
             replicas: RefCell::default(),
             replid: RefCell::new(new_replid()),
@@ -378,6 +385,47 @@ impl ReplicationHub {
             rdb_saves: Cell::default(),
             stream_db: Cell::default(),
             encoding_hold: None,
+        }
+    }
+
+    /// This hub, pinging its replicas once its stream has carried nothing
+    /// for `period`: `repl-ping-replica-period`.
+    #[must_use]
+    pub fn with_ping_period(mut self, period: Duration) -> Self {
+        self.ping_period = period;
+        self
+    }
+
+    /// How long the stream may carry nothing before a leader pings its
+    /// replicas: `repl-ping-replica-period`.
+    #[must_use]
+    pub fn ping_period(&self) -> Duration {
+        self.ping_period
+    }
+
+    /// On a leader, `PING` the replicas whenever the stream has carried
+    /// nothing for the ping period, as Redis' `replicationCron` does, so a
+    /// replica can tell an idle leader from a dead link. The `PING` goes
+    /// into the stream and counts in the offset. Checked once a second, as
+    /// Redis' cron does, or once a period if that is shorter. A replica
+    /// sends none of its own: it passes on its leader's.
+    pub async fn ping_replicas(&self) {
+        const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+        let mut ticks = interval(self.ping_period.min(Duration::from_secs(1)));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_io = ticks.tick().await;
+        let mut seen = self.offset();
+        loop {
+            // The time the tick was due, so a late wake-up does not put
+            // off the next `PING` by a tick.
+            let now = ticks.tick().await;
+            if self.offset() != seen {
+                last_io = now;
+            } else if self.num_replicas() > 0 && now >= last_io + self.ping_period {
+                self.publish(PING);
+                last_io = now;
+            }
+            seen = self.offset();
         }
     }
 
@@ -1001,5 +1049,38 @@ mod tests {
         gate.send(()).unwrap();
         assert_eq!(hub.rdb_saves(), 2);
         assert_eq!(snapshot.offset(), b"write".len());
+    }
+
+    /// A leader pings its replicas only once the stream has carried
+    /// nothing for the ping period, and not at all without replicas.
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_pings_only_an_idle_stream_with_replicas() {
+        const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+        let period = Duration::from_secs(10);
+        let hub = Rc::new(ReplicationHub::default().with_ping_period(period));
+        let pinger = Rc::clone(&hub);
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(async move { pinger.ping_replicas().await });
+        local
+            .run_until(async {
+                sleep(period * 3).await;
+                assert_eq!(hub.offset(), 0, "pinged with no replica");
+
+                let (_, mut feed) = hub.register([], 0);
+                sleep(Duration::from_secs(2)).await;
+                assert_eq!(queued(&mut feed), PING, "no prompt PING after idling");
+                // Writes more often than the period hold the pings off.
+                for _ in 0..6 {
+                    sleep(period / 2).await;
+                    hub.publish(b"write");
+                }
+                assert_eq!(queued(&mut feed), b"write".repeat(6));
+                sleep(period + Duration::from_secs(2)).await;
+                assert_eq!(queued(&mut feed), PING);
+                sleep(period).await;
+                assert_eq!(queued(&mut feed), PING);
+                assert_eq!(hub.offset(), 6 * b"write".len() + 3 * PING.len());
+            })
+            .await;
     }
 }

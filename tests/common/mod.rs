@@ -58,6 +58,17 @@ pub fn start_replica_with_repl_timeout(leader_port: u16, timeout: Duration) -> u
     })
 }
 
+/// Start a server, a replica of the server on `leader_port` if given,
+/// with the replication hub `hub` makes on the server's thread.
+pub fn start_server_with_hub(
+    leader_port: Option<u16>,
+    hub: impl FnOnce() -> ReplicationHub + Send + 'static,
+) -> u16 {
+    start(leader_port, move |config| {
+        config.replication = Rc::new(hub());
+    })
+}
+
 /// Start a leader that limits client input to `limits`.
 pub fn start_server_with_input_limits(limits: InputLimits) -> u16 {
     start(None, move |config| config.input_limits = limits)
