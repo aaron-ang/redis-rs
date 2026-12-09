@@ -57,8 +57,9 @@ struct Args {
     client_query_buffer_limit: Option<usize>,
 
     /// Seconds a leader's stream to its replicas may carry nothing before
-    /// it pings them, as Redis' `repl-ping-replica-period`.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    /// it pings them, as Redis' `repl-ping-replica-period`: from 1 to
+    /// `INT_MAX`, as Redis allows.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)))]
     repl_ping_replica_period: Option<u64>,
 
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.

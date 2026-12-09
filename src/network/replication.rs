@@ -411,7 +411,9 @@ impl ReplicationHub {
     /// sends none of its own: it passes on its leader's.
     pub async fn ping_replicas(&self) {
         const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
-        let mut ticks = interval(self.ping_period.min(Duration::from_secs(1)));
+        // At least a millisecond, so a zero period cannot stop the task.
+        let period = self.ping_period.max(Duration::from_millis(1));
+        let mut ticks = interval(period.min(Duration::from_secs(1)));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_io = ticks.tick().await;
         let mut seen = self.offset();
@@ -421,7 +423,7 @@ impl ReplicationHub {
             let now = ticks.tick().await;
             if self.offset() != seen {
                 last_io = now;
-            } else if self.num_replicas() > 0 && now >= last_io + self.ping_period {
+            } else if self.num_replicas() > 0 && now.duration_since(last_io) >= period {
                 self.publish(PING);
                 last_io = now;
             }
