@@ -151,6 +151,12 @@ impl AofWriter {
         };
 
         let incr_path = aof_dir.join(&manifest.incr);
+        // A rewrite creates the incr file before the manifest names it, so
+        // one missing after a base means files were lost: loading only the
+        // base would bring back what the lost commands changed.
+        if manifest.base.is_some() && !incr_path.exists() {
+            bail!("the AOF file {} is missing", incr_path.display());
+        }
         let (existing, valid_len) = read_resp_commands(&incr_path)?;
 
         let file = OpenOptions::new()

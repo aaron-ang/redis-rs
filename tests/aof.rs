@@ -154,6 +154,31 @@ fn setup_errors_on_malformed_manifest() {
     .is_err());
 }
 
+/// After a base, a missing incr file means lost commands, so it is not
+/// recreated empty.
+#[test]
+fn setup_errors_on_a_missing_incr_after_a_base() {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    fs::write(aof_dir.join("appendonly.aof.2.base.rdb"), b"").unwrap();
+    fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        "file appendonly.aof.2.base.rdb seq 2 type b\n\
+         file appendonly.aof.2.incr.aof seq 2 type i\n",
+    )
+    .unwrap();
+
+    assert!(AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No
+    )
+    .is_err());
+    assert!(!aof_dir.join("appendonly.aof.2.incr.aof").exists());
+}
+
 #[test]
 fn append_concatenates_multiple_commands() {
     let tmp = tempdir().unwrap();
