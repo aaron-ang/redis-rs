@@ -1,0 +1,126 @@
+//! Delivery of published messages, and Redis' output buffer limit for
+//! subscribers: `client-output-buffer-limit pubsub 32mb 8mb 60`.
+
+mod common;
+
+use common::{array, bulk, int, Client};
+
+const MIB: usize = 1024 * 1024;
+
+/// Subscribe a new client to `channel`.
+async fn subscriber(port: u16, channel: &str) -> Client {
+    subscribe(Client::connect(port).await, channel).await
+}
+
+/// Subscribe `client` to `channel`.
+async fn subscribe(mut client: Client, channel: &str) -> Client {
+    assert_eq!(
+        client.call(&["SUBSCRIBE", channel]).await,
+        array(vec![bulk("subscribe"), bulk(channel), int(1)])
+    );
+    client
+}
+
+/// A message as a subscriber receives it.
+fn message(channel: &str, payload: &str) -> common::Value {
+    array(vec![bulk("message"), bulk(channel), bulk(payload)])
+}
+
+/// Unsubscribe `client` from everything, then check that nothing else
+/// arrived.
+async fn finish_subscriber(mut client: Client, channel: &str) {
+    assert_eq!(
+        client.call(&["UNSUBSCRIBE"]).await,
+        array(vec![bulk("unsubscribe"), bulk(channel), int(0)])
+    );
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn a_subscriber_that_falls_behind_loses_no_messages() {
+    const COUNT: usize = 2000;
+    let port = common::start_server(None);
+    let sub = subscriber(port, "ch").await;
+    let mut publisher = Client::connect(port).await;
+    // Published in one batch, before the subscriber's task can forward
+    // any, and far more than a small per-channel queue holds.
+    let payloads: Vec<String> = (0..COUNT).map(|i| format!("{i:0>1000}")).collect();
+    let commands: Vec<[&str; 3]> = payloads
+        .iter()
+        .map(|payload| ["PUBLISH", "ch", payload.as_str()])
+        .collect();
+    let commands: Vec<&[&str]> = commands.iter().map(<[&str; 3]>::as_slice).collect();
+    publisher.send_many(&commands).await;
+    for reply in publisher.replies(COUNT).await {
+        assert_eq!(reply, int(1));
+    }
+    let mut sub = sub;
+    for (i, payload) in payloads.iter().enumerate() {
+        assert!(sub.reply().await == message("ch", payload), "message {i}");
+    }
+    finish_subscriber(sub, "ch").await;
+    publisher.finish().await;
+}
+
+#[tokio::test]
+async fn messages_published_before_unsubscribe_arrive_before_its_reply() {
+    let port = common::start_server(None);
+    let mut sub = subscriber(port, "ch").await;
+    let mut publisher = Client::connect(port).await;
+    assert_eq!(publisher.call(&["PUBLISH", "ch", "a"]).await, int(1));
+    sub.send(&["UNSUBSCRIBE"]).await;
+    assert_eq!(sub.reply().await, message("ch", "a"));
+    assert_eq!(
+        sub.reply().await,
+        array(vec![bulk("unsubscribe"), bulk("ch"), int(0)])
+    );
+    sub.finish().await;
+    publisher.finish().await;
+}
+
+#[tokio::test]
+async fn a_subscriber_that_does_not_read_is_closed_at_the_hard_limit() {
+    // As Redis' 32 MiB hard limit: past it, with what the sockets buffer,
+    // the subscriber is closed, and later messages reach no one. A small
+    // receive buffer keeps what the kernel holds small.
+    const COUNT: usize = 48;
+    let port = common::start_server(None);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut sub = subscribe(stream.into(), "ch").await;
+    let mut publisher = Client::connect(port).await;
+    let payload = "x".repeat(MIB);
+    let mut counts = Vec::new();
+    for _ in 0..COUNT {
+        match publisher.call(&["PUBLISH", "ch", &payload]).await {
+            common::Value::Integer(n) => counts.push(n),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(counts.first(), Some(&1));
+    assert_eq!(counts.last(), Some(&0), "{counts:?}");
+    // Once one reached no one, none after did.
+    let first_zero = counts.iter().position(|&n| n == 0).unwrap();
+    assert!(counts[first_zero..].iter().all(|&n| n == 0), "{counts:?}");
+    let (received, _) = sub.read_to_close().await;
+    // Only what the sockets took before the close: the rest was dropped.
+    assert!(received.len() < 32 * MIB, "{}", received.len());
+    publisher.finish().await;
+}
+
+#[tokio::test]
+async fn a_subscriber_that_reads_is_not_closed() {
+    // More than the hard limit in all, read as it arrives.
+    const COUNT: usize = 48;
+    let port = common::start_server(None);
+    let mut sub = subscriber(port, "ch").await;
+    let mut publisher = Client::connect(port).await;
+    let payload = "y".repeat(MIB);
+    for _ in 0..COUNT {
+        assert_eq!(publisher.call(&["PUBLISH", "ch", &payload]).await, int(1));
+        assert_eq!(sub.reply().await, message("ch", &payload));
+    }
+    finish_subscriber(sub, "ch").await;
+    publisher.finish().await;
+}
