@@ -1983,6 +1983,10 @@ async fn a_transaction_cut_short_applies_only_once_resent_whole() {
         encode(&["MULTI"]),
         encode(&["SET", "t1", "x"]),
         encode(&["RPUSH", "t2", "y"]),
+        // ZADDs go as received, options included, and apply in order.
+        encode(&["ZADD", "z", "1", "a"]),
+        encode(&["ZADD", "z", "XX", "GT", "CH", "5", "a"]),
+        encode(&["ZADD", "z", "NX", "9", "a", "2", "b"]),
         encode(&["EXEC"]),
     ]
     .concat();
@@ -1991,7 +1995,7 @@ async fn a_transaction_cut_short_applies_only_once_resent_whole() {
     // Once the replica has seen the close, it has read all that came first.
     drop(conn);
     wait_for_link_status(&mut replica, "master_link_status:down").await;
-    for key in ["t1", "t2"] {
+    for key in ["t1", "t2", "z"] {
         assert_eq!(replica.call(&["TYPE", key]).await, simple("none"), "{key}");
     }
     assert_eq!(
@@ -2017,6 +2021,8 @@ async fn a_transaction_cut_short_applies_only_once_resent_whole() {
         replica.call(&["LRANGE", "t2", "0", "-1"]).await,
         array(vec![bulk("y")])
     );
+    assert_eq!(replica.call(&["ZSCORE", "z", "a"]).await, bulk("5"));
+    assert_eq!(replica.call(&["ZSCORE", "z", "b"]).await, bulk("2"));
     replica.finish().await;
 }
 
