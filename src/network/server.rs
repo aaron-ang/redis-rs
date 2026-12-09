@@ -553,8 +553,8 @@ impl Server {
     /// it. Any other client that runs meanwhile sends the change first,
     /// with its own command. If a waiter was served from the elements put
     /// back, the change goes now: that waiter must not run before its pop
-    /// is sent. A replica sends it now too, as its AOF may be rewritten
-    /// from a snapshot meanwhile, which would then hold it twice.
+    /// is sent. A replica refuses `BLPOP` as a write, so it never has
+    /// elements to put back and has no reason to wait.
     async fn propagate_returns(&mut self) {
         if self.config.role == ReplicaType::Leader && self.config.store.only_returns_pending() {
             tokio::task::yield_now().await;
