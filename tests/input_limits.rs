@@ -216,25 +216,33 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
     expect_unset(port, "j").await;
 }
 
+/// Poll `client` until `key` has a value, and return it.
+async fn wait_for_key(client: &mut Client, key: &str) -> Value {
+    for _ in 0..250 {
+        let reply = client.call(&["GET", key]).await;
+        if reply != Value::Null {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{key} never reached the replica");
+}
+
 #[tokio::test]
 async fn a_replica_takes_more_from_its_leader_than_from_a_client() {
     let leader = common::start_server_with_input_limits(limits(4 * MIB, 8 * MIB));
     let replica = common::start_replica_with_input_limits(leader, limits(MIB, MIB));
+    let mut writer = Client::connect(leader).await;
+    let mut reader = Client::connect(replica).await;
+    // Once the marker arrives, the replica is past its full resync, so the
+    // large value comes in the replication stream, not the snapshot.
+    assert_eq!(writer.call(&["SET", "marker", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut reader, "marker").await, bulk("1"));
     let value = value(2 * MIB);
-    let mut client = Client::connect(leader).await;
-    assert_eq!(client.call(&["SET", "k", &value]).await, ok());
-    client.finish().await;
+    assert_eq!(writer.call(&["SET", "k", &value]).await, ok());
     // As Redis exempts its master link, the replica applies a write that
     // its own clients could not send.
-    let mut client = Client::connect(replica).await;
-    let mut reply = Value::Null;
-    for _ in 0..250 {
-        reply = client.call(&["GET", "k"]).await;
-        if reply != Value::Null {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(reply, bulk(&value));
-    client.finish().await;
+    assert_eq!(wait_for_key(&mut reader, "k").await, bulk(&value));
+    writer.finish().await;
+    reader.finish().await;
 }

@@ -1013,7 +1013,12 @@ async fn run_socket(
                         // Only the reply that ends a batch carries its
                         // requests, which are never empty.
                         if !requests.is_empty() {
-                            reader.batch_finished();
+                            if let Err(e) = reader.batch_finished() {
+                                // Closed now, even if the peer already hung up
+                                // and no read would report it.
+                                outbox.push(ToCmd::Batch(id, Err(e)));
+                                return false;
+                            }
                         }
                         if !reply.is_empty() {
                             replies.set(replies.get() + 1);
@@ -1030,37 +1035,47 @@ async fn run_socket(
             }
         }
     };
-    let write = async {
-        while let Some(msg) = to_write.recv().await {
-            let written = match msg {
-                ToSocket::Reply(reply, _requests) => {
-                    let written = writer.write_reply(&reply).await;
-                    replies.set(replies.get() - 1);
-                    reply_written.notify_one();
-                    written
-                }
-                ToSocket::Bytes(bytes) => {
-                    let written = writer.write_all(&bytes).await;
-                    let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
-                    if before > MAX_UNWRITTEN {
-                        unwritten.drained.notify_one();
-                    }
-                    written
-                }
-                // Handled as they arrive, never queued.
-                ToSocket::Credit | ToSocket::TrackReads(_) => Ok(()),
-            };
-            if written.is_err() {
-                return;
-            }
-        }
-    };
+    let write = write_queued(&to_write, &mut writer, &replies, &reply_written, unwritten);
     tokio::pin!(write);
     tokio::select! {
         // Reads first, so a reply queued in this pass is written in it too.
         biased;
         drain = read => if drain { write.await },
         () = &mut write => {}
+    }
+}
+
+/// Write what the socket task queues until the queue closes or a write
+/// fails, counting down `replies` and `unwritten` as they go out.
+async fn write_queued(
+    to_write: &Queue<ToSocket>,
+    writer: &mut connection::Writer<'_>,
+    replies: &Cell<usize>,
+    reply_written: &Notify,
+    unwritten: &Unwritten,
+) {
+    while let Some(msg) = to_write.recv().await {
+        let written = match msg {
+            ToSocket::Reply(reply, _requests) => {
+                let written = writer.write_reply(&reply).await;
+                replies.set(replies.get() - 1);
+                reply_written.notify_one();
+                written
+            }
+            ToSocket::Bytes(bytes) => {
+                let written = writer.write_all(&bytes).await;
+                let before = unwritten.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+                if before > MAX_UNWRITTEN {
+                    unwritten.drained.notify_one();
+                }
+                written
+            }
+            // Handled as they arrive, never queued.
+            ToSocket::Credit | ToSocket::TrackReads(_) => Ok(()),
+        };
+        if written.is_err() {
+            return;
+        }
     }
 }
 

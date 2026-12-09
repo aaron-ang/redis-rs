@@ -378,11 +378,15 @@ impl Reader<'_> {
 
     /// Note that the command thread finished a batch, so the bytes queued
     /// in `MULTI` it set are current once no other batch is out. Checks
-    /// them with the buffer again then: a later read fails if they pass
-    /// the query buffer limit.
-    pub fn batch_finished(&mut self) {
+    /// them with the buffer again then. Fails, as every later read does,
+    /// if they pass the query buffer limit.
+    ///
+    /// # Errors
+    /// Returns [`QueryBufferLimit`] once the limit is passed.
+    pub fn batch_finished(&mut self) -> Result<()> {
         self.input.batches_out = self.input.batches_out.saturating_sub(1);
         self.input.update_limit();
+        self.input.check_limit()
     }
 
     /// From now on, set `heard` to [`clock`] whenever bytes arrive, even
@@ -472,7 +476,7 @@ mod tests {
         buffer(&mut conn, partial.len() + 2000).await.unwrap();
         // It did: the queue is empty once the batch finishes.
         queued.store(0, Ordering::Relaxed);
-        conn.split().0.batch_finished();
+        conn.split().0.batch_finished().unwrap();
         peer.write_all(&[b'x'; 1000]).await.unwrap();
         buffer(&mut conn, partial.len() + 3000).await.unwrap();
     }
@@ -485,7 +489,7 @@ mod tests {
         buffer(&mut conn, 2000).await.unwrap();
         // The batch queued commands that, with the buffer, pass the limit.
         queued.store(LIMIT - 1000, Ordering::Relaxed);
-        conn.split().0.batch_finished();
+        assert!(conn.split().0.batch_finished().is_err());
         let mut out = Vec::new();
         assert!(conn.read_requests(&mut out).await.is_err());
     }
