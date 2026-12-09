@@ -137,7 +137,7 @@ impl Follower {
                 // Redis reads before its cron runs. The ACK comes first, so
                 // a busy stream cannot hold it off.
                 biased;
-                _ = ack.tick() => send_ack(&mut leader, self.hub.offset()).await?,
+                _ = ack.tick() => self.ack(&mut leader, self.hub.offset()).await?,
                 read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
                     let start = self.hub.offset();
@@ -190,7 +190,7 @@ impl Follower {
             // The acknowledged offset excludes the GETACK itself, as in
             // Redis. Passed on, it has this server's replicas acknowledge
             // to it.
-            Ok(Command::ReplConf) => send_ack(leader, at).await?,
+            Ok(Command::ReplConf) => self.ack(leader, at).await?,
             Ok(command) => {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
@@ -203,6 +203,19 @@ impl Follower {
         // hub's offset.
         self.hub.publish(request.raw());
         Ok(())
+    }
+
+    /// Acknowledge `offset`, giving up once the leader has sent nothing for
+    /// the replication timeout, so a leader that stops reading as well
+    /// cannot hold the link up with a write that never ends.
+    async fn ack(&self, leader: &mut Connection, offset: usize) -> Result<()> {
+        let limit = self.timeout;
+        tokio::select! {
+            sent = send_ack(leader, offset) => sent,
+            () = silence(&self.heard, limit) => {
+                bail!("Leader timed out: nothing received for {limit:?}");
+            }
+        }
     }
 
     /// Pass on, up to offset `to`, the bytes the parser skipped: empty

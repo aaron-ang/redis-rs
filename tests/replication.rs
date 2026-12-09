@@ -1785,3 +1785,27 @@ async fn a_chained_replica_relays_the_leaders_pings() {
     wait_for_info(&mut replica, "master_repl_offset", &offset).await;
     replica.finish().await;
 }
+
+/// A replica whose leader stops reading and then goes silent drops the
+/// link even while an acknowledgement waits on a full socket.
+#[tokio::test]
+async fn a_replica_drops_a_leader_that_stops_reading() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replica_port = common::start_replica_with_repl_timeout(leader_port, SHORT_REPL_TIMEOUT);
+    let mut conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
+    // Far more acknowledgements than the socket buffers hold, none read.
+    let burst = encode(&["REPLCONF", "GETACK", "*"]).repeat(1_000_000);
+    let stalled = tokio::spawn(async move {
+        let _ = timeout(Duration::from_secs(10), conn.raw_write(&burst)).await;
+        sleep(Duration::from_secs(10)).await;
+    });
+
+    let (retried, _) = timeout(Duration::from_secs(8), leader.accept())
+        .await
+        .expect("the replica drops the leader and connects again")
+        .unwrap();
+    Client::from(retried).read_until(&encode(&["PING"])).await;
+    stalled.abort();
+    Client::connect(replica_port).await.finish().await;
+}
