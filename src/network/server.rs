@@ -1001,7 +1001,9 @@ impl Server {
         let (keys, timeout) = blpop_args(args)?;
         let store = Rc::clone(&self.config.store);
         // Send the `DEL`s for keys found expired before each wait.
-        let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config));
+        // A client the I/O thread already knows is gone is not served.
+        let gone = self.conn.gone_check();
+        let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), gone);
         // Dropping the wait before it takes its element puts the element
         // back for other clients.
         let Some(popped) = unless_closed(&mut self.conn, &mut self.hung_up, popped).await?? else {
@@ -1360,11 +1362,24 @@ fn lpop_frame(key: &str) -> Vec<u8> {
 fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
     match effect {
         ListEffect::Popped(key) => lpop_frame(key),
-        ListEffect::Returned { key, value } => {
+        ListEffect::Returned { key, ahead, value } => {
+            // Replicas hold the same list: the elements ahead come off its
+            // head and go back with `value` behind them. `LPUSH` puts its
+            // last argument first, so they go in reverse.
+            let mut frame = Vec::new();
+            if !ahead.is_empty() {
+                let parts = ["LPOP", key, &ahead.len().to_string()]
+                    .map(|part| Value::Bulk(part.to_owned()))
+                    .into();
+                frame = Value::Array(parts).encode();
+            }
             let parts = ["LPUSH", key, value]
+                .into_iter()
+                .chain(ahead.iter().rev().map(String::as_str))
                 .map(|part| Value::Bulk(part.to_owned()))
-                .into();
-            Value::Array(parts).encode()
+                .collect();
+            frame.extend(Value::Array(parts).encode());
+            frame
         }
     }
 }
