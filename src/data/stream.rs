@@ -216,13 +216,37 @@ impl StreamRecord {
         StreamValue(self.range(start, end).cloned().collect())
     }
 
-    /// Copies of the entries after `start`, oldest first, and at most
-    /// `count` of them, as `XREAD` returns them.
-    pub fn entries_after(&self, start: StreamEntryId, count: Option<usize>) -> StreamValue {
-        match start.next() {
-            Some(start) => self.range_count(start, StreamEntryId::MAX, false, count),
-            None => StreamValue::default(),
+    /// Copies of the entries after `start`, oldest first, as `XREAD`
+    /// returns them for the stream at `key`, within what is left of
+    /// `budget`; `None` if no entry is after `start`, so the stream is not
+    /// part of the reply.
+    ///
+    /// As in Redis, a stream with an entry after `start` is part of the
+    /// reply even if `budget` has no room left for any entry once its
+    /// name is counted, and then answers with no entries.
+    pub fn entries_after(
+        &self,
+        key: &str,
+        start: StreamEntryId,
+        budget: &mut XReadBudget,
+    ) -> Option<StreamValue> {
+        let start = start.next()?;
+        if self.last_id()? < start {
+            return None;
         }
+        budget.begin_stream(key);
+        let mut taken = 0;
+        let entries = self
+            .range(start, StreamEntryId::MAX)
+            .take_while(|entry| {
+                let fits = budget.take(taken, entry);
+                taken += usize::from(fits);
+                fits
+            })
+            .cloned()
+            .collect();
+        budget.end_stream(taken);
+        Some(StreamValue(entries))
     }
 
     /// Copies of the entries from `start` to `end`, inclusive, newest first
@@ -404,6 +428,122 @@ impl StreamValue {
     }
 }
 
+/// The limits of one `XREAD`: `COUNT` for each stream, and `MAXCOUNT` and
+/// `MAXSIZE` across all of them, which Redis 8.10 added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XReadLimits {
+    /// The most entries each stream answers with.
+    pub count: Option<usize>,
+    /// The most entries the reply holds across all streams.
+    pub max_count: Option<usize>,
+    /// The reply size, in bytes of RESP, at which no further entry is
+    /// added. The entry that reaches it is still part of the reply.
+    pub max_size: Option<usize>,
+}
+
+/// What is left of an `XREAD`'s limits as it builds its reply, stream by
+/// stream, as Redis's `xreadCommand` and `streamReplyWithRange` track it.
+///
+/// Redis measures `MAXSIZE` against the bytes of the reply written so far,
+/// here in RESP2, the only protocol this server speaks.
+/// An array whose length is only known at its end, such as the reply itself
+/// and each stream's entries, counts once its length is written, so a
+/// stream's array of entries counts its header only from the next stream
+/// on. The limits are checked before each stream and each entry, but
+/// `MAXSIZE` never before the first entry, so a reply always holds at least
+/// one entry, and the entry that reaches the limit is included.
+#[derive(Debug)]
+pub struct XReadBudget {
+    limits: XReadLimits,
+    /// Entries in the reply so far, across finished streams.
+    entries: usize,
+    /// Bytes of the reply written so far, as Redis counts them.
+    bytes: usize,
+}
+
+impl XReadBudget {
+    pub fn new(limits: XReadLimits) -> Self {
+        Self {
+            limits,
+            entries: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Whether the reply is full, so no further stream is read. Redis
+    /// checks this before each stream.
+    pub fn is_spent(&self) -> bool {
+        self.count_reached(0) || self.size_reached(0)
+    }
+
+    /// Whether `MAXCOUNT` is reached with `pending` entries of the current
+    /// stream not yet counted in `entries`.
+    fn count_reached(&self, pending: usize) -> bool {
+        self.limits
+            .max_count
+            .is_some_and(|max| self.entries + pending >= max)
+    }
+
+    /// Whether `MAXSIZE` is reached with `pending` entries of the current
+    /// stream not yet counted in `entries`.
+    fn size_reached(&self, pending: usize) -> bool {
+        self.limits
+            .max_size
+            .is_some_and(|max| self.entries + pending > 0 && self.bytes >= max)
+    }
+
+    /// Count a stream's two-element array and its name.
+    fn begin_stream(&mut self, key: &str) {
+        self.bytes += array_len(2) + bulk_len(key.len());
+    }
+
+    /// Count `entry`, which follows `taken` entries of the current stream,
+    /// and return true, if the limits leave room for it.
+    fn take(&mut self, taken: usize, (id, fields): &(StreamEntryId, StreamFields)) -> bool {
+        if self.limits.count.is_some_and(|count| taken >= count)
+            || self.count_reached(taken)
+            || self.size_reached(taken)
+        {
+            return false;
+        }
+        // Only `MAXSIZE` reads the bytes, so skip the walk over the fields
+        // without it.
+        if self.limits.max_size.is_none() {
+            return true;
+        }
+        self.bytes += array_len(2)
+            + bulk_len(id.text_len())
+            + array_len(fields.len() * 2)
+            + fields
+                .iter()
+                .map(|(field, value)| bulk_len(field.len()) + bulk_len(value.len()))
+                .sum::<usize>();
+        true
+    }
+
+    /// Count the current stream's `taken` entries, and the header of their
+    /// array, which is written after them.
+    fn end_stream(&mut self, taken: usize) {
+        self.entries += taken;
+        self.bytes += array_len(taken);
+    }
+}
+
+/// The bytes of a RESP array header for `n` elements, `*<n>\r\n`.
+fn array_len(n: usize) -> usize {
+    3 + digits10(n as u64)
+}
+
+/// The bytes of a RESP bulk string of `n` bytes, `$<n>\r\n<data>\r\n`.
+fn bulk_len(n: usize) -> usize {
+    5 + digits10(n as u64) + n
+}
+
+/// The number of decimal digits of `n`.
+fn digits10(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |log| log as usize + 1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct StreamEntryId {
     ts_ms: u64,
@@ -431,6 +571,11 @@ impl StreamEntryId {
             Some(seq_no) => Some(Self::new(self.ts_ms, seq_no)),
             None => Some(Self::new(self.ts_ms.checked_add(1)?, 0)),
         }
+    }
+
+    /// The length of this ID as text, `ms-seq`.
+    fn text_len(self) -> usize {
+        digits10(self.ts_ms) + 1 + digits10(self.seq_no)
     }
 
     /// The millisecond time and sequence number.
@@ -1568,6 +1713,37 @@ mod tests {
         for s in ["-", "+", "(5", "5-*", "$x"] {
             assert_eq!(parse(s), Err(INVALID_ID.to_owned()), "{s:?}");
         }
+    }
+
+    #[test]
+    fn xread_budget_counts_reply_bytes_as_redis() {
+        let mut stream = StreamRecord::new();
+        let wide = (0..5)
+            .map(|i| (format!("f{i}"), "v".repeat(10)))
+            .collect::<StreamFields>();
+        stream.push(id(1, 0), wide);
+        stream.push(id(10_000_000_000, 12), vec![("f".into(), "v".into())]);
+        let read = |max_size| {
+            let mut budget = XReadBudget::new(XReadLimits {
+                max_size: Some(max_size),
+                ..XReadLimits::default()
+            });
+            let found = stream.entries_after("k", StreamEntryId::default(), &mut budget);
+            (found.map(|found| found.0.len()), budget.bytes)
+        };
+        // `*2`, `$1 k`, then `*2`, `$3 1-0`, `*10`, five `$2 fN` and five
+        // `$10 v..v`: 11 + 143 bytes before the second entry.
+        assert_eq!(read(1), (Some(1), 154 + 4));
+        assert_eq!(read(154), (Some(1), 154 + 4));
+        // The second entry, `*2`, `$14 10000000000-12`, `*2`, `$1 f` and
+        // `$1 v`, takes 43 bytes, then the header of the two entries, `*2`, 4.
+        assert_eq!(read(155), (Some(2), 154 + 43 + 4));
+        // Nothing after the newest entry leaves the stream out.
+        let mut budget = XReadBudget::new(XReadLimits::default());
+        assert!(stream
+            .entries_after("k", id(10_000_000_000, 12), &mut budget)
+            .is_none());
+        assert_eq!(budget.bytes, 0);
     }
 
     #[test]

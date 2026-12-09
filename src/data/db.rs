@@ -32,6 +32,7 @@ use super::rdb;
 use super::sorted_set::{NanScore, SortedSetRecord, ZAddOnly, ZAddOutcome, ZAddRules, ZAdded};
 use super::stream::{
     until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
+    XReadBudget, XReadLimits,
 };
 
 /// What an `XADD` did.
@@ -1394,24 +1395,35 @@ impl Store {
         }
     }
 
-    /// The entries of the stream at `key` after `start`, at most `count`
-    /// of them, or `None` if the key is absent or has expired.
-    ///
-    /// # Errors
-    /// Returns `WrongType` if the key holds a non-stream value.
-    fn stream_entries_after(
-        &self,
-        key: &str,
-        start: StreamEntryId,
-        count: Option<usize>,
-    ) -> Result<Option<StreamValue>> {
-        let Some(entry) = self.live(key) else {
-            return Ok(None);
-        };
-        let Value::Stream(stream) = &entry.value else {
-            bail!(RedisError::WrongType);
-        };
-        Ok(Some(stream.entries_after(start, count)))
+    /// The stream at `key`, or `None` if the key is absent, has expired, or
+    /// holds another type.
+    fn live_stream(&self, key: &str) -> Option<Arc<StreamRecord>> {
+        match &self.live(key)?.value {
+            Value::Stream(stream) => Some(Arc::clone(stream)),
+            _ => None,
+        }
+    }
+
+    /// The entries of each `(key, start, stream)` in `streams` after its
+    /// start, in order, within `limits`, leaving out streams that are
+    /// missing or have no entry after their start. Once the reply is full,
+    /// no further stream is taken from `streams`.
+    fn read_streams_after<'k>(
+        streams: impl IntoIterator<Item = (&'k str, StreamEntryId, Option<Arc<StreamRecord>>)>,
+        limits: XReadLimits,
+    ) -> Vec<(&'k str, StreamValue)> {
+        let mut budget = XReadBudget::new(limits);
+        let mut res = Vec::new();
+        let mut streams = streams.into_iter();
+        while !budget.is_spent() {
+            let Some((key, start, stream)) = streams.next() else {
+                break;
+            };
+            if let Some(found) = stream.and_then(|s| s.entries_after(key, start, &mut budget)) {
+                res.push((key, found));
+            }
+        }
+        res
     }
 
     /// The ID an `XREAD` reads after for `start_id`, given the stream's last
@@ -1473,9 +1485,11 @@ impl Store {
     }
 
     /// The entries of each `(key, start)` in `streams` after its start, in
-    /// argument order, leaving out streams with none. A key named twice
-    /// answers once per start, as in Redis. Each stream answers with at
-    /// most `count` entries, as `XREAD COUNT` asks.
+    /// argument order, leaving out streams with no entry after their start.
+    /// A key named twice answers once per start, as in Redis. The reply
+    /// keeps within `limits`, as `XREAD`'s `COUNT`, `MAXCOUNT` and `MAXSIZE`
+    /// ask: once it is full, no further stream is read, and a stream whose
+    /// name fills it answers with no entries, as in Redis.
     ///
     /// `before_wait` runs each time the read is about to block, so the
     /// caller can propagate keys found expired meanwhile.
@@ -1488,31 +1502,28 @@ impl Store {
         &self,
         streams: &[(&'k str, &str)],
         block_option: XReadBlockType,
-        count: Option<usize>,
+        limits: XReadLimits,
         mut before_wait: impl FnMut() -> Result<()>,
     ) -> Result<Vec<(&'k str, StreamValue)>> {
-        let mut res = Vec::new();
-        let wait = block_option != XReadBlockType::NoWait;
-
         // `$` resolves once, at the call, so a woken read starts from the IDs
-        // the call saw.
+        // the call saw. As in Redis, every key's type and ID are checked
+        // before any stream is read, so a reply that ends in an error is
+        // never built. The first read uses the streams found here, so it
+        // sees each key as live or expired just as its start did.
         let mut starts = Vec::with_capacity(streams.len());
-        let mut pending: Map<&str, StreamEntryId> = Map::default();
+        let mut found = Vec::with_capacity(streams.len());
         for &(key, start_id) in streams {
             // An expired stream reads as missing, like one never created.
             // As in Redis, the key's type is checked before its ID is
             // parsed.
-            // The start is resolved and the entries read under one lookup,
-            // so that `$` and `+` see the same stream the read does.
-            let (start, found) = match self.live(key).as_deref() {
+            let (start, stream) = match self.live(key).as_deref() {
                 Some(Entry {
                     value: Value::Stream(stream),
                     ..
-                }) => {
-                    let start =
-                        Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?;
-                    (start, Some(stream.entries_after(start, count)))
-                }
+                }) => (
+                    Self::stream_start(start_id, stream.last_entry_id(), stream.last_id())?,
+                    Some(Arc::clone(stream)),
+                ),
                 Some(_) => bail!(RedisError::WrongType),
                 None => (
                     Self::stream_start(start_id, StreamEntryId::default(), None)?,
@@ -1520,23 +1531,21 @@ impl Store {
                 ),
             };
             starts.push((key, start));
-            match found {
-                Some(found) if !found.is_empty() => {
-                    res.push((key, found));
-                }
-                // A key named twice waits for an entry after the lower start.
-                _ if wait => {
-                    pending
-                        .entry(key)
-                        .and_modify(|after| *after = (*after).min(start))
-                        .or_insert(start);
-                }
-                _ => {}
-            }
+            found.push((key, start, stream));
         }
 
-        if !wait || !res.is_empty() {
+        let mut res = Self::read_streams_after(found, limits);
+        if block_option == XReadBlockType::NoWait || !res.is_empty() {
             return Ok(res);
+        }
+        // Nothing was read, so every stream waits. A key named twice waits
+        // for an entry after the lower start.
+        let mut pending: Map<&str, StreamEntryId> = Map::default();
+        for &(key, start) in &starts {
+            pending
+                .entry(key)
+                .and_modify(|after| *after = (*after).min(start))
+                .or_insert(start);
         }
         let (tx, mut rx) = mpsc::channel(1);
         // Removed again however the read ends: served, timed out, or dropped.
@@ -1549,15 +1558,14 @@ impl Store {
         let serve = async {
             before_wait()?;
             while rx.recv().await.is_some() {
-                for &(key, start) in &starts {
-                    // A key that no longer holds a stream does not serve
-                    // the reader, which stays blocked, as in Redis.
-                    if let Ok(Some(found)) = self.stream_entries_after(key, start, count) {
-                        if !found.is_empty() {
-                            res.push((key, found));
-                        }
-                    }
-                }
+                // As in Redis, which runs the whole command again, the
+                // limits apply afresh to each read. A key that no longer
+                // holds a stream is skipped. Redis would answer WRONGTYPE
+                // for a key of another type, which is not done here yet.
+                let streams = starts
+                    .iter()
+                    .map(|&(key, start)| (key, start, self.live_stream(key)));
+                res = Self::read_streams_after(streams, limits);
                 if !res.is_empty() {
                     break;
                 }
@@ -1962,7 +1970,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "$")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || {
                                     waits.set(waits.get() + 1);
                                     Ok(())
@@ -2834,7 +2842,7 @@ mod tests {
             .get_bulk_stream_entries(
                 &[("s", "0-0"), ("t", "0"), ("s", "1-1")],
                 XReadBlockType::NoWait,
-                None,
+                XReadLimits::default(),
                 || Ok(()),
             )
             .await
@@ -2863,7 +2871,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("e", "0-0"), ("d", "$"), ("e", "1-0"), ("d", "$")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
@@ -2911,7 +2919,7 @@ mod tests {
                     .get_bulk_stream_entries(
                         &[(key, start)],
                         XReadBlockType::WaitIndefinitely,
-                        None,
+                        XReadLimits::default(),
                         || Ok(()),
                     )
                     .await
@@ -2967,7 +2975,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "0"), ("t", "0")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
@@ -3009,7 +3017,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "0")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
@@ -3076,7 +3084,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("hidden", "0")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
@@ -3110,7 +3118,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("dup", "0-0"), ("dup", "100-0")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
@@ -3156,7 +3164,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("s", "$")],
                                 XReadBlockType::WaitIndefinitely,
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
@@ -3209,7 +3217,7 @@ mod tests {
                             .get_bulk_stream_entries(
                                 &[("gone", "$")],
                                 XReadBlockType::Wait(Duration::from_millis(50)),
-                                None,
+                                XReadLimits::default(),
                                 || Ok(()),
                             )
                             .await
