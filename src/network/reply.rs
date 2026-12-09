@@ -35,6 +35,17 @@ impl Reply {
         self.buf.is_empty() && self.shared.is_empty()
     }
 
+    /// Bytes this sends, shared values included.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+            + self
+                .shared
+                .iter()
+                .map(|(_, value)| value.len())
+                .sum::<usize>()
+    }
+
     pub fn clear(&mut self) {
         self.buf.clear();
         self.shared.clear();
@@ -109,6 +120,7 @@ mod tests {
         expected.extend_from_slice(&big);
         expected.extend_from_slice(b"\r\n+OK\r\n");
         assert_eq!(wire(&reply), expected);
+        assert_eq!(reply.len(), expected.len());
 
         reply.clear();
         assert!(reply.is_empty());

@@ -209,7 +209,11 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
                     continue;
                 }
             },
-            None => ClientConn::Direct(Connection::with_limits(stream, config.input_limits, state)),
+            None => ClientConn::Direct(Box::new(Connection::with_limits(
+                stream,
+                config.input_limits,
+                state,
+            ))),
         };
         let config = config.clone();
         tokio::task::spawn_local(async move {
@@ -221,6 +225,7 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
 }
 
 impl Server {
+    #[must_use]
     pub fn new(config: Config, conn: ClientConn) -> Self {
         let authenticated = conn.state().authenticated();
         Server {
