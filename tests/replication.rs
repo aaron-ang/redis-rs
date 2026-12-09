@@ -397,6 +397,7 @@ async fn blpop_sends_the_del_for_a_key_that_expired_while_it_waited() {
     );
 
     let mut expected = encode(&["SET", "k", "v", "PXAT", "1"]);
+    expected.extend(encode(&["EXEC"]));
     expected.extend(encode(&["DEL", "k"]));
     replica.read_until(&expected).await;
     // The element went with the key, so the client stays blocked.
@@ -457,7 +458,8 @@ async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
 /// Blocked `BLPOP`s are served once a transaction ends, oldest first, with
 /// what their keys hold then, as in Redis: `B`, woken by `x` mid-way, does
 /// not take the element meant for `A`. Each pop reaches the replica as an
-/// `LPOP` right after the transaction's writes.
+/// `LPOP` right after the transaction's `MULTI`/`EXEC` block, apart from it,
+/// as Redis serves blocked clients once `EXEC` has run.
 #[tokio::test]
 async fn blocked_clients_are_served_in_order_once_a_transaction_ends() {
     let leader_port = common::start_server(None);
@@ -496,13 +498,168 @@ async fn blocked_clients_are_served_in_order_once_a_transaction_ends() {
     assert_eq!(a.reply().await, array(vec![bulk("k"), bulk("a")]));
     assert_eq!(b.reply().await, array(vec![bulk("k"), bulk("b")]));
 
-    let mut expected = encode(&["RPUSH", "k", "a", "b"]);
-    expected.extend(encode(&["LPOP", "k"]));
-    expected.extend(encode(&["LPOP", "k"]));
+    let expected = [
+        encode(&["MULTI"]),
+        encode(&["RPUSH", "x", "v"]),
+        encode(&["LPOP", "x"]),
+        encode(&["RPUSH", "k", "a", "b"]),
+        encode(&["EXEC"]),
+        encode(&["LPOP", "k"]),
+        encode(&["LPOP", "k"]),
+    ]
+    .concat();
     replica.read_until(&expected).await;
     for client in [a, b, writer] {
         client.finish().await;
     }
+}
+
+/// Run `commands` in one transaction on `client` and return the replies
+/// to its `EXEC`.
+async fn transaction(client: &mut Client, commands: &[&[&str]]) -> Value {
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    for command in commands {
+        assert_eq!(client.call(command).await, simple("QUEUED"));
+    }
+    client.call(&["EXEC"]).await
+}
+
+/// As in Redis, a transaction reaches replicas inside `MULTI` and `EXEC`
+/// when it propagates more than one command, with the `DEL` of a key found
+/// expired inside, and the offset `WAIT` uses counts the wrap. One command
+/// goes alone, and a transaction that only reads sends nothing.
+#[tokio::test]
+async fn exec_propagates_its_writes_inside_multi_and_exec() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = Client::connect(leader_port).await;
+
+    assert_eq!(client.call(&["SET", "e", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
+    replica.read_until(&encode(&["SET", "a", "0"])).await;
+    let before = repl_offset(&mut client).await;
+
+    let replies = transaction(
+        &mut client,
+        &[
+            &["GET", "e"],
+            &["SET", "a", "1"],
+            &["GET", "a"],
+            &["INCR", "c"],
+        ],
+    )
+    .await;
+    assert_eq!(replies, array(vec![Value::Null, ok(), bulk("1"), int(1)]));
+    let expected = [
+        encode(&["MULTI"]),
+        encode(&["DEL", "e"]),
+        encode(&["SET", "a", "1"]),
+        encode(&["INCR", "c"]),
+        encode(&["EXEC"]),
+    ]
+    .concat();
+    assert_eq!(replica.read_exact(expected.len()).await, expected);
+    let offset = |line: &str| -> usize { line.split(':').nth(1).unwrap().parse().unwrap() };
+    assert_eq!(
+        offset(&repl_offset(&mut client).await),
+        offset(&before) + expected.len()
+    );
+
+    let replies = transaction(&mut client, &[&["GET", "a"], &["GET", "missing"]]).await;
+    assert_eq!(replies, array(vec![bulk("1"), Value::Null]));
+    let replies = transaction(&mut client, &[&["GET", "a"], &["SET", "b", "1"]]).await;
+    assert_eq!(replies, array(vec![bulk("1"), ok()]));
+    let expected = encode(&["SET", "b", "1"]);
+    assert_eq!(replica.read_exact(expected.len()).await, expected);
+    client.finish().await;
+}
+
+/// A command in a transaction that drops several expired keys sends a
+/// `DEL` for each, inside `MULTI` and `EXEC`, as Redis does.
+#[tokio::test]
+async fn expired_keys_dropped_in_exec_send_a_del_each_inside_the_wrap() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = Client::connect(leader_port).await;
+
+    assert_eq!(client.call(&["SET", "e1", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "e2", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
+    replica.read_until(&encode(&["SET", "sync", "1"])).await;
+
+    let replies = transaction(&mut client, &[&["KEYS", "e*"]]).await;
+    assert_eq!(replies, array(vec![array(vec![])]));
+    // The keys are dropped in no set order.
+    let wrapped = |first: &str, second: &str| {
+        [
+            encode(&["MULTI"]),
+            encode(&["DEL", first]),
+            encode(&["DEL", second]),
+            encode(&["EXEC"]),
+        ]
+        .concat()
+    };
+    let (one, other) = (wrapped("e1", "e2"), wrapped("e2", "e1"));
+    let sent = replica.read_exact(one.len()).await;
+    assert!(
+        sent == one || sent == other,
+        "{:?}",
+        String::from_utf8_lossy(&sent)
+    );
+    client.finish().await;
+}
+
+/// A real replica applies a transaction the leader sends inside `MULTI`
+/// and `EXEC`, and acknowledges the offset after it, wrap included.
+#[tokio::test]
+async fn a_replica_applies_a_wrapped_transaction() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    let replies = transaction(
+        &mut leader,
+        &[&["SET", "t1", "x"], &["GET", "t1"], &["RPUSH", "t2", "y"]],
+    )
+    .await;
+    assert_eq!(replies, array(vec![ok(), bulk("x"), int(1)]));
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(wait_for_key(&mut replica, "t1").await, bulk("x"));
+    assert_eq!(
+        replica.call(&["LRANGE", "t2", "0", "-1"]).await,
+        array(vec![bulk("y")])
+    );
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// A transaction run while a snapshot encodes reaches a replica that
+/// joins that snapshot afterwards still inside `MULTI` and `EXEC`, from
+/// the writes kept for joiners.
+#[tokio::test]
+// The lock is what holds up the leader's encoding, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_replica_joining_a_snapshot_gets_a_transaction_wrapped() {
+    let hold = Arc::new(Mutex::new(()));
+    let encoding_held = hold.lock().unwrap();
+    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let mut client = Client::connect(leader_port).await;
+    let mut first = fake_replica(leader_port).await;
+
+    let replies = transaction(&mut client, &[&["SET", "a", "1"], &["SET", "b", "2"]]).await;
+    assert_eq!(replies, array(vec![ok(), ok()]));
+    let mut joiner = fake_replica(leader_port).await;
+    assert_eq!(info_field(&mut client, "connected_slaves").await, "2");
+    drop(encoding_held);
+
+    let expected = [
+        encode(&["MULTI"]),
+        encode(&["SET", "a", "1"]),
+        encode(&["SET", "b", "2"]),
+        encode(&["EXEC"]),
+    ]
+    .concat();
+    first.read_until(&expected).await;
+    joiner.read_until(&expected).await;
+    assert_eq!(info_field(&mut client, "rdb_saves").await, "1");
+    client.finish().await;
 }
 
 #[tokio::test]
