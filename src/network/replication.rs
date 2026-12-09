@@ -111,9 +111,10 @@ impl SharedSnapshot {
         self.offset
     }
 
-    /// Whether the encoding has finished, well or not.
+    /// Whether the encoding has finished, well or not, or stopped without
+    /// an outcome because the encoder panicked.
     fn is_done(&self) -> bool {
-        self.rdb.borrow().is_some()
+        self.rdb.borrow().is_some() || self.rdb.has_changed().is_err()
     }
 
     /// The encoded snapshot, once it is ready.
@@ -348,8 +349,19 @@ impl ReplicationHub {
         (id, ReplicaFeed { rx, state })
     }
 
+    /// Drop replica `id`. A snapshot it alone waited for is cancelled once
+    /// its handle goes, so the writes kept for it are freed here.
     pub fn unregister(&self, id: usize) {
         self.replicas.borrow_mut().remove(&id);
+        self.drop_stale_sync();
+    }
+
+    /// Free the writes kept for replicas joining the pending snapshot, if
+    /// none may join it any more, rather than at the next write.
+    fn drop_stale_sync(&self) {
+        self.pending
+            .borrow_mut()
+            .take_if(|p| p.joinable().is_none());
     }
 
     /// Serve `conn` as registered replica `id`, whose snapshot has been
@@ -368,11 +380,8 @@ impl ReplicationHub {
             // Like Redis, which counts only online replicas for `WAIT`.
             replica.online = true;
         }
-        // Its snapshot is encoded, so no replica may join it any more: free
-        // the writes kept for them, unless they are for a newer snapshot.
-        self.pending
-            .borrow_mut()
-            .take_if(|p| p.joinable().is_none());
+        // Its snapshot is encoded, so no replica may join it any more.
+        self.drop_stale_sync();
         let result = self.forward(conn, id, feed).await;
         self.unregister(id);
         result
