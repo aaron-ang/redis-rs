@@ -1,0 +1,249 @@
+//! Redis' metadata for each command and subcommand: arity, flags, ACL
+//! categories, key specs and docs. The table in [`table`] is generated
+//! from Redis by `scripts/gen_command_table.py`, and is the one source of
+//! the arity checked before every command and of `COMMAND`'s replies.
+
+mod table;
+
+use crate::types::Command;
+
+/// One command or subcommand, as Redis' `COMMAND INFO` and `COMMAND DOCS`
+/// describe it.
+#[derive(Debug)]
+pub(crate) struct CommandSpec {
+    /// The full name in lowercase, as `get` or `config|get`.
+    pub name: &'static str,
+    /// The exact number of words, counting the name, or, if negative, the
+    /// least number.
+    pub arity: i32,
+    pub flags: &'static [&'static str],
+    /// The legacy key range: first and last key position and step.
+    pub first_key: i32,
+    pub last_key: i32,
+    pub key_step: i32,
+    /// Without the leading `@`.
+    pub acl_categories: &'static [&'static str],
+    pub tips: &'static [&'static str],
+    pub key_specs: &'static [KeySpec],
+    /// All of Redis' subcommands, sorted by name, for a container command
+    /// such as `CONFIG`. Only some are implemented here: see
+    /// [`CommandSpec::is_implemented`].
+    pub subcommands: Option<&'static [CommandSpec]>,
+    pub docs: Docs,
+}
+
+/// Where a command's keys are, as Redis' key specs say.
+#[derive(Debug)]
+pub(crate) struct KeySpec {
+    pub notes: Option<&'static str>,
+    /// Ordered as Redis lists them: `RO`, `RW`, `OW`, `RM`, then the rest.
+    pub flags: &'static [&'static str],
+    pub begin_search: BeginSearch,
+    pub find_keys: FindKeys,
+}
+
+/// Where a key spec's search starts. Redis has an `unknown` kind too, for
+/// commands that find their keys themselves, which none here are.
+#[derive(Debug)]
+pub(crate) enum BeginSearch {
+    Index(i32),
+    Keyword {
+        keyword: &'static str,
+        startfrom: i32,
+    },
+}
+
+/// How a key spec finds the keys from where its search starts. Redis has
+/// `keynum` and `unknown` kinds too, which no command here uses.
+#[derive(Debug)]
+pub(crate) enum FindKeys {
+    Range {
+        lastkey: i32,
+        keystep: i32,
+        limit: i32,
+    },
+}
+
+/// What `COMMAND DOCS` reports, besides the subcommands.
+#[derive(Debug)]
+pub(crate) struct Docs {
+    pub summary: Option<&'static str>,
+    pub since: Option<&'static str>,
+    pub group: &'static str,
+    pub complexity: Option<&'static str>,
+    pub doc_flags: &'static [&'static str],
+    pub deprecated_since: Option<&'static str>,
+    pub replaced_by: Option<&'static str>,
+    /// Each version and what changed in it.
+    pub history: Option<&'static [(&'static str, &'static str)]>,
+    pub arguments: Option<&'static [Arg]>,
+}
+
+/// One argument in `COMMAND DOCS`.
+#[derive(Debug)]
+pub(crate) struct Arg {
+    pub name: &'static str,
+    /// Redis' argument type, as `key`, `string` or `oneof`.
+    pub kind: &'static str,
+    /// Absent for `oneof` and `block` arguments.
+    pub display_text: Option<&'static str>,
+    pub key_spec_index: Option<i64>,
+    pub token: Option<&'static str>,
+    pub summary: Option<&'static str>,
+    pub since: Option<&'static str>,
+    pub deprecated_since: Option<&'static str>,
+    pub flags: &'static [&'static str],
+    /// The arguments inside a `oneof` or `block` argument.
+    pub arguments: Option<&'static [Arg]>,
+}
+
+impl Arg {
+    /// Every optional field unset, to fill in the table's entries.
+    pub const NONE: Arg = Arg {
+        name: "",
+        kind: "",
+        display_text: None,
+        key_spec_index: None,
+        token: None,
+        summary: None,
+        since: None,
+        deprecated_since: None,
+        flags: &[],
+        arguments: None,
+    };
+}
+
+/// The subcommands this server implements. Redis' other subcommands are
+/// in the table, so their arity is checked before their handler refuses
+/// them, but `COMMAND` does not show them.
+const IMPLEMENTED_SUBCOMMANDS: &[&str] = &[
+    "acl|getuser",
+    "acl|setuser",
+    "acl|whoami",
+    "command|count",
+    "command|docs",
+    "command|getkeys",
+    "command|getkeysandflags",
+    "command|help",
+    "command|info",
+    "command|list",
+    "config|get",
+];
+
+/// The metadata of `command`.
+pub(crate) fn spec(command: Command) -> &'static CommandSpec {
+    // The table follows the enum's declaration order, as a test checks.
+    &table::COMMANDS[command as usize]
+}
+
+impl CommandSpec {
+    /// The subcommand named `name`, without regard to case, of all Redis has.
+    pub fn subcommand(&self, name: &[u8]) -> Option<&'static CommandSpec> {
+        let prefix_len = self.name.len() + 1;
+        self.subcommands?
+            .iter()
+            .find(|sub| sub.name.as_bytes()[prefix_len..].eq_ignore_ascii_case(name))
+    }
+
+    /// The subcommands implemented here, which `COMMAND` shows.
+    pub fn implemented_subcommands(&self) -> impl Iterator<Item = &'static CommandSpec> {
+        self.subcommands
+            .unwrap_or_default()
+            .iter()
+            .filter(|sub| sub.is_implemented())
+    }
+
+    /// Whether this server runs the command. Every top-level command in the
+    /// table is implemented, and some subcommands.
+    pub fn is_implemented(&self) -> bool {
+        !self.name.contains('|') || IMPLEMENTED_SUBCOMMANDS.contains(&self.name)
+    }
+
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.flags.contains(&flag)
+    }
+}
+
+/// The command or implemented subcommand named as `COMMAND INFO` takes
+/// it, `get` or `config|get`, without regard to case.
+pub(crate) fn lookup(name: &[u8]) -> Option<&'static CommandSpec> {
+    let mut parts = name.split(|&b| b == b'|');
+    let command = parse_command(parts.next()?)?.spec();
+    match (parts.next(), parts.next()) {
+        (None, _) => Some(command),
+        (Some(sub), None) => command.subcommand(sub).filter(|sub| sub.is_implemented()),
+        (Some(_), Some(_)) => None,
+    }
+}
+
+/// The command named `name`, without regard to case.
+pub(crate) fn parse_command(name: &[u8]) -> Option<Command> {
+    std::str::from_utf8(name).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use strum::VariantArray;
+
+    use super::*;
+
+    #[test]
+    fn table_follows_the_command_enum() {
+        assert_eq!(table::COMMANDS.len(), Command::VARIANTS.len());
+        for &command in Command::VARIANTS {
+            assert_eq!(
+                spec(command).name,
+                command.to_string().to_ascii_lowercase(),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn implemented_subcommands_are_in_the_table() {
+        for full in IMPLEMENTED_SUBCOMMANDS {
+            assert!(lookup(full.as_bytes()).is_some(), "{full}");
+        }
+    }
+
+    #[test]
+    fn lookup_takes_one_level_of_subcommand() {
+        assert_eq!(lookup(b"GET").map(|s| s.name), Some("get"));
+        assert_eq!(lookup(b"Config|Get").map(|s| s.name), Some("config|get"));
+        // Redis has it, but it is not implemented here.
+        assert!(lookup(b"config|set").is_none());
+        assert!(lookup(b"get|x").is_none());
+        assert!(lookup(b"config|").is_none());
+        assert!(lookup(b"|get").is_none());
+        assert!(lookup(b"config|get|x").is_none());
+        assert!(lookup(b"").is_none());
+    }
+
+    #[test]
+    fn write_flag_matches_the_commands_that_propagate() {
+        let writes: Vec<Command> = Command::VARIANTS
+            .iter()
+            .copied()
+            .filter(|c| c.is_write())
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                Command::BLPop,
+                Command::Del,
+                Command::FlushAll,
+                Command::GeoAdd,
+                Command::Incr,
+                Command::LPop,
+                Command::LPush,
+                Command::RPush,
+                Command::Set,
+                Command::XAdd,
+                Command::XCfgSet,
+                Command::XTrim,
+                Command::ZAdd,
+                Command::ZRem,
+            ]
+        );
+    }
+}
