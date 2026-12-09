@@ -870,6 +870,9 @@ impl Store {
     fn empty(&self) -> Map<Key, Entry> {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
         self.changed();
+        // The flush ends the ranks' epoch, so free them now rather than at
+        // the next blocked pop, which may never come.
+        self.returned.borrow_mut().clear();
         for (key, flags) in self.watchers.borrow().iter() {
             if emptied.contains_key(key.as_str()) {
                 for flag in flags {
