@@ -643,6 +643,46 @@ async fn exec_propagates_its_writes_inside_multi_and_exec() {
     client.finish().await;
 }
 
+/// Stream writes in a transaction go out inside `MULTI` and `EXEC` as they
+/// do alone: with the generated ID and an approximate trim made exact, and
+/// an `XTRIM` that removed nothing left out.
+#[tokio::test]
+async fn stream_writes_in_exec_propagate_rewritten_inside_the_wrap() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut client = Client::connect(leader_port).await;
+    assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
+    replica.read_until(&encode(&["SET", "sync", "1"])).await;
+
+    let replies = transaction(
+        &mut client,
+        &[
+            &["XADD", "s", "4", "f", "v"],
+            &["XADD", "s", "MAXLEN", "1", "5", "f", "v"],
+            &["XTRIM", "s", "MAXLEN", "1"],
+            &["XTRIM", "s", "MINID", "~", "999"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies,
+        array(vec![bulk("4-0"), bulk("5-0"), int(0), int(1)])
+    );
+    let expected = [
+        encode(&["MULTI"]),
+        encode(&["XADD", "s", "4-0", "f", "v"]),
+        encode(&["XADD", "s", "MAXLEN", "1", "5-0", "f", "v"]),
+        encode(&["XTRIM", "s", "MINID", "=", "5-1"]),
+        encode(&["EXEC"]),
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8_lossy(&replica.read_exact(expected.len()).await),
+        String::from_utf8_lossy(&expected)
+    );
+    client.finish().await;
+}
+
 /// A command in a transaction that drops several expired keys sends a
 /// `DEL` for each, inside `MULTI` and `EXEC`, as Redis does.
 #[tokio::test]
