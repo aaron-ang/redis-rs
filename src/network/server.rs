@@ -530,6 +530,13 @@ impl Server {
                 Command::Watch => self.handle_watch(args)?.into(),
                 Command::XAdd | Command::XTrim => {
                     let (reply, frame) = self.handle_stream_write(command, args, false)?;
+                    // Only a duplicate replies an entry ID with no frame.
+                    if command == Command::XAdd
+                        && frame.is_none()
+                        && matches!(reply, Value::Bulk(_))
+                    {
+                        self.await_logged_writes();
+                    }
                     propagate = frame.map(Cow::Owned);
                     reply.into()
                 }
@@ -567,6 +574,17 @@ impl Server {
 
         self.propagate(propagate.as_deref().filter(|_| response.is_ok()));
         response
+    }
+
+    /// Make the reply wait for every write appended to the AOF so far, and
+    /// be the error if writing them fails, as if this command wrote. For
+    /// the reply of a duplicate `XADD`, which appends nothing but names an
+    /// entry an earlier write appended, perhaps in this same batch.
+    fn await_logged_writes(&mut self) {
+        if let Some(aof) = &self.config.aof {
+            self.log.aof_owed = self.log.aof_owed.max(aof.appended());
+            self.log.logged = true;
+        }
     }
 
     /// See [`Log::propagate`]. A client that has hung up leaves what is

@@ -37,7 +37,7 @@ pub const MAX_SIZE_RANGE: RangeInclusive<u64> = 1..=10_000;
 type Name = Arc<[u8]>;
 
 /// A producer ID, and its IIDs with their entries, oldest first.
-pub type LiveProducer<'a> = (&'a [u8], Vec<(&'a [u8], StreamEntryId)>);
+pub type ProducerIids<'a> = (&'a [u8], Vec<(&'a [u8], StreamEntryId)>);
 
 /// The IDMP configuration, IIDs, and counters of one stream.
 #[derive(Clone, Debug)]
@@ -248,22 +248,25 @@ impl Idmp {
         changed
     }
 
-    /// Each producer with IIDs that have not expired at `now_ms`, and
-    /// those IIDs with their entries, oldest first, as an RDB holds them.
-    pub fn live(&self, now_ms: u64) -> Vec<LiveProducer<'_>> {
-        let cutoff = self.cutoff(now_ms);
+    /// Each producer, and its IIDs with their entries, oldest first, as
+    /// an RDB holds them.
+    pub fn producers(&self) -> Vec<ProducerIids<'_>> {
         self.producers
             .iter()
-            .filter_map(|(pid, producer)| {
-                let iids: Vec<_> = producer
+            .map(|(pid, producer)| {
+                let iids = producer
                     .order
                     .iter()
-                    .filter(|(id, _)| id.parts().0 > cutoff)
                     .map(|(id, iid)| (&**iid, *id))
                     .collect();
-                (!iids.is_empty()).then_some((&**pid, iids))
+                (&**pid, iids)
             })
             .collect()
+    }
+
+    /// How many IIDs every producer holds together.
+    pub fn iid_count(&self) -> usize {
+        self.producers.values().map(|p| p.order.len()).sum()
     }
 }
 
@@ -348,8 +351,8 @@ mod tests {
         idmp.record(b"p", b"b", id(2));
         idmp.record(b"p", b"a", id(3));
         assert_eq!(idmp.find(b"p", b"a"), Some(id(3)));
-        let live = idmp.live(0);
-        let iids: Vec<_> = live[0].1.iter().map(|&(iid, id)| (iid, id)).collect();
+        let producers = idmp.producers();
+        let iids: Vec<_> = producers[0].1.iter().map(|&(iid, id)| (iid, id)).collect();
         assert_eq!(iids, [(&b"b"[..], id(2)), (&b"a"[..], id(3))]);
         assert_eq!(idmp.oldest.first().map(|(id, _)| *id), Some(id(2)));
         assert_eq!(idmp.added(), 3);

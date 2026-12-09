@@ -1279,6 +1279,9 @@ impl Store {
         // of the entries appended, which is the leader's clock when it
         // appended them, so they expire as they did there, and a duplicate
         // the leader found is found here too, however late it is applied.
+        // An entry the leader dated ahead of its clock does not count past
+        // the clock here, which is about the leader's when it is applied
+        // live, so a stream dated ahead does not expire IIDs early.
         let replaying = self.expiry_mode() == ExpiryMode::Ignore;
         let add = |stream: &mut StreamRecord| {
             let clock = (!replaying).then(idmp::now_ms);
@@ -1291,7 +1294,8 @@ impl Store {
             }
             let id = stream.add(entry_id, values)?;
             if let Some((pid, iid)) = idmp {
-                stream.idmp_record(pid, iid, id, clock.unwrap_or(id.parts().0));
+                let clock = clock.unwrap_or_else(|| id.parts().0.min(idmp::now_ms()));
+                stream.idmp_record(pid, iid, id, clock);
             }
             let trimmed = trim.map(|trim| stream.trim(trim));
             Ok((Some(XAdded::New { id, trimmed }), true))

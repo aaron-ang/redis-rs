@@ -14,7 +14,7 @@ use super::{
     AUX, EOF, EXPIRETIME_MS, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS, TYPE_LIST,
     TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING, TYPE_ZSET_2,
 };
-use crate::data::idmp::{self, Idmp};
+use crate::data::idmp::Idmp;
 use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
 use crate::data::{Entry, Value};
@@ -166,11 +166,15 @@ fn write_id(w: &mut impl Write, id: StreamEntryId) -> Result<()> {
 
 /// As Redis' `rdbSaveStreamIdmpEntries` and the fields around it: the
 /// configuration, each producer's IIDs with their entries, oldest first,
-/// then the counters.
+/// then the counters. Unlike Redis, which drops the IIDs that have expired
+/// by the clock, every IID still held is written: a replica, whose IIDs
+/// expire by the leader's entries, still finds one the clock expired, and
+/// a replica synced from its snapshot must find it too. Redis drops them
+/// as it loads.
 fn write_idmp(w: &mut impl Write, idmp: &Idmp) -> Result<()> {
     write_u64(w, idmp.duration())?;
     write_u64(w, idmp.max_size())?;
-    let producers = idmp.live(idmp::now_ms());
+    let producers = idmp.producers();
     write_len(w, producers.len())?;
     for (pid, iids) in producers {
         write_string(w, pid)?;

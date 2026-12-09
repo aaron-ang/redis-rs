@@ -5,19 +5,21 @@
 set -euo pipefail
 
 OUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PORT="${PORT:-6422}"
 WORK="$(mktemp -d)"
-trap 'redis-cli -p "${PORT}" shutdown nosave >/dev/null 2>&1 || true; rm -rf "${WORK}"' EXIT
+# A socket in a fresh directory, so the commands and the shutdown reach
+# only the server started here.
+SOCK="${WORK}/redis.sock"
+trap 'redis-cli -s "${SOCK}" shutdown nosave >/dev/null 2>&1 || true; rm -rf "${WORK}"' EXIT
 
-redis-server --port "${PORT}" --dir "${WORK}" --dbfilename dump.rdb --daemonize yes --save "" >/dev/null
-until redis-cli -p "${PORT}" ping >/dev/null 2>&1; do sleep 0.1; done
+redis-server --port 0 --unixsocket "${SOCK}" --dir "${WORK}" --dbfilename dump.rdb \
+    --daemonize yes --save "" >/dev/null
+until redis-cli -s "${SOCK}" ping >/dev/null 2>&1; do sleep 0.1; done
 
-c() { redis-cli -p "${PORT}" "$@" >/dev/null; }
+c() { redis-cli -s "${SOCK}" "$@" >/dev/null; }
 
 # An IID expires once its entry's millisecond is IDMP-DURATION seconds in
 # the past. "old" is stamped with the clock, so with a duration of a second
-# it is saved, and has expired by the time the file is loaded, so the
-# loader drops it. The entry at a far-future ID makes every later "*"
+# it is saved, and has expired by the time the file is loaded. The entry at a far-future ID makes every later "*"
 # follow it, so the IIDs after it never expire.
 c xadd s 1-0 f v
 c xcfgset s idmp-duration 1 idmp-maxsize 50

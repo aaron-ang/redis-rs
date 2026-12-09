@@ -330,8 +330,14 @@ fn read_stream_node(
 
 /// A stream's idempotent producers (IDMP), as Redis' `rdbLoadStreamIdmpEntries`
 /// reads them: the configuration, each producer's IIDs with their entries,
-/// then the counters. IIDs that have expired are dropped, and so are the
-/// producers left with none.
+/// then the counters.
+///
+/// Unlike Redis, IIDs that have expired by the clock are kept: they expire
+/// by the rule of the writes that follow, the clock for a client's and the
+/// entries' time for the leader's or the AOF's. A replica loading its
+/// leader's snapshot, or the base of an AOF, must keep every IID the
+/// leader still had then, however long the transfer took, or it would
+/// append an entry for a duplicate the leader then sends.
 fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
     let duration = read_u64(r)?;
     let max_size = read_u64(r)?;
@@ -343,21 +349,20 @@ fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
         idmp::MAX_SIZE_RANGE.contains(&max_size),
         "Stream IDMP maxsize {max_size} out of range"
     );
-    let mut iids = Vec::new();
+    let mut producers = Vec::new();
     for _ in 0..read_len(r)? {
         let pid = read_bytes(r)?;
+        let mut iids = Vec::new();
         for _ in 0..read_len(r)? {
-            let iid = read_bytes(r)?;
-            let id = read_stream_id(r)?;
-            iids.push((pid.clone(), iid, id));
+            iids.push((read_bytes(r)?, read_stream_id(r)?));
         }
+        producers.push((pid, iids));
     }
     let added = read_u64(r)?;
     let duplicates = read_u64(r)?;
     let mut idmp = Idmp::with_config(duration, max_size, added, duplicates);
-    let cutoff = idmp::now_ms().saturating_sub(duration.saturating_mul(1000));
-    for (pid, iid, id) in iids {
-        if id.parts().0 > cutoff {
+    for (pid, iids) in producers {
+        for (iid, id) in iids {
             idmp.load(&pid, &iid, id);
         }
     }
@@ -494,19 +499,22 @@ mod tests {
         assert_eq!((idmp.duration(), idmp.max_size()), (1, 50));
         assert_eq!((idmp.added(), idmp.duplicates()), (4, 1));
         let future = |seq| StreamEntryId::new(4_000_000_000_000, seq);
-        // The IID stamped with the clock when the file was written expired.
-        assert_eq!(idmp.find(b"old", b"i0"), None);
+        // The IID stamped with the clock when the file was written is
+        // kept, to expire on the next write.
+        let old = idmp.find(b"old", b"i0").expect("old/i0 is kept");
+        assert!(old.parts().0 < 4_000_000_000_000);
+        assert!(idmp.expires_by(idmp::now_ms()));
         assert_eq!(idmp.find(b"p1", b"i1"), Some(future(1)));
         assert_eq!(idmp.find(b"p1", b"i2"), Some(future(2)));
         // `IDMPAUTO`'s IID matches Redis', in any order of the pairs.
         let iid = idmp::auto_iid([(&b"b"[..], &b"2"[..]), (b"a", b"1")]);
         assert_eq!(idmp.find(b"p2", &iid), Some(future(3)));
-        assert_eq!(idmp.live(idmp::now_ms()).len(), 2);
+        assert_eq!(idmp.producers().len(), 3);
 
         let t = stream(entries, "t");
         let idmp = t.idmp().expect("t has IDMP config");
         assert_eq!((idmp.duration(), idmp.max_size()), (100, 7));
-        assert_eq!(idmp.live(0).len(), 0);
+        assert_eq!(idmp.producers().len(), 0);
     }
 
     #[test]
