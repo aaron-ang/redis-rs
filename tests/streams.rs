@@ -215,6 +215,14 @@ async fn xread_rejects_unbalanced_streams_and_bad_timeouts() {
             &["XREAD", "BLOCK", "-1", "STREAMS", "k", "0"],
             "ERR timeout is negative",
         ),
+        (
+            &["XREAD", "BLOCK", "9223372036854775807", "STREAMS", "k", "0"],
+            "ERR timeout is out of range",
+        ),
+        (
+            &["XREAD", "BLOCK", "9223372036854775808", "STREAMS", "k", "0"],
+            "ERR timeout is not an integer or out of range",
+        ),
     ] {
         assert_eq!(c.call(cmd).await, err(reply), "{cmd:?}");
     }

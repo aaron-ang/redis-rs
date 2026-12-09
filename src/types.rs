@@ -1,4 +1,9 @@
-use std::{fmt, str::FromStr, time::Duration};
+use std::{
+    fmt,
+    str::FromStr,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use strum::{Display, EnumString};
@@ -300,6 +305,8 @@ pub enum RedisError {
     TimeoutNotInteger,
     #[error("ERR timeout is negative")]
     NegativeTimeout,
+    #[error("ERR timeout is out of range")]
+    TimeoutOutOfRange,
 }
 
 #[derive(PartialEq)]
@@ -313,10 +320,19 @@ impl FromStr for XReadBlockType {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
+        // Redis adds the timeout to its monotonic clock in milliseconds and
+        // rejects a deadline past `i64::MAX`. This clock starts at 1 ms when
+        // first read, as Redis's is never 0, so `i64::MAX` is always out of
+        // range.
+        static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
         // Read as Redis reads a timeout in milliseconds.
         let ms = crate::data::string2ll(s).ok_or(RedisError::TimeoutNotInteger)?;
+        let now = i64::try_from(EPOCH.elapsed().as_millis())
+            .unwrap_or(i64::MAX)
+            .saturating_add(1);
         match u64::try_from(ms) {
             Ok(0) => Ok(XReadBlockType::WaitIndefinitely),
+            Ok(_) if ms > i64::MAX - now => Err(RedisError::TimeoutOutOfRange.into()),
             Ok(ms) => Ok(XReadBlockType::Wait(Duration::from_millis(ms))),
             Err(_) => Err(RedisError::NegativeTimeout.into()),
         }
