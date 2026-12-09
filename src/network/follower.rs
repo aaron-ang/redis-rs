@@ -7,6 +7,7 @@ use tokio::{net::TcpStream, time};
 use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
+use super::aof::AofWriter;
 use super::connection::Connection;
 use super::request::Request;
 use super::server::{self, StoreCommands};
@@ -27,6 +28,8 @@ pub struct Follower {
     offset: usize,
     /// Database the leader last selected. Only database 0 is kept.
     db: u64,
+    /// Where the commands from the leader are logged, with `appendonly`.
+    aof: Option<Rc<AofWriter>>,
 }
 
 impl Follower {
@@ -40,7 +43,16 @@ impl Follower {
             leader: Connection::new(leader_stream),
             offset: 0,
             db: 0,
+            aof: None,
         }
+    }
+
+    /// Log the leader's commands to `aof`, as a Redis replica writes the
+    /// replication stream to its AOF.
+    #[must_use]
+    pub fn with_aof(mut self, aof: Option<Rc<AofWriter>>) -> Self {
+        self.aof = aof;
+        self
     }
 
     /// # Errors
@@ -53,9 +65,16 @@ impl Follower {
             tokio::select! {
                 read = self.leader.read_requests(&mut requests) => {
                     let consumed = read?;
+                    let mut result = Ok(());
                     for request in &requests {
-                        self.process_request(request).await?;
+                        result = self.process_request(request).await;
+                        if result.is_err() {
+                            break;
+                        }
                     }
+                    // Even if the link fails, the writes applied are logged.
+                    self.flush_aof();
+                    result?;
                     self.offset += consumed;
                 }
                 _ = ack.tick() => self.send_ack(self.offset).await?,
@@ -78,9 +97,15 @@ impl Follower {
                 // Writes from the leader find keys as the leader did; it
                 // sends a `DEL` for each key that expired there.
                 let mode = self.store().set_expiry_mode(ExpiryMode::Ignore);
+                self.log(request);
                 let result = self.dispatch_write(command, request.args());
                 self.store().set_expiry_mode(mode);
                 result
+            }
+            // Logged so that a transaction stays one block in the AOF.
+            Command::Multi | Command::Exec => {
+                self.log(request);
+                Ok(())
             }
             // Reads and PINGs from the leader change nothing on a replica.
             _ => Ok(()),
@@ -143,8 +168,38 @@ impl Follower {
         };
         let rdb = self.leader.read_rdb().await?;
         self.store.load_rdb(&rdb)?;
+        // The old AOF holds the dataset the snapshot replaced. The new base
+        // is the dataset as loaded, without the databases it dropped, and
+        // is encoded off the command thread.
+        if let Some(aof) = self.aof.clone() {
+            let snapshot = self.store.snapshot();
+            let rdb = tokio::task::spawn_blocking(move || {
+                snapshot.into_rdb(&std::sync::atomic::AtomicBool::new(false))
+            })
+            .await??;
+            aof.restart_from_rdb(&rdb)
+                .context("Cannot start the AOF from the leader's snapshot")?;
+        }
         self.offset = offset;
         Ok(())
+    }
+
+    /// Buffer a command from the leader for the AOF, as received. The
+    /// expiry `DEL`s the leader sends are logged like any write.
+    fn log(&self, request: &Request) {
+        if let Some(aof) = &self.aof {
+            aof.append(request.raw());
+        }
+    }
+
+    /// Write the batch's commands to the AOF, fsynced as `appendfsync`
+    /// says. A failed write is logged by the writer and stays buffered,
+    /// retried by the next batch and the server's retry timer, so the link
+    /// carries on as a Redis replica's does.
+    fn flush_aof(&self) {
+        if let Some(aof) = &self.aof {
+            let _ = aof.flush();
+        }
     }
 
     async fn send_ack(&mut self, offset: usize) -> Result<()> {

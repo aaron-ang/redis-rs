@@ -6,12 +6,13 @@ use std::collections::BTreeSet;
 use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use common::{array, bulk, int, ok, simple, Client};
+use common::{array, bulk, encode, int, ok, simple, Client};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
 /// Kills the server when dropped, so a failed test leaves no process behind.
@@ -45,10 +46,16 @@ fn free_port() -> u16 {
 
 /// Start the binary with an AOF in `dir` and connect to it.
 async fn start(dir: &Path) -> (Server, Client) {
+    start_with(dir, &[]).await
+}
+
+/// Start the binary with an AOF in `dir` and `args`, and connect to it.
+async fn start_with(dir: &Path, args: &[&str]) -> (Server, Client) {
     let port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
         .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
         .arg(dir)
+        .args(args)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -115,4 +122,176 @@ async fn a_failed_write_after_expiry_logs_only_the_del() {
 
     let (_server, mut conn) = start(dir.path()).await;
     assert_eq!(conn.call(&["TYPE", "s"]).await, simple("none"));
+}
+
+/// A snapshot with `str` set to `hello`, among a key of every type, and
+/// `otherdb` in database 1.
+const RDB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/redis-8.12-all-types.rdb"
+));
+
+/// How many times [`replicate`] ran, for its unique `done` values.
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Start the binary as a replica, with `appendfsync`, of a stand-in
+/// leader that sends `RDB` and then `commands`. Returns once the replica
+/// has applied them, which a final `SET done` shows. Its value is unique
+/// to the call, so a `done` an earlier run left in the AOF does not count.
+async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> Server {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replicaof = format!("127.0.0.1 {leader_port}");
+    let (server, mut replica) = start_with(
+        dir,
+        &["--replicaof", &replicaof, "--appendfsync", appendfsync],
+    )
+    .await;
+    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("replica never connected")
+        .unwrap();
+    let mut conn = Client::from(conn);
+
+    // The replies to the handshake, which the replica reads in turn.
+    let mut stream = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 0\r\n".to_vec();
+    stream.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    stream.extend(RDB);
+    conn.raw_write(&stream).await;
+    let token = RUNS.fetch_add(1, Ordering::Relaxed).to_string();
+    let mut commands = commands.to_vec();
+    let done: &[&str] = &["SET", "done", &token];
+    commands.push(done);
+    conn.send_many(&commands).await;
+
+    for _ in 0..250 {
+        // The AOF is written in the batch that applied the commands,
+        // before any client sees them.
+        if replica.call(&["GET", "done"]).await == bulk(&token) {
+            replica.finish().await;
+            return server;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the replica never applied the leader's commands");
+}
+
+/// A replica logs what its leader sends to its AOF, so it keeps the data
+/// after a restart with no leader: the snapshot, the writes, a whole
+/// transaction, and the leader's expiry `DEL`s.
+#[tokio::test]
+async fn a_replica_keeps_the_replication_stream_in_its_aof() {
+    for appendfsync in ["always", "everysec", "no"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = replicate(
+            dir.path(),
+            appendfsync,
+            &[
+                &["SET", "a", "1"],
+                &["MULTI"],
+                &["SET", "t1", "x"],
+                &["RPUSH", "t2", "y"],
+                &["EXEC"],
+                &["SET", "gone", "v"],
+                &["DEL", "gone"],
+                // Only database 0 is kept, so this is not logged either.
+                &["SELECT", "1"],
+                &["SET", "other", "1"],
+                &["SELECT", "0"],
+            ],
+        )
+        .await;
+        drop(server);
+
+        let aof =
+            std::fs::read(dir.path().join("appendonlydir/appendonly.aof.2.incr.aof")).unwrap();
+        let aof = String::from_utf8_lossy(&aof);
+        assert!(aof.contains("MULTI") && aof.contains("EXEC"), "{aof}");
+        assert!(!aof.contains("other") && !aof.contains("SELECT"), "{aof}");
+
+        let (_server, mut conn) = start(dir.path()).await;
+        assert_eq!(conn.call(&["GET", "str"]).await, bulk("hello"));
+        assert_eq!(conn.call(&["GET", "a"]).await, bulk("1"));
+        assert_eq!(conn.call(&["GET", "t1"]).await, bulk("x"));
+        assert_eq!(
+            conn.call(&["LRANGE", "t2", "0", "-1"]).await,
+            array(vec![bulk("y")])
+        );
+        assert_eq!(conn.call(&["TYPE", "gone"]).await, simple("none"));
+        assert_eq!(conn.call(&["TYPE", "other"]).await, simple("none"));
+        conn.finish().await;
+    }
+}
+
+/// A full resync starts the replica's AOF again from the new snapshot, so
+/// what the old AOF held does not come back after a restart.
+#[tokio::test]
+async fn a_full_resync_restarts_the_replicas_aof() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = replicate(
+        dir.path(),
+        "everysec",
+        &[&["SET", "old", "1"], &["DEL", "str"]],
+    )
+    .await;
+    drop(server);
+
+    let server = replicate(dir.path(), "everysec", &[&["SET", "new", "1"]]).await;
+    drop(server);
+
+    let aof_dir = dir.path().join("appendonlydir");
+    assert_eq!(
+        std::fs::read_to_string(aof_dir.join("appendonly.aof.manifest")).unwrap(),
+        "file appendonly.aof.3.base.rdb seq 3 type b\n\
+         file appendonly.aof.3.incr.aof seq 3 type i\n"
+    );
+    let mut files: Vec<_> = std::fs::read_dir(&aof_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "appendonly.aof.3.base.rdb",
+            "appendonly.aof.3.incr.aof",
+            "appendonly.aof.manifest"
+        ]
+    );
+    // The base is the dataset as loaded, without the snapshot's other
+    // databases.
+    let base = std::fs::read(aof_dir.join("appendonly.aof.3.base.rdb")).unwrap();
+    assert!(!base.windows(7).any(|w| w == b"otherdb"));
+    assert!(RDB.windows(7).any(|w| w == b"otherdb"));
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "str"]).await, bulk("hello"));
+    assert_eq!(conn.call(&["TYPE", "old"]).await, simple("none"));
+    assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
+    conn.finish().await;
+}
+
+/// A transaction cut short by a crash is dropped, and cut from the file,
+/// so writes logged after the restart do not join it.
+#[tokio::test]
+async fn an_incomplete_transaction_is_reverted() {
+    let dir = tempfile::tempdir().unwrap();
+    let aof_dir = dir.path().join("appendonlydir");
+    std::fs::create_dir_all(&aof_dir).unwrap();
+    let mut aof = encode(&["SET", "a", "1"]);
+    aof.extend(encode(&["MULTI"]));
+    aof.extend(encode(&["SET", "b", "1"]));
+    std::fs::write(aof_dir.join("appendonly.aof.1.incr.aof"), aof).unwrap();
+
+    let (server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "a"]).await, bulk("1"));
+    assert_eq!(conn.call(&["TYPE", "b"]).await, simple("none"));
+    assert_eq!(conn.call(&["SET", "c", "1"]).await, ok());
+    conn.finish().await;
+    drop(server);
+
+    let (_server, mut conn) = start(dir.path()).await;
+    assert_eq!(conn.call(&["TYPE", "b"]).await, simple("none"));
+    assert_eq!(conn.call(&["GET", "c"]).await, bulk("1"));
+    conn.finish().await;
 }
