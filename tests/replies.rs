@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{array, bulk, int, Client, Value};
+use common::{array, bulk, err, int, ok, Client, Value};
 
 #[tokio::test]
 async fn scores_are_formatted_as_redis_does() {
@@ -114,6 +114,108 @@ async fn geo_positions_and_distances_are_formatted_as_redis_does() {
         c.call(&["GEODIST", "g", "Palermo", "Palermo"]).await,
         bulk("0.0000")
     );
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn geodist_converts_to_the_unit_given() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(
+        c.call(&[
+            "GEOADD",
+            "g",
+            "13.361389",
+            "38.115556",
+            "Palermo",
+            "15.087269",
+            "37.502669",
+            "Catania",
+        ])
+        .await,
+        int(2)
+    );
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    let unsupported = err("ERR unsupported unit provided. please use M, KM, FT, MI");
+    for (command, reply) in [
+        (
+            &["GEODIST", "g", "Palermo", "Catania", "m"][..],
+            bulk("166274.1516"),
+        ),
+        (
+            &["GEODIST", "g", "Palermo", "Catania", "KM"],
+            bulk("166.2742"),
+        ),
+        (
+            &["GEODIST", "g", "Palermo", "Catania", "ft"],
+            bulk("545518.8700"),
+        ),
+        (
+            &["GEODIST", "g", "Palermo", "Catania", "Mi"],
+            bulk("103.3182"),
+        ),
+        (&["GEODIST", "g", "Palermo", "nobody", "km"], Value::Null),
+        (
+            &["GEODIST", "g", "Palermo", "Catania", "yd"],
+            unsupported.clone(),
+        ),
+        // The unit is checked before the key is looked up.
+        (&["GEODIST", "missing", "a", "b", "yd"], unsupported.clone()),
+        (&["GEODIST", "s", "a", "b", "yd"], unsupported.clone()),
+        (
+            &[
+                "GEOSEARCH",
+                "g",
+                "FROMLONLAT",
+                "15",
+                "37",
+                "BYRADIUS",
+                "200",
+                "yd",
+            ],
+            unsupported,
+        ),
+        (
+            &["GEODIST", "g", "Palermo", "Catania", "km", "x"],
+            err("ERR syntax error"),
+        ),
+    ] {
+        assert_eq!(c.call(command).await, reply, "{command:?}");
+    }
+    c.finish().await;
+}
+
+#[tokio::test]
+async fn lpop_with_a_count_replies_as_redis_does() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["RPUSH", "l", "a", "b"]).await, int(2));
+    assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
+    let not_positive = err("ERR value is out of range, must be positive");
+    for (command, reply) in [
+        (&["LPOP", "l", "0"][..], array(vec![])),
+        (&["LPOP", "missing", "1"], Value::NullArray),
+        (&["LPOP", "missing", "0"], Value::NullArray),
+        (&["LPOP", "missing"], Value::Null),
+        (
+            &["LPOP", "s", "0"],
+            err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        ),
+        (&["LPOP", "l", "-1"], not_positive.clone()),
+        (&["LPOP", "missing", "-1"], not_positive.clone()),
+        (&["LPOP", "l", "x"], not_positive),
+        (&["LPOP", "l", "1"], array(vec![bulk("a")])),
+        (&["LPOP", "l", "5"], array(vec![bulk("b")])),
+        (&["LPOP", "l", "1"], Value::NullArray),
+    ] {
+        assert_eq!(c.call(command).await, reply, "{command:?}");
+    }
+    // The exact bytes: an empty array and a null array.
+    assert_eq!(c.call(&["RPUSH", "l", "a"]).await, int(1));
+    c.send(&["LPOP", "l", "0"]).await;
+    c.expect_raw(b"*0\r\n").await;
+    c.send(&["LPOP", "missing", "1"]).await;
+    c.expect_raw(b"*-1\r\n").await;
     c.finish().await;
 }
 

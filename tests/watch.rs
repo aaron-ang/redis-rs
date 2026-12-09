@@ -86,3 +86,27 @@ async fn flushall_aborts_exec_only_for_keys_that_existed() {
     a.finish().await;
     b.finish().await;
 }
+
+/// `SET` with an expiry already past deletes the key, as Redis does, and
+/// so touches a watch only when the key existed.
+#[tokio::test]
+async fn set_with_a_past_expiry_aborts_exec_only_for_keys_that_existed() {
+    let port = common::start_server(None);
+    let mut a = Client::connect(port).await;
+    let mut b = Client::connect(port).await;
+
+    a.send_many(&[&["WATCH", "missing"], &["MULTI"], &["PING"]])
+        .await;
+    assert_eq!(a.replies(3).await, [ok(), ok(), simple("QUEUED")]);
+    assert_eq!(b.call(&["SET", "missing", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(a.call(&["EXEC"]).await, array(vec![simple("PONG")]));
+
+    a.send_many(&[&["SET", "k", "1"], &["WATCH", "k"], &["MULTI"], &["PING"]])
+        .await;
+    assert_eq!(a.replies(4).await, [ok(), ok(), ok(), simple("QUEUED")]);
+    assert_eq!(b.call(&["SET", "k", "v", "PXAT", "1"]).await, ok());
+    assert_eq!(a.call(&["EXEC"]).await, Value::NullArray);
+    assert_eq!(b.call(&["EXISTS", "k", "missing"]).await, int(0));
+    a.finish().await;
+    b.finish().await;
+}

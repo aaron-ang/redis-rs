@@ -560,7 +560,11 @@ impl Server {
                         bail!(RedisError::InvalidArgument)
                     }
                     let reply = self.handle_lpop(args)?;
-                    if matches!(reply, Value::Null) {
+                    let popped = match &reply {
+                        Value::Array(elements) => !elements.is_empty(),
+                        reply => !matches!(reply, Value::Null | Value::NullArray),
+                    };
+                    if !popped {
                         propagate = None;
                     }
                     reply.into()
@@ -575,9 +579,24 @@ impl Server {
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Select => handle_select(args)?.into(),
                 Command::Set => {
-                    if let Some(expiry) = self.handle_set(args)? {
-                        // A relative TTL would restart when replayed.
-                        propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
+                    let (key, value, expiry) = set_args(args)?;
+                    match expiry {
+                        // As in Redis, a leader deletes the key instead,
+                        // sending the `DEL` only if the key existed. A
+                        // replica and the AOF load store it as given.
+                        Some(expiry)
+                            if expiry <= SystemTime::now()
+                                && self.config.role == ReplicaType::Leader =>
+                        {
+                            let removed = self.config.store.del(&[key]) > 0;
+                            propagate = removed.then(|| Cow::Owned(del_frame([&key.to_owned()])));
+                        }
+                        Some(expiry) => {
+                            self.config.store.set(key, value.into(), Some(expiry));
+                            // A relative TTL would restart when replayed.
+                            propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
+                        }
+                        None => self.config.store.set(key, value.into(), None),
                     }
                     Response::Static(b"+OK\r\n")
                 }
@@ -1555,15 +1574,21 @@ impl Server {
         }
     }
 
-    // GEODIST key member1 member2
+    // GEODIST key member1 member2 [M | KM | FT | MI]
     fn handle_geodist(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
+        // As in Redis, the unit is checked before the key is looked up.
+        let meters_per_unit = match &args[3..] {
+            [] => 1.0,
+            [unit] => unit_in_meters(unit)?,
+            _ => bail!(RedisError::SyntaxError),
+        };
         let distance = self
             .config
             .store
             .geodist(args.bulk(0)?, args.bulk(1)?, args.bulk(2)?)?;
         match distance {
-            Some(d) => Ok(Value::Bulk(fixed4(d))),
+            Some(d) => Ok(Value::Bulk(fixed4(d / meters_per_unit))),
             None => Ok(Value::Null),
         }
     }
@@ -1594,15 +1619,7 @@ impl Server {
         let from_lon = args.bulk(2)?.parse::<f64>()?;
         let from_lat = args.bulk(3)?.parse::<f64>()?;
         let radius = args.bulk(5)?.parse::<f64>()?;
-        let unit = args.bulk(6)?;
-
-        let radius_m = match unit.to_uppercase().as_str() {
-            "M" => radius,
-            "KM" => radius * 1000.0,
-            "MI" => radius * 1609.344,
-            "FT" => radius * 0.3048,
-            _ => bail!(RedisError::SyntaxError),
-        };
+        let radius_m = radius * unit_in_meters(&args[6])?;
 
         let results = self
             .config
@@ -1617,6 +1634,18 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.clear_watches();
     }
+}
+
+/// The meters in a distance unit, named case-insensitively, with Redis'
+/// factors.
+fn unit_in_meters(unit: &[u8]) -> Result<f64> {
+    Ok(match unit.to_ascii_lowercase().as_slice() {
+        b"m" => 1.0,
+        b"km" => 1000.0,
+        b"ft" => 0.3048,
+        b"mi" => 1609.34,
+        _ => bail!(RedisError::UnsupportedUnit),
+    })
 }
 
 fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
@@ -1760,6 +1789,48 @@ fn parse_xcfgset(params: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
     Ok((duration, max_size))
 }
 
+/// The key, value and expiry of `SET key value [PX milliseconds | PXAT
+/// unix-time-milliseconds]`.
+fn set_args(args: &[Bytes]) -> Result<(&str, &[u8], Option<SystemTime>)> {
+    args.min_len(2)?;
+    let key = args.bulk(0)?;
+    let value: &[u8] = &args[1];
+
+    let expiry = match args.get(2) {
+        Some(option) => {
+            let start = if option.eq_ignore_ascii_case(b"px") {
+                SystemTime::now()
+            } else if option.eq_ignore_ascii_case(b"pxat") {
+                UNIX_EPOCH
+            } else {
+                bail!(RedisError::SyntaxError)
+            };
+            let ms = match args.get(3) {
+                Some(arg) => arg_str(arg)?
+                    .parse::<i64>()
+                    .map_err(|_| RedisError::InvalidInteger)?,
+                None => bail!(RedisError::SyntaxError),
+            };
+            // The absolute time must fit `PXAT`, as replicas parse it.
+            let expiry = u64::try_from(ms)
+                .ok()
+                .filter(|&ms| ms > 0)
+                .and_then(|ms| start.checked_add(Duration::from_millis(ms)))
+                .filter(|expiry| {
+                    expiry
+                        .duration_since(UNIX_EPOCH)
+                        .is_ok_and(|since| i64::try_from(since.as_millis()).is_ok())
+                });
+            match expiry {
+                Some(expiry) => Some(expiry),
+                None => bail!("ERR invalid expire time in 'set' command"),
+            }
+        }
+        None => None,
+    };
+    Ok((key, value, expiry))
+}
+
 /// `SET key value PXAT unix-time-milliseconds`, RESP-encoded.
 fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
     let ms = expiry
@@ -1870,48 +1941,13 @@ fn handle_select(args: &[Bytes]) -> Result<Value> {
 pub(crate) trait StoreCommands {
     fn store(&self) -> &Store;
 
-    /// `SET key value [PX milliseconds | PXAT unix-time-milliseconds]`.
-    /// Returns the expiry, if any.
-    fn handle_set(&self, args: &[Bytes]) -> Result<Option<SystemTime>> {
-        args.min_len(2)?;
-        let key = args.bulk(0)?;
-        let value: &[u8] = &args[1];
-
-        let expiry = match args.get(2) {
-            Some(option) => {
-                let start = if option.eq_ignore_ascii_case(b"px") {
-                    SystemTime::now()
-                } else if option.eq_ignore_ascii_case(b"pxat") {
-                    UNIX_EPOCH
-                } else {
-                    bail!(RedisError::SyntaxError)
-                };
-                let ms = match args.get(3) {
-                    Some(arg) => arg_str(arg)?
-                        .parse::<i64>()
-                        .map_err(|_| RedisError::InvalidInteger)?,
-                    None => bail!(RedisError::SyntaxError),
-                };
-                // The absolute time must fit `PXAT`, as replicas parse it.
-                let expiry = u64::try_from(ms)
-                    .ok()
-                    .filter(|&ms| ms > 0)
-                    .and_then(|ms| start.checked_add(Duration::from_millis(ms)))
-                    .filter(|expiry| {
-                        expiry
-                            .duration_since(UNIX_EPOCH)
-                            .is_ok_and(|since| i64::try_from(since.as_millis()).is_ok())
-                    });
-                match expiry {
-                    Some(expiry) => Some(expiry),
-                    None => bail!("ERR invalid expire time in 'set' command"),
-                }
-            }
-            None => None,
-        };
-
+    /// `SET key value [PX milliseconds | PXAT unix-time-milliseconds]`,
+    /// as a replica or the AOF load applies it: an expiry already past is
+    /// stored too, and the leader's `DEL` follows (see [`set_args`]).
+    fn handle_set(&self, args: &[Bytes]) -> Result<()> {
+        let (key, value, expiry) = set_args(args)?;
         self.store().set(key, value.into(), expiry);
-        Ok(expiry)
+        Ok(())
     }
 
     // DEL key [key ...]
@@ -2083,25 +2119,27 @@ pub(crate) trait StoreCommands {
     // LPOP key [count]
     fn handle_lpop(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
-        let count = if let Some(arg) = args.get(1) {
-            let parsed = arg_str(arg)?.parse::<i64>()?;
-            if parsed < 0 {
-                bail!(RedisError::InvalidInteger)
-            }
-            Some(usize::try_from(parsed).unwrap_or(usize::MAX))
-        } else {
-            None
+        let count = match args.get(1) {
+            Some(arg) => Some(
+                std::str::from_utf8(arg)
+                    .ok()
+                    .and_then(string2ll)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(RedisError::NotPositive)?,
+            ),
+            None => None,
         };
 
-        let elements = self.store().lpop(key, count.unwrap_or(1))?;
+        let mut elements = self.store().lpop(key, count.unwrap_or(1))?;
 
-        match (elements.is_empty(), count) {
-            (true, _) => Ok(Value::Null),
-            (false, None) => Ok(Value::Bulk(elements[0].clone())),
-            (false, Some(_)) => Ok(Value::Array(
-                elements.into_iter().map(Value::Bulk).collect(),
-            )),
-        }
+        // A list is never empty, so popping nothing means there is no
+        // list, unless the count was zero.
+        Ok(match count {
+            None => elements.pop().map_or(Value::Null, Value::Bulk),
+            Some(0) if self.store().exists(&[key]) > 0 => Value::Array(Vec::new()),
+            Some(_) if elements.is_empty() => Value::NullArray,
+            Some(_) => Value::Array(elements.into_iter().map(Value::Bulk).collect()),
+        })
     }
 
     // LPUSH key element [element ...]
