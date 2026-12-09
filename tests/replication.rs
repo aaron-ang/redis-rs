@@ -1675,6 +1675,26 @@ async fn a_leader_pings_an_idle_replica() {
     other.finish().await;
 }
 
+/// `CONFIG GET repl-timeout` reports the replication timeout in seconds:
+/// Redis' default, or the one the server was given.
+#[tokio::test]
+async fn config_get_reports_the_repl_timeout() {
+    let mut default = Client::connect(common::start_server(None)).await;
+    assert_eq!(
+        default.call(&["CONFIG", "GET", "repl-timeout"]).await,
+        array(vec![bulk("repl-timeout"), bulk("60")])
+    );
+    default.finish().await;
+
+    let port = common::start_server_with_repl_timeout(Duration::from_secs(5));
+    let mut set = Client::connect(port).await;
+    assert_eq!(
+        set.call(&["CONFIG", "GET", "REPL-TIMEOUT"]).await,
+        array(vec![bulk("repl-timeout"), bulk("5")])
+    );
+    set.finish().await;
+}
+
 /// A synced replica whose leader goes silent without closing the link, as
 /// over a half-open connection, drops it once nothing has arrived for the
 /// replication timeout, and connects again.

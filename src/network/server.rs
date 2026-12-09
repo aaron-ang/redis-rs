@@ -772,6 +772,9 @@ impl Server {
                     "repl-ping-replica-period" | "repl-ping-slave-period" => Some(Value::Bulk(
                         self.config.replication.ping_period().as_secs().to_string(),
                     )),
+                    "repl-timeout" => Some(Value::Bulk(
+                        self.config.replication.timeout().as_secs().to_string(),
+                    )),
                     _ => None,
                 };
                 match value {

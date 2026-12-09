@@ -328,7 +328,7 @@ impl PendingSync {
 }
 
 pub struct ReplicationHub {
-    /// Like `REPL_TIMEOUT`, which it is unless set for tests.
+    /// Like `REPL_TIMEOUT`, which it is unless set otherwise.
     timeout: Duration,
     /// Like `REPL_PING_PERIOD`, which it is unless set otherwise.
     ping_period: Duration,
@@ -386,6 +386,14 @@ impl ReplicationHub {
             stream_db: Cell::default(),
             encoding_hold: None,
         }
+    }
+
+    /// This hub, dropping replicas after `timeout` without progress, and
+    /// on a replica giving up on a leader silent for as long: `repl-timeout`.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// This hub, pinging its replicas once its stream has carried nothing
