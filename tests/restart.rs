@@ -467,3 +467,75 @@ async fn a_replica_applies_a_wrapped_transaction_after_a_partial_resync() {
     assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
     conn.finish().await;
 }
+
+/// `--repl-timeout` sets the replication timeout, as Redis' `repl-timeout`
+/// does, and `CONFIG GET` reads it back, alongside a ping period set too.
+#[tokio::test]
+async fn repl_timeout_is_configurable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, mut conn) = start_with(
+        dir.path(),
+        &["--repl-timeout", "5", "--repl-ping-replica-period", "3"],
+    )
+    .await;
+    assert_eq!(
+        conn.call(&["CONFIG", "GET", "repl-timeout"]).await,
+        array(vec![bulk("repl-timeout"), bulk("5")])
+    );
+    assert_eq!(
+        conn.call(&["CONFIG", "GET", "repl-ping-replica-period"])
+            .await,
+        array(vec![bulk("repl-ping-replica-period"), bulk("3")])
+    );
+    conn.finish().await;
+}
+
+/// Like Redis, the server refuses a `repl-timeout` outside 1 to `INT_MAX`.
+#[test]
+fn an_out_of_range_repl_timeout_is_refused() {
+    for value in ["0", "-1", "2147483648", "abc"] {
+        let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+            .args(["--port", &free_port().to_string()])
+            .arg(format!("--repl-timeout={value}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A server that accepted the value would run on, so give up on it.
+        let mut server = Server(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{value} accepted");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{value}");
+        let mut stderr = String::new();
+        let mut pipe = server.0.stderr.take().unwrap();
+        std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+        assert!(stderr.contains("--repl-timeout"), "{value}: {stderr}");
+    }
+}
+
+/// A leader started with `--repl-timeout` drops a replica that never
+/// acknowledges after that timeout, not after Redis' default.
+#[tokio::test]
+async fn a_leader_drops_a_silent_replica_after_the_configured_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, mut replica) = start_with(dir.path(), &["--repl-timeout", "1"]).await;
+    replica
+        .send_many(&[
+            &["REPLCONF", "listening-port", "1"],
+            &["REPLCONF", "capa", "psync2"],
+            &["PSYNC", "?", "-1"],
+        ])
+        .await;
+    replica.read_until(b"FULLRESYNC").await;
+    let start = std::time::Instant::now();
+    // Fails if the connection stays open for 10 seconds.
+    let _ = replica.read_to_close().await;
+    // Closed by the timeout, not at once.
+    assert!(start.elapsed() >= Duration::from_millis(500));
+}

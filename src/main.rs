@@ -62,6 +62,13 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)))]
     repl_ping_replica_period: Option<u64>,
 
+    /// Seconds a replica may go without taking what its leader sends, or a
+    /// leader without being heard from by its replica, before the link is
+    /// dropped, as Redis' `repl-timeout`: from 1 to `INT_MAX`, as Redis
+    /// allows.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)))]
+    repl_timeout: Option<u64>,
+
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
     io_threads: u16,
@@ -175,9 +182,15 @@ fn setup_config(args: Args) -> Result<Config> {
         args.replicaof,
     );
     config.input_limits = input_limits;
-    if let Some(period) = args.repl_ping_replica_period {
-        config.replication =
-            Rc::new(ReplicationHub::default().with_ping_period(Duration::from_secs(period)));
+    if args.repl_ping_replica_period.is_some() || args.repl_timeout.is_some() {
+        let mut hub = ReplicationHub::default();
+        if let Some(period) = args.repl_ping_replica_period {
+            hub = hub.with_ping_period(Duration::from_secs(period));
+        }
+        if let Some(timeout) = args.repl_timeout {
+            hub = hub.with_timeout(Duration::from_secs(timeout));
+        }
+        config.replication = Rc::new(hub);
     }
     Ok(config)
 }
