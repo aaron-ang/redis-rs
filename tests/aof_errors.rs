@@ -740,6 +740,33 @@ async fn a_timed_out_blpop_keeps_its_reply_when_its_del_lands_before_a_failed_wr
     client.finish().await;
 }
 
+/// With `always`, an `EXEC` whose block was written by the retry of a
+/// write pipelined after it keeps its replies when that write fails.
+#[tokio::test]
+async fn an_exec_keeps_its_replies_when_its_block_lands_before_a_failed_write() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    expired_keys(&mut client, &["e"]).await;
+    let before = sink.contents();
+
+    // A failed write leaves the AOF failing, so the next write retries.
+    sink.fail_writes(1);
+    assert_eq!(client.call(&["SET", "a", "1"]).await, err(MISCONF));
+    let written = [frame(&["SET", "a", "1"]), frame(&["DEL", "e"])].concat();
+    sink.allow(written.len());
+    client
+        .send_many(&[&["MULTI"], &["GET", "e"], &["EXEC"], &["SET", "b", "2"]])
+        .await;
+    client
+        .expect_raw(format!("+OK\r\n+QUEUED\r\n*1\r\n$-1\r\n-{MISCONF}\r\n"))
+        .await;
+    assert_eq!(sink.contents(), [before, written].concat());
+
+    sink.allow(usize::MAX);
+    client.finish().await;
+}
+
 /// With `always`, a `BLPOP` whose `DEL` failed before it blocked, but was
 /// written by a later flush, gets its element.
 #[tokio::test]

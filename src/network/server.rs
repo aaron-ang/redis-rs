@@ -96,8 +96,8 @@ impl From<Value> for Response {
 
 impl Response {
     /// Encode the reply. With `aof_error`, the AOF bytes of the commands
-    /// in EXEC that appended to it could not be made durable, so they get
-    /// the error.
+    /// in EXEC that appended to it could not be made durable, so their
+    /// replies, marked [`Response::Logged`], get the error.
     fn encode(self, out: &mut Reply, aof_error: Option<&Value>) {
         match self {
             Response::Logged(reply) => match aof_error {
@@ -439,8 +439,13 @@ impl Server {
         for (response, mark) in self.held.drain(..) {
             let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {
+                // An `EXEC`, the only command that replies `Array`: only
+                // the replies in it that appended.
+                Some(error) if unwritten && matches!(response, Response::Array(_)) => {
+                    response.encode(out, Some(error));
+                }
                 Some(error) if unwritten => out.push_value(error),
-                _ => response.encode(out, aof_error.as_ref()),
+                _ => response.encode(out, None),
             }
         }
     }
@@ -470,9 +475,9 @@ impl Server {
             self.propagate(None);
             if is_exec {
                 // An `EXEC` reply holds its commands' replies, each marked
-                // on its own. What follows the block, such as an element
-                // a `BLPOP` that ended put back, must not turn them all
-                // into the error.
+                // on its own, and waits on the block if one is. What
+                // follows the block, such as an element a `BLPOP` that
+                // ended put back, must not turn them all into the error.
                 self.log.logged = logged;
             } else if pubsub {
                 // A subscribed client's reply carries the messages queued
@@ -781,18 +786,23 @@ impl Server {
                 // What `begin_exec` sends for others, before the block,
                 // marks no reply: none of the commands below made it.
                 self.log.begin_exec(&self.config);
+                let mut any_logged = false;
                 for cmd in &commands {
                     self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
                     // Marked per command, so a failed AOF flush errors only
                     // the replies of the commands that appended to it.
                     replies.push(if self.log.logged {
+                        any_logged = true;
                         Response::Logged(Box::new(reply))
                     } else {
                         reply
                     });
                 }
-                self.log.logged = false;
+                // The `EXEC` reply waits on the block, which `end_exec`
+                // appends; if that is not written, only the marked replies
+                // in it get the error (see `release_replies`).
+                self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
                 Ok(Response::Array(replies))
