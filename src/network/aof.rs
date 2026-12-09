@@ -232,7 +232,13 @@ impl AofWriter {
         let Some(files) = &self.files else {
             bail!("this AOF writes no files, so it cannot start from an RDB");
         };
-        let seq = files.manifest.borrow().seq + 1;
+        // Its worker might still name files of the next sequence number,
+        // which another restart would then overwrite.
+        if self.restarting.get() {
+            bail!("an AOF restart is already in progress");
+        }
+        let old = files.manifest.borrow().clone();
+        let seq = old.seq + 1;
         let manifest = Manifest {
             incr: format!("{}.{seq}.incr.aof", files.name),
             base: Some(format!("{}.{seq}.base.rdb", files.name)),
@@ -251,38 +257,38 @@ impl AofWriter {
             dir: files.dir.clone(),
             name: files.name.clone(),
             manifest,
+            old: old
+                .base
+                .iter()
+                .chain([&old.incr])
+                .map(|name| files.dir.join(name))
+                .collect(),
             hold: self.restart_hold.clone(),
         })
     }
 
     /// End the restart [`begin_restart`](Self::begin_restart) began: on
-    /// success, follow the manifest [`AofRestart::run`] wrote and remove
-    /// the old files. On failure, the manifest still names the old files,
-    /// and the commands appended since went only to the new incr file,
-    /// which the next restart replaces.
+    /// success, follow the manifest [`AofRestart::run`] wrote. On failure,
+    /// the manifest still names the old files, and the commands appended
+    /// since went only to the new incr file, which the next restart
+    /// replaces.
     ///
-    /// If the directory cannot be fsynced after the manifest's rename, the
-    /// old files stay, and the fsync is retried, with writes failing as
-    /// they do while the AOF cannot be written, until it works.
+    /// If the worker could not fsync the directory after the manifest's
+    /// rename, the old files stay, and the fsync is retried, with writes
+    /// failing as they do while the AOF cannot be written, until it works.
     pub(crate) fn finish_restart(&self, restarted: &Result<RestartedAof>) {
         self.restarting.set(false);
-        let (Some(files), Ok(RestartedAof { manifest })) = (&self.files, restarted) else {
+        let (Some(files), Ok(restarted)) = (&self.files, restarted) else {
             return;
         };
-        let old = files.manifest.replace(manifest.clone());
-        // Added to any files a rename before this one still keeps, so none
-        // is left behind.
-        self.stale.borrow_mut().extend(
-            old.base
-                .iter()
-                .chain([&old.incr])
-                .map(|name| files.dir.join(name)),
-        );
-        if let Err(e) = self.finish_rename() {
-            let message = strerror(&e);
+        files.manifest.replace(restarted.manifest.clone());
+        if let Some((message, old)) = &restarted.unsynced {
             eprintln!("Cannot fsync the AOF directory after its rewrite: {message}");
+            // Added to any files a rename before this one still keeps, so
+            // none is left behind.
+            self.stale.borrow_mut().extend(old.iter().cloned());
             // Retried as a failed write is, until it succeeds.
-            *self.error.borrow_mut() = Some(message);
+            *self.error.borrow_mut() = Some(message.clone());
         }
     }
 
@@ -485,6 +491,9 @@ pub(crate) struct AofRestart {
     name: String,
     /// The manifest that names the new base and incr file.
     manifest: Manifest,
+    /// The files the old manifest names, to remove once the new one is
+    /// durable.
+    old: Vec<PathBuf>,
     hold: Option<Arc<Mutex<()>>>,
 }
 
@@ -493,8 +502,9 @@ impl AofRestart {
     /// the new incr file in the manifest. The base is fsynced, and so is
     /// the directory that holds both new files, before the manifest names
     /// them, and the manifest is replaced by a rename, so a crash leaves
-    /// either the old AOF or the new one. It blocks on the disk, so run it
-    /// off the command thread.
+    /// either the old AOF or the new one. Once the directory is fsynced
+    /// again, making the rename durable, the old files are removed. It
+    /// blocks on the disk, so run it off the command thread.
     ///
     /// # Errors
     /// Returns an error if the new files cannot be written; the manifest
@@ -508,6 +518,7 @@ impl AofRestart {
             dir,
             name,
             manifest,
+            old,
             hold: _,
         } = self;
         let rdb = snapshot.into_rdb(&AtomicBool::new(false))?;
@@ -519,13 +530,29 @@ impl AofRestart {
             &format!("{name}.manifest"),
             manifest.encode().as_bytes(),
         )?;
-        Ok(RestartedAof { manifest })
+        // The manifest names the new files from here, so the restart has
+        // succeeded even if the rename is not durable yet.
+        let unsynced = match sync_dir(&dir) {
+            Ok(()) => {
+                for path in &old {
+                    if let Err(e) = fs::remove_file(path) {
+                        eprintln!("Cannot remove the old AOF file {}: {e}", path.display());
+                    }
+                }
+                None
+            }
+            Err(e) => Some((strerror(&e), old)),
+        };
+        Ok(RestartedAof { manifest, unsynced })
     }
 }
 
 /// What an [`AofRestart`] wrote, for [`AofWriter::finish_restart`].
 pub(crate) struct RestartedAof {
     manifest: Manifest,
+    /// Why the directory could not be fsynced after the manifest's
+    /// rename, if it could not, and the old files kept until it is.
+    unsynced: Option<(String, Vec<PathBuf>)>,
 }
 
 /// Write as much of `buf` as `file` takes, returning how many bytes were

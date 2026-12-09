@@ -1929,7 +1929,8 @@ async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
     );
     let first = encode(&["SET", "foo", "bar"]);
     // Acknowledged while the restart waits.
-    drop(full_resync(&leader, &first).await);
+    let synced = timeout(Duration::from_secs(5), full_resync(&leader, &first)).await;
+    drop(synced.expect("the replica syncs"));
     // The link is down, and the restart still waits.
     let mut replica = Client::connect(replica_port).await;
     wait_for_link_status(&mut replica, "master_link_status:down").await;
