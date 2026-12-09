@@ -1,9 +1,12 @@
 mod common;
 
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
+use redis_rs::{AofSink, AofWriter, AppendFsync};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
@@ -660,6 +663,128 @@ async fn a_replica_joining_a_snapshot_gets_a_transaction_wrapped() {
     joiner.read_until(&expected).await;
     assert_eq!(info_field(&mut client, "rdb_saves").await, "1");
     client.finish().await;
+}
+
+/// An AOF whose writes wait while `gate` is held, stalling the server's
+/// command thread, and count how many have started.
+#[derive(Clone, Default)]
+struct GatedSink {
+    gate: Arc<Mutex<()>>,
+    writes: Arc<AtomicUsize>,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Write for GatedSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        drop(self.gate.lock().unwrap());
+        self.bytes.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl AofSink for GatedSink {
+    fn sync_data(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Clients served from one key that have gone before reading their
+/// replies leave the list as it was, in order, on the leader and on its
+/// replica. The leader is stalled in an AOF write while a push arrives and
+/// they close, so it serves them before it sees them go, and puts their
+/// elements back, unless it already knows they are gone and serves no one.
+#[tokio::test]
+// The lock is what holds up the leader, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
+    let sink = GatedSink::default();
+    let leader_port = common::start_server_with_aof({
+        let sink = sink.clone();
+        move || AofWriter::with_sink(sink, AppendFsync::No)
+    });
+    let replica_port = common::start_server(Some(leader_port));
+    let mut writer = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(writer.call(&["SET", "warmup", "1"]).await, ok());
+    wait_for_key(&mut replica, "warmup").await;
+
+    let mut waiters = Vec::new();
+    for _ in 0..3 {
+        let mut waiter = Client::connect(leader_port).await;
+        assert_eq!(waiter.call(&["PING"]).await, simple("PONG"));
+        waiter.send(&["BLPOP", "k", "0"]).await;
+        sleep(Duration::from_millis(50)).await;
+        waiters.push(waiter);
+    }
+
+    let mut pusher = Client::connect(leader_port).await;
+    assert_eq!(pusher.call(&["PING"]).await, simple("PONG"));
+    let held = sink.gate.lock().unwrap();
+    let started = sink.writes.load(Ordering::SeqCst);
+    writer.send(&["SET", "g", "1"]).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink.writes.load(Ordering::SeqCst) == started {
+        assert!(Instant::now() < deadline, "the SET never reached the AOF");
+        sleep(Duration::from_millis(5)).await;
+    }
+    // While the server waits on the AOF, the push arrives, then the
+    // waiters close: it runs the push before it finds them gone.
+    pusher.send(&["RPUSH", "k", "a", "b", "c", "d"]).await;
+    sleep(Duration::from_millis(50)).await;
+    drop(waiters);
+    sleep(Duration::from_millis(50)).await;
+    drop(held);
+    assert_eq!(writer.reply().await, ok());
+    assert_eq!(pusher.reply().await, int(4));
+
+    // Written after every element went back: the waiters, served by the
+    // push, ran before the server read anything else.
+    assert_eq!(writer.call(&["SET", "after", "1"]).await, ok());
+    wait_for_key(&mut replica, "after").await;
+    let list = writer.call(&["LRANGE", "k", "0", "-1"]).await;
+    assert_eq!(replica.call(&["LRANGE", "k", "0", "-1"]).await, list);
+    let Value::Array(elements) = &list else {
+        panic!("{list:?}");
+    };
+    let mut in_order = ["a", "b", "c", "d"].map(bulk).into_iter();
+    let io_threads = std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().unwrap());
+    if io_threads <= 1 {
+        assert_eq!(elements, &in_order.collect::<Vec<_>>());
+        // They went back in the order they were served, each one behind
+        // those before it, in a block the AOF loader keeps or drops whole.
+        let mut returns = encode(&["LPUSH", "k", "a"]);
+        returns.extend(encode(&["MULTI"]));
+        returns.extend(encode(&["LPOP", "k", "1"]));
+        returns.extend(encode(&["LPUSH", "k", "b", "a"]));
+        returns.extend(encode(&["EXEC"]));
+        returns.extend(encode(&["MULTI"]));
+        returns.extend(encode(&["LPOP", "k", "2"]));
+        returns.extend(encode(&["LPUSH", "k", "c", "b", "a"]));
+        returns.extend(encode(&["EXEC"]));
+        let aof = sink.bytes.lock().unwrap().clone();
+        assert!(
+            aof.windows(returns.len()).any(|w| w == returns),
+            "{}",
+            String::from_utf8_lossy(&aof)
+        );
+    } else {
+        // News of a close crosses from an I/O thread, so a client may take
+        // its element before the server knows it is gone; the reply is
+        // lost, as in Redis. The elements put back keep their order.
+        assert!(
+            elements.iter().all(|e| in_order.any(|p| p == *e)),
+            "{list:?}"
+        );
+        assert_eq!(elements.last(), Some(&bulk("d")));
+    }
+    for client in [writer, pusher, replica] {
+        client.finish().await;
+    }
 }
 
 #[tokio::test]

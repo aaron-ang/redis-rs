@@ -203,23 +203,26 @@ impl Queue<Batch> {
     /// Also completes once the peer has sent too much beyond the running
     /// batch, as `Connection::closed` does. Cancel-safe.
     async fn gone(&self) {
-        let lost = |batch: &Batch| {
-            batch
-                .as_ref()
-                .is_err_and(|e| e.downcast_ref::<ParseError>().is_none())
-        };
         poll_fn(|cx| {
-            if self.closed.get()
-                || self.hung_up.get()
-                || self.full.get()
-                || self.items.borrow().iter().any(lost)
-            {
+            if self.has_gone() || self.full.get() {
                 return Poll::Ready(());
             }
             self.signal.register(cx.waker());
             Poll::Pending
         })
         .await;
+    }
+
+    /// Whether the peer has gone, as for [`Queue::gone`]. Unlike the queue
+    /// being full, which can clear, this stays true until the connection
+    /// takes the failed read, which a blocked command does not do.
+    fn has_gone(&self) -> bool {
+        let lost = |batch: &Batch| {
+            batch
+                .as_ref()
+                .is_err_and(|e| e.downcast_ref::<ParseError>().is_none())
+        };
+        self.closed.get() || self.hung_up.get() || self.items.borrow().iter().any(lost)
     }
 }
 
@@ -560,6 +563,20 @@ impl ClientConn {
         match self {
             ClientConn::Direct(conn) => conn.set_queued(bytes),
             ClientConn::Threaded(conn) => conn.queued.store(bytes, Ordering::Relaxed),
+        }
+    }
+
+    /// A check of whether the peer is known to have gone, without waiting,
+    /// for a blocked command to skip a client that `closed` is about to
+    /// end. On the threaded path the I/O thread has said so; a direct
+    /// connection finds out only by reading, so the check says no.
+    pub fn gone_check(&self) -> Box<dyn Fn() -> bool> {
+        match self {
+            ClientConn::Direct(_) => Box::new(|| false),
+            ClientConn::Threaded(conn) => {
+                let batches = Rc::clone(&conn.batches);
+                Box::new(move || batches.has_gone())
+            }
         }
     }
 
