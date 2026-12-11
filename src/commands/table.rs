@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 107] = [
+pub(super) static COMMANDS: [CommandSpec; 109] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -3878,6 +3878,38 @@ pub(super) static COMMANDS: [CommandSpec; 107] = [
         },
     },
     CommandSpec {
+        name: "lolwut",
+        arity: -1,
+        flags: &["readonly", "fast"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["read", "fast"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Displays computer art and the Redis version"),
+            since: Some("5.0.0"),
+            group: "server",
+            complexity: None,
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "version",
+                    kind: "integer",
+                    display_text: Some("version"),
+                    token: Some("VERSION"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "lpop",
         arity: -2,
         flags: &["write", "fast"],
@@ -4187,6 +4219,29 @@ pub(super) static COMMANDS: [CommandSpec; 107] = [
                     ..Arg::NONE
                 },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "monitor",
+        arity: 1,
+        flags: &["admin", "noscript", "loading", "stale"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["admin", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Listens for all requests received by the server in real-time."),
+            since: Some("1.0.0"),
+            group: "server",
+            complexity: None,
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {

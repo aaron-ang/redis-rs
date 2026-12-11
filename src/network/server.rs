@@ -38,8 +38,9 @@ use super::connection::{ClientState, Connection};
 use super::dump::{handle_dump, handle_restore, Propagate};
 use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use super::io_threads::{clock, ClientConn, IoThreads};
+use super::lolwut::lolwut;
 use super::migrate::handle_migrate;
-use super::pubsub::{Event, Subscriber};
+use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::replication::{ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
@@ -49,7 +50,9 @@ use super::sort::handle_sort;
 
 mod connection_commands;
 
-use connection_commands::{allowed_when_subscribed, full_name, ReplyMode};
+use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
+
+mod monitor;
 
 mod strings;
 
@@ -176,6 +179,17 @@ pub struct Server {
     /// The replica this connection feeds, once it is one, for `CLIENT
     /// KILL` to drop.
     replica_id: Option<usize>,
+    /// Set while the client is in `MONITOR` mode.
+    monitor: Option<Monitor>,
+}
+
+/// The output waiting for a client, as a subscriber or as a monitor: one
+/// that is both has one, which both share.
+fn queued_output<'a>(mode: &'a ClientMode, monitor: Option<&'a Monitor>) -> Option<&'a Output> {
+    match mode {
+        ClientMode::Subscribed { subscriber } => Some(subscriber),
+        _ => monitor.map(|monitor| &**monitor),
+    }
 }
 
 /// Aborts a task once dropped, so it ends with the scope that started it.
@@ -329,6 +343,7 @@ impl Server {
             reply_mode: ReplyMode::default(),
             refused: None,
             replica_id: None,
+            monitor: None,
         }
     }
 
@@ -338,11 +353,11 @@ impl Server {
         eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let reply = Value::Error(format!("ERR {parse_error}"));
-            if let ClientMode::Subscribed { subscriber } = &self.mode {
+            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
                 // Its limit still closes a subscriber that does not read.
                 tokio::select! {
                     _ = self.conn.write_value(&reply) => {}
-                    () = subscriber.closed() => self.conn.abort(),
+                    () = output.closed() => self.conn.abort(),
                 }
             } else {
                 let _ = self.conn.write_value(&reply).await;
@@ -384,6 +399,7 @@ impl Server {
     async fn drop_killed(&mut self) {
         eprintln!("Client {} killed", self.client.id);
         self.hung_up = true;
+        self.stop_monitoring();
         if let Some(id) = self.replica_id.take() {
             self.config.replication.unregister(id);
         }
@@ -448,10 +464,11 @@ impl Server {
     async fn serve_requests(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
-            let read = if let ClientMode::Subscribed { subscriber } = &self.mode {
-                // Also forward messages from subscribed channels.
+            let read = if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+                // Also forward messages from subscribed channels, and
+                // the commands a monitor sees.
                 tokio::select! {
-                    event = subscriber.next() => {
+                    event = output.next() => {
                         // Handed over without waiting, so requests are
                         // still read while the socket takes them.
                         if !self.forward_messages(&event)? {
@@ -537,9 +554,13 @@ impl Server {
                 }
                 if self.client.has(flag::CLOSE_AFTER_REPLY) {
                     // As Redis' `CLIENT_CLOSE_AFTER_REPLY`: the requests
-                    // after are not run.
+                    // after are not run, and a monitor is sent nothing
+                    // more.
                     break;
                 }
+                // `hold` has moved a `CLIENT REPLY SKIP` on.
+                self.mute_monitor();
+                self.hold_monitored();
             }
             self.client.end_batch();
             self.release_replies(&mut out);
@@ -556,10 +577,10 @@ impl Server {
                 // Dropping the connection sends what is queued, then closes it.
                 return Ok(());
             }
-            if let ClientMode::Subscribed { subscriber } = &self.mode {
-                subscriber.replies_written();
+            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+                output.replies_written();
                 // As Redis checks the limit once it adds replies.
-                if subscriber.check() {
+                if output.check() {
                     self.forward_messages(&Event::Closed)?;
                     return Ok(());
                 }
@@ -569,17 +590,17 @@ impl Server {
         Ok(())
     }
 
-    /// Hand the messages waiting for this subscriber to the connection,
-    /// which writes them without waiting, unless `event` closes it, as
-    /// passing its output limit does. Return whether the connection stays
-    /// open.
+    /// Hand the messages waiting for this subscriber or monitor to the
+    /// connection, which writes them without waiting, unless `event`
+    /// closes it, as passing its output limit does. Return whether the
+    /// connection stays open.
     fn forward_messages(&mut self, event: &Event) -> Result<bool> {
-        let ClientMode::Subscribed { subscriber } = &self.mode else {
+        let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) else {
             return Ok(true);
         };
         if let Event::Ready = event {
-            if !subscriber.is_closed() {
-                let messages = subscriber.take();
+            if !output.is_closed() {
+                let messages = output.take();
                 if !messages.is_empty() {
                     self.conn.write_now(&messages)?;
                 }
@@ -645,7 +666,13 @@ impl Server {
                     .await
                     .map_err(|e| name_arity_error(e, command, args))
                 }
-                Err(e) => Err(self.reject(Some(command), e)),
+                Err(e) => {
+                    // As Redis' `execCommandAbort` shows a refused `EXEC`.
+                    if command == Command::Exec {
+                        self.feed_monitors(command, request);
+                    }
+                    Err(self.reject(Some(command), e))
+                }
             },
             Err(e) => Err(self.reject(None, e)),
         };
@@ -711,11 +738,30 @@ impl Server {
             bail!(RedisError::CommandWithoutSubscribe(command))
         }
 
+        if self.refused_to_monitor(command, args) {
+            // As Redis refuses a write for the disk or a read-only replica
+            // first.
+            let error = self
+                .check_writable(command)
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("ERR Replica can't interact with the keyspace"));
+            return Err(self.reject(Some(command), error));
+        }
+
         // As in Redis, `QUIT` and `RESET` run at once inside `MULTI`.
         if matches!(self.mode, ClientMode::Transaction { .. })
             && !matches!(command, Command::Quit | Command::Reset)
         {
-            return self.process_transaction(command, request).await;
+            // Monitors see the commands that run, not those queued.
+            let runs = matches!(
+                command,
+                Command::Exec | Command::Discard | Command::Multi | Command::Watch
+            );
+            let response = self.process_transaction(command, request).await;
+            if runs {
+                self.feed_monitors(command, request);
+            }
+            return response;
         }
 
         self.writable(command)?;
@@ -734,6 +780,12 @@ impl Server {
             if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
                 bail!(e);
             }
+        }
+
+        // As Redis shows a command that blocks once, as it starts to.
+        let blocks = command.may_block();
+        if blocks {
+            self.feed_monitors(command, request);
         }
 
         // What to send to replicas and the AOF: the request as received, by default.
@@ -827,6 +879,7 @@ impl Server {
                 Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
                 Command::LLen => self.handle_llen(args)?.into(),
+                Command::Lolwut => Value::BufBulk(lolwut(args)?).into(),
                 Command::LPop => {
                     // Checked only here: replaying an older AOF or leader
                     // applies an LPOP whose extra arguments were ignored.
@@ -852,6 +905,7 @@ impl Server {
                         .then(|| Cow::Owned(del_frame(&migrated.deleted)));
                     migrated.reply.into()
                 }
+                Command::Monitor => self.handle_monitor()?,
                 Command::Move => {
                     let moved = self.handle_move(args)?;
                     // As in Redis, a key not moved is not propagated.
@@ -1014,6 +1068,10 @@ impl Server {
             })
         }
         .await;
+        // Whether it failed or not, with the database it left selected.
+        if !blocks {
+            self.feed_monitors(command, request);
+        }
 
         self.propagate(propagate.as_deref().filter(|_| response.is_ok()));
         // With `appendfsync always`, what writes appended, this client's
@@ -1630,6 +1688,10 @@ impl Server {
     }
 
     fn handle_psync(&self, args: &[Bytes]) -> Result<Response> {
+        // As Redis ignores it from a monitor, which it marks a replica.
+        if self.monitor.is_some() {
+            return Ok(no_reply());
+        }
         self.check_syncable()?;
         Ok(Response::Replicate(Psync {
             replid: args.bulk(0)?.to_owned(),
@@ -1643,6 +1705,10 @@ impl Server {
 
     // SYNC
     fn handle_sync(&self) -> Result<Response> {
+        // As Redis ignores it from a monitor, which it marks a replica.
+        if self.monitor.is_some() {
+            return Ok(no_reply());
+        }
         self.check_syncable()?;
         Ok(Response::Replicate(Psync {
             replid: "?".to_owned(),
@@ -1857,6 +1923,7 @@ impl Server {
             let subscriber = Subscriber::new(
                 Rc::clone(&self.config.pubsub),
                 Some(self.conn.unwritten_check()),
+                self.monitor.as_deref(),
             );
             self.mode = ClientMode::Subscribed { subscriber };
         }
