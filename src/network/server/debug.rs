@@ -238,9 +238,16 @@ impl Server {
             debug_protocol(&args[1])?
         } else if is("sleep") && words == 3 {
             let seconds = strtod_prefix(&args[1]);
-            if seconds.is_finite() && seconds > 0.0 {
-                // As in Redis, the whole server stops.
-                std::thread::sleep(Duration::from_secs_f64(seconds));
+            // As in Redis, the whole server stops, for the time in whole
+            // microseconds. A time whose microseconds overflow a 64-bit
+            // integer does not sleep, as Redis on x86-64, where the
+            // conversion gives a negative time that `nanosleep` refuses.
+            #[allow(clippy::cast_precision_loss)]
+            let limit = i64::MAX as f64;
+            let micros = seconds * 1e6;
+            if micros > 0.0 && micros < limit {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                std::thread::sleep(Duration::from_micros(micros as u64));
             }
             Value::String("OK".into())
         } else if (is("set-active-expire") || is("leak")) && words == 3 {
@@ -326,8 +333,15 @@ impl Server {
     fn debug_loadaof(&self) -> Result<Value> {
         let config = &self.config;
         if let Some(aof) = &config.aof {
-            // An error here is the AOF failing, which the reload shows.
+            // Unlike Redis, the dataset stays while the files on disk lack
+            // writes it holds: they are buffered, as the AOF is failing, or
+            // the new files of a restart are not yet named by the manifest.
+            // Loading the files then would lose those writes.
             let _ = aof.flush();
+            if aof.restarting() || !aof.is_written(aof.appended()) {
+                eprintln!("DEBUG LOADAOF refused: the AOF files on disk lack buffered writes");
+                bail!(LOADAOF_FAILED);
+            }
         }
         config.dbs.flush(false);
         let loaded =
@@ -423,12 +437,53 @@ fn positive(arg: &[u8]) -> Result<u64> {
 /// The number at the start of `arg`, or 0 if none, as C's `strtod` reads
 /// it.
 fn strtod_prefix(arg: &[u8]) -> f64 {
-    let text = String::from_utf8_lossy(arg);
-    let text = text.trim_start();
-    (1..=text.len())
-        .rev()
-        .filter(|&end| text.is_char_boundary(end))
-        .find_map(|end| text[..end].parse::<f64>().ok())
+    let start = arg
+        .iter()
+        // C's `isspace`, which also counts the vertical tab.
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+        .unwrap_or(arg.len());
+    let text = &arg[start..];
+    let sign = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let rest = &text[sign..];
+    let starts_with =
+        |word: &[u8]| rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word);
+    // The longest number at the start, found in one pass.
+    let end = if starts_with(b"infinity") {
+        sign + 8
+    } else if starts_with(b"inf") || starts_with(b"nan") {
+        sign + 3
+    } else {
+        let digits = |from: usize| {
+            text[from..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count()
+        };
+        let whole = digits(sign);
+        let mut end = sign + whole;
+        let mut mantissa = whole;
+        if text.get(end) == Some(&b'.') {
+            let fraction = digits(end + 1);
+            mantissa += fraction;
+            if mantissa > 0 {
+                end += 1 + fraction;
+            }
+        }
+        if mantissa == 0 {
+            return 0.0;
+        }
+        if matches!(text.get(end), Some(b'e' | b'E')) {
+            let exp_sign = usize::from(matches!(text.get(end + 1), Some(b'+' | b'-')));
+            let exponent = digits(end + 1 + exp_sign);
+            if exponent > 0 {
+                end += 1 + exp_sign + exponent;
+            }
+        }
+        end
+    };
+    std::str::from_utf8(&text[..end])
+        .ok()
+        .and_then(|number| number.parse().ok())
         .unwrap_or(0.0)
 }
 
@@ -464,6 +519,26 @@ mod tests {
         assert!(strtod_prefix(b"x").abs() < f64::EPSILON);
         assert!(strtod_prefix(b"").abs() < f64::EPSILON);
         assert!(strtod_prefix(b"-1") < 0.0);
+        assert!((strtod_prefix(b"\x0b\x0c5") - 5.0).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b"1e3x") - 1000.0).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b"2e") - 2.0).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b"3e+") - 3.0).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b".5") - 0.5).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b"5.") - 5.0).abs() < f64::EPSILON);
+        assert!(strtod_prefix(b".").abs() < f64::EPSILON);
+        assert!(strtod_prefix(b"-.e1").abs() < f64::EPSILON);
+        assert!(strtod_prefix(b"InFinityx").is_infinite());
+        assert!(strtod_prefix(b"-inf").is_infinite());
+        assert!(strtod_prefix(b"nan").is_nan());
+    }
+
+    #[test]
+    fn sleep_reads_a_long_argument_in_one_pass() {
+        let n = 1_000_000;
+        let arg = format!("0.{}{}", "0".repeat(n), "x".repeat(n));
+        let start = std::time::Instant::now();
+        assert!(strtod_prefix(arg.as_bytes()).abs() < f64::EPSILON);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

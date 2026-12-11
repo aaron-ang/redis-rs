@@ -829,13 +829,14 @@ impl Store {
     /// Returns an error, changing nothing, if a key is in both and
     /// `replace` is not set: Redis' loader stops on a duplicate key.
     ///
-    /// Only the watched keys loaded count as modified: the others did not
-    /// change.
+    /// Only the keys loaded count as modified, for watchers, waiters and
+    /// popped elements, and as just accessed: the others did not change.
     pub(super) fn merge_entries(
         &self,
         loaded: HashMap<String, Entry>,
         replace: bool,
     ) -> Result<()> {
+        let mut keys = Vec::with_capacity(loaded.len());
         {
             let mut entries = self.entries.borrow_mut();
             if !replace {
@@ -843,9 +844,12 @@ impl Store {
                     bail!("duplicate key '{key}' in database {}", self.index);
                 }
             }
+            let clock = self.lru_clock();
             let mut replaced = Vec::new();
             for (key, entry) in loaded {
                 self.touch_watchers(&key, false);
+                entry.touch(clock);
+                keys.push(key.clone());
                 if let Some(old) = entries.insert(Key::from(key), entry) {
                     replaced.push(old.value);
                 }
@@ -855,7 +859,12 @@ impl Store {
                 self.free_value(value);
             }
         }
-        self.after_load();
+        self.track_loaded_idmp_keys();
+        self.changed();
+        for key in &keys {
+            self.list_changed(key);
+        }
+        self.wake_waiters_on(&keys);
         Ok(())
     }
 
@@ -894,6 +903,23 @@ impl Store {
         let keys: Vec<String> = self.stream_waiters.borrow().keys().cloned().collect();
         for key in keys {
             self.notify_stream_waiters(&key);
+        }
+        self.serve_blocked_streams();
+    }
+
+    /// Wake readers blocked on `keys`, which were just loaded over the
+    /// dataset, as Redis' `dbAdd` signals each key it loads as ready.
+    fn wake_waiters_on(&self, keys: &[String]) {
+        for key in keys {
+            if self.list_waiters.borrow().contains_key(key.as_str()) {
+                self.mark_list_ready(key);
+            }
+        }
+        self.serve_blocked_lists();
+        for key in keys {
+            if self.stream_waiters.borrow().contains_key(key.as_str()) {
+                self.notify_stream_waiters(key);
+            }
         }
         self.serve_blocked_streams();
     }

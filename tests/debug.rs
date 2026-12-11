@@ -510,3 +510,80 @@ async fn a_merge_modifies_only_the_watched_keys_it_loads() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_merge_keeps_the_idle_time_of_the_keys_it_does_not_load() {
+    let dir = tempdir().unwrap();
+    let port = start_debug_server(dir.path().to_owned());
+    let mut c = Client::connect(port).await;
+    check(
+        &mut c,
+        &[
+            (&["set", "loaded", "1"], ok()),
+            (&["debug", "reload"], ok()),
+            (&["set", "untouched", "u"], ok()),
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    check(
+        &mut c,
+        &[
+            (&["debug", "reload", "nosave", "noflush", "merge"], ok()),
+            (&["object", "idletime", "loaded"], int(0)),
+        ],
+    )
+    .await;
+    let Value::Integer(idle) = c.call(&["object", "idletime", "untouched"]).await else {
+        panic!("OBJECT IDLETIME replies with an integer");
+    };
+    assert!(idle >= 2, "{idle}");
+}
+
+#[tokio::test]
+async fn a_refusal_comes_before_a_client_pause() {
+    let port = common::start_server(None);
+    let mut pauser = Client::connect(port).await;
+    let mut c = Client::connect(port).await;
+    // As in Redis, the pause holds even `CLIENT UNPAUSE`: it ends alone.
+    assert_eq!(pauser.call(&["client", "pause", "3000", "all"]).await, ok());
+    let refused = tokio::time::timeout(Duration::from_secs(1), async {
+        (
+            c.call(&["debug", "help"]).await,
+            c.call(&["module", "load", "/x.so"]).await,
+        )
+    })
+    .await
+    .expect("the refusals do not wait for the pause");
+    assert_eq!(refused, (err(DEBUG_REFUSED), err(MODULE_REFUSED)));
+}
+
+#[tokio::test]
+async fn sleep_whose_microseconds_overflow_replies_at_once() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    // 1e13 seconds is past `i64::MAX` microseconds, but fits a `Duration`.
+    for seconds in ["1e13", "1e100"] {
+        let reply =
+            tokio::time::timeout(Duration::from_secs(2), c.call(&["debug", "sleep", seconds]))
+                .await
+                .unwrap_or_else(|_| panic!("DEBUG SLEEP {seconds} replies at once"));
+        assert_eq!(reply, ok());
+    }
+    assert_eq!(c.call(&["ping"]).await, simple("PONG"));
+}
+
+#[tokio::test]
+async fn command_info_shows_the_module_subcommands() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    for sub in ["help", "list", "load", "loadex", "unload"] {
+        let name = format!("module|{sub}");
+        let Value::Array(info) = c.call(&["command", "info", &name]).await else {
+            panic!("COMMAND INFO replies with an array");
+        };
+        let Some(Value::Array(fields)) = info.first() else {
+            panic!("{name} has no COMMAND INFO: {info:?}");
+        };
+        assert_eq!(fields.first(), Some(&bulk(&name)));
+    }
+}

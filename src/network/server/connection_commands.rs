@@ -505,6 +505,7 @@ impl Server {
             return None;
         }
         let refused = check_arity(command, args).is_err()
+            || self.check_protected(command, args).is_err()
             || (!self.authenticated && !command.spec().has_flag("no_auth"))
             || (matches!(self.mode, ClientMode::Subscribed { .. })
                 && !allowed_when_subscribed(command));
