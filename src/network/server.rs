@@ -1085,7 +1085,15 @@ impl Server {
                     bail!("Expected transaction mode")
                 };
                 let aborted = *aborted;
-                let watch_violated = self.dirty.get();
+                // As Redis' `isWatchedKeyExpired`, a key watched live that
+                // has expired since counts as changed.
+                let watch_violated = self.dirty.get()
+                    || self.watched_keys.iter().any(|(db, key)| {
+                        self.config
+                            .dbs
+                            .db(*db)
+                            .watched_key_expired(key, &self.dirty)
+                    });
                 let commands = std::mem::take(queued_commands);
                 self.mode = ClientMode::Normal;
                 self.conn.set_queued(0);
