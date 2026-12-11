@@ -1421,13 +1421,23 @@ impl Server {
         }))
     }
 
+    /// Note that this connection is replica `id` of the hub. As Redis
+    /// frees a killed replica at once, `CLIENT KILL` unregisters it from
+    /// the hub before its task runs, so `WAIT` and `INFO` stop counting it.
+    fn became_replica(&mut self, id: usize) {
+        self.replica_id = Some(id);
+        let hub = Rc::clone(&self.config.replication);
+        self.client
+            .set_unregister_replica(Box::new(move || hub.unregister(id)));
+    }
+
     /// PSYNC: continue the stream from the backlog if the replica may, or
     /// send a full resync, then stream the writes to this connection, which
     /// is now a replica, until it closes.
     async fn start_replication(&mut self, psync: &Psync) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
         if let Some((id, feed)) = hub.partial_sync(&psync.replid, psync.offset) {
-            self.replica_id = Some(id);
+            self.became_replica(id);
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
             let (_, mut writer) = self.conn.split();
@@ -1447,7 +1457,7 @@ impl Server {
             return result;
         }
         let (id, feed, snapshot) = hub.full_sync(|| self.config.dbs.snapshot());
-        self.replica_id = Some(id);
+        self.became_replica(id);
         // The ID the snapshot's offset counts in. Should it change, the hub
         // drops this replica.
         let replid = hub.replid();

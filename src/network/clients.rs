@@ -146,6 +146,8 @@ pub struct Client {
     kill: Notify,
     /// Drops the output queued for the client's socket.
     abort_output: RefCell<Option<Box<dyn Fn()>>>,
+    /// Removes the client from the replication hub, if it is a replica.
+    unregister_replica: RefCell<Option<Box<dyn Fn()>>>,
     unblock: Cell<Option<Unblock>>,
     unblock_notify: Notify,
     /// Whether the wait the client is in already has its result (see
@@ -357,7 +359,17 @@ impl Client {
         if let Some(abort) = &*self.abort_output.borrow() {
             abort();
         }
+        let unregister = self.unregister_replica.borrow_mut().take();
+        if let Some(unregister) = unregister {
+            unregister();
+        }
         self.kill.notify_one();
+    }
+
+    /// How [`kill`](Self::kill) removes a replica from the replication
+    /// hub at once, as Redis frees it, rather than when its task runs.
+    pub fn set_unregister_replica(&self, unregister: Box<dyn Fn()>) {
+        *self.unregister_replica.borrow_mut() = Some(unregister);
     }
 
     /// How [`kill`](Self::kill) drops the output queued for the socket.
@@ -630,6 +642,7 @@ impl Clients {
             killed: Cell::new(false),
             kill: Notify::new(),
             abort_output: RefCell::new(None),
+            unregister_replica: RefCell::new(None),
             unblock: Cell::new(None),
             unblock_notify: Notify::new(),
             ready_check: RefCell::new(None),

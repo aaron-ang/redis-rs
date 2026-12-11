@@ -783,3 +783,23 @@ async fn a_del_of_an_expired_key_during_a_pause_reaches_replicas() {
         sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// As Redis frees a killed replica at once, `WAIT` right after its
+/// `CLIENT KILL` no longer counts it.
+#[tokio::test]
+async fn a_killed_replica_is_not_counted_by_a_wait_after_the_kill() {
+    let leader_port = common::start_server(None);
+    let _replica_port = common::start_server(Some(leader_port));
+    let mut leader = Client::connect(leader_port).await;
+    for attempt in 0.. {
+        assert!(attempt < 100, "replica never acknowledged");
+        assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+        if leader.call(&["WAIT", "1", "100"]).await == int(1) {
+            break;
+        }
+    }
+    leader
+        .send_many(&[&["CLIENT", "KILL", "TYPE", "replica"], &["WAIT", "0", "0"]])
+        .await;
+    assert_eq!(leader.replies(2).await, [int(1), int(0)]);
+}
