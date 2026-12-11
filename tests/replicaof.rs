@@ -428,6 +428,91 @@ async fn a_promoted_replica_restarts_an_aof_left_on_the_old_dataset() {
     server.finish().await;
 }
 
+/// A leader whose AOF still holds a dataset a full resync replaced does not
+/// offer to continue its stream when it becomes a replica: the full resync
+/// it takes instead restarts its AOF.
+#[tokio::test]
+async fn a_leader_with_a_stale_aof_resyncs_in_full_as_a_replica() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "from_leader", "1"]).await, ok());
+    let aof_dir = dir.path().to_owned();
+    let port = common::start_server_with_aof(move || {
+        let (aof, _) = AofWriter::setup(
+            &aof_dir,
+            "appendonlydir",
+            "appendonly.aof",
+            AppendFsync::Always,
+        )
+        .unwrap();
+        aof
+    });
+    let mut server = Client::connect(port).await;
+
+    assert_eq!(server.call(&["SET", "own", "1"]).await, ok());
+
+    // No new AOF file can be made, so the restart after the sync fails,
+    // and keeps failing once the server is promoted.
+    let files = dir.path().join("appendonlydir");
+    let set_mode = |mode| std::fs::set_permissions(&files, PermissionsExt::from_mode(mode));
+    set_mode(0o555).unwrap();
+    if std::fs::File::create(files.join("probe")).is_ok() {
+        // Permissions bind no one here, as for root.
+        set_mode(0o755).unwrap();
+        return;
+    }
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    wait_for_value(&mut server, "from_leader", &bulk("1")).await;
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(server.call(&["SET", "promoted", "1"]).await, ok());
+
+    // Its replica, promoted, could continue its stream.
+    let other_port = common::start_server(None);
+    let mut other = Client::connect(other_port).await;
+    replicate(&mut other, port).await;
+    wait_for_value(&mut other, "promoted", &bulk("1")).await;
+    assert_eq!(other.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    let other_port = other_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &other_port]).await,
+        ok()
+    );
+    set_mode(0o755).unwrap();
+
+    // The full resync restarts the AOF, which writes a base file.
+    let has_base = || {
+        std::fs::read_dir(&files).unwrap().any(|f| {
+            f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".base.rdb")
+        })
+    };
+    for _ in 0..250 {
+        if has_base() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(has_base(), "the AOF never restarted");
+    wait_for_field(&mut server, "aof_rewrite_in_progress", "0").await;
+
+    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let mut restarted = Client::connect(restarted).await;
+    for key in ["from_leader", "promoted"] {
+        assert_eq!(restarted.call(&["GET", key]).await, bulk("1"), "{key}");
+    }
+    restarted.finish().await;
+    server.finish().await;
+}
+
 /// Clients blocked on a leader that becomes a replica are unblocked with
 /// an error, as Redis' `disconnectAllBlockedClients` does.
 #[tokio::test]

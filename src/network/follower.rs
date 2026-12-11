@@ -504,7 +504,7 @@ impl Follower {
                 self.hub.attach_to_new_leader();
                 // Until the AOF restarts from the snapshot, it holds the
                 // dataset the snapshot replaces, even if loading fails.
-                self.role.set_aof_stale(true);
+                self.role.set_aof_stale(self.aof.is_some());
                 let stream_db = self.dbs.load_rdb(&rdb)?;
                 self.hub.adopt(replid, offset);
                 // The stream starts in the database the snapshot names, as

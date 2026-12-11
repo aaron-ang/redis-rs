@@ -142,8 +142,11 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     }
     if !role.stop_following() {
         // As Redis' `replicationCacheMasterUsingMyself`: a new leader that
-        // was this server's replica may continue its stream.
-        role.set_psync_replid(Some(config.replication.replid()));
+        // was this server's replica may continue its stream. Not while the
+        // AOF still holds a dataset a full resync replaced: only another
+        // full resync restarts it once this is a replica.
+        let replid = (!role.aof_stale.get()).then(|| config.replication.replid());
+        role.set_psync_replid(replid);
     }
     for client in config.clients.all() {
         client.unblock(Unblock::RoleChange);
