@@ -335,7 +335,14 @@ impl AofWriter {
         self.selected.set(None);
         *self.file.borrow_mut() = sink;
         *self.sync.borrow_mut() = sync;
-        *self.error.borrow_mut() = None;
+        // A failed write of the old file no longer matters once it is
+        // replaced. But while an earlier restart's rename is not durable,
+        // the old files a crash may bring back are still needed, so writes
+        // stay refused, whatever error they last reported, until the
+        // directory fsync works.
+        if self.stale.borrow().is_empty() {
+            *self.error.borrow_mut() = None;
+        }
         self.restarting.set(true);
         self.unsafe_base.set(true);
         self.rename_unsynced.set(false);
@@ -1121,6 +1128,43 @@ mod tests {
         wait_until("the offset was never fsynced", || {
             writer.fsynced_offset() == 30
         });
+    }
+
+    /// A restart that begins while an earlier one's rename is not yet
+    /// durable keeps refusing writes until the directory fsync works, as
+    /// the old files a crash may bring back are still needed.
+    #[test]
+    fn a_second_restart_keeps_refusing_writes_until_the_rename_is_durable() {
+        let parent = tempfile::tempdir().unwrap();
+        let (writer, _) = AofWriter::setup(
+            parent.path(),
+            "appendonlydir",
+            "a.aof",
+            AppendFsync::EverySec,
+        )
+        .unwrap();
+        let first = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        let unsynced = Some((
+            "Input/output error".to_owned(),
+            vec![parent.path().join("gone")],
+        ));
+        writer.finish_restart(&Ok(RestartedAof {
+            manifest: first.manifest.clone(),
+            unsynced,
+        }));
+        drop(first);
+        let _second = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        // The directory fsync keeps failing: the directory is gone.
+        let dir = parent.path().join("appendonlydir");
+        fs::rename(&dir, parent.path().join("moved")).unwrap();
+        assert!(writer.check().is_err());
+
+        fs::rename(parent.path().join("moved"), &dir).unwrap();
+        assert!(writer.check().is_ok());
     }
 
     #[test]
