@@ -1116,10 +1116,13 @@ impl Store {
                 self.notify_watchers(key);
                 if !self.expired(&entry) {
                     removed += 1;
-                } else if self.expiry_mode() == ExpiryMode::Drop {
+                } else if self.expiry_mode() != ExpiryMode::Ignore {
                     // As Redis expires the key first: its `DEL` reaches
                     // replicas and the AOF even when this `DEL` removed
-                    // nothing live, and so is not propagated itself.
+                    // nothing live, and so is not propagated itself. Also
+                    // under `Hide`, which a leader takes while `CLIENT
+                    // PAUSE` holds writes, as Redis' writes delete expired
+                    // keys even then; replicas take no writes from clients.
                     self.expired_dropped(key);
                 }
                 self.free_value(entry.value);

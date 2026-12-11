@@ -9,7 +9,7 @@ use std::{
 use ahash::RandomState;
 
 use crate::data::Databases;
-use crate::network::{AofWriter, InputLimits, PubSub, ReplicaType, ReplicationHub};
+use crate::network::{AofWriter, Clients, InputLimits, PubSub, ReplicaType, ReplicationHub};
 
 const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
@@ -90,6 +90,8 @@ pub struct Config {
     pub dbs: Rc<Databases>,
     pub replication: Rc<ReplicationHub>,
     pub pubsub: Rc<PubSub>,
+    /// The connected clients, and the client pause.
+    pub clients: Rc<Clients>,
     pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
     pub aof: Option<Rc<AofWriter>>,
     pub input_limits: InputLimits,
@@ -136,6 +138,7 @@ impl Config {
             leader_heard: Arc::default(),
             replication: Rc::default(),
             pubsub: Rc::default(),
+            clients: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),
             aof: None,
             input_limits: InputLimits::default(),

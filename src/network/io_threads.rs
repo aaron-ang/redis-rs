@@ -467,9 +467,21 @@ pub struct ThreadedConn {
     unwritten: Arc<Unwritten>,
     /// See [`Connection::state`].
     state: Arc<ClientState>,
+    /// The I/O thread's number, counting the command thread as 0.
+    thread: usize,
 }
 
 impl ClientConn {
+    /// The number of the thread that reads the socket, as Redis'
+    /// `io-thread` in `CLIENT LIST`: 0 for the command thread.
+    #[must_use]
+    pub fn io_thread(&self) -> usize {
+        match self {
+            ClientConn::Direct(_) => 0,
+            ClientConn::Threaded(conn) => conn.thread,
+        }
+    }
+
     /// See [`Connection::read_requests`]. Cancel-safe.
     ///
     /// # Errors
@@ -883,6 +895,7 @@ impl IoThreads {
             link: Rc::clone(link),
             unwritten,
             state,
+            thread: i + 1,
         }))
     }
 }

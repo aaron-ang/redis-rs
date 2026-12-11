@@ -158,6 +158,12 @@ impl Databases {
         self.shared.expiry_mode.replace(mode)
     }
 
+    /// How every database treats expired keys.
+    #[must_use]
+    pub fn expiry_mode(&self) -> ExpiryMode {
+        self.shared.expiry_mode.get()
+    }
+
     /// Drop expired IDMP IIDs in every database (see
     /// [`Store::expire_idmp`]).
     pub fn expire_idmp(&self, now_ms: u64) {

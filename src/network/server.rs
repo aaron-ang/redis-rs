@@ -32,6 +32,7 @@ use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 use super::aof::{AofWriter, AppendFsync};
 use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
 use super::block::Block;
+use super::clients::{flag, Blocked, Client, Peer, Unblock};
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
 use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
@@ -41,6 +42,10 @@ use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
+
+mod connection_commands;
+
+use connection_commands::{allowed_when_subscribed, full_name, ReplyMode};
 
 /// How often a replica waiting for its snapshot is sent a newline, as
 /// Redis' replication cron does while it prepares one. More often under a
@@ -155,6 +160,13 @@ pub struct Server {
     /// it while a command waited, or it queued more than the query buffer
     /// limit in `MULTI`.
     hung_up: bool,
+    /// This client in the registry `CLIENT LIST` shows.
+    client: Rc<Client>,
+    /// What `CLIENT REPLY` set.
+    reply_mode: ReplyMode,
+    /// The replica this connection feeds, once it is one, for `CLIENT
+    /// KILL` to drop.
+    replica_id: Option<usize>,
 }
 
 /// Aborts a task once dropped, so it ends with the scope that started it.
@@ -218,6 +230,13 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     loop {
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
+        let peer = Peer {
+            addr: addr.to_string(),
+            laddr: stream
+                .local_addr()
+                .map_or_else(|_| String::new(), |a| a.to_string()),
+            fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
+        };
         // Like Redis: a reply must not wait for the ACK of the previous one.
         if let Err(e) = stream.set_nodelay(true) {
             eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
@@ -247,7 +266,7 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         };
         let config = config.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = Server::new(config, conn).handle_conn().await {
+            if let Err(e) = Server::new(config, conn, peer).handle_conn().await {
                 eprintln!("Error handling connection: {e:?}");
             }
         });
@@ -255,9 +274,14 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
 }
 
 impl Server {
+    /// A server for one client connection, added to the registry
+    /// `CLIENT LIST` shows until it drops.
     #[must_use]
-    pub fn new(config: Config, conn: ClientConn) -> Self {
+    pub fn new(config: Config, conn: ClientConn, peer: Peer) -> Self {
         let authenticated = conn.state().authenticated();
+        let client = config
+            .clients
+            .register(peer, conn.io_thread(), conn.unwritten_check());
         Server {
             config,
             conn,
@@ -265,12 +289,15 @@ impl Server {
             authenticated,
             db: Cell::new(0),
             watched_keys: Vec::new(),
-            dirty: Rc::default(),
+            dirty: Rc::clone(&client.dirty),
             response_buf: Reply::default(),
             held: Vec::new(),
             log: Log::default(),
             in_exec: false,
             hung_up: false,
+            client,
+            reply_mode: ReplyMode::default(),
+            replica_id: None,
         }
     }
 
@@ -299,9 +326,58 @@ impl Server {
         self.dirty.set(false);
     }
 
+    /// Serve the client until it closes, or is killed by `CLIENT KILL`.
+    ///
     /// # Errors
     /// Returns an error if the TCP connection fails.
     pub async fn handle_conn(&mut self) -> Result<()> {
+        let client = Rc::clone(&self.client);
+        let result = tokio::select! {
+            result = self.serve_requests() => result,
+            () = client.killed() => Ok(()),
+        };
+        if client.is_killed() {
+            self.drop_killed().await;
+        }
+        result
+    }
+
+    /// Close a client `CLIENT KILL` named, as Redis frees it: what it was
+    /// waiting for is dropped, without a reply, and what is queued for its
+    /// socket is not sent. A wait it was in is dropped first, so an element
+    /// its `BLPOP` put back is propagated as when a client hangs up.
+    async fn drop_killed(&mut self) {
+        eprintln!("Client {} killed", self.client.id);
+        self.hung_up = true;
+        if let Some(id) = self.replica_id.take() {
+            self.config.replication.unregister(id);
+        }
+        self.settle_hang_up().await;
+        self.conn.abort();
+    }
+
+    /// Note the request as the client's running command, for `CLIENT LIST`,
+    /// with `unrun` bytes of the batch left in its query buffer.
+    fn start_request(&self, known: Option<Command>, request: &Request, unrun: usize) {
+        let argv_mem = request.name().len() + request.args().iter().map(Bytes::len).sum::<usize>();
+        self.client
+            .start_command(full_name(known, request.args()), argv_mem, unrun);
+    }
+
+    /// As in Redis, a client that is gone, or is dropped for its query
+    /// buffer, gets no replies, and the requests it sent after are not
+    /// run. Replies before a blocking command are sent before it runs.
+    async fn settle_hang_up(&mut self) {
+        self.propagate_returns().await;
+        if let Some(aof) = &self.config.aof {
+            // An element it put back, already visible to other clients,
+            // must not wait for a later write to be logged. Nobody is left
+            // to hear of a failure.
+            let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
+        }
+    }
+
+    async fn serve_requests(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
             let read = if let ClientMode::Subscribed { subscriber } = &self.mode {
@@ -320,10 +396,14 @@ impl Server {
             } else {
                 self.conn.read_requests(&mut requests).await
             };
-            if let Err(e) = read {
-                self.report_read_error(&e).await;
-                break;
-            }
+            let consumed = match read {
+                Ok(consumed) => consumed,
+                Err(e) => {
+                    self.report_read_error(&e).await;
+                    break;
+                }
+            };
+            self.client.batch_read(requests.len(), consumed);
             // Messages published before these requests were read go first,
             // as Redis has already added them to the client's output.
             if !self.forward_messages(&Event::Ready)? {
@@ -335,27 +415,34 @@ impl Server {
                     .prefetch_strings(requests.iter().filter_map(get_key));
             }
             let mut out = std::mem::take(&mut self.response_buf);
+            let mut unrun: usize = requests.iter().map(|r| r.raw().len()).sum();
             for request in &requests {
                 let command = extract_command(request);
-                if !self.held.is_empty() && command.as_ref().is_ok_and(|c| c.may_block()) {
-                    // Earlier pipelined replies must not wait for this one.
+                let known = command.as_ref().ok().copied();
+                self.start_request(known, request, unrun);
+                unrun -= request.raw().len();
+                let paused = self.paused(known, request);
+                if (!self.held.is_empty() || self.log.aof_owed > 0)
+                    && (paused.is_some() || command.as_ref().is_ok_and(|c| c.may_block()))
+                {
+                    // Earlier pipelined replies must not wait for this one,
+                    // nor earlier writes for the AOF, even with their
+                    // replies dropped by `CLIENT REPLY`.
                     self.release_replies(&mut out);
+                    self.client.replied(out.len());
                     self.conn.write_reply(&mut out).await?;
+                }
+                if let Some(may_replicate) = paused {
+                    if !self.wait_for_pause(may_replicate).await {
+                        self.settle_hang_up().await;
+                        return Ok(());
+                    }
                 }
                 self.log.logged = false;
                 let response = self.execute(command, request).await;
+                self.after_command(known);
                 if self.hung_up {
-                    // As in Redis, a client that is gone, or is dropped
-                    // for its query buffer, gets no replies, and the
-                    // requests it sent after are not run. Replies
-                    // before a blocking command are sent before it runs.
-                    self.propagate_returns().await;
-                    if let Some(aof) = &self.config.aof {
-                        // An element it put back, already visible to other
-                        // clients, must not wait for a later write to be
-                        // logged. Nobody is left to hear of a failure.
-                        let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
-                    }
+                    self.settle_hang_up().await;
                     return Ok(());
                 }
                 match response {
@@ -380,23 +467,27 @@ impl Server {
                         // written, and must be up as the feed starts.
                         if self.leader_link_down() {
                             let error = Value::Error(NOMASTERLINK.to_owned());
-                            self.held.push((error.into(), None));
+                            self.hold(known, error.into());
                             continue;
                         }
                         // So may the AOF have failed, perhaps flushing the
                         // writes pipelined before (see `handle_psync`).
                         if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
-                            self.held.push((Value::Error(e.to_string()).into(), None));
+                            self.hold(known, Value::Error(e.to_string()).into());
                             continue;
                         }
+                        self.client.set_flag(flag::REPLICA, true);
                         return self.start_replication(&psync).await;
                     }
-                    response => {
-                        let mark = self.log.logged.then_some(self.log.aof_owed);
-                        self.held.push((response, mark));
-                    }
+                    response => self.hold(known, response),
+                }
+                if self.client.has(flag::CLOSE_AFTER_REPLY) {
+                    // As Redis' `CLIENT_CLOSE_AFTER_REPLY`: the requests
+                    // after are not run.
+                    break;
                 }
             }
+            self.client.end_batch();
             self.release_replies(&mut out);
             // Before the batch ends, so the next is parsed with the
             // limits for a client that has authenticated, or not, and its
@@ -404,8 +495,13 @@ impl Server {
             self.conn.state().set_authenticated(self.authenticated);
             let subscribed = matches!(self.mode, ClientMode::Subscribed { .. });
             self.conn.state().set_subscribed(subscribed);
+            self.client.replied(out.len());
             // Handed over without waiting for a subscriber.
             self.conn.finish_batch(&mut out, &mut requests).await?;
+            if self.client.has(flag::CLOSE_AFTER_REPLY) {
+                // Dropping the connection sends what is queued, then closes it.
+                return Ok(());
+            }
             if let ClientMode::Subscribed { subscriber } = &self.mode {
                 subscriber.replies_written();
                 // As Redis checks the limit once it adds replies.
@@ -552,20 +648,19 @@ impl Server {
     async fn process(&mut self, command: Command, request: &Request) -> Result<Response> {
         let args = request.args();
 
-        if !self.authenticated && command != Command::Auth {
+        // `AUTH`, `HELLO`, `QUIT` and `RESET`, as Redis flags them.
+        if !self.authenticated && !command.spec().has_flag("no_auth") {
             bail!("NOAUTH Authentication required.")
         }
 
-        if matches!(self.mode, ClientMode::Subscribed { .. })
-            && !matches!(
-                command,
-                Command::Subscribe | Command::Unsubscribe | Command::Ping
-            )
-        {
+        if matches!(self.mode, ClientMode::Subscribed { .. }) && !allowed_when_subscribed(command) {
             bail!(RedisError::CommandWithoutSubscribe(command))
         }
 
-        if matches!(self.mode, ClientMode::Transaction { .. }) {
+        // As in Redis, `QUIT` and `RESET` run at once inside `MULTI`.
+        if matches!(self.mode, ClientMode::Transaction { .. })
+            && !matches!(command, Command::Quit | Command::Reset)
+        {
             return self.process_transaction(command, request).await;
         }
 
@@ -605,6 +700,7 @@ impl Server {
                         None => Value::NullArray.into(),
                     }
                 }
+                Command::Client => self.handle_client(args)?,
                 Command::Cmd => handle_command(args)?.into(),
                 Command::Config => self.handle_config(args)?.into(),
                 Command::DbSize => self.handle_db_size().into(),
@@ -656,6 +752,7 @@ impl Server {
                 Command::GeoPos => self.handle_geopos(args)?.into(),
                 Command::GeoSearch => self.handle_geosearch(args)?.into(),
                 Command::Get => self.handle_get(args)?,
+                Command::Hello => self.handle_hello(args)?.into(),
                 Command::Incr => self.handle_incr(args)?.into(),
                 Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
@@ -703,12 +800,19 @@ impl Server {
                 Command::PTtl => {
                     Value::Integer(ttl(self.store(), args.bulk(0)?, true, false)).into()
                 }
+                Command::Quit => {
+                    // As Redis' `quitCommand`: the reply goes, then the
+                    // connection closes.
+                    self.close_after_reply();
+                    Response::Static(b"+OK\r\n")
+                }
                 Command::RandomKey => self
                     .store()
                     .random_key()
                     .map_or(Value::Null, Value::Bulk)
                     .into(),
                 Command::ReplConf => Value::String("OK".into()).into(),
+                Command::Reset => self.handle_reset(),
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Select => {
                     self.handle_select(args)?;
@@ -1034,9 +1138,11 @@ impl Server {
             [username, password] => (arg_str(username)?, password),
             _ => bail!(RedisError::SyntaxError),
         };
-        let users = self.config.acl_users.borrow();
         if args.len() == 1
-            && users
+            && self
+                .config
+                .acl_users
+                .borrow()
                 .get(username)
                 .is_some_and(|user| user.flags.contains("nopass"))
         {
@@ -1045,23 +1151,28 @@ impl Server {
                  default user. Are you sure your configuration is correct?"
             )
         }
-        let user = users.get(username).ok_or_else(|| {
-            anyhow::anyhow!("WRONGPASS invalid username-password pair or user is disabled.")
-        })?;
-        let password_ok = if user.flags.contains("nopass") {
-            true
-        } else {
-            // Compared as bytes: Redis passwords need not be UTF-8.
-            let hash = Sha256::digest(password);
-            let hex_hash = format!("{hash:x}");
-            user.passwords.iter().any(|p| p == &hex_hash)
-        };
-        if password_ok {
-            self.authenticated = true;
-            Ok(Value::String("OK".into()))
-        } else {
+        self.authenticate(username, password)?;
+        Ok(Value::String("OK".into()))
+    }
+
+    /// Authenticate as `username`, as Redis' `ACLAuthenticateUser`.
+    ///
+    /// # Errors
+    /// `WRONGPASS` if the user does not exist or the password is wrong.
+    fn authenticate(&mut self, username: &str, password: &[u8]) -> Result<()> {
+        let users = self.config.acl_users.borrow();
+        let password_ok = users.get(username).is_some_and(|user| {
+            user.flags.contains("nopass") || {
+                // Compared as bytes: Redis passwords need not be UTF-8.
+                let hash = format!("{:x}", Sha256::digest(password));
+                user.passwords.iter().any(|p| p == &hash)
+            }
+        });
+        if !password_ok {
             bail!("WRONGPASS invalid username-password pair or user is disabled.")
         }
+        self.authenticated = true;
+        Ok(())
     }
 
     // CONFIG GET parameter
@@ -1294,6 +1405,7 @@ impl Server {
     async fn start_replication(&mut self, psync: &Psync) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
         if let Some((id, feed)) = hub.partial_sync(&psync.replid, psync.offset) {
+            self.replica_id = Some(id);
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
             let (_, mut writer) = self.conn.split();
@@ -1313,6 +1425,7 @@ impl Server {
             return result;
         }
         let (id, feed, snapshot) = hub.full_sync(|| self.config.dbs.snapshot());
+        self.replica_id = Some(id);
         // The ID the snapshot's offset counts in. Should it change, the hub
         // drops this replica.
         let replid = hub.replid();
@@ -1536,14 +1649,19 @@ impl Server {
         let dbs = Rc::clone(&self.config.dbs);
         let store = dbs.db(self.db.get());
         // Send the `DEL`s for keys found expired before each wait.
-        // A client the I/O thread already knows is gone is not served.
+        // A client the I/O thread already knows is gone, that `CLIENT
+        // KILL` closed, or that `CLIENT UNBLOCK` ended, is not served.
         let gone = self.conn.gone_check();
+        let client = Rc::clone(&self.client);
+        let served = Rc::clone(&client);
+        let gone = Box::new(move || gone() || served.is_killed() || !served.serve());
         let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), gone);
         // Dropping the wait before it takes its element puts the element
         // back for other clients.
-        let popped = unless_closed(&mut self.conn, &mut self.hung_up, popped).await??;
+        let popped =
+            unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), popped).await?;
         self.log.settle_wait(&self.config);
-        let Some(popped) = popped else {
+        let Some(popped) = popped.done()?.transpose()?.flatten() else {
             return Ok((None, false));
         };
         if popped.served {
@@ -1611,7 +1729,11 @@ impl Server {
                 let _ = timeout(Duration::from_millis(timeout_ms), enough).await;
             }
         };
-        unless_closed(&mut self.conn, &mut self.hung_up, waited).await?;
+        let client = Rc::clone(&self.client);
+        // Unblocked, it replies as when its timeout passes.
+        unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), waited)
+            .await?
+            .done()?;
         Ok(Value::Integer(count(hub)))
     }
 
@@ -1744,10 +1866,11 @@ impl Server {
             limits,
             self.log.before_wait(&self.config),
         );
-        let entries = unless_closed(&mut self.conn, &mut self.hung_up, read).await?;
+        let client = Rc::clone(&self.client);
+        let entries = unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), read).await?;
         // Also for a read that fails once woken, such as with `WRONGTYPE`.
         self.log.settle_wait(&self.config);
-        let entries = entries?;
+        let entries = entries.done()?.transpose()?.unwrap_or_default();
 
         if entries.is_empty() {
             Ok(Value::NullArray)
@@ -1860,6 +1983,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.clear_watches();
+        self.config.clients.remove(self.client.id);
     }
 }
 
@@ -3012,32 +3136,73 @@ impl Log {
     }
 }
 
+/// How a blocking command's wait ended.
+enum Waited<T> {
+    Done(T),
+    /// `CLIENT UNBLOCK` ended it.
+    Unblocked(Unblock),
+}
+
+impl<T> Waited<T> {
+    /// What the wait gave, or `None` if `CLIENT UNBLOCK` ended it as if
+    /// its timeout passed.
+    ///
+    /// # Errors
+    /// `UNBLOCKED`, if `CLIENT UNBLOCK` ended it with an error.
+    fn done(self) -> Result<Option<T>> {
+        match self {
+            Waited::Done(done) => Ok(Some(done)),
+            Waited::Unblocked(Unblock::Timeout) => Ok(None),
+            Waited::Unblocked(Unblock::Error) => {
+                bail!("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+            }
+        }
+    }
+}
+
 /// Run `wait` unless the client closes `conn` while it blocks. Then the
 /// wait is dropped, with the registrations it holds, `hung_up` is set and
-/// this fails, as Redis unblocks a client whose socket closes.
+/// this fails, as Redis unblocks a client whose socket closes. With
+/// `client`, the client shows as blocked while it waits, and `CLIENT
+/// UNBLOCK` may end the wait, which is then dropped too.
 async fn unless_closed<T>(
     conn: &mut ClientConn,
     hung_up: &mut bool,
+    client: Option<&Client>,
     wait: impl Future<Output = T>,
-) -> Result<T> {
+) -> Result<Waited<T>> {
     let mut wait = std::pin::pin!(wait);
     // A command that need not block, such as `XREAD` without `BLOCK` or
     // `BLPOP` on a non-empty list, completes even for a client that has
     // closed its side. Its reply may then be lost, as in Redis, which also
     // runs a request before it finds that the socket is gone.
     if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
-        return Ok(done);
+        return Ok(Waited::Done(done));
     }
-    tokio::select! {
+    if let Some(client) = client {
+        client.set_blocked(Some(Blocked::Command));
+    }
+    let unblocked = async {
+        match client {
+            Some(client) => client.unblocked().await,
+            None => std::future::pending().await,
+        }
+    };
+    let waited = tokio::select! {
         // A close seen first wins over a wake-up, so a client that closes
-        // while blocked takes nothing.
+        // while blocked takes nothing, and so does one unblocked.
         biased;
         () = conn.closed() => {
             *hung_up = true;
-            bail!("Client closed the connection")
+            Err(anyhow::anyhow!("Client closed the connection"))
         }
-        done = &mut wait => Ok(done),
+        reason = unblocked => Ok(Waited::Unblocked(reason)),
+        done = &mut wait => Ok(Waited::Done(done)),
+    };
+    if let Some(client) = client {
+        client.set_blocked(None);
     }
+    waited
 }
 
 #[cfg(test)]
