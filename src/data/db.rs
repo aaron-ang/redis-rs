@@ -2876,7 +2876,7 @@ mod tests {
 
     /// `XADD key IDMP p iid id f v`.
     fn idmp_xadd(store: &Store, key: &str, id: XAddId, iid: &str) -> Option<XAdded> {
-        let fields = vec![("f".to_owned(), "v".to_owned())];
+        let fields = vec![("f".into(), "v".to_owned())];
         let idmp = Some((&b"p"[..], iid.as_bytes()));
         store.xadd_with(key, id, fields, false, None, idmp).unwrap()
     }
@@ -4250,7 +4250,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_xread_wakes_once_its_stream_is_created() {
         let store = Rc::new(Store::default());
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let add = |key, id| {
             store.add_stream_entry(key, id, fields()).unwrap();
         };
@@ -4351,7 +4351,7 @@ mod tests {
     #[tokio::test]
     async fn woken_xread_reads_the_store_again() {
         let store = Rc::new(Store::default());
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let add = |key, id| {
             store.add_stream_entry(key, id, fields()).unwrap();
         };
@@ -4445,7 +4445,7 @@ mod tests {
 
     fn add_entry(store: &Store, key: &str, id: &str) {
         store
-            .add_stream_entry(key, id, vec![("f".to_owned(), "v".to_owned())])
+            .add_stream_entry(key, id, vec![("f".into(), "v".to_owned())])
             .unwrap();
     }
 
@@ -5097,7 +5097,7 @@ mod tests {
             store.del(&["src", "dst"]);
             source.del(&["src"]);
 
-            let fields = vec![("f".to_owned(), "v".to_owned())];
+            let fields = vec![("f".into(), "v".to_owned())];
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let read = read_after(&store, "dst", "$", || {
@@ -5270,7 +5270,7 @@ mod tests {
         let members: Vec<(f64, &str)> = (0..).map(f64::from).zip(refs.iter().copied()).collect();
         store.zadd("zset", &members).unwrap();
         for i in 1..=1_000_000 {
-            let fields = vec![("field".to_owned(), "value".to_owned())];
+            let fields = vec![("field".into(), "value".to_owned())];
             store
                 .add_stream_entry("stream", &format!("{i}-1"), fields)
                 .unwrap();
@@ -5287,7 +5287,7 @@ mod tests {
         eprintln!("first write to a shared sorted set: {:?}", start.elapsed());
         let start = Instant::now();
         store
-            .add_stream_entry("stream", "*", vec![("f".to_owned(), "v".to_owned())])
+            .add_stream_entry("stream", "*", vec![("f".into(), "v".to_owned())])
             .unwrap();
         eprintln!("first write to a shared stream: {:?}", start.elapsed());
         let start = Instant::now();
@@ -5425,7 +5425,7 @@ mod tests {
         let ids: Vec<String> = (1..=N).map(|i| format!("{i}-1")).collect();
         time("XADD of one entry", N, || {
             for id in &ids {
-                let fields = vec![("field".to_owned(), "value".to_owned())];
+                let fields = vec![("field".into(), "value".to_owned())];
                 store.add_stream_entry("s", id, fields).unwrap();
             }
         });

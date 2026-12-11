@@ -568,6 +568,33 @@ mod tests {
         assert_eq!(range(x), range(&stream));
     }
 
+    /// Entries flagged `SAMEFIELDS` share their node's master field names,
+    /// as Redis' listpack does, rather than each holding a copy: a node of
+    /// short entries under long names would otherwise load into far more
+    /// memory than its payload.
+    #[test]
+    fn samefields_entries_share_the_master_field_names() {
+        let name = "f".repeat(64 * 1024);
+        let mut stream = StreamRecord::new();
+        for i in 1..=50 {
+            stream
+                .xadd(&format!("{i}-0"), fields(&[(&name, "v")]))
+                .unwrap();
+        }
+        let entries = HashMap::from([(
+            "x".to_owned(),
+            Entry::new(Value::Stream(Arc::new(stream)), None),
+        )]);
+        let loaded = round_trip(&entries);
+        let Value::Stream(x) = &loaded["x"].value else {
+            panic!("x is not a stream")
+        };
+        let names: Vec<*const u8> = x.entries().map(|(_, f)| f[0].0.as_ptr()).collect();
+        assert_eq!(names.len(), 50);
+        assert!(names.iter().all(|&p| p == names[0]), "names are copied");
+        assert!(x.entries().all(|(_, f)| *f[0].0 == *name));
+    }
+
     #[test]
     fn every_type_loads_back() {
         let expiry = Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123));
