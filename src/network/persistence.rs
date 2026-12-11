@@ -428,9 +428,11 @@ impl Shutdown {
         self.exiting.get()
     }
 
-    /// Exit, with the follower stopped, so nothing it receives from the
-    /// leader is applied after the shutdown saved.
+    /// Exit, with the follower and a `FAILOVER`'s wait stopped, so nothing
+    /// is received from a leader, or handed over to a replica, after the
+    /// shutdown saved.
     fn exit(&self, config: &Config) {
+        config.role.failover.stop_watching();
         config.role.stop_following();
         self.exiting.set(true);
         self.exit.notify_waiters();
