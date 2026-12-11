@@ -69,10 +69,13 @@ fn write_rdb(
         if cancelled.load(Ordering::Relaxed) {
             bail!("Save cancelled");
         }
-        fs::rename(temp, dir.join(dbfilename)).context("Renaming the saved RDB")?;
+        let path = dir.join(dbfilename);
+        fs::rename(temp, &path).context("Renaming the saved RDB")?;
         drop(renaming);
-        // So the rename itself survives a crash, as Redis' `fsyncFileDir`.
-        File::open(dir)
+        // So the rename itself survives a crash, as Redis' `fsyncFileDir`:
+        // the directory the file is in, which a `dbfilename` with a
+        // directory in it moves.
+        File::open(path.parent().unwrap_or(dir))
             .and_then(|dir| dir.sync_all())
             .context("Fsyncing the RDB directory")
     })();
@@ -431,8 +434,8 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
     config.persistence.kill_bgsave();
     if let Some(aof) = &config.aof {
         // The AOF does not hold the dataset until its restart after a full
-        // resync ends, as Redis' initial AOF rewrite.
-        if aof.restarting() {
+        // resync succeeds, as Redis' initial AOF rewrite.
+        if aof.awaiting_restart() {
             if !flags.force {
                 bail!("Writing initial AOF, can't exit");
             }
