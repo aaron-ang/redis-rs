@@ -1,3 +1,4 @@
+mod databases;
 mod db;
 pub(crate) mod idmp;
 mod lazy_free;
@@ -9,6 +10,7 @@ mod sorted_set;
 mod store_access;
 mod stream;
 
+pub use databases::{Databases, DEFAULT_DATABASES};
 pub use db::{Entry, ExpiryMode, ListEffect, Snapshot, Store, Value, XAdded};
 pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
 pub use stream::{

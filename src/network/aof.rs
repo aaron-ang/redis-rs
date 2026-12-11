@@ -17,9 +17,10 @@ use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 use tokio::sync::Notify;
 
-use crate::data::{ExpiryMode, Snapshot, Store};
+use crate::data::{Databases, ExpiryMode, Snapshot};
 use crate::types::{Command, RedisError};
 
+use super::block::{encode_in, Block};
 use super::request::{split_requests, Request};
 use super::server::{extract_command, StoreCommands};
 
@@ -76,6 +77,10 @@ pub struct AofWriter {
     pending: RefCell<Vec<u8>>,
     /// How many frames were appended so far.
     appended: Cell<u64>,
+    /// The database the file is in after the bytes appended so far, or
+    /// `None` before the next write must select one, as Redis'
+    /// `aof_selected_db`.
+    selected: Cell<Option<usize>>,
     /// How many of them are written, and fsynced with `always`.
     done: Cell<u64>,
     /// Why the last write failed, while it keeps failing. Writes are
@@ -263,6 +268,9 @@ impl AofWriter {
         self.pending.borrow_mut().clear();
         self.done.set(self.appended.get());
         self.written.notify_waiters();
+        // The new incr file starts with a `SELECT`, as Redis forces one
+        // after a rewrite starts.
+        self.selected.set(None);
         *self.file.borrow_mut() = sink;
         *self.dirty.borrow_mut() = dirty;
         *self.error.borrow_mut() = None;
@@ -362,6 +370,7 @@ impl AofWriter {
             file: RefCell::new(file),
             pending: RefCell::default(),
             appended: Cell::new(0),
+            selected: Cell::new(None),
             done: Cell::new(0),
             error: RefCell::default(),
             written: Notify::default(),
@@ -379,7 +388,15 @@ impl AofWriter {
     /// written. Nothing reaches the file until [`flush`](Self::flush), so
     /// a batch of commands costs one write (and one fsync with `always`),
     /// as Redis writes its `aof_buf` once per event loop turn.
+    /// Bytes buffered this way may hold a `SELECT`, so the next
+    /// [`append_in`](Self::append_in) selects its database again.
     pub fn append(&self, buf: &[u8]) {
+        self.selected.set(None);
+        self.push_frame(buf);
+    }
+
+    /// Buffer `buf` as one frame, keeping the database the file is in.
+    fn push_frame(&self, buf: &[u8]) {
         self.pending.borrow_mut().extend_from_slice(buf);
         self.appended.set(self.appended.get() + 1);
     }
@@ -388,6 +405,26 @@ impl AofWriter {
     #[must_use]
     pub fn fsync(&self) -> AppendFsync {
         self.fsync
+    }
+
+    /// Buffer `frame`, a write made in database `db`, after a `SELECT` if
+    /// the file is in another, as one frame.
+    pub fn append_in(&self, db: usize, frame: &[u8]) {
+        let mut selected = self.selected.get();
+        encode_in(db, frame, &mut selected, &mut self.pending.borrow_mut());
+        self.selected.set(selected);
+        self.appended.set(self.appended.get() + 1);
+    }
+
+    /// Buffer the writes of a transaction as one frame (see
+    /// [`Block::encode`]).
+    pub(super) fn append_block(&self, block: &Block) {
+        let mut selected = self.selected.get();
+        let bytes = block.encode(&mut selected);
+        self.selected.set(selected);
+        if !bytes.is_empty() {
+            self.push_frame(&bytes);
+        }
     }
 
     /// How many frames were appended so far: the mark to pass to
@@ -772,14 +809,20 @@ fn open_multi(commands: &[Request]) -> Option<usize> {
     open
 }
 
+/// Applies the commands of an AOF to the databases, each in the one the
+/// file last selected, from database 0 on.
 pub struct AofReplayer {
-    store: Rc<Store>,
+    dbs: Rc<Databases>,
+    db: Cell<usize>,
 }
 
 impl AofReplayer {
     #[must_use]
-    pub fn new(store: Rc<Store>) -> Self {
-        Self { store }
+    pub fn new(dbs: Rc<Databases>) -> Self {
+        Self {
+            dbs,
+            db: Cell::new(0),
+        }
     }
 
     /// # Errors
@@ -787,7 +830,7 @@ impl AofReplayer {
     pub fn replay(&self, commands: &[Request]) -> Result<()> {
         // Keys do not expire while loading, as in Redis: the file holds a
         // `DEL` for each key that expired live.
-        let mode = self.store.set_expiry_mode(ExpiryMode::Ignore);
+        let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
         // Loading drops a transaction cut short, so the ones left are
         // complete and their commands simply run in order.
         let result = commands
@@ -796,14 +839,22 @@ impl AofReplayer {
                 Command::Multi | Command::Exec => Ok(()),
                 command => self.dispatch_write(command, cmd.args()),
             });
-        self.store.set_expiry_mode(mode);
+        self.dbs.set_expiry_mode(mode);
         result
     }
 }
 
 impl StoreCommands for AofReplayer {
-    fn store(&self) -> &Store {
-        &self.store
+    fn dbs(&self) -> &Databases {
+        &self.dbs
+    }
+
+    fn db_index(&self) -> usize {
+        self.db.get()
+    }
+
+    fn select(&self, db: usize) {
+        self.db.set(db);
     }
 }
 
@@ -831,5 +882,26 @@ mod tests {
         drop(dirty);
         wait_until("thread outlived the writer", || thread.is_finished());
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_raw_append_makes_the_next_write_select_again() {
+        use super::super::block::select_frame as select;
+
+        let writer = AofWriter::with_sink(tempfile::tempfile().unwrap(), AppendFsync::No);
+        writer.append_in(1, b"a");
+        writer.append(&select(0));
+        writer.append_in(1, b"b");
+        writer.append_in(1, b"c");
+        let expected = [
+            select(1),
+            b"a".to_vec(),
+            select(0),
+            select(1),
+            b"bc".to_vec(),
+        ]
+        .concat();
+        assert_eq!(*writer.pending.borrow(), expected);
+        assert_eq!(writer.appended(), 4);
     }
 }

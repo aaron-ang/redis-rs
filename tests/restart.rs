@@ -86,6 +86,25 @@ async fn ping(conn: &mut TcpStream) -> bool {
         && &reply == b"+PONG\r\n"
 }
 
+/// As in Redis, with the AOF on, the RDB file is not read: one holding a
+/// database this server lacks does not stop it, and its keys stay out.
+#[tokio::test]
+async fn the_rdb_file_is_not_read_with_the_aof_on() {
+    let dir = tempfile::tempdir().unwrap();
+    // Header, `SELECTDB 1`, the string `k` = `v`, EOF and an unverified
+    // checksum.
+    let mut rdb = b"REDIS0012\xfe\x01\x00\x01k\x01v\xff".to_vec();
+    rdb.extend([0; 8]);
+    std::fs::write(dir.path().join("dump.rdb"), rdb).unwrap();
+
+    let (_server, mut conn) = start_with(
+        dir.path(),
+        &["--dbfilename", "dump.rdb", "--databases", "1"],
+    )
+    .await;
+    assert_eq!(conn.call(&["DBSIZE"]).await, int(0));
+}
+
 /// A write that finds a key expired must give the same result after a
 /// restart, even though the replayed `SET` has its own idea of expiry.
 #[tokio::test]
@@ -214,7 +233,7 @@ async fn a_replica_keeps_the_replication_stream_in_its_aof() {
                 &["EXEC"],
                 &["SET", "gone", "v"],
                 &["DEL", "gone"],
-                // Only database 0 is kept, so this is not logged either.
+                // Logged after a `SELECT`, as Redis logs it.
                 &["SELECT", "1"],
                 &["SET", "other", "1"],
                 &["SELECT", "0"],
@@ -227,7 +246,7 @@ async fn a_replica_keeps_the_replication_stream_in_its_aof() {
             std::fs::read(dir.path().join("appendonlydir/appendonly.aof.2.incr.aof")).unwrap();
         let aof = String::from_utf8_lossy(&aof);
         assert!(aof.contains("MULTI") && aof.contains("EXEC"), "{aof}");
-        assert!(!aof.contains("other") && !aof.contains("SELECT"), "{aof}");
+        assert!(aof.contains("other") && aof.contains("SELECT"), "{aof}");
 
         let (_server, mut conn) = start(dir.path()).await;
         assert_eq!(conn.call(&["GET", "str"]).await, bulk("hello"));
@@ -239,6 +258,8 @@ async fn a_replica_keeps_the_replication_stream_in_its_aof() {
         );
         assert_eq!(conn.call(&["TYPE", "gone"]).await, simple("none"));
         assert_eq!(conn.call(&["TYPE", "other"]).await, simple("none"));
+        assert_eq!(conn.call(&["SELECT", "1"]).await, ok());
+        assert_eq!(conn.call(&["GET", "other"]).await, bulk("1"));
         conn.finish().await;
     }
 }
@@ -278,16 +299,16 @@ async fn a_full_resync_restarts_the_replicas_aof() {
             "appendonly.aof.manifest"
         ]
     );
-    // The base is the dataset as loaded, without the snapshot's other
-    // databases.
+    // The base is the dataset as loaded, every database of it.
     let base = std::fs::read(aof_dir.join("appendonly.aof.3.base.rdb")).unwrap();
-    assert!(!base.windows(7).any(|w| w == b"otherdb"));
-    assert!(RDB.windows(7).any(|w| w == b"otherdb"));
+    assert!(base.windows(7).any(|w| w == b"otherdb"));
 
     let (_server, mut conn) = start(dir.path()).await;
     assert_eq!(conn.call(&["GET", "str"]).await, bulk("hello"));
     assert_eq!(conn.call(&["TYPE", "old"]).await, simple("none"));
     assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
+    assert_eq!(conn.call(&["SELECT", "1"]).await, ok());
+    assert_eq!(conn.call(&["EXISTS", "otherdb"]).await, int(1));
     conn.finish().await;
 }
 
@@ -521,7 +542,9 @@ async fn a_transaction_is_logged_inside_multi_and_exec() {
     ]
     .concat();
     let aof = std::fs::read(&path).unwrap();
-    assert_eq!(aof, [encode(&["SET", "a", "1"]), block].concat());
+    // The first write selects the database, as Redis' first does.
+    let select = encode(&["SELECT", "0"]);
+    assert_eq!(aof, [select, encode(&["SET", "a", "1"]), block].concat());
 
     // A crash just before `EXEC` was written.
     std::fs::write(&path, &aof[..aof.len() - encode(&["EXEC"]).len()]).unwrap();
@@ -645,7 +668,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         &["MULTI"],
         &["SET", "t1", "x"],
         &["GET", "t1"],
-        // Only database 0 is kept, so this write is not logged.
+        // Logged in its database, after a `SELECT` inside the block.
         &["SELECT", "1"],
         &["SET", "other", "1"],
         &["SELECT", "0"],
@@ -655,7 +678,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         &["SET", "one", "1"],
         &["GET", "t1"],
         &["EXEC"],
-        // No write kept, so nothing logged.
+        // One write, so logged alone, after its `SELECT`.
         &["MULTI"],
         &["GET", "t1"],
         &["SELECT", "1"],
@@ -707,12 +730,21 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     drop(server);
 
     let aof = std::fs::read(dir.path().join("appendonlydir/appendonly.aof.2.incr.aof")).unwrap();
+    // As Redis' `MULTI` selects no database, the first `SELECT` goes
+    // inside the block.
     let expected = [
         encode(&["MULTI"]),
+        encode(&["SELECT", "0"]),
         encode(&["SET", "t1", "x"]),
+        encode(&["SELECT", "1"]),
+        encode(&["SET", "other", "1"]),
+        encode(&["SELECT", "0"]),
         encode(&["RPUSH", "t2", "y"]),
         encode(&["EXEC"]),
         encode(&["SET", "one", "1"]),
+        encode(&["SELECT", "1"]),
+        encode(&["SET", "other", "2"]),
+        encode(&["SELECT", "0"]),
         encode(&["SET", "marker", "1"]),
     ]
     .concat();

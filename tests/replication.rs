@@ -470,7 +470,10 @@ async fn set_with_a_past_expiry_deletes_a_list_made_ready_for_blpop() {
         ]
     );
 
+    // As Redis' `MULTI` selects no database, the first `SELECT` goes
+    // inside the block.
     let mut expected = encode(&["MULTI"]);
+    expected.extend(encode(&["SELECT", "0"]));
     for frame in [&["RPUSH", "k", "v"][..], &["DEL", "k"], &["EXEC"]] {
         expected.extend(encode(frame));
     }
@@ -521,8 +524,10 @@ async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
     assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
     assert_eq!(blocked.reply().await, array(vec![bulk("k"), bulk("a")]));
 
-    // Acknowledges the push, not the pop after it.
-    let acked = (before + push.len()).to_string();
+    // Acknowledges the push, after the `SELECT` the first write after a
+    // full resync needs, not the pop after it.
+    let select = encode(&["SELECT", "0"]);
+    let acked = (before + select.len() + push.len()).to_string();
     replica
         .raw_write(&encode(&["REPLCONF", "ACK", &acked]))
         .await;
@@ -577,6 +582,7 @@ async fn blocked_clients_are_served_in_order_once_a_transaction_ends() {
 
     let expected = [
         encode(&["MULTI"]),
+        encode(&["SELECT", "0"]),
         encode(&["RPUSH", "x", "v"]),
         encode(&["LPOP", "x"]),
         encode(&["RPUSH", "k", "a", "b"]),
@@ -770,6 +776,7 @@ async fn a_replica_joining_a_snapshot_gets_a_transaction_wrapped() {
 
     let expected = [
         encode(&["MULTI"]),
+        encode(&["SELECT", "0"]),
         encode(&["SET", "a", "1"]),
         encode(&["SET", "b", "2"]),
         encode(&["EXEC"]),

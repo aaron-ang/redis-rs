@@ -232,10 +232,11 @@ fn replay_pops_for_blpop_whatever_its_timeout() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b"]);
 }
 
@@ -296,10 +297,11 @@ fn replay_skips_a_command_that_fails() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     assert_eq!(store.type_("k"), "string");
 }
 
@@ -328,10 +330,11 @@ fn replay_keeps_an_absolute_expiry() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     let get = |key| store.with_string(key, |v| v.is_some()).unwrap();
     assert!(!get("past"));
     assert!(get("future"));
@@ -369,10 +372,11 @@ fn replay_applies_writes_older_versions_accepted() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     assert_eq!(store.lrange("l", 0, -1).unwrap(), ["c"]);
     assert!(store.with_string("s", |v| v.is_some()).unwrap());
     // As Redis, which relays a repeated `PXAT` as sent, the last one counts.
@@ -406,9 +410,10 @@ fn replay_applies_a_del() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
 }

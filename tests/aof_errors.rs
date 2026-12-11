@@ -115,6 +115,11 @@ fn frame(parts: &[&str]) -> String {
     String::from_utf8(common::encode(parts)).unwrap()
 }
 
+/// The `SELECT` that comes before the first write in a database.
+fn select(db: usize) -> String {
+    frame(&["SELECT", &db.to_string()])
+}
+
 fn start(sink: &FlakySink, fsync: AppendFsync) -> u16 {
     let sink = sink.clone();
     common::start_server_with_aof(move || AofWriter::with_sink(sink, fsync))
@@ -223,6 +228,8 @@ async fn reads_do_no_aof_io_while_it_fails() {
     for _ in 0..5 {
         assert_eq!(client.call(&["GET", "a"]).await, err(MISCONF));
     }
+    // INFO keyspace counts keys, so it would show `SET b`.
+    assert_eq!(client.call(&["INFO", "keyspace"]).await, err(MISCONF));
     // Only the once-a-second retry may have run meanwhile.
     assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
     client.finish().await;
@@ -325,7 +332,7 @@ async fn writes_get_misconf_until_the_aof_can_be_written() {
     .concat();
     // Between them is only the `SET gone x PXAT <ms>` frame.
     let middle = contents
-        .strip_prefix(&frame(&["SET", "a", "1"]))
+        .strip_prefix(&[select(0), frame(&["SET", "a", "1"])].concat())
         .and_then(|rest| rest.strip_suffix(&tail))
         .unwrap_or_else(|| panic!("{contents:?}"));
     assert!(
@@ -369,7 +376,7 @@ async fn buffered_writes_land_without_another_command() {
     sink.allow(usize::MAX);
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while sink.contents() != frame(&["SET", "a", "1"]) {
+    while sink.contents() != [select(0), frame(&["SET", "a", "1"])].concat() {
         assert!(Instant::now() < deadline, "never retried");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -388,7 +395,12 @@ async fn always_replies_misconf_to_the_write_that_failed() {
     assert_eq!(client.call(&["SET", "b", "2"]).await, ok());
     assert_eq!(
         sink.contents(),
-        [frame(&["SET", "a", "1"]), frame(&["SET", "b", "2"])].concat()
+        [
+            select(0),
+            frame(&["SET", "a", "1"]),
+            frame(&["SET", "b", "2"])
+        ]
+        .concat()
     );
     client.finish().await;
 }
@@ -426,7 +438,10 @@ async fn a_pipelined_batch_is_written_and_fsynced_once() {
 
     // One write per batch the server read, not one per command. The
     // pipeline may arrive in a few reads, but far fewer than 100.
-    let expected: String = commands.iter().map(|parts| frame(parts)).collect();
+    // The first write selects the database, as Redis' first does.
+    let expected: String = std::iter::once(select(0))
+        .chain(commands.iter().map(|parts| frame(parts)))
+        .collect();
     assert_eq!(sink.contents(), expected);
     assert!(sink.writes() < 10, "{} writes", sink.writes());
     assert!(sink.syncs() < 10, "{} fsyncs", sink.syncs());
@@ -469,6 +484,7 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
     assert_eq!(
         sink.contents(),
         [
+            select(0),
             frame(&["SET", "a", "0"]),
             frame(&["SET", "a", "1"]),
             frame(&["INCR", "a"]),
@@ -519,6 +535,7 @@ async fn a_blocked_blpop_gets_the_error_of_its_pop() {
     assert_eq!(
         sink.contents(),
         [
+            select(0),
             frame(&["RPUSH", "k", "a"]),
             frame(&["LPOP", "k"]),
             frame(&["SET", "b", "2"]),
@@ -543,7 +560,12 @@ async fn a_blocked_blpop_keeps_a_logged_pop_when_a_later_write_fails() {
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let logged = [frame(&["RPUSH", "k", "a"]), frame(&["LPOP", "k"])].concat();
+    let logged = [
+        select(0),
+        frame(&["RPUSH", "k", "a"]),
+        frame(&["LPOP", "k"]),
+    ]
+    .concat();
     sink.allow(logged.len());
     assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
     assert_eq!(
@@ -950,6 +972,30 @@ async fn always_shows_no_client_a_write_the_aof_lacks() {
     }
     writer.finish().await;
     reader.finish().await;
+}
+
+/// With `always`, `INFO keyspace` pipelined after a write whose flush fails
+/// gets the error, as a read would: its key counts would show the write.
+#[tokio::test]
+async fn always_holds_info_keyspace_behind_a_failed_write_in_its_batch() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
+    sink.allow(0);
+    client
+        .send_many(&[&["SET", "b", "1"], &["INFO", "keyspace"], &["PING"]])
+        .await;
+    client
+        .expect_raw(format!("-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"))
+        .await;
+    // Sections without key counts still answer.
+    assert!(matches!(
+        client.call(&["INFO", "replication"]).await,
+        Value::Bulk(_)
+    ));
+    client.finish().await;
 }
 
 /// With `always`, a replica gets no write its leader's AOF could not take,

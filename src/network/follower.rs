@@ -10,16 +10,17 @@ use resp::Value;
 use tokio::{net::TcpStream, time};
 
 use crate::config::Config;
-use crate::data::{ExpiryMode, Store};
+use crate::data::{Databases, ExpiryMode};
 use crate::types::Command;
 
 use super::aof::{AofWriter, AppendFsync};
 use super::args::check_arity;
+use super::block::Block;
 use super::connection::Connection;
 use super::io_threads::clock;
 use super::replication::{silence, ReplicationHub};
 use super::request::Request;
-use super::server::{self, StoreCommands, EXEC_FRAME, MULTI_FRAME};
+use super::server::{self, StoreCommands};
 
 /// How often to report the offset unprompted. Redis replicas do it every
 /// second, and a Redis leader drops a replica that stays silent too long.
@@ -37,7 +38,7 @@ pub struct Follower {
     port: u16,
     /// Leader host and port, from `replicaof`.
     leader_addr: (String, u16),
-    store: Rc<Store>,
+    dbs: Rc<Databases>,
     /// Whether the link to the leader is synced and open, for
     /// `master_link_status` in `INFO`.
     link_up: Rc<Cell<bool>>,
@@ -58,9 +59,9 @@ pub struct Follower {
     aof: Option<Rc<AofWriter>>,
     /// The leader's open `MULTI` block, queued until its `EXEC`.
     transaction: Option<Transaction>,
-    /// While a block's `EXEC` runs, the writes it logs and how many, for
-    /// the AOF once it ends (see `exec`).
-    exec_log: Option<(Vec<u8>, usize)>,
+    /// While a block's `EXEC` runs, the writes it logs, for the AOF once
+    /// it ends (see `exec`).
+    exec_log: Option<Block>,
     /// With `appendfsync always`, the offset of the leader's stream where
     /// the first command begins whose AOF bytes may not be written yet:
     /// the furthest offset this replica may acknowledge. `None` once
@@ -107,11 +108,11 @@ impl Follower {
         let leader_addr = parse_replicaof(replicaof)?;
         // Expired keys stay until the leader's `DEL`, as in Redis. Set here,
         // before any client runs, rather than once the task starts.
-        config.store.set_expiry_mode(ExpiryMode::Hide);
+        config.dbs.set_expiry_mode(ExpiryMode::Hide);
         Ok(Self {
             port: config.port,
             leader_addr,
-            store: Rc::clone(&config.store),
+            dbs: Rc::clone(&config.dbs),
             link_up: Rc::clone(&config.leader_link_up),
             heard: Arc::clone(&config.leader_heard),
             timeout: config.replication.timeout(),
@@ -336,7 +337,7 @@ impl Follower {
                 transaction.bytes.extend_from_slice(request.raw());
                 let woke = command == Command::Exec && {
                     self.exec(&transaction, &name);
-                    self.store().end_leader_command()
+                    self.dbs.end_leader_command()
                 };
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
@@ -360,7 +361,7 @@ impl Follower {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
-                woke = self.store().end_leader_command();
+                woke = self.dbs.end_leader_command();
             }
             (Err(_), transaction) => {
                 eprintln!("Unknown command {name} from the leader");
@@ -415,7 +416,7 @@ impl Follower {
             eprintln!("{name} from the leader discarded: a command in it failed to queue");
             return;
         }
-        self.exec_log = self.aof.is_some().then(|| (MULTI_FRAME.to_vec(), 0));
+        self.exec_log = self.aof.is_some().then(Block::default);
         for request in &transaction.queued {
             // Queued only once known, so this does not fail.
             if let Ok(command) = server::extract_command(request) {
@@ -425,18 +426,10 @@ impl Follower {
                 }
             }
         }
-        if let (Some((mut block, ops)), Some(aof)) = (self.exec_log.take(), &self.aof) {
-            match ops {
-                0 => {}
-                1 => {
-                    self.note_unwritten();
-                    aof.append(&block[MULTI_FRAME.len()..]);
-                }
-                _ => {
-                    self.note_unwritten();
-                    block.extend_from_slice(EXEC_FRAME);
-                    aof.append(&block);
-                }
+        if let (Some(block), Some(aof)) = (self.exec_log.take(), &self.aof) {
+            if block.ops() > 0 {
+                self.note_unwritten();
+                aof.append_block(&block);
             }
         }
     }
@@ -459,23 +452,17 @@ impl Follower {
 
     fn apply(&mut self, command: Command, request: &Request) -> Result<()> {
         match command {
-            Command::Select => {
-                let db = request.args().first().context("SELECT without an index")?;
-                self.hub.set_stream_db(std::str::from_utf8(db)?.parse()?);
-                Ok(())
-            }
-            // Writes to other databases are dropped, like their RDB data.
-            // FLUSHALL clears every database, so it applies from any.
-            command
-                if command.is_write()
-                    && (self.hub.stream_db() == 0 || command == Command::FlushAll) =>
-            {
+            // As a Redis replica's master client selects it. An index this
+            // server does not have is refused, and the stream stays in its
+            // database.
+            Command::Select => self.handle_select(request.args()),
+            command if command.is_write() => {
                 // Writes from the leader find keys as the leader did; it
                 // sends a `DEL` for each key that expired there.
-                let mode = self.store().set_expiry_mode(ExpiryMode::Ignore);
+                let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
                 self.log(request);
                 let result = self.dispatch_write(command, request.args());
-                self.store().set_expiry_mode(mode);
+                self.dbs.set_expiry_mode(mode);
                 result
             }
             // Reads and PINGs from the leader change nothing on a replica.
@@ -517,7 +504,7 @@ impl Follower {
                 // This server's own replicas could not continue onto the
                 // new dataset, so they must resync too.
                 self.hub.attach_to_new_leader();
-                let stream_db = self.store.load_rdb(&rdb)?;
+                let stream_db = self.dbs.load_rdb(&rdb)?;
                 self.hub.adopt(replid, offset);
                 // The stream starts in the database the snapshot names, as
                 // a replica of a replica's needs: the leader's `SELECT` came
@@ -546,8 +533,7 @@ impl Follower {
 
     /// After a full resync, start the AOF again from the dataset as
     /// loaded: the old AOF holds the dataset the snapshot replaced. The
-    /// new base leaves out the databases the replica dropped. The snapshot
-    /// is taken, and the new incr file started, before any command from
+    /// snapshot is taken, and the new incr file started, before any command from
     /// the leader applies, so the new AOF is the base followed by exactly
     /// the commands applied after it. The base is encoded and written off
     /// the command thread, so the leader's stream is read, applied, logged
@@ -567,7 +553,7 @@ impl Follower {
             return Ok(None);
         };
         let restart = aof
-            .begin_restart(self.store.snapshot())
+            .begin_restart(self.dbs.snapshot())
             .context("Cannot start the AOF from the leader's snapshot")?;
         // The bytes owed are dropped, and the offset they began at belongs
         // to the stream the snapshot replaces.
@@ -597,12 +583,12 @@ impl Follower {
     /// the writes of the `EXEC` running. The expiry `DEL`s the leader sends
     /// are logged like any write.
     fn log(&mut self, request: &Request) {
-        if let Some((block, ops)) = &mut self.exec_log {
-            block.extend_from_slice(request.raw());
-            *ops += 1;
+        let db = self.hub.stream_db();
+        if let Some(block) = &mut self.exec_log {
+            block.push(db, request.raw(), 1);
         } else if let Some(aof) = &self.aof {
             self.note_unwritten();
-            aof.append(request.raw());
+            aof.append_in(db, request.raw());
         }
     }
 
@@ -743,8 +729,17 @@ impl Drop for LinkDownOnDrop {
 }
 
 impl StoreCommands for Follower {
-    fn store(&self) -> &Store {
-        &self.store
+    fn dbs(&self) -> &Databases {
+        &self.dbs
+    }
+
+    /// The database the leader's stream is in.
+    fn db_index(&self) -> usize {
+        self.hub.stream_db()
+    }
+
+    fn select(&self, db: usize) {
+        self.hub.set_stream_db(db);
     }
 }
 
