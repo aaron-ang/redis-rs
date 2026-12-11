@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
-use super::aof::AofWriter;
+use super::aof::{AofWriter, AppendFsync};
 use super::args::check_arity;
 use super::connection::Connection;
 use super::io_threads::clock;
@@ -61,6 +61,11 @@ pub struct Follower {
     /// While a block's `EXEC` runs, the writes it logs and how many, for
     /// the AOF once it ends (see `exec`).
     exec_log: Option<(Vec<u8>, usize)>,
+    /// With `appendfsync always`, the offset of the leader's stream where
+    /// the first command begins whose AOF bytes may not be written yet:
+    /// the furthest offset this replica may acknowledge. `None` once
+    /// every byte appended is written (see `flush_aof`).
+    unwritten_from: Cell<Option<usize>>,
 }
 
 /// A `MULTI` block from the leader, queued as Redis queues a master
@@ -115,6 +120,7 @@ impl Follower {
             aof: config.aof.clone(),
             transaction: None,
             exec_log: None,
+            unwritten_from: Cell::new(None),
         })
     }
 
@@ -216,7 +222,7 @@ impl Follower {
                 // Redis reads before its cron runs. The ACK comes first, so
                 // a busy stream cannot hold it off.
                 biased;
-                _ = ack.tick() => self.ack(leader, self.hub.offset()).await?,
+                _ = ack.tick() => self.ack(leader).await?,
                 written = restarted(restart) => {
                     if let Some((replid, _)) = restart.take() {
                         self.finish_aof_restart(replid, written)?;
@@ -319,7 +325,7 @@ impl Follower {
             // a block it is answered at once, where Redis would queue it
             // and answer at `EXEC`. The offset is the same either way, and
             // leaders send none inside a block.
-            (Ok(Command::ReplConf), _) => self.ack(leader, self.hub.offset()).await?,
+            (Ok(Command::ReplConf), _) => self.ack(leader).await?,
             (Ok(Command::Multi), None) => self.transaction = Some(Transaction::default()),
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
@@ -367,10 +373,25 @@ impl Follower {
         Ok(())
     }
 
-    /// Acknowledge `offset`, giving up once the leader has sent nothing for
-    /// the replication timeout, so a leader that stops reading as well
-    /// cannot hold the link up with a write that never ends.
-    async fn ack(&self, leader: &mut Connection, offset: usize) -> Result<()> {
+    /// Acknowledge the offset applied so far, giving up once the leader has
+    /// sent nothing for the replication timeout, so a leader that stops
+    /// reading as well cannot hold the link up with a write that never
+    /// ends.
+    ///
+    /// With `appendfsync always`, the AOF is written first, and the offset
+    /// stops before any command whose bytes it could not write, so `WAIT`
+    /// on the leader does not count this replica for a write its disk may
+    /// never hold. A Redis replica exits instead, so it never acknowledges
+    /// one either. With the other policies, the applied offset goes out
+    /// regardless, as a Redis replica's does, without waiting on the disk.
+    async fn ack(&self, leader: &mut Connection) -> Result<()> {
+        if self.aof_always().is_some() {
+            self.flush_aof();
+        }
+        let offset = self
+            .unwritten_from
+            .get()
+            .unwrap_or_else(|| self.hub.offset());
         let limit = self.timeout;
         tokio::select! {
             sent = send_ack(leader, offset) => sent,
@@ -403,8 +424,12 @@ impl Follower {
         if let (Some((mut block, ops)), Some(aof)) = (self.exec_log.take(), &self.aof) {
             match ops {
                 0 => {}
-                1 => aof.append(&block[MULTI_FRAME.len()..]),
+                1 => {
+                    self.note_unwritten();
+                    aof.append(&block[MULTI_FRAME.len()..]);
+                }
                 _ => {
+                    self.note_unwritten();
                     block.extend_from_slice(EXEC_FRAME);
                     aof.append(&block);
                 }
@@ -539,6 +564,9 @@ impl Follower {
         let restart = aof
             .begin_restart(self.store.snapshot())
             .context("Cannot start the AOF from the leader's snapshot")?;
+        // The bytes owed are dropped, and the offset they began at belongs
+        // to the stream the snapshot replaces.
+        self.unwritten_from.set(None);
         let finished = tokio::task::spawn_local(async move {
             let written = match tokio::task::spawn_blocking(move || restart.run()).await {
                 Ok(written) => written,
@@ -568,17 +596,55 @@ impl Follower {
             block.extend_from_slice(request.raw());
             *ops += 1;
         } else if let Some(aof) = &self.aof {
+            self.note_unwritten();
             aof.append(request.raw());
         }
     }
 
+    /// Before appending a command to the AOF with `appendfsync always`:
+    /// unless earlier bytes are still owed, the command, which is not
+    /// relayed yet, starts at the hub's offset, so no acknowledgement
+    /// passes it until it is written. Bytes another flush wrote, such as a
+    /// client's read or the retry timer, are owed no longer.
+    fn note_unwritten(&self) {
+        let Some(aof) = self.aof_always() else {
+            return;
+        };
+        if self.unwritten_from.get().is_none() || aof.is_written(aof.appended()) {
+            self.unwritten_from.set(Some(self.hub.offset()));
+        }
+    }
+
+    /// The AOF, if it is fsynced always: the only policy under which
+    /// acknowledgements wait for it.
+    fn aof_always(&self) -> Option<&AofWriter> {
+        self.aof
+            .as_deref()
+            .filter(|aof| aof.fsync() == AppendFsync::Always)
+    }
+
     /// Write the batch's commands to the AOF, fsynced as `appendfsync`
     /// says. A failed write is logged by the writer and stays buffered,
-    /// retried by the next batch and the server's retry timer, so the link
-    /// carries on as a Redis replica's does.
+    /// retried by the next batch, the next acknowledgement and the
+    /// server's retry timer, so the link carries on.
+    ///
+    /// With `appendfsync always`, Redis exits on a failed write, since
+    /// replies that saw the data may already be queued. Here the data
+    /// stays in memory, but nothing claims it is on disk: acknowledgements
+    /// stop before the unwritten commands (see `ack`), and replies to this
+    /// server's clients' `readonly` commands wait for the bytes and are
+    /// `MISCONF` while they cannot be written (see `Server::process`).
+    /// With the other policies, a failed write holds nothing up. A Redis
+    /// replica carries on too, until the leader's next write, which it
+    /// refuses to apply by panicking unless `repl-ignore-disk-write-error`
+    /// is set; this replica applies it, as with that option.
     fn flush_aof(&self) {
         if let Some(aof) = &self.aof {
-            let _ = aof.flush();
+            // Only with `always` can it fail; with the other policies
+            // nothing waits on the AOF, so `unwritten_from` stays unset.
+            if aof.flush().is_ok() {
+                self.unwritten_from.set(None);
+            }
         }
     }
 

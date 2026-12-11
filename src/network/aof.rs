@@ -94,7 +94,13 @@ pub struct AofWriter {
     restarting: Cell<bool>,
     /// Held by a test to hold up every restart until it lets go.
     restart_hold: Option<Arc<Mutex<()>>>,
+    /// Makes the sink each restart writes its new incr file through, so
+    /// tests can make it fail.
+    restart_sink: Option<RestartSink>,
 }
+
+/// See [`AofWriter::with_restart_sink`].
+type RestartSink = Box<dyn Fn(File) -> Box<dyn AofSink>>;
 
 /// The files of a multi-part AOF, as Redis keeps them: an optional RDB
 /// base, the incr file of commands that follow it, and the manifest that
@@ -246,9 +252,13 @@ impl AofWriter {
         };
         let file = File::create(files.dir.join(&manifest.incr))?;
         let dirty = start_fsync_thread(&file, self.fsync)?;
+        let sink = match &self.restart_sink {
+            Some(make) => make(file),
+            None => Box::new(file),
+        };
         self.pending.borrow_mut().clear();
         self.done.set(self.appended.get());
-        *self.file.borrow_mut() = Box::new(file);
+        *self.file.borrow_mut() = sink;
         *self.dirty.borrow_mut() = dirty;
         *self.error.borrow_mut() = None;
         self.restarting.set(true);
@@ -307,6 +317,14 @@ impl AofWriter {
         self
     }
 
+    /// This writer, with the incr file of each restart written through
+    /// the sink `make` returns for it, so tests can make it fail.
+    #[must_use]
+    pub fn with_restart_sink(mut self, make: impl Fn(File) -> Box<dyn AofSink> + 'static) -> Self {
+        self.restart_sink = Some(Box::new(make));
+        self
+    }
+
     /// Make the last manifest rename durable by fsyncing the directory,
     /// then remove the files the old manifest named. Until the fsync
     /// succeeds, a crash may bring the old manifest back, so its files
@@ -347,6 +365,7 @@ impl AofWriter {
             stale: RefCell::default(),
             restarting: Cell::new(false),
             restart_hold: None,
+            restart_sink: None,
         }
     }
 
@@ -357,6 +376,12 @@ impl AofWriter {
     pub fn append(&self, buf: &[u8]) {
         self.pending.borrow_mut().extend_from_slice(buf);
         self.appended.set(self.appended.get() + 1);
+    }
+
+    /// When the AOF is fsynced.
+    #[must_use]
+    pub fn fsync(&self) -> AppendFsync {
+        self.fsync
     }
 
     /// How many frames were appended so far: the mark to pass to
@@ -386,7 +411,8 @@ impl AofWriter {
     /// writing every buffered byte if they are not yet. Call it before
     /// sending the replies of the commands that appended them. With
     /// nothing owed, it does no I/O, even while the AOF is failing: then
-    /// only writes and the retry timer pay for retries. Bytes that cannot
+    /// only writes, the retry timer, and on a replica with `always` its
+    /// acknowledgements and reads, pay for retries. Bytes that cannot
     /// be written stay buffered, and are retried by the next flush and by
     /// [`check`](Self::check). After a failed fsync, which leaves nothing
     /// buffered, a frame written but not fsynced is still owed, so the
