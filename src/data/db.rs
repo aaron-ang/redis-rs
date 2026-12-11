@@ -4883,40 +4883,45 @@ mod tests {
     }
 
     /// A reader already blocked on the destination is served by a list or
-    /// stream renamed or copied there, as Redis signals the key ready.
+    /// stream renamed or copied there, or copied there from another
+    /// database, as Redis signals the key ready.
     #[tokio::test]
     async fn a_list_or_stream_moved_or_copied_serves_a_blocked_reader() {
-        for rename in [true, false] {
+        for how in ["rename", "copy", "copy from another database"] {
             let store = Rc::new(Store::default());
-            let move_to_dst = |store: &Store| {
-                if rename {
-                    assert!(store.rename("src", "dst", false).unwrap());
-                } else {
-                    assert!(store.copy("src", store, "dst", false));
-                }
+            let other = Store::default();
+            let source = if how == "copy from another database" {
+                &other
+            } else {
+                &*store
+            };
+            let move_to_dst = |store: &Store| match how {
+                "rename" => assert!(store.rename("src", "dst", false).unwrap()),
+                _ => assert!(source.copy("src", store, "dst", false)),
             };
             let pop = pending_pop(&store, &["dst"]).await;
-            store.rpush("src", &["a", "b"]).unwrap();
+            source.rpush("src", &["a", "b"]).unwrap();
             move_to_dst(&store);
             store.serve_blocked_lists();
             let mut pop = pop;
             let std::task::Poll::Ready(popped) = futures::poll!(pop.as_mut()) else {
-                panic!("the blocked BLPOP was not served ({rename})");
+                panic!("the blocked BLPOP was not served ({how})");
             };
             let popped = popped.unwrap().unwrap();
             assert_eq!((popped.key.as_str(), popped.value.as_str()), ("dst", "a"));
-            assert!(popped.served, "{rename}");
+            assert!(popped.served, "{how}");
             store.del(&["src", "dst"]);
+            source.del(&["src"]);
 
             let fields = vec![("f".to_owned(), "v".to_owned())];
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let read = read_after(&store, "dst", "$", || {
-                        store.add_stream_entry("src", "1-1", fields).unwrap();
+                        source.add_stream_entry("src", "1-1", fields).unwrap();
                         move_to_dst(&store);
                     })
                     .await;
-                    assert_eq!(read, Some(vec!["1-1".to_owned()]), "{rename}");
+                    assert_eq!(read, Some(vec!["1-1".to_owned()]), "{how}");
                 })
                 .await;
         }
@@ -4945,7 +4950,7 @@ mod tests {
     fn idletime_counts_from_the_last_lookup_and_allows_for_the_clock_wrapping() {
         let store = Store::default();
         // A clock well clear of wrapping, which is checked on its own.
-        store.lru_clock.set(100);
+        store.shared.lru_clock.set(100);
         store.set("k", Arc::from(&b"v"[..]), None);
         let now = store.lru_clock();
         store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);

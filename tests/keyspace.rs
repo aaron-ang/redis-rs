@@ -43,6 +43,53 @@ async fn rename_and_renamenx_move_a_key() {
     c.finish().await;
 }
 
+/// `COPY ... DB` writes to another database, with the expiry, waking a
+/// reader blocked there and touching its watchers, and the same key name
+/// is no conflict across databases.
+#[tokio::test]
+async fn copy_reaches_another_database() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "s", "v", "PX", "100000"]).await, ok());
+    assert_eq!(c.call(&["COPY", "s", "s", "DB", "1"]).await, int(1));
+    assert_eq!(c.call(&["COPY", "s", "s", "DB", "1"]).await, int(0));
+    assert_eq!(
+        c.call(&["COPY", "s", "s", "DB", "1", "REPLACE"]).await,
+        int(1)
+    );
+    assert_eq!(
+        c.call(&["COPY", "s", "s", "DB", "0"]).await,
+        err("ERR source and destination objects are the same")
+    );
+
+    let mut other = Client::connect(port).await;
+    assert_eq!(other.call(&["SELECT", "1"]).await, ok());
+    assert_eq!(other.call(&["GET", "s"]).await, bulk("v"));
+    let Value::Integer(ttl) = other.call(&["PTTL", "s"]).await else {
+        panic!("PTTL gave no integer");
+    };
+    assert!(ttl > 0 && ttl <= 100_000, "{ttl}");
+    // Copied back from database 1 under a new name.
+    assert_eq!(other.call(&["COPY", "s", "t", "DB", "0"]).await, int(1));
+    assert_eq!(c.call(&["GET", "t"]).await, bulk("v"));
+
+    // A watcher in database 1 sees the copy, as `EXEC` fails.
+    assert_eq!(other.call(&["WATCH", "w"]).await, ok());
+    assert_eq!(other.call(&["MULTI"]).await, ok());
+    assert_eq!(other.call(&["GET", "w"]).await, simple("QUEUED"));
+    assert_eq!(c.call(&["COPY", "s", "w", "DB", "1"]).await, int(1));
+    assert_eq!(other.call(&["EXEC"]).await, Value::NullArray);
+
+    // A reader blocked in database 1 is served by a list copied there.
+    other.send(&["BLPOP", "l", "0"]).await;
+    assert_eq!(c.call(&["RPUSH", "l", "a"]).await, int(1));
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(c.call(&["COPY", "l", "l", "DB", "1"]).await, int(1));
+    assert_eq!(other.reply().await, array(vec![bulk("l"), bulk("a")]));
+    assert_eq!(c.call(&["LLEN", "l"]).await, int(1));
+    c.finish().await;
+}
+
 #[tokio::test]
 async fn copy_duplicates_a_key() {
     let mut c = Client::connect(common::start_server(None)).await;
@@ -270,6 +317,11 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
         (&["COPY", "a", "l", "REPLACE"], int(1)),
         (&["RENAME", "a", "c"], ok()),
         (&["RENAMENX", "c", "d"], int(1)),
+        (&["COPY", "b", "b", "DB", "1"], int(1)),
+        (&["COPY", "b", "b", "DB", "1"], int(0)),
+        (&["SELECT", "1"], ok()),
+        (&["COPY", "b", "e", "DB", "0"], int(1)),
+        (&["SELECT", "0"], ok()),
         (&["SET", "end", "1"], ok()),
     ];
     for (command, reply) in commands {
@@ -283,6 +335,11 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
         &["COPY", "a", "l", "REPLACE"],
         &["RENAME", "a", "c"],
         &["RENAMENX", "c", "d"],
+        &["COPY", "b", "b", "DB", "1"],
+        // Each write goes after a `SELECT` of the database it ran in.
+        &["SELECT", "1"],
+        &["COPY", "b", "e", "DB", "0"],
+        &["SELECT", "0"],
         &["SET", "end", "1"],
     ] {
         expected.extend(encode(frame));
@@ -294,11 +351,15 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
 async fn check_written(c: &mut Client) {
     assert_eq!(
         c.call(&["KEYS", "*"]).await.sorted(),
-        keys(&["b", "d", "end", "l"])
+        keys(&["b", "d", "e", "end", "l"])
     );
-    for key in ["b", "d", "l"] {
+    for key in ["b", "d", "e", "l"] {
         assert_eq!(c.call(&["GET", key]).await, bulk("1"), "{key}");
     }
+    assert_eq!(c.call(&["SELECT", "1"]).await, ok());
+    assert_eq!(c.call(&["KEYS", "*"]).await, keys(&["b"]));
+    assert_eq!(c.call(&["GET", "b"]).await, bulk("1"));
+    assert_eq!(c.call(&["SELECT", "0"]).await, ok());
 }
 
 /// Poll a replica until it reports its link to the leader up, which it
