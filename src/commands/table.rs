@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 75] = [
+pub(super) static COMMANDS: [CommandSpec; 80] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -2000,6 +2000,44 @@ pub(super) static COMMANDS: [CommandSpec; 75] = [
         },
     },
     CommandSpec {
+        name: "dump",
+        arity: 2,
+        flags: &["readonly"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "read", "slow"],
+        tips: &["nondeterministic_output"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns a serialized representation of the value stored at a key."),
+            since: Some("2.6.0"),
+            group: "generic",
+            complexity: Some("O(1) to access the key and additional O(N*M) to serialize it, where N is the number of Redis objects composing the value and M their average size. For small string values the time complexity is thus O(1)+O(1*M) where M is small, so simply O(1)."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "echo",
         arity: 2,
         flags: &["loading", "stale", "fast"],
@@ -3236,6 +3274,148 @@ pub(super) static COMMANDS: [CommandSpec; 75] = [
         },
     },
     CommandSpec {
+        name: "migrate",
+        arity: -6,
+        flags: &["write", "movablekeys"],
+        first_key: 3,
+        last_key: 3,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "slow", "dangerous"],
+        tips: &["nondeterministic_output"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "delete"],
+                begin_search: BeginSearch::Index(3),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "delete", "incomplete"],
+                begin_search: BeginSearch::Keyword { keyword: "KEYS", startfrom: -2 },
+                find_keys: FindKeys::Range { lastkey: -1, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Atomically transfers a key from one Redis instance to another."),
+            since: Some("2.6.0"),
+            group: "generic",
+            complexity: Some("This command actually executes a DUMP+DEL in the source instance, and a RESTORE in the target instance. See the pages of these commands for time complexity. Also an O(N) data transfer between the two instances is performed."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[
+                ("3.0.0", "Added the `COPY` and `REPLACE` options."),
+                ("3.0.6", "Added the `KEYS` option."),
+                ("4.0.7", "Added the `AUTH` option."),
+                ("6.0.0", "Added the `AUTH2` option."),
+            ]),
+            arguments: Some(&[
+                Arg { name: "host", kind: "string", display_text: Some("host"), ..Arg::NONE },
+                Arg { name: "port", kind: "integer", display_text: Some("port"), ..Arg::NONE },
+                Arg {
+                    name: "key-selector",
+                    kind: "oneof",
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "empty-string",
+                            kind: "pure-token",
+                            display_text: Some("empty-string"),
+                            token: Some(""),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "destination-db",
+                    kind: "integer",
+                    display_text: Some("destination-db"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "timeout",
+                    kind: "integer",
+                    display_text: Some("timeout"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "copy",
+                    kind: "pure-token",
+                    display_text: Some("copy"),
+                    token: Some("COPY"),
+                    since: Some("3.0.0"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "replace",
+                    kind: "pure-token",
+                    display_text: Some("replace"),
+                    token: Some("REPLACE"),
+                    since: Some("3.0.0"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "authentication",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "auth",
+                            kind: "string",
+                            display_text: Some("password"),
+                            token: Some("AUTH"),
+                            since: Some("4.0.7"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "auth2",
+                            kind: "block",
+                            token: Some("AUTH2"),
+                            since: Some("6.0.0"),
+                            arguments: Some(&[
+                                Arg {
+                                    name: "username",
+                                    kind: "string",
+                                    display_text: Some("username"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "password",
+                                    kind: "string",
+                                    display_text: Some("password"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "keys",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(1),
+                    token: Some("KEYS"),
+                    since: Some("3.0.6"),
+                    flags: &["optional", "multiple"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "move",
         arity: 3,
         flags: &["write", "fast"],
@@ -4060,6 +4240,91 @@ pub(super) static COMMANDS: [CommandSpec; 75] = [
         },
     },
     CommandSpec {
+        name: "restore",
+        arity: -4,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Creates a key from the serialized representation of a value."),
+            since: Some("2.6.0"),
+            group: "generic",
+            complexity: Some("O(1) to create the new key and additional O(N*M) to reconstruct the serialized value, where N is the number of Redis objects composing the value and M their average size. For small string values the time complexity is thus O(1)+O(1*M) where M is small, so simply O(1). However for sorted set values the complexity is O(N*M*log(N)) because inserting values into sorted sets is O(log(N))."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[
+                ("3.0.0", "Added the `REPLACE` modifier."),
+                ("5.0.0", "Added the `ABSTTL` modifier."),
+                ("5.0.0", "Added the `IDLETIME` and `FREQ` options."),
+            ]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "ttl", kind: "integer", display_text: Some("ttl"), ..Arg::NONE },
+                Arg {
+                    name: "serialized-value",
+                    kind: "string",
+                    display_text: Some("serialized-value"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "replace",
+                    kind: "pure-token",
+                    display_text: Some("replace"),
+                    token: Some("REPLACE"),
+                    since: Some("3.0.0"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "absttl",
+                    kind: "pure-token",
+                    display_text: Some("absttl"),
+                    token: Some("ABSTTL"),
+                    since: Some("5.0.0"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "seconds",
+                    kind: "integer",
+                    display_text: Some("seconds"),
+                    token: Some("IDLETIME"),
+                    since: Some("5.0.0"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "frequency",
+                    kind: "integer",
+                    display_text: Some("frequency"),
+                    token: Some("FREQ"),
+                    since: Some("5.0.0"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "rpush",
         arity: -3,
         flags: &["write", "denyoom", "fast"],
@@ -4331,6 +4596,247 @@ pub(super) static COMMANDS: [CommandSpec; 75] = [
                             ..Arg::NONE
                         },
                     ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "sort",
+        arity: -2,
+        flags: &["write", "denyoom", "movablekeys"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "set", "sortedset", "list", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: Some("For the optional BY/GET keyword. It is marked 'unknown' because the key names derive from the content of the key we sort"),
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Unknown,
+                find_keys: FindKeys::Unknown,
+            },
+            KeySpec {
+                notes: Some("For the optional STORE keyword. It is marked 'unknown' because the keyword can appear anywhere in the argument array"),
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Unknown,
+                find_keys: FindKeys::Unknown,
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sorts the elements in a list, a set, or a sorted set, optionally storing the result."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(N+M*log(M)) where N is the number of elements in the list or set to sort, and M the number of returned elements. When the elements are not sorted, complexity is O(N)."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "by-pattern",
+                    kind: "pattern",
+                    display_text: Some("pattern"),
+                    key_spec_index: Some(1),
+                    token: Some("BY"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "limit",
+                    kind: "block",
+                    token: Some("LIMIT"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "offset",
+                            kind: "integer",
+                            display_text: Some("offset"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "count",
+                            kind: "integer",
+                            display_text: Some("count"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "get-pattern",
+                    kind: "pattern",
+                    display_text: Some("pattern"),
+                    key_spec_index: Some(1),
+                    token: Some("GET"),
+                    flags: &["optional", "multiple", "multiple_token"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "order",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "asc",
+                            kind: "pure-token",
+                            display_text: Some("asc"),
+                            token: Some("ASC"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "desc",
+                            kind: "pure-token",
+                            display_text: Some("desc"),
+                            token: Some("DESC"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "sorting",
+                    kind: "pure-token",
+                    display_text: Some("sorting"),
+                    token: Some("ALPHA"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "destination",
+                    kind: "key",
+                    display_text: Some("destination"),
+                    key_spec_index: Some(2),
+                    token: Some("STORE"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "sort_ro",
+        arity: -2,
+        flags: &["readonly", "movablekeys"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["read", "set", "sortedset", "list", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: Some("For the optional BY/GET keyword. It is marked 'unknown' because the key names derive from the content of the key we sort"),
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Unknown,
+                find_keys: FindKeys::Unknown,
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the sorted elements of a list, a set, or a sorted set."),
+            since: Some("7.0.0"),
+            group: "generic",
+            complexity: Some("O(N+M*log(M)) where N is the number of elements in the list or set to sort, and M the number of returned elements. When the elements are not sorted, complexity is O(N)."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "by-pattern",
+                    kind: "pattern",
+                    display_text: Some("pattern"),
+                    key_spec_index: Some(1),
+                    token: Some("BY"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "limit",
+                    kind: "block",
+                    token: Some("LIMIT"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "offset",
+                            kind: "integer",
+                            display_text: Some("offset"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "count",
+                            kind: "integer",
+                            display_text: Some("count"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "get-pattern",
+                    kind: "pattern",
+                    display_text: Some("pattern"),
+                    key_spec_index: Some(1),
+                    token: Some("GET"),
+                    flags: &["optional", "multiple", "multiple_token"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "order",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "asc",
+                            kind: "pure-token",
+                            display_text: Some("asc"),
+                            token: Some("ASC"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "desc",
+                            kind: "pure-token",
+                            display_text: Some("desc"),
+                            token: Some("DESC"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "sorting",
+                    kind: "pure-token",
+                    display_text: Some("sorting"),
+                    token: Some("ALPHA"),
+                    flags: &["optional"],
                     ..Arg::NONE
                 },
             ]),

@@ -6,13 +6,14 @@
 //! consumer groups, fails the load, rather than being dropped without
 //! notice.
 
+mod crc64;
 mod encoding;
 mod packed;
 mod save;
 
 #[cfg(test)]
 pub(super) use save::save;
-pub(super) use save::save_dbs;
+pub(super) use save::{dump, save_dbs};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -29,8 +30,13 @@ use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord};
 use super::{Entry, Value};
+use crate::types::RedisError;
 
 const MAGIC: &[u8] = b"REDIS";
+
+/// The RDB version of Redis 8.12. A `DUMP` payload carries it, and one
+/// from a later version is refused, as Redis does.
+const RDB_VERSION: u16 = 17;
 
 // Opcodes.
 const KEY_NOEVICT: u8 = 241;
@@ -48,6 +54,11 @@ const EXPIRETIME_MS: u8 = 252;
 const EXPIRETIME: u8 = 253;
 const SELECTDB: u8 = 254;
 const EOF: u8 = 255;
+
+/// Integer string encodings, by the first byte of a length prefix.
+const ENC_INT8: u8 = 0xc0;
+const ENC_INT16: u8 = 0xc1;
+const ENC_INT32: u8 = 0xc2;
 
 // Value types the store can hold.
 const TYPE_STRING: u8 = 0;
@@ -174,6 +185,48 @@ fn unix_time(unit: fn(u64) -> Duration, n: i64) -> SystemTime {
     u64::try_from(n).map_or(UNIX_EPOCH, |n| UNIX_EPOCH + unit(n))
 }
 
+/// Check a `DUMP` payload's footer, as Redis' `verifyDumpPayload`: the RDB
+/// version must not be newer than Redis 8.12's, and the CRC-64, unless it
+/// is zero, must match.
+///
+/// # Errors
+/// Returns `DumpPayload` if the footer is missing or wrong.
+pub(super) fn check_dump(payload: &[u8]) -> Result<()> {
+    let Some(body_len) = payload.len().checked_sub(10) else {
+        bail!(RedisError::DumpPayload);
+    };
+    let footer = &payload[body_len..];
+    let version = u16::from_le_bytes([footer[0], footer[1]]);
+    let crc = u64::from_le_bytes(footer[2..].try_into()?);
+    if version > RDB_VERSION || (crc != 0 && crc != crc64::crc64(&payload[..body_len + 2])) {
+        bail!(RedisError::DumpPayload);
+    }
+    Ok(())
+}
+
+/// The value in a `DUMP` payload whose footer [`check_dump`] accepted: its
+/// type, then the value as a snapshot holds it.
+///
+/// # Errors
+/// Returns `BadDataFormat` if the value cannot be read, or is of a type the
+/// store cannot hold, or is an empty list or sorted set, which Redis never
+/// keeps.
+pub(super) fn restore(payload: &[u8]) -> Result<Value> {
+    let mut r = &payload[..payload.len().saturating_sub(10)];
+    let value = r
+        .read_u8()
+        .map_err(anyhow::Error::from)
+        .and_then(|value_type| read_value(&mut r, value_type))
+        .map_err(|_| RedisError::BadDataFormat)?;
+    let empty = match &value {
+        Value::List(list) => list.is_empty(),
+        Value::SortedSet(set) => set.len() == 0,
+        _ => false,
+    };
+    ensure!(!empty, RedisError::BadDataFormat);
+    Ok(value)
+}
+
 fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
     Ok(match value_type {
         TYPE_STRING => Value::String(read_string(r)?),
@@ -214,7 +267,9 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
                 } else {
                     r.read_f64::<LittleEndian>()?
                 };
-                set.add(&member, score);
+                // As Redis, which `RESTORE` now feeds client input.
+                ensure!(!score.is_nan(), "Zset with NAN score detected");
+                ensure!(set.add(&member, score), "Duplicate zset fields detected");
             }
             Value::SortedSet(Arc::new(set))
         }
@@ -245,7 +300,11 @@ fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
     let mut elements = elements.into_iter();
     while let (Some(member), Some(score)) = (elements.next(), elements.next()) {
         let score = score.to_f64()?;
-        set.add(&member.into_utf8()?, score);
+        ensure!(!score.is_nan(), "Zset with NAN score detected");
+        ensure!(
+            set.add(&member.into_utf8()?, score),
+            "Duplicate zset fields detected"
+        );
     }
     Ok(set)
 }
@@ -314,7 +373,11 @@ fn read_stream_node(
         "Stream master entry is not terminated"
     );
 
-    for _ in 0..live + deleted {
+    ensure!(live >= 0 && deleted >= 0, "Negative stream node counters");
+    let total = live
+        .checked_add(deleted)
+        .context("Stream node counters overflow")?;
+    for _ in 0..total {
         let flags = next()?.to_int()?;
         // Redis stores both deltas as wrapping differences: the time can be
         // more than `i64::MAX` past the master's, and the sequence restarts
@@ -339,7 +402,10 @@ fn read_stream_node(
             let id = master
                 .offset(ms_delta, seq_delta)
                 .context("Stream entry ID is before its node's")?;
-            out.insert(id, fields);
+            ensure!(
+                out.insert(id, fields).is_none(),
+                "Duplicate stream entry ID"
+            );
         }
     }
     ensure!(next().is_err(), "Trailing elements in stream listpack");
@@ -393,6 +459,32 @@ fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_stream_nodes_are_refused() {
+        let master = StreamEntryId::new(1, 0);
+        for (live, deleted) in [(i64::MAX, 1), (-1, 0), (0, -1)] {
+            let elements = [live, deleted, 0, 0]
+                .into_iter()
+                .map(Element::Int)
+                .collect();
+            let mut out = BTreeMap::new();
+            assert!(read_stream_node(master, elements, &mut out).is_err());
+        }
+        // Two live entries with the same ID: flags, deltas, no fields, lp-count.
+        let elements = [2, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4]
+            .into_iter()
+            .map(Element::Int)
+            .collect();
+        let mut out = BTreeMap::new();
+        let e = read_stream_node(master, elements, &mut out).unwrap_err();
+        assert_eq!(e.to_string(), "Duplicate stream entry ID");
+        // A node with no entries is valid.
+        let elements = [0, 0, 0, 0].into_iter().map(Element::Int).collect();
+        let mut out = BTreeMap::new();
+        read_stream_node(master, elements, &mut out).unwrap();
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn missing_database_section_is_empty() {

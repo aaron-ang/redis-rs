@@ -42,8 +42,7 @@ pub(crate) struct KeySpec {
     pub find_keys: FindKeys,
 }
 
-/// Where a key spec's search starts. Redis has an `unknown` kind too, for
-/// commands that find their keys themselves, which none here are.
+/// Where a key spec's search starts.
 #[derive(Debug)]
 pub(crate) enum BeginSearch {
     Index(i32),
@@ -51,10 +50,13 @@ pub(crate) enum BeginSearch {
         keyword: &'static str,
         startfrom: i32,
     },
+    /// For a command that finds these keys itself, such as `SORT`'s
+    /// `STORE` key, which may come anywhere among its options.
+    Unknown,
 }
 
 /// How a key spec finds the keys from where its search starts. Redis has
-/// `keynum` and `unknown` kinds too, which no command here uses.
+/// a `keynum` kind too, which no command here uses.
 #[derive(Debug)]
 pub(crate) enum FindKeys {
     Range {
@@ -62,6 +64,8 @@ pub(crate) enum FindKeys {
         keystep: i32,
         limit: i32,
     },
+    /// See [`BeginSearch::Unknown`].
+    Unknown,
 }
 
 /// What `COMMAND DOCS` reports, besides the subcommands.
@@ -263,14 +267,17 @@ mod tests {
                 Command::Incr,
                 Command::LPop,
                 Command::LPush,
+                Command::Migrate,
                 Command::Move,
                 Command::Persist,
                 Command::PExpire,
                 Command::PExpireAt,
                 Command::Rename,
                 Command::RenameNx,
+                Command::Restore,
                 Command::RPush,
                 Command::Set,
+                Command::Sort,
                 Command::SwapDb,
                 Command::Unlink,
                 Command::XAdd,

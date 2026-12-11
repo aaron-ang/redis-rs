@@ -109,6 +109,7 @@ fn key_spec(spec: &KeySpec) -> Value {
     }
     entries.push(("flags", statuses(spec.flags)));
     let (kind, search) = match spec.begin_search {
+        BeginSearch::Unknown => ("unknown", Vec::new()),
         BeginSearch::Index(index) => ("index", vec![("index", Value::Integer(index.into()))]),
         BeginSearch::Keyword { keyword, startfrom } => (
             "keyword",
@@ -122,19 +123,24 @@ fn key_spec(spec: &KeySpec) -> Value {
         "begin_search",
         map(vec![("type", bulk(kind)), ("spec", map(search))]),
     ));
-    let FindKeys::Range {
-        lastkey,
-        keystep,
-        limit,
-    } = spec.find_keys;
-    let find = vec![
-        ("lastkey", Value::Integer(lastkey.into())),
-        ("keystep", Value::Integer(keystep.into())),
-        ("limit", Value::Integer(limit.into())),
-    ];
+    let (kind, find) = match spec.find_keys {
+        FindKeys::Unknown => ("unknown", Vec::new()),
+        FindKeys::Range {
+            lastkey,
+            keystep,
+            limit,
+        } => (
+            "range",
+            vec![
+                ("lastkey", Value::Integer(lastkey.into())),
+                ("keystep", Value::Integer(keystep.into())),
+                ("limit", Value::Integer(limit.into())),
+            ],
+        ),
+    };
     entries.push((
         "find_keys",
-        map(vec![("type", bulk("range")), ("spec", map(find))]),
+        map(vec![("type", bulk(kind)), ("spec", map(find))]),
     ));
     map(entries)
 }
@@ -293,6 +299,7 @@ const OW_UPDATE: &[&str] = &["OW", "update"];
 const RW_UPDATE: &[&str] = &["RW", "update"];
 const RW_ACCESS_UPDATE: &[&str] = &["RW", "access", "update"];
 const RO_ACCESS: &[&str] = &["RO", "access"];
+const RW_ACCESS_DELETE: &[&str] = &["RW", "access", "delete"];
 
 /// A key's position among the command's words, and its flags.
 type Key = (usize, &'static [&'static str]);
@@ -366,6 +373,9 @@ fn keys_from_specs(spec: &CommandSpec, argv: &[Bytes]) -> Option<Vec<Key>> {
             continue;
         }
         let first = match key_spec.begin_search {
+            // As Redis' `getKeysUsingKeySpecs`, which leaves these keys to
+            // the command's own rule.
+            BeginSearch::Unknown => return None,
             BeginSearch::Index(index) => i64::from(index),
             BeginSearch::Keyword { keyword, startfrom } => {
                 // Forward up to the next-to-last word, or back down to the
@@ -390,7 +400,10 @@ fn keys_from_specs(spec: &CommandSpec, argv: &[Bytes]) -> Option<Vec<Key>> {
             lastkey,
             keystep,
             limit,
-        } = key_spec.find_keys;
+        } = key_spec.find_keys
+        else {
+            return None;
+        };
         let lastkey = i64::from(lastkey);
         let last = if lastkey >= 0 {
             first + lastkey
@@ -432,10 +445,68 @@ fn word_is(argv: &[Bytes], i: i64, keyword: &str) -> bool {
 /// give the keys or their flags.
 fn getkeys_proc(spec: &CommandSpec) -> Option<GetKeys> {
     match spec.name {
+        "migrate" => Some(migrate_keys),
         "set" => Some(set_keys),
+        "sort" => Some(sort_keys),
+        "sort_ro" => Some(sort_ro_keys),
         "xread" => Some(xread_keys),
         _ => None,
     }
+}
+
+/// As Redis' `migrateGetKeys`: the key, or with `KEYS`, every word after
+/// it, unless the key is not empty, which `MIGRATE` then refuses.
+fn migrate_keys(argv: &[Bytes]) -> Vec<Key> {
+    let (mut first, mut num) = (3, 1);
+    let mut i = 6;
+    while i < argv.len() {
+        let word = &argv[i];
+        if is_option(word, b"keys") {
+            if argv[3].is_empty() {
+                first = i + 1;
+                num = argv.len() - first;
+            } else {
+                num = 0;
+            }
+            break;
+        }
+        if is_option(word, b"auth") {
+            i += 1;
+        } else if is_option(word, b"auth2") {
+            i += 2;
+        }
+        i += 1;
+    }
+    (first..first + num)
+        .map(|pos| (pos, RW_ACCESS_DELETE))
+        .collect()
+}
+
+/// As Redis' `sortGetKeys`: the key, and the last `STORE` key, skipping
+/// the values of `LIMIT`, `GET` and `BY`.
+fn sort_keys(argv: &[Bytes]) -> Vec<Key> {
+    let mut keys = vec![(1, RO_ACCESS)];
+    let mut store = None;
+    let mut i = 2;
+    while i < argv.len() {
+        let word = &argv[i];
+        if is_option(word, b"limit") {
+            i += 2;
+        } else if is_option(word, b"get") || is_option(word, b"by") {
+            i += 1;
+        } else if is_option(word, b"store") && i + 1 < argv.len() {
+            store = Some(i + 1);
+            i += 1;
+        }
+        i += 1;
+    }
+    keys.extend(store.map(|pos| (pos, OW_UPDATE)));
+    keys
+}
+
+/// As Redis' `sortROGetKeys`: only the key.
+fn sort_ro_keys(_argv: &[Bytes]) -> Vec<Key> {
+    vec![(1, RO_ACCESS)]
 }
 
 /// As Redis' `setGetKeys`: `GET` reads the old value, and a condition
