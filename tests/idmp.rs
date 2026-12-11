@@ -339,8 +339,7 @@ async fn full_resync(leader: &TcpListener, rdb: &[u8], stream: &[u8]) -> Client 
     burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&burst).await;
     let offset = (100 + stream.len()).to_string();
-    conn.read_until(&encode(&["REPLCONF", "ACK", &offset]))
-        .await;
+    conn.read_until(&common::ack(&offset)).await;
     conn
 }
 

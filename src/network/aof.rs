@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
     thread,
@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
-use tokio::sync::Notify;
+use tokio::sync::{futures::Notified, Notify};
 
 use crate::data::{Databases, ExpiryMode, Snapshot};
 use crate::types::{Command, RedisError};
@@ -90,10 +90,25 @@ pub struct AofWriter {
     /// frame appended so far is written.
     written: Notify,
     fsync: AppendFsync,
-    /// Set by each write and cleared by the `everysec` thread before it
-    /// fsyncs. The thread exits once the writer drops this, so replacing
-    /// it stops the thread of the file written before.
-    dirty: RefCell<Arc<AtomicBool>>,
+    /// What the file's `everysec` thread shares with the writer. The
+    /// thread exits once the writer drops this, so replacing it stops the
+    /// thread of the file written before.
+    sync: RefCell<Arc<FileSync>>,
+    /// Where the replication stream is, for the offsets the AOF reaches
+    /// (see [`fsynced_offset`](Self::fsynced_offset)).
+    offset: RefCell<Option<OffsetSource>>,
+    /// Wakes [`next_fsync`](Self::next_fsync) callers after each fsync,
+    /// from whichever thread made it.
+    fsynced: Arc<Notify>,
+    /// Whether a restart has begun and not yet succeeded: until it does,
+    /// the manifest names the old files, so what the new incr file holds
+    /// is not safe, however it is fsynced.
+    unsafe_base: Cell<bool>,
+    /// Whether the last restart renamed its manifest into place but could
+    /// not fsync the directory: once [`finish_rename`](Self::finish_rename)
+    /// does, its files are safe. A later restart clears it, as its own
+    /// files are then the ones that count.
+    rename_unsynced: Cell<bool>,
     /// The directory and manifest this writer keeps, if it writes files.
     files: Option<AofFiles>,
     /// Files of the previous manifest, kept until the directory is fsynced
@@ -110,6 +125,33 @@ pub struct AofWriter {
 
 /// See [`AofWriter::with_restart_sink`].
 type RestartSink = Box<dyn Fn(File) -> Box<dyn AofSink>>;
+
+/// See [`AofWriter::track_offset`].
+type OffsetSource = Box<dyn Fn() -> usize>;
+
+/// What the writer of one incr file shares with its `everysec` thread.
+/// Offsets are of the replication stream, as Redis' `fsynced_reploff`.
+#[derive(Default)]
+struct FileSync {
+    /// Set by each write and cleared by the thread before it fsyncs.
+    dirty: AtomicBool,
+    /// The offset the bytes written to the file so far reach. Stored
+    /// before `dirty` is set, so the fsync that clears it covers them.
+    written: AtomicUsize,
+    /// The offset the last fsync that succeeded reached.
+    fsynced: AtomicUsize,
+}
+
+impl FileSync {
+    /// The state of a new file, which holds everything up to `offset`.
+    fn at(offset: usize) -> Arc<Self> {
+        Arc::new(FileSync {
+            dirty: AtomicBool::new(false),
+            written: AtomicUsize::new(offset),
+            fsynced: AtomicUsize::new(offset),
+        })
+    }
+}
 
 /// The files of a multi-part AOF, as Redis keeps them: an optional RDB
 /// base, the incr file of commands that follow it, and the manifest that
@@ -154,19 +196,22 @@ impl AofWriter {
         fsync: AppendFsync,
     ) -> Result<(Self, Vec<Request>)> {
         let aof_dir = dir.join(appenddirname);
+        let new_dir = !aof_dir.exists();
         fs::create_dir_all(&aof_dir)?;
 
-        let manifest_path = aof_dir.join(format!("{appendfilename}.manifest"));
-        let manifest = if manifest_path.exists() {
-            read_manifest(&manifest_path)?
-        } else {
+        let manifest_name = format!("{appendfilename}.manifest");
+        let manifest_path = aof_dir.join(&manifest_name);
+        let new_manifest = !manifest_path.exists();
+        let manifest = if new_manifest {
             let manifest = Manifest {
                 base: None,
                 incr: format!("{appendfilename}.1.incr.aof"),
                 seq: 1,
             };
-            fs::write(&manifest_path, manifest.encode())?;
+            write_durably(&aof_dir, &manifest_name, manifest.encode().as_bytes())?;
             manifest
+        } else {
+            read_manifest(&manifest_path)?
         };
 
         let incr_path = aof_dir.join(&manifest.incr);
@@ -178,6 +223,7 @@ impl AofWriter {
         }
         let (existing, valid_len) = read_resp_commands(&incr_path)?;
 
+        let new_incr = !incr_path.exists();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -192,8 +238,19 @@ impl AofWriter {
             file.set_len(valid_len)?;
         }
 
-        let dirty = start_fsync_thread(&file, fsync)?;
-        let mut writer = Self::new(Box::new(file), fsync, dirty);
+        // As Redis' `persistAofManifest` fsyncs the directory: a write
+        // fsynced to the incr file is durable only once the files' names
+        // are, which `WAITAOF` counts on.
+        if new_dir {
+            sync_dir(dir)?;
+        }
+        if new_dir || new_manifest || new_incr {
+            sync_dir(&aof_dir)?;
+        }
+        let fsynced = Arc::default();
+        let sync = start_fsync_thread(&file, fsync, FileSync::at(0), &fsynced)?;
+        let mut writer = Self::new(Box::new(file), fsync, sync);
+        writer.fsynced = fsynced;
         writer.files = Some(AofFiles {
             dir: aof_dir,
             name: appendfilename.to_string(),
@@ -263,7 +320,9 @@ impl AofWriter {
             seq,
         };
         let file = File::create(files.dir.join(&manifest.incr))?;
-        let dirty = start_fsync_thread(&file, self.fsync)?;
+        // The new base holds the dataset as of now.
+        let sync = FileSync::at(self.offset());
+        let sync = start_fsync_thread(&file, self.fsync, sync, &self.fsynced)?;
         let sink = match &self.restart_sink {
             Some(make) => make(file),
             None => Box::new(file),
@@ -275,9 +334,11 @@ impl AofWriter {
         // after a rewrite starts.
         self.selected.set(None);
         *self.file.borrow_mut() = sink;
-        *self.dirty.borrow_mut() = dirty;
+        *self.sync.borrow_mut() = sync;
         *self.error.borrow_mut() = None;
         self.restarting.set(true);
+        self.unsafe_base.set(true);
+        self.rename_unsynced.set(false);
         Ok(AofRestart {
             snapshot,
             dir: files.dir.clone(),
@@ -308,6 +369,14 @@ impl AofWriter {
             return;
         };
         files.manifest.replace(restarted.manifest.clone());
+        // Until the rename is durable, a crash may bring the old manifest
+        // back, so the new files stay unsafe until `finish_rename`.
+        if restarted.unsynced.is_none() {
+            self.unsafe_base.set(false);
+            self.fsynced.notify_waiters();
+        } else {
+            self.rename_unsynced.set(true);
+        }
         if let Some((message, old)) = &restarted.unsynced {
             eprintln!("Cannot fsync the AOF directory after its rewrite: {message}");
             // Added to any files a rename before this one still keeps, so
@@ -358,6 +427,13 @@ impl AofWriter {
                 eprintln!("Cannot remove the old AOF file {}: {e}", path.display());
             }
         }
+        // The manifest naming the last restart's files is durable now.
+        // Unless a later restart began since, which clears this, the file
+        // written is one of them.
+        if self.rename_unsynced.replace(false) {
+            self.unsafe_base.set(false);
+            self.fsynced.notify_waiters();
+        }
         Ok(())
     }
 
@@ -368,7 +444,7 @@ impl AofWriter {
         Self::new(Box::new(sink), fsync, Arc::default())
     }
 
-    fn new(file: Box<dyn AofSink>, fsync: AppendFsync, dirty: Arc<AtomicBool>) -> Self {
+    fn new(file: Box<dyn AofSink>, fsync: AppendFsync, sync: Arc<FileSync>) -> Self {
         AofWriter {
             file: RefCell::new(file),
             pending: RefCell::default(),
@@ -378,7 +454,11 @@ impl AofWriter {
             error: RefCell::default(),
             written: Notify::default(),
             fsync,
-            dirty: RefCell::new(dirty),
+            sync: RefCell::new(sync),
+            offset: RefCell::default(),
+            fsynced: Arc::default(),
+            unsafe_base: Cell::new(false),
+            rename_unsynced: Cell::new(false),
             files: None,
             stale: RefCell::default(),
             restarting: Cell::new(false),
@@ -408,6 +488,40 @@ impl AofWriter {
     #[must_use]
     pub fn fsync(&self) -> AppendFsync {
         self.fsync
+    }
+
+    /// Read the replication offset from `offset` from now on: the offset
+    /// the stream is at, which every frame appended so far reaches, as
+    /// each is published before it is appended, or, on a replica, applied
+    /// and logged before it is passed on. Writes take it as the offset the
+    /// file then reaches, as Redis takes `master_repl_offset`.
+    pub fn track_offset(&self, offset: impl Fn() -> usize + 'static) {
+        *self.offset.borrow_mut() = Some(Box::new(offset));
+    }
+
+    /// The replication offset, from [`track_offset`](Self::track_offset).
+    fn offset(&self) -> usize {
+        self.offset.borrow().as_ref().map_or(0, |offset| offset())
+    }
+
+    /// The replication offset the AOF is fsynced up to, as Redis'
+    /// `fsynced_reploff`, for `WAITAOF` and a replica's `FACK`. With
+    /// `appendfsync no` only a restart moves it, to the offset of its
+    /// base, which it fsyncs, as Redis' rewrite does. It is 0 while a
+    /// restart has not succeeded, as Redis' is during its rewrite.
+    #[must_use]
+    pub fn fsynced_offset(&self) -> usize {
+        if self.unsafe_base.get() {
+            return 0;
+        }
+        self.sync.borrow().fsynced.load(Ordering::Acquire)
+    }
+
+    /// Completes after the next fsync, or the end of a restart, which
+    /// may move [`fsynced_offset`](Self::fsynced_offset). Enable it before
+    /// reading the offset, so an fsync in between still wakes it.
+    pub fn next_fsync(&self) -> Notified<'_> {
+        self.fsynced.notified()
     }
 
     /// Buffer `frame`, a write made in database `db`, after a `SELECT` if
@@ -558,9 +672,6 @@ impl AofWriter {
         written: usize,
         result: io::Result<()>,
     ) -> Result<(), RedisError> {
-        if written > 0 && self.fsync == AppendFsync::EverySec {
-            self.dirty.borrow().store(true, Ordering::Release);
-        }
         // With `always`, an earlier failed fsync is retried even if
         // nothing new was written.
         let result = result
@@ -571,6 +682,31 @@ impl AofWriter {
             // Bytes in a file the manifest may not name after a crash are
             // not safe yet.
             .and_then(|()| self.finish_rename());
+        let sync = self.sync.borrow();
+        let mut dirty = written > 0;
+        // Every byte appended is written now, so the file reaches the
+        // stream's offset.
+        if result.is_ok() {
+            let offset = self.offset();
+            match self.fsync {
+                AppendFsync::Always => {
+                    sync.fsynced.store(offset, Ordering::Release);
+                    self.fsynced.notify_waiters();
+                }
+                // A new offset needs an fsync to count, even if this call
+                // wrote nothing, as when bytes an earlier call wrote only
+                // become safe now (see `finish_rename`).
+                AppendFsync::EverySec => {
+                    dirty |= sync.written.swap(offset, Ordering::Relaxed) != offset;
+                }
+                AppendFsync::No => {}
+            }
+        }
+        // After the offset, so the fsync that clears it covers it.
+        if dirty && self.fsync == AppendFsync::EverySec {
+            sync.dirty.store(true, Ordering::Release);
+        }
+        drop(sync);
         let mut error = self.error.borrow_mut();
         match result {
             Ok(()) => {
@@ -697,34 +833,49 @@ fn strerror(e: &io::Error) -> String {
 }
 
 /// Fsync `file` once a second if it was written to, until the writer that
-/// owns `dirty` is dropped. Failures are logged and retried, as Redis does.
-fn fsync_every_second(file: &File, dirty: &Weak<AtomicBool>) {
+/// owns `sync` is dropped, then record the offset it reached and wake
+/// `fsynced`. Failures are logged and retried, as Redis does.
+fn fsync_every_second(file: &File, sync: &Weak<FileSync>, fsynced: &Notify) {
     loop {
         thread::sleep(Duration::from_secs(1));
-        let Some(dirty) = dirty.upgrade() else {
+        let Some(sync) = sync.upgrade() else {
             return;
         };
-        if dirty.swap(false, Ordering::Acquire) {
-            if let Err(e) = file.sync_data() {
-                dirty.store(true, Ordering::Relaxed);
-                eprintln!("AOF fsync failed: {e}");
+        if sync.dirty.swap(false, Ordering::Acquire) {
+            // Stored before `dirty` was set, so these bytes are written.
+            let written = sync.written.load(Ordering::Relaxed);
+            match file.sync_data() {
+                Ok(()) => {
+                    sync.fsynced.store(written, Ordering::Release);
+                    fsynced.notify_waiters();
+                }
+                Err(e) => {
+                    sync.dirty.store(true, Ordering::Relaxed);
+                    eprintln!("AOF fsync failed: {e}");
+                }
             }
         }
     }
 }
 
-/// Start the thread that fsyncs `file` with `everysec`, and return the
-/// flag that keeps it running. With other policies, no thread starts.
-fn start_fsync_thread(file: &File, fsync: AppendFsync) -> Result<Arc<AtomicBool>> {
-    let dirty = Arc::new(AtomicBool::new(false));
+/// Start the thread that fsyncs `file` with `everysec`, sharing `sync`,
+/// which keeps it running, and waking `fsynced` after each fsync. With
+/// other policies, no thread starts.
+fn start_fsync_thread(
+    file: &File,
+    fsync: AppendFsync,
+    sync: Arc<FileSync>,
+    fsynced: &Arc<Notify>,
+) -> Result<Arc<FileSync>> {
     if fsync == AppendFsync::EverySec {
         let file = file.try_clone()?;
-        let dirty = Arc::downgrade(&dirty);
+        let weak = Arc::downgrade(&sync);
+        let fsynced = Arc::clone(fsynced);
         thread::Builder::new()
             .name("aof-fsync".into())
-            .spawn(move || fsync_every_second(&file, &dirty))?;
+            .spawn(move || fsync_every_second(&file, &weak, &fsynced))?;
     }
-    Ok(dirty)
+    Ok(sync)
 }
 
 /// Make `name` in `dir` hold `contents`, or after a crash what it held
@@ -877,14 +1028,99 @@ mod tests {
     #[test]
     fn fsync_thread_clears_dirty_and_exits_with_the_writer() {
         let file = tempfile::tempfile().unwrap();
-        let dirty = Arc::new(AtomicBool::new(true));
-        let weak = Arc::downgrade(&dirty);
-        let thread = thread::spawn(move || fsync_every_second(&file, &weak));
+        let sync = FileSync::at(0);
+        sync.written.store(7, Ordering::Relaxed);
+        sync.dirty.store(true, Ordering::Release);
+        let weak = Arc::downgrade(&sync);
+        let thread = thread::spawn(move || fsync_every_second(&file, &weak, &Notify::new()));
 
-        wait_until("never fsynced", || !dirty.load(Ordering::Acquire));
-        drop(dirty);
+        wait_until("never fsynced", || !sync.dirty.load(Ordering::Acquire));
+        // The offset written before the fsync is fsynced.
+        wait_until("offset not recorded", || {
+            sync.fsynced.load(Ordering::Acquire) == 7
+        });
+        drop(sync);
         wait_until("thread outlived the writer", || thread.is_finished());
         thread.join().unwrap();
+    }
+
+    /// After a restart whose manifest rename could not be made durable,
+    /// nothing counts as fsynced until a retry of the directory fsync
+    /// succeeds, as a crash meanwhile may bring the old manifest back.
+    #[test]
+    fn an_unsynced_restart_claims_nothing_until_the_rename_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        let offset = Rc::new(Cell::new(10));
+        let source = Rc::clone(&offset);
+        writer.track_offset(move || source.get());
+        let restart = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        let manifest = restart.manifest.clone();
+        assert_eq!(writer.fsynced_offset(), 0);
+        let unsynced = Some((
+            "Input/output error".to_owned(),
+            vec![dir.path().join("gone")],
+        ));
+        writer.finish_restart(&Ok(RestartedAof { manifest, unsynced }));
+        assert_eq!(writer.fsynced_offset(), 0);
+
+        offset.set(20);
+        writer.append_in(0, b"*1\r\n$4\r\nPING\r\n");
+        assert!(writer.flush().is_ok());
+        assert_eq!(writer.fsynced_offset(), 20);
+    }
+
+    /// A restart that fails leaves the manifest naming the files before
+    /// it, so what goes to its incr file is never fsynced for good, even
+    /// once an earlier restart's rename becomes durable.
+    #[test]
+    fn a_failed_restart_claims_nothing_after_an_earlier_unsynced_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        writer.track_offset(|| 10);
+        let first = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        let unsynced = Some((
+            "Input/output error".to_owned(),
+            vec![dir.path().join("gone")],
+        ));
+        writer.finish_restart(&Ok(RestartedAof {
+            manifest: first.manifest.clone(),
+            unsynced,
+        }));
+        drop(first);
+        let second = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        drop(second);
+        writer.finish_restart(&Err(anyhow::anyhow!("the base could not be written")));
+
+        writer.append_in(0, b"*1\r\n$4\r\nPING\r\n");
+        assert!(writer.flush().is_ok());
+        assert_eq!(writer.fsynced_offset(), 0);
+    }
+
+    /// With `everysec`, a write that only now counts, though it wrote no
+    /// bytes, as when an earlier one's rename becomes durable, still has
+    /// the fsync thread record its offset.
+    #[test]
+    fn everysec_records_an_offset_a_write_of_no_bytes_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::EverySec).unwrap();
+        let offset = Rc::new(Cell::new(0));
+        let source = Rc::clone(&offset);
+        writer.track_offset(move || source.get());
+        offset.set(30);
+        assert!(writer.write_pending().is_ok());
+        wait_until("the offset was never fsynced", || {
+            writer.fsynced_offset() == 30
+        });
     }
 
     #[test]

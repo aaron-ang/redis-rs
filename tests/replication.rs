@@ -46,8 +46,7 @@ async fn full_resync(leader: &TcpListener, stream: &[u8]) -> Client {
 
     // Unprompted ACKs may arrive around it, with other offsets.
     let offset = (100 + stream.len()).to_string();
-    conn.read_until(&encode(&["REPLCONF", "ACK", &offset]))
-        .await;
+    conn.read_until(&common::ack(&offset)).await;
     conn
 }
 
@@ -1285,7 +1284,7 @@ async fn a_replica_reconnects_and_continues_from_its_offset() {
     conn.read_until(&encode(&["PSYNC", "0123", &(offset + 1).to_string()]))
         .await;
     let ack = (offset + second.len()).to_string();
-    conn.read_until(&encode(&["REPLCONF", "ACK", &ack])).await;
+    conn.read_until(&common::ack(&ack)).await;
 
     assert_eq!(replica.call(&["GET", "baz"]).await, bulk("qux"));
     // Kept, as `CONTINUE` does not reload the snapshot.
@@ -2253,7 +2252,7 @@ async fn a_transaction_cut_short_applies_only_once_resent_whole() {
     conn.read_until(&encode(&["PSYNC", "0123", &(before + 1).to_string()]))
         .await;
     let ack = (before + block.len()).to_string();
-    conn.read_until(&encode(&["REPLCONF", "ACK", &ack])).await;
+    conn.read_until(&common::ack(&ack)).await;
     assert_eq!(replica.call(&["GET", "t1"]).await, bulk("x"));
     assert_eq!(
         replica.call(&["LRANGE", "t2", "0", "-1"]).await,
@@ -2293,7 +2292,7 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     start.extend(encode(&["SET", "t1", "x"]));
     start.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&start).await;
-    conn.read_until(&encode(&["REPLCONF", "ACK", &open])).await;
+    conn.read_until(&common::ack(&open)).await;
     assert_eq!(replica.call(&["TYPE", "t1"]).await, simple("none"));
     assert_eq!(info_field(&mut replica, "master_repl_offset").await, open);
     let mut late = Client::connect(common::start_server(Some(replica_port))).await;

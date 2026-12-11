@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 106] = [
+pub(super) static COMMANDS: [CommandSpec; 107] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -6541,6 +6541,48 @@ pub(super) static COMMANDS: [CommandSpec; 106] = [
             replaced_by: None,
             history: None,
             arguments: Some(&[
+                Arg {
+                    name: "numreplicas",
+                    kind: "integer",
+                    display_text: Some("numreplicas"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "timeout",
+                    kind: "integer",
+                    display_text: Some("timeout"),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "waitaof",
+        arity: 4,
+        flags: &["blocking"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["slow", "blocking", "connection"],
+        tips: &["request_policy:all_shards", "response_policy:agg_min"],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Blocks until all of the preceding write commands sent by the connection are written to the append-only file of the master and/or replicas."),
+            since: Some("7.2.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "numlocal",
+                    kind: "integer",
+                    display_text: Some("numlocal"),
+                    ..Arg::NONE
+                },
                 Arg {
                     name: "numreplicas",
                     kind: "integer",
