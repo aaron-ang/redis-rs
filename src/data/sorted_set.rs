@@ -71,15 +71,49 @@ pub struct ZAdded {
 #[derive(Debug)]
 pub struct NanScore;
 
+/// Redis' `zset-max-listpack-entries` default: the most members a sorted
+/// set Redis keeps as a listpack holds.
+const LISTPACK_MAX_ENTRIES: usize = 128;
+
+/// Redis' `zset-max-listpack-value` default: the longest member, in bytes,
+/// a sorted set Redis keeps as a listpack holds.
+const LISTPACK_MAX_VALUE: usize = 64;
+
 #[derive(Clone, Default)]
 pub struct SortedSetRecord {
     by_score: RankTree<Entry>,
-    by_member: ShardMap<OrderedFloat<f64>>,
+    by_member: ShardMap<Arc<str>, OrderedFloat<f64>>,
+    /// Whether Redis would have converted this set from a listpack to its
+    /// B+ tree encoding by now, for `OBJECT ENCODING`. As in Redis, a set
+    /// never converts back.
+    btree: bool,
 }
 
 impl SortedSetRecord {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Redis' `OBJECT ENCODING` for this set.
+    pub fn encoding(&self) -> &'static str {
+        if self.btree {
+            "btree"
+        } else {
+            "listpack"
+        }
+    }
+
+    /// Convert as Redis does before a `ZADD` of `pairs` score-member
+    /// pairs, the first with a member of `first_len` bytes: a new set
+    /// starts as a B+ tree unless both fit a listpack (`zsetTypeCreate`),
+    /// and an existing one converts if the pairs alone would overflow it
+    /// (`zsetTypeMaybeConvert`).
+    pub fn before_zadd(&mut self, pairs: usize, first_len: usize) {
+        if self.by_score.len() == 0 {
+            self.btree = pairs > LISTPACK_MAX_ENTRIES || first_len > LISTPACK_MAX_VALUE;
+        } else if pairs > LISTPACK_MAX_ENTRIES {
+            self.btree = true;
+        }
     }
 
     pub fn len(&self) -> i64 {
@@ -91,7 +125,15 @@ impl SortedSetRecord {
         let (member, old) = match self.by_member.get_key_value(member) {
             Some((_, &old)) if old == score => return false,
             Some((key, &old)) => (Arc::clone(key), Some(old)),
-            None => (Arc::from(member), None),
+            None => {
+                // As Redis' `zsetAdd`, before inserting into a listpack.
+                if self.by_score.len() + 1 > LISTPACK_MAX_ENTRIES
+                    || member.len() > LISTPACK_MAX_VALUE
+                {
+                    self.btree = true;
+                }
+                (Arc::from(member), None)
+            }
         };
         if let Some(old) = old {
             self.by_score.remove(&Entry {
@@ -355,5 +397,39 @@ mod tests {
         assert_eq!(set.rank("m10"), Some(0));
         assert_eq!(set.score("m20"), None);
         assert_eq!(set.range(0, 2), ["m10", "m0", "new"]);
+    }
+
+    /// `ZADD key` with `members`, as the store runs it.
+    fn zadd(set: &mut SortedSetRecord, members: &[String]) {
+        set.before_zadd(members.len(), members[0].len());
+        for (score, member) in (0..).map(f64::from).zip(members) {
+            set.add(member, score);
+        }
+    }
+
+    /// Each case is what Redis 8.12 reports for the same `ZADD`s.
+    #[test]
+    fn the_encoding_converts_as_in_redis_and_never_back() {
+        let names = |n: usize| (0..n).map(|i| format!("m{i}")).collect::<Vec<_>>();
+        let mut set = SortedSetRecord::new();
+        zadd(&mut set, &names(128));
+        assert_eq!(set.encoding(), "listpack");
+        zadd(&mut set, &["m200".to_owned()]);
+        assert_eq!(set.encoding(), "btree");
+        set.remove(&["m200", "m1", "m2"]);
+        assert_eq!(set.encoding(), "btree");
+
+        let long = |n: usize| "m".repeat(n);
+        for (members, encoding) in [
+            (names(129), "btree"),
+            (vec![long(64)], "listpack"),
+            (vec![long(65)], "btree"),
+            (vec!["a".to_owned(), long(65)], "btree"),
+            (vec![long(65), "a".to_owned()], "btree"),
+        ] {
+            let mut set = SortedSetRecord::new();
+            zadd(&mut set, &members);
+            assert_eq!(set.encoding(), encoding, "{members:?}");
+        }
     }
 }

@@ -188,6 +188,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
             for _ in 0..read_len(r)? {
                 list.extend(utf8_all::<Vec<_>>(ziplist(&read_bytes(r)?)?)?);
             }
+            list.settle();
             Value::List(Arc::new(list))
         }
         TYPE_LIST_QUICKLIST_2 => {
@@ -201,6 +202,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
             }
+            list.settle();
             Value::List(Arc::new(list))
         }
         TYPE_ZSET | TYPE_ZSET_2 => {

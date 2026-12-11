@@ -146,6 +146,11 @@ const IMPLEMENTED_SUBCOMMANDS: &[&str] = &[
     "command|info",
     "command|list",
     "config|get",
+    "object|encoding",
+    "object|freq",
+    "object|help",
+    "object|idletime",
+    "object|refcount",
 ];
 
 /// The metadata of `command`.
@@ -248,6 +253,7 @@ mod tests {
             writes,
             [
                 Command::BLPop,
+                Command::Copy,
                 Command::Del,
                 Command::Expire,
                 Command::ExpireAt,
@@ -261,6 +267,8 @@ mod tests {
                 Command::Persist,
                 Command::PExpire,
                 Command::PExpireAt,
+                Command::Rename,
+                Command::RenameNx,
                 Command::RPush,
                 Command::Set,
                 Command::SwapDb,
