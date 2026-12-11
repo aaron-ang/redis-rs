@@ -339,6 +339,23 @@ async fn a_forced_failover_hands_over_and_refuses_the_writes_it_held() {
         "failover-in-progress"
     );
     assert!(still_waiting(&mut writer).await);
+    // Now a replica sharing its ID, asked to take over meanwhile, it
+    // refuses without promoting itself, and the handover goes on. The
+    // checks before keep Redis' order.
+    let mut other = Client::connect(leader_port).await;
+    assert_eq!(
+        other.call(&["PSYNC", "0123", "1", "FAILOVER"]).await,
+        err("ERR PSYNC FAILOVER replid must match my replid.")
+    );
+    assert_eq!(
+        other.call(&["PSYNC", &replid, "1", "FAILOVER"]).await,
+        err("NOMASTERLINK Can't SYNC while failing over")
+    );
+    assert_eq!(info_field(&mut leader, "role").await, "slave");
+    assert_eq!(
+        info_field(&mut leader, "master_failover_state").await,
+        "failover-in-progress"
+    );
     conn.raw_write(b"+CONTINUE\r\n").await;
     assert_eq!(writer.reply().await, err(READONLY));
     assert_eq!(

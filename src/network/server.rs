@@ -1744,6 +1744,13 @@ impl Server {
             if !args[0].eq_ignore_ascii_case(self.config.replication.replid().as_bytes()) {
                 bail!("ERR PSYNC FAILOVER replid must match my replid.");
             }
+            // A leader handing over, now a replica sharing the ID, refuses
+            // this as `check_syncable` would, but before promoting itself,
+            // which would cancel its own handover. Redis promotes first,
+            // and is left paused until `FAILOVER ABORT`.
+            if self.config.role.failover.active() {
+                bail!(FAILING_OVER);
+            }
             // Checked before the promotion, as `check_syncable` would
             // refuse it after, and the old leader, refused, would lead
             // again too. Redis exits on such an AOF error instead.
