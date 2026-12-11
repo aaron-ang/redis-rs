@@ -264,7 +264,7 @@ fn setup_config(args: Args) -> Result<Config> {
         config.auto_aof_rewrite_min_size = size as u64;
     }
     if let Some(timeout) = args.shutdown_timeout {
-        config.shutdown_timeout = Duration::from_secs(timeout);
+        config.shutdown.set_timeout(Duration::from_secs(timeout));
     }
     let hub = ReplicationHub::default();
     let backlog_size = args.repl_backlog_size.unwrap_or(hub.backlog_size());

@@ -810,12 +810,42 @@ async fn a_failed_shutdown_counts_the_aof_it_fsynced() {
     client.finish().await;
 }
 
+/// `shutdown-timeout` reads and changes as in Redis, within its range.
+#[tokio::test]
+async fn config_set_changes_the_shutdown_timeout() {
+    let port = common::start_server_with(None, |_| {});
+    let mut client = Client::connect(port).await;
+    assert_eq!(
+        client.call(&["CONFIG", "GET", "shutdown-timeout"]).await,
+        array(vec![bulk("shutdown-timeout"), bulk("10")])
+    );
+    assert_eq!(
+        client
+            .call(&["CONFIG", "SET", "shutdown-timeout", "-1"])
+            .await,
+        err(
+            "ERR CONFIG SET failed (possibly related to argument 'shutdown-timeout') - \
+             argument must be between 0 and 2147483647 inclusive"
+        )
+    );
+    assert_eq!(
+        client
+            .call(&["CONFIG", "SET", "shutdown-timeout", "0"])
+            .await,
+        ok()
+    );
+    assert_eq!(
+        client.call(&["CONFIG", "GET", "shutdown-timeout"]).await,
+        array(vec![bulk("shutdown-timeout"), bulk("0")])
+    );
+}
+
 /// SHUTDOWN waits for a replica that lags, with writes paused, until the
 /// shutdown timeout passes. SHUTDOWN ABORT ends the wait.
 #[tokio::test]
 async fn shutdown_waits_for_lagging_replicas() {
     let port = common::start_server_with(None, |config| {
-        config.shutdown_timeout = Duration::from_secs(60);
+        config.shutdown.set_timeout(Duration::from_secs(60));
     });
     let mut replica = fake_replica(port).await;
     let mut client = Client::connect(port).await;
@@ -858,7 +888,7 @@ async fn shutdown_waits_for_lagging_replicas() {
 async fn a_replica_waiting_to_shut_down_keeps_its_leaders_offset() {
     let leader_port = common::start_server(None);
     let replica_port = common::start_server_with(Some(leader_port), |config| {
-        config.shutdown_timeout = Duration::from_secs(60);
+        config.shutdown.set_timeout(Duration::from_secs(60));
     });
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
@@ -885,7 +915,7 @@ async fn a_replica_waiting_to_shut_down_keeps_its_leaders_offset() {
 #[tokio::test]
 async fn shutdown_gives_up_on_lagging_replicas_after_its_timeout() {
     let port = common::start_server_with(None, |config| {
-        config.shutdown_timeout = Duration::from_millis(500);
+        config.shutdown.set_timeout(Duration::from_millis(500));
     });
     let _replica = fake_replica(port).await;
     let mut client = Client::connect(port).await;
@@ -902,7 +932,7 @@ async fn shutdown_gives_up_on_lagging_replicas_after_its_timeout() {
 #[tokio::test]
 async fn shutdown_now_does_not_wait_for_replicas() {
     let port = common::start_server_with(None, |config| {
-        config.shutdown_timeout = Duration::from_secs(60);
+        config.shutdown.set_timeout(Duration::from_secs(60));
     });
     let _replica = fake_replica(port).await;
     let mut client = Client::connect(port).await;

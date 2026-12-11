@@ -305,9 +305,9 @@ impl Drop for AbortOnDrop {
 }
 
 /// Accept connections until the listener fails, or a `SHUTDOWN` succeeds,
-/// running every command on
-/// this thread. With `io_threads` above 1, sockets are read and written by
-/// `io_threads - 1` extra threads, as in Redis. Must run inside a
+/// running every command on this thread. With `io_threads` above 1,
+/// sockets are read and written by `io_threads - 1` extra threads, as in
+/// Redis. Must run inside a
 /// [`tokio::task::LocalSet`], on the runtime from [`command_runtime`](super::command_runtime).
 ///
 /// # Errors

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use ahash::RandomState;
 
@@ -16,8 +16,6 @@ const DEFAULT_APPENDFSYNC: &str = "everysec";
 pub const DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE: u32 = 100;
 /// Redis' default `auto-aof-rewrite-min-size`: 64 MiB.
 pub const DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE: u64 = 64 * 1024 * 1024;
-/// As Redis' `shutdown-timeout` default.
-const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Flag names by index; index i uses bit (1 << i). Index 0 reserved (empty).
 const FLAG_NAMES: &[&str] = &["", "nopass"];
@@ -107,11 +105,8 @@ pub struct Config {
     pub latency: Rc<Latency>,
     /// The RDB saves, and their state.
     pub persistence: Rc<Persistence>,
-    /// A `SHUTDOWN` in progress.
+    /// A `SHUTDOWN` in progress, and how long one waits for replicas.
     pub shutdown: Rc<Shutdown>,
-    /// How long a `SHUTDOWN` waits for lagging replicas: Redis'
-    /// `shutdown-timeout`. Zero does not wait.
-    pub shutdown_timeout: Duration,
 }
 
 impl Config {
@@ -162,7 +157,6 @@ impl Config {
             latency: Rc::default(),
             persistence: Rc::default(),
             shutdown: Rc::default(),
-            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
 }

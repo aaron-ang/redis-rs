@@ -1,6 +1,8 @@
 //! `CONFIG GET` and `CONFIG SET`, over a table of the settings this server
 //! has, each named as Redis names it.
 
+use std::time::Duration;
+
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
@@ -149,6 +151,18 @@ static SETTINGS: &[Setting] = &[
         names: &["repl-timeout"],
         get: |config| config.replication.timeout().as_secs().to_string(),
         set: Set::Refused(NOT_SETTABLE),
+    },
+    Setting {
+        names: &["shutdown-timeout"],
+        get: |config| config.shutdown.timeout().as_secs().to_string(),
+        set: Set::Integer {
+            min: 0,
+            max: i32::MAX as i64,
+            apply: |config, secs| {
+                let secs = u64::try_from(secs).unwrap_or_default();
+                config.shutdown.set_timeout(Duration::from_secs(secs));
+            },
+        },
     },
     Setting {
         names: &["slowlog-entry-max-argc"],

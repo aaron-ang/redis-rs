@@ -323,10 +323,15 @@ pub struct ShutdownFlags {
     pub force: bool,
 }
 
+/// As Redis' `shutdown-timeout` default.
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A `SHUTDOWN` in progress, as Redis' `shutdown_mstime` marks one that
 /// waits for replicas, and the server's exit.
-#[derive(Default)]
 pub struct Shutdown {
+    /// How long a `SHUTDOWN` waits for lagging replicas: Redis'
+    /// `shutdown-timeout`. Zero does not wait.
+    timeout: Cell<Duration>,
     /// Whether a `SHUTDOWN` waits for its replicas.
     waiting: Cell<bool>,
     /// Counts the waits ended, so the task of one ended stops.
@@ -341,7 +346,34 @@ pub struct Shutdown {
     exit: Notify,
 }
 
+impl Default for Shutdown {
+    fn default() -> Self {
+        Shutdown {
+            timeout: Cell::new(DEFAULT_SHUTDOWN_TIMEOUT),
+            waiting: Cell::default(),
+            ended: Cell::default(),
+            failed: Notify::default(),
+            aborted: Notify::default(),
+            exiting: Cell::default(),
+            exit: Notify::default(),
+        }
+    }
+}
+
 impl Shutdown {
+    /// How long a `SHUTDOWN` waits for lagging replicas.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout.get()
+    }
+
+    /// Set how long a `SHUTDOWN` waits for lagging replicas, as
+    /// `shutdown-timeout`. One already waiting keeps its deadline, as in
+    /// Redis.
+    pub fn set_timeout(&self, timeout: Duration) {
+        self.timeout.set(timeout);
+    }
+
     /// Shut down with `flags`, as Redis' `prepareForShutdown`. Complete
     /// once the shutdown fails; once it succeeds, never, as the server
     /// exits (see [`exited`](Self::exited)). A `SHUTDOWN` sent while one
@@ -352,7 +384,7 @@ impl Shutdown {
         failed.as_mut().enable();
         if !self.waiting.get() {
             let hub = &config.replication;
-            if !flags.now && !config.shutdown_timeout.is_zero() && !hub.replicas_caught_up() {
+            if !flags.now && !self.timeout().is_zero() && !hub.replicas_caught_up() {
                 self.wait_for_replicas(config, flags);
             } else if let Err(e) = finish(config, flags) {
                 eprintln!("Errors trying to shut down the server: {e:?}");
@@ -378,7 +410,7 @@ impl Shutdown {
         }
         config.clients.pause_for_shutdown(&config.dbs);
         // A timeout past what an `Instant` holds never passes.
-        let deadline = Instant::now().checked_add(config.shutdown_timeout);
+        let deadline = Instant::now().checked_add(self.timeout());
         let (this, config) = (Rc::clone(self), config.clone());
         let wait = self.ended.get();
         tokio::task::spawn_local(async move {
