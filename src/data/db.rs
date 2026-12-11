@@ -25,7 +25,6 @@ use crate::geo::{decode, get_distance};
 use crate::pattern::string_match;
 use crate::types::{RedisError, XReadBlockType};
 
-use super::idmp;
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
@@ -1502,8 +1501,11 @@ impl Store {
         // leader's cron had not yet expired it, or by this replica's own
         // clock. It is still a duplicate: it appends and creates nothing.
         let leader_duplicate = replaying && idmp.is_some() && entry_id == XAddId::Auto;
+        // As in Redis, where `*` reads `commandTimeSnapshot` and IIDs expire
+        // by `server.mstime`, which a command sets to the same time.
+        let now = self.now_ms();
         let add = |stream: &mut StreamRecord| {
-            let clock = (!replaying).then(idmp::now_ms);
+            let clock = (!replaying).then_some(now);
             if let Some((pid, iid)) = idmp.filter(|_| entry_id == XAddId::Auto) {
                 if let Some(id) = stream.idmp_duplicate(pid, iid, clock) {
                     // As in Redis, a duplicate does not count as a change
@@ -1515,9 +1517,9 @@ impl Store {
                     return Ok((None, false));
                 }
             }
-            let id = stream.add(entry_id, values)?;
+            let id = stream.add(entry_id, values, now)?;
             if let Some((pid, iid)) = idmp {
-                let clock = clock.unwrap_or_else(|| id.parts().0.min(idmp::now_ms()));
+                let clock = clock.unwrap_or_else(|| id.parts().0.min(now));
                 stream.idmp_record(pid, iid, id, clock);
             }
             let trimmed = trim.map(|trim| stream.trim(trim));
@@ -2104,6 +2106,7 @@ mod tests {
     use std::{future::Future, pin::Pin};
 
     use super::*;
+    use crate::data::idmp;
 
     /// A change putting `head` back at the head of `k` in place of its
     /// first `replaced` elements.
@@ -2202,6 +2205,34 @@ mod tests {
             unreachable!()
         };
         assert_eq!(shared.idmp().map(idmp::Idmp::iid_count), Some(1));
+    }
+
+    /// As in Redis, where `streamNextID` reads `commandTimeSnapshot` and
+    /// IIDs expire by `server.mstime`, which a command sets to the same
+    /// time, `XADD *` dates its entry, and expires IIDs, at the command
+    /// time.
+    #[test]
+    fn xadd_runs_at_the_command_time() {
+        let store = Store::default();
+        let time = |ms| Some(NonZeroU64::new(ms).unwrap());
+        store.set_command_time(time(5_000));
+        assert!(matches!(
+            idmp_xadd(&store, "s", XAddId::Auto, "i"),
+            Some(XAdded::New { id, .. }) if id == StreamEntryId::new(5_000, 0)
+        ));
+        // A millisecond before its duration ends, `i` has not expired.
+        store.set_command_time(time(5_000 + idmp::DEFAULT_DURATION * 1000 - 1));
+        assert!(matches!(
+            idmp_xadd(&store, "s", XAddId::Auto, "i"),
+            Some(XAdded::Duplicate(id)) if id == StreamEntryId::new(5_000, 0)
+        ));
+        store.set_command_time(time(5_000 + idmp::DEFAULT_DURATION * 1000));
+        assert!(matches!(
+            idmp_xadd(&store, "s", XAddId::Auto, "i"),
+            Some(XAdded::New { id, .. })
+                if id == StreamEntryId::new(5_000 + idmp::DEFAULT_DURATION * 1000, 0)
+        ));
+        store.set_command_time(None);
     }
 
     /// Streams loaded with IIDs are visited too, so they expire unwritten.
