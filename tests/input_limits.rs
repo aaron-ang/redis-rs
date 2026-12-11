@@ -632,6 +632,9 @@ async fn an_unauthenticated_client_that_reads_its_replies_is_not_closed() {
         write.write_all(&pings).await.unwrap();
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
-    reader.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("the server neither answered nor closed the connection")
+        .unwrap();
     admin.finish().await;
 }
