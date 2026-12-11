@@ -1067,6 +1067,15 @@ impl Store {
         }
     }
 
+    /// Make every element popped for a waiter that has not taken it yet
+    /// stay popped, as when the server becomes a replica: its pop went to
+    /// the replicas and the AOF, and the dataset now follows another
+    /// leader, which a put-back would not reach.
+    pub fn end_returns(&self) {
+        self.changes.set(self.changes.get() + 1);
+        self.all_lists_changed();
+    }
+
     /// Where the element just popped from the head of `key` stands in the
     /// order of the pops from it: where the first element put back there
     /// stood, if any, or else after every element popped before, as are
