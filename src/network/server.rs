@@ -22,8 +22,8 @@ use tokio::{
 use crate::config::Config;
 use crate::data::{
     idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, BlockedClient, Databases, IdmpArg,
-    ListEffect, Store, StreamEntryId, StreamValue, Trimmed, XAdded, XReadLimits, ZAddCompare,
-    ZAddOnly, ZAddRules,
+    ListEffect, Store, StreamEntryId, StreamReady, StreamValue, Trimmed, XAdded, XReadLimits,
+    ZAddCompare, ZAddOnly, ZAddRules,
 };
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
@@ -1894,14 +1894,15 @@ impl Server {
 
         let dbs = Rc::clone(&self.config.dbs);
         let store = dbs.db(self.db_index());
-        // Send the `DEL`s for streams found expired before each wait.
         let client = Rc::clone(&self.client);
+        let ready_check = stream_ready_check(&dbs, self.db_index(), &client);
+        // Send the `DEL`s for streams found expired before each wait.
         let read = store.read_streams_blocking(
             &streams,
             block_option,
             limits,
             self.log.before_wait(&self.config),
-            |ready| client.set_ready_check(ready),
+            ready_check,
         );
         let entries = unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), read).await?;
         // Also for a read that fails once woken, such as with `WRONGTYPE`.
@@ -3213,6 +3214,20 @@ impl<T> Waited<T> {
                 bail!("UNBLOCKED client unblocked via CLIENT UNBLOCK")
             }
         }
+    }
+}
+
+/// How a blocked `XREAD` in database `index` gives `client` the check
+/// `CLIENT UNBLOCK` makes of it. The database is found by its index, as
+/// the read finds it, which a `SWAPDB` keeps.
+fn stream_ready_check(
+    dbs: &Rc<Databases>,
+    index: usize,
+    client: &Rc<Client>,
+) -> impl FnOnce(StreamReady) {
+    let (dbs, client) = (Rc::clone(dbs), Rc::clone(client));
+    move |ready| {
+        client.set_ready_check(Box::new(move || dbs.db(index).stream_read_ready(&ready)));
     }
 }
 

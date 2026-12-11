@@ -683,30 +683,19 @@ async fn unblock_and_an_xadd_in_one_batch_keep_their_order() {
         err("UNBLOCKED client unblocked via CLIENT UNBLOCK")
     );
 
-    // A woken read that finds nothing waits again, and can still be
-    // unblocked. Redis would answer the first `CLIENT UNBLOCK` with 1, as
-    // its read finds nothing at once; here the wake is known before the
-    // read runs again, so it counts as served.
+    // As in Redis, which runs a woken read again right after the command
+    // that woke it, a read that would find nothing, as after an `XADD`
+    // trimmed away at once, is still blocked.
     blocked
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
         .await;
     until_blocked(&mut c, &blocked_id).await;
     c.send_many(&[
         &["XADD", "s", "MAXLEN", "0", "3-1", "f", "v"],
-        &["CLIENT", "UNBLOCK", &blocked_id],
+        &["CLIENT", "UNBLOCK", &blocked_id, "ERROR"],
     ])
     .await;
-    assert_eq!(c.replies(2).await, [bulk("3-1"), int(0)]);
-    // Still 0 until the reader has run its read again.
-    let mut unblocked = false;
-    for _ in 0..200 {
-        if c.call(&["CLIENT", "UNBLOCK", &blocked_id, "ERROR"]).await == int(1) {
-            unblocked = true;
-            break;
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-    assert!(unblocked);
+    assert_eq!(c.replies(2).await, [bulk("3-1"), int(1)]);
     assert_eq!(
         blocked.reply().await,
         err("UNBLOCKED client unblocked via CLIENT UNBLOCK")

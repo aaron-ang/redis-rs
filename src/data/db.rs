@@ -413,6 +413,16 @@ impl Drop for ListWait<'_> {
     }
 }
 
+/// What a blocked `XREAD` waits for, so [`Store::stream_read_ready`] can
+/// tell whether its read, run again now, would serve it.
+pub struct StreamReady {
+    /// Each key waited on, once, with the signal set when it gets an entry.
+    signals: Vec<(String, Rc<Cell<StreamSignal>>)>,
+    /// Each key read, in argument order, with the ID read after.
+    starts: Vec<(String, StreamEntryId)>,
+    limits: XReadLimits,
+}
+
 /// The waiters one blocked `XREAD` registered, removed when it ends.
 struct StreamWait<'a> {
     store: &'a Store,
@@ -439,26 +449,6 @@ impl<'a> StreamWait<'a> {
             })
             .collect();
         Self { store, keys, id }
-    }
-
-    /// Whether a key was signalled since [`woken_by_stream`] last ran:
-    /// by a client, or by a leader's command that ended with the key
-    /// holding a stream. Unlike `woken_by_stream`, it neither looks the
-    /// key up again nor clears the signals.
-    ///
-    /// [`woken_by_stream`]: Self::woken_by_stream
-    fn signalled(&self) -> Box<dyn Fn() -> bool> {
-        let signals: Vec<_> = self
-            .keys
-            .iter()
-            .map(|(_, ready)| Rc::clone(ready))
-            .collect();
-        Box::new(move || {
-            signals.iter().any(|ready| {
-                let signal = ready.get();
-                signal.client || signal.leader_woke
-            })
-        })
     }
 
     /// Whether a key signalled since the last call still holds a stream,
@@ -1909,6 +1899,50 @@ impl Store {
             .is_some_and(|entry| matches!(entry.value, Value::Stream(_)))
     }
 
+    /// Whether the blocked `XREAD` that gave `ready` would be served if its
+    /// read ran again now, as Redis runs it right after the command that
+    /// signals one of its keys: a key was signalled since it last ran, as
+    /// [`StreamWait::woken_by_stream`] checks, and the read finds entries
+    /// or fails. Nothing is changed: an expired key reads as missing but
+    /// is not dropped, and no signal is cleared.
+    #[must_use]
+    pub fn stream_read_ready(&self, ready: &StreamReady) -> bool {
+        let woken = ready.signals.iter().any(|(key, signal)| {
+            let signal = signal.get();
+            signal.leader_woke
+                || (signal.leader_pending && self.holds_stream(key))
+                || (signal.client && matches!(self.peek_stream(key), Ok(Some(_))))
+        });
+        if !woken {
+            return false;
+        }
+        ready
+            .starts
+            .iter()
+            .map(|(key, start)| Ok((key.as_str(), *start, self.peek_stream(key)?)))
+            .collect::<Result<Vec<_>>>()
+            .map_or(true, |streams| {
+                !Self::read_streams_after(streams, ready.limits).is_empty()
+            })
+    }
+
+    /// [`stream_to_read`](Self::stream_to_read), but an expired key is
+    /// left in place rather than dropped.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-stream value.
+    fn peek_stream(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
+        match self.entries.borrow().get(key) {
+            Some(entry) if self.expired(entry) => Ok(None),
+            Some(Entry {
+                value: Value::Stream(stream),
+                ..
+            }) => Ok(Some(Arc::clone(stream))),
+            Some(_) => bail!(RedisError::WrongType),
+            None => Ok(None),
+        }
+    }
+
     /// The stream at `key` for `XREAD` to read, or `None` if the key is
     /// absent or has expired, which reads as a stream never created.
     ///
@@ -2031,11 +2065,11 @@ impl Store {
     }
 
     /// [`get_bulk_stream_entries`](Self::get_bulk_stream_entries), which
-    /// gives `on_block`, once the read blocks, a check of whether a key it
-    /// waits on was signalled since, so its read is to run again. As Redis
+    /// gives `on_block`, once the read blocks, what it waits for. As Redis
     /// serves a blocked `XREAD` right after the `XADD` that wakes it,
-    /// `CLIENT UNBLOCK` uses the check to find a reader that already has
-    /// its entry.
+    /// `CLIENT UNBLOCK` checks it with
+    /// [`stream_read_ready`](Self::stream_read_ready) to find a reader
+    /// that already has its entry.
     ///
     /// # Errors
     /// As for [`get_bulk_stream_entries`](Self::get_bulk_stream_entries).
@@ -2045,7 +2079,7 @@ impl Store {
         block_option: XReadBlockType,
         limits: XReadLimits,
         mut before_wait: impl FnMut() -> Result<()>,
-        on_block: impl FnOnce(Box<dyn Fn() -> bool>),
+        on_block: impl FnOnce(StreamReady),
     ) -> Result<Vec<(&'k str, StreamValue)>> {
         // `$` resolves once, at the call, so a woken read starts from the IDs
         // the call saw. As in Redis, every key's type and ID are checked
@@ -2081,7 +2115,14 @@ impl Store {
         // Removed again however the read ends: served, timed out, failed,
         // or dropped.
         let waiting = StreamWait::register(self, &keys, &tx);
-        on_block(waiting.signalled());
+        on_block(StreamReady {
+            signals: waiting.keys.clone(),
+            starts: starts
+                .iter()
+                .map(|&(key, start)| (key.to_owned(), start))
+                .collect(),
+            limits,
+        });
 
         // As in Redis, a woken reader runs its read again rather than take
         // the entry that woke it: by the time it runs, the stream may have
