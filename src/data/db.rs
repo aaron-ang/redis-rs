@@ -864,7 +864,7 @@ impl Store {
         for key in &keys {
             self.list_changed(key);
         }
-        self.wake_waiters_on(&keys);
+        self.signal_waiters_on(&keys);
         Ok(())
     }
 
@@ -874,11 +874,12 @@ impl Store {
         self.loaded();
         self.changed();
         self.all_lists_changed();
-        self.wake_loaded_waiters();
+        self.signal_loaded_waiters();
     }
 
     /// Replace this database's keys with those of database 0 in an RDB
-    /// file (see [`Databases::load_rdb`]).
+    /// file, then serve the readers blocked on keys it loaded (see
+    /// [`Databases::load_rdb`]).
     ///
     /// # Errors
     /// Returns an error if the RDB cannot be parsed; the store is unchanged.
@@ -886,17 +887,19 @@ impl Store {
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let (mut dbs, stream_db) = rdb::load_dbs(rdb)?;
         self.replace_entries(dbs.remove(&0).unwrap_or_default());
+        self.serve_blocked_lists();
         Ok(stream_db)
     }
 
-    /// Wake readers blocked on keys a snapshot just loaded, as Redis'
-    /// `dbAdd` signals each key it loads as ready.
-    fn wake_loaded_waiters(&self) {
+    /// Signal readers blocked on keys a snapshot just loaded, as Redis'
+    /// `dbAdd` signals each key it loads as ready. They are served later,
+    /// by [`Store::serve_blocked_lists`], as once the command or the whole
+    /// transaction that loaded it has run.
+    fn signal_loaded_waiters(&self) {
         let lists: Vec<String> = self.list_waiters.borrow().keys().cloned().collect();
         for key in lists {
             self.mark_list_ready(&key);
         }
-        self.serve_blocked_lists();
         // Every waited key is signalled: one the snapshot did not load as a
         // stream is missing or of another type, which the woken reader
         // skips, as Redis skips a ready key of the wrong type.
@@ -904,24 +907,22 @@ impl Store {
         for key in keys {
             self.notify_stream_waiters(&key);
         }
-        self.serve_blocked_streams();
     }
 
-    /// Wake readers blocked on `keys`, which were just loaded over the
-    /// dataset, as Redis' `dbAdd` signals each key it loads as ready.
-    fn wake_waiters_on(&self, keys: &[String]) {
+    /// Signal readers blocked on `keys`, which were just loaded over the
+    /// dataset, as Redis' `dbAdd` signals each key it loads as ready. They
+    /// are served later, as [`Store::signal_loaded_waiters`] says.
+    fn signal_waiters_on(&self, keys: &[String]) {
         for key in keys {
             if self.list_waiters.borrow().contains_key(key.as_str()) {
                 self.mark_list_ready(key);
             }
         }
-        self.serve_blocked_lists();
         for key in keys {
             if self.stream_waiters.borrow().contains_key(key.as_str()) {
                 self.notify_stream_waiters(key);
             }
         }
-        self.serve_blocked_streams();
     }
 
     /// Add this database to a `DEBUG DIGEST` of every database, as Redis'

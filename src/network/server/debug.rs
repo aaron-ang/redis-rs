@@ -229,7 +229,13 @@ impl Server {
                 args[1..]
                     .iter()
                     .map(|key| {
-                        let digest = store.value_digest(&String::from_utf8_lossy(key));
+                        // Keys are held as UTF-8 here, so a name that is not
+                        // UTF-8 matches none, and its digest is zeros. Unlike
+                        // Redis, `DEBUG POPULATE` decodes such a prefix
+                        // lossily, so the keys it makes are not found by
+                        // their raw names.
+                        let digest = std::str::from_utf8(key)
+                            .map_or_else(|_| Default::default(), |key| store.value_digest(key));
                         Value::String(dataset_digest::hex(&digest))
                     })
                     .collect(),
@@ -357,7 +363,7 @@ impl Server {
                     let (base, commands) =
                         files.ok_or_else(|| anyhow!("there is no AOF manifest"))?;
                     if let Some(base) = base {
-                        config.dbs.load_rdb(&base)?;
+                        config.dbs.replace_from_rdb(&base)?;
                     }
                     AofReplayer::new(std::rc::Rc::clone(&config.dbs)).replay(&commands)
                 });

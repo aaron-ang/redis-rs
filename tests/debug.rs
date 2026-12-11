@@ -188,6 +188,15 @@ async fn digests_are_redis_digests() {
         ],
     )
     .await;
+    // A key that is not UTF-8 is absent, not the key its lossy decoding
+    // names.
+    assert_eq!(c.call(&["set", "\u{fffd}", "v"]).await, ok());
+    c.raw_write(b"*3\r\n$5\r\ndebug\r\n$12\r\ndigest-value\r\n$1\r\n\xff\r\n")
+        .await;
+    assert_eq!(
+        c.reply().await,
+        array(vec![simple("0000000000000000000000000000000000000000")])
+    );
 }
 
 /// A `DEBUG OBJECT` reply with its address and LRU fields, which vary,
@@ -566,6 +575,102 @@ async fn change_repl_id_starts_a_new_replication_id() {
     let after = replid(c.call(&["info", "replication"]).await);
     assert_ne!(before, after);
     assert_eq!(after.len(), 40);
+}
+
+/// Block a client on `BLPOP l 0`, then run `reload` in a transaction
+/// followed by `LRANGE l 0 -1`, which must see the `a` it loaded: the
+/// blocked client is served once the whole transaction has run, as in
+/// Redis, and takes it then.
+async fn reload_in_a_transaction(port: u16, reload: &[&str]) {
+    let mut c = Client::connect(port).await;
+    let mut waiter = Client::connect(port).await;
+    let id = waiter.id().await;
+    waiter.send(&["blpop", "l", "0"]).await;
+    c.wait_until_blocked(id).await;
+    check(
+        &mut c,
+        &[
+            (&["multi"], ok()),
+            (reload, simple("QUEUED")),
+            (&["lrange", "l", "0", "-1"], simple("QUEUED")),
+            (&["exec"], array(vec![ok(), array(vec![bulk("a")])])),
+        ],
+    )
+    .await;
+    assert_eq!(
+        waiter.reply().await,
+        array(vec![bulk("l"), bulk("a")]),
+        "{reload:?}"
+    );
+    assert_eq!(c.call(&["exists", "l"]).await, int(0), "{reload:?}");
+}
+
+#[tokio::test]
+async fn a_reload_in_a_transaction_serves_blocked_clients_after_it() {
+    for reload in [
+        &["debug", "reload", "nosave"][..],
+        &["debug", "reload", "nosave", "noflush", "merge"][..],
+    ] {
+        let dir = tempdir().unwrap();
+        let port = start_debug_server(dir.path().to_owned());
+        let mut c = Client::connect(port).await;
+        assert_eq!(c.call(&["rpush", "l", "a"]).await, int(1));
+        assert_eq!(c.call(&["debug", "reload"]).await, ok());
+        assert_eq!(c.call(&["del", "l"]).await, int(1));
+        reload_in_a_transaction(port, reload).await;
+    }
+}
+
+/// Outside a transaction, a reload serves the clients blocked on keys it
+/// loads once it has run.
+#[tokio::test]
+async fn a_reload_serves_blocked_clients() {
+    let dir = tempdir().unwrap();
+    let port = start_debug_server(dir.path().to_owned());
+    let mut c = Client::connect(port).await;
+    let mut waiter = Client::connect(port).await;
+    assert_eq!(c.call(&["rpush", "l", "a"]).await, int(1));
+    assert_eq!(c.call(&["debug", "reload"]).await, ok());
+    assert_eq!(c.call(&["del", "l"]).await, int(1));
+    let id = waiter.id().await;
+    waiter.send(&["blpop", "l", "0"]).await;
+    c.wait_until_blocked(id).await;
+    assert_eq!(c.call(&["debug", "reload", "nosave"]).await, ok());
+    assert_eq!(waiter.reply().await, array(vec![bulk("l"), bulk("a")]));
+    assert_eq!(c.call(&["exists", "l"]).await, int(0));
+}
+
+#[tokio::test]
+async fn a_loadaof_in_a_transaction_serves_blocked_clients_after_it() {
+    // The RDB file of a server that holds `l = [a]`, as the AOF's base.
+    let saved = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(saved.path().to_owned())).await;
+    assert_eq!(c.call(&["rpush", "l", "a"]).await, int(1));
+    assert_eq!(c.call(&["debug", "reload"]).await, ok());
+    let rdb = std::fs::read(saved.path().join("dump.rdb")).unwrap();
+
+    let dir = tempdir().unwrap();
+    let aof_dir = dir.path().join("appendonlydir");
+    std::fs::create_dir(&aof_dir).unwrap();
+    std::fs::write(aof_dir.join("appendonly.aof.1.base.rdb"), rdb).unwrap();
+    std::fs::write(aof_dir.join("appendonly.aof.1.incr.aof"), b"").unwrap();
+    std::fs::write(
+        aof_dir.join("appendonly.aof.manifest"),
+        "file appendonly.aof.1.base.rdb seq 1 type b\n\
+         file appendonly.aof.1.incr.aof seq 1 type i\n",
+    )
+    .unwrap();
+    let path = dir.path().to_owned();
+    // The server starts empty: it does not load the AOF it sets up.
+    let port = common::start_server_with(move |config| {
+        let (aof, _) =
+            AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof = Some(Rc::new(aof));
+        config.appendonly = true;
+        config.dir = path;
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    reload_in_a_transaction(port, &["debug", "loadaof"]).await;
 }
 
 #[tokio::test]

@@ -125,6 +125,18 @@ impl Databases {
     /// past the last one, as Redis refuses to load it; the databases are
     /// then unchanged.
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
+        let stream_db = self.replace_from_rdb(rdb)?;
+        self.serve_blocked_lists();
+        Ok(stream_db)
+    }
+
+    /// [`Databases::load_rdb`], but the readers blocked on keys it loads
+    /// are only signalled, for the caller to serve once its command, or
+    /// the whole transaction, has run, as `DEBUG LOADAOF` does.
+    ///
+    /// # Errors
+    /// As [`Databases::load_rdb`].
+    pub fn replace_from_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let (dbs, stream_db) = rdb::load_dbs(rdb)?;
         self.replace(dbs)?;
         if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
@@ -136,7 +148,9 @@ impl Databases {
     /// Load an RDB file over the databases, as `DEBUG RELOAD` does with
     /// Redis' `rdbLoad`: emptied first if `flush`, with a key in both taking
     /// the loaded value if `merge`. A `leader` drops the keys that had
-    /// expired, as on startup.
+    /// expired, as on startup. Readers blocked on keys it loads are only
+    /// signalled, for the caller to serve once its command, or the whole
+    /// transaction, has run.
     ///
     /// # Errors
     /// Returns an error if the RDB cannot be parsed, holds a database past
