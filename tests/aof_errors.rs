@@ -982,3 +982,60 @@ async fn always_streams_no_write_the_aof_lacks_to_a_replica() {
     leader.finish().await;
     reader.finish().await;
 }
+
+/// With `always`, `PSYNC` is refused while the AOF is failing with writes
+/// it holds back, even without the `PING` a replica's handshake starts
+/// with, so no snapshot is encoded and held for a replica that could not
+/// be sent it until the AOF recovers.
+#[tokio::test]
+async fn always_refuses_psync_while_the_aof_holds_back_writes() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
+
+    sink.allow(0);
+    assert_eq!(client.call(&["SET", "b", "2"]).await, err(MISCONF));
+    for _ in 0..3 {
+        let mut replica = Client::connect(port).await;
+        assert_eq!(replica.call(&["PSYNC", "?", "-1"]).await, err(MISCONF));
+        replica.finish().await;
+    }
+
+    // Once a retry writes the bytes, a replica syncs.
+    sink.allow(usize::MAX);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut replica = Client::connect(port).await;
+    let reply = loop {
+        let reply = replica.call(&["PSYNC", "?", "-1"]).await;
+        if reply != err(MISCONF) {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "PSYNC was never accepted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        matches!(&reply, Value::String(s) if s.starts_with("FULLRESYNC ")),
+        "{reply:?}"
+    );
+    client.finish().await;
+}
+
+/// With `always`, a `PSYNC` pipelined after a write is refused when that
+/// write's flush fails. When both arrive in one read, the AOF has nothing unwritten as the `PSYNC` runs, and the failure is
+/// only seen as the replies before it are flushed.
+#[tokio::test]
+async fn always_refuses_psync_pipelined_after_a_write_that_fails() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
+
+    sink.allow(0);
+    client
+        .send_many(&[&["SET", "b", "2"], &["PSYNC", "?", "-1"]])
+        .await;
+    assert_eq!(client.replies(2).await, [err(MISCONF), err(MISCONF)]);
+    sink.allow(usize::MAX);
+    client.finish().await;
+}

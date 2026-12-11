@@ -357,11 +357,30 @@ impl Server {
                         // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
                         self.conn.write_reply(&mut out).await?;
+                        // A client that hung up may not have sent the
+                        // elements it put back yet (see `propagate_returns`):
+                        // they go out before this replica's feed starts, or
+                        // before a snapshot holds them, so it gets each once.
+                        // That is done before the checks below, so nothing is
+                        // appended between them and the sync, and so also
+                        // when they refuse the `PSYNC`.
+                        self.log.propagate(&self.config, None);
+                        if let Some(aof) = &self.config.aof {
+                            // Visible to other clients, they must not wait
+                            // for a later write. A failure is seen below.
+                            let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
+                        }
                         // The link may have gone down while those were
                         // written, and must be up as the feed starts.
                         if self.leader_link_down() {
                             let error = Value::Error(NOMASTERLINK.to_owned());
                             self.held.push((error.into(), None));
+                            continue;
+                        }
+                        // So may the AOF have failed, perhaps flushing the
+                        // writes pipelined before (see `handle_psync`).
+                        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+                            self.held.push((Value::Error(e.to_string()).into(), None));
                             continue;
                         }
                         return self.start_replication(&psync).await;
@@ -1190,6 +1209,15 @@ impl Server {
         if self.leader_link_down() {
             bail!(NOMASTERLINK);
         }
+        // With `appendfsync always`, nothing goes to a replica before the
+        // AOF holds it (see `ReplicationHub::run_replica`), so while the
+        // AOF is failing with writes it holds back, a new replica could
+        // get nothing yet. It is refused, as a replica's handshake `PING`
+        // is, rather than have its snapshot encoded and held until the
+        // AOF recovers, once per `PSYNC`. Redis exits instead.
+        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+            bail!(e);
+        }
         Ok(Response::Replicate(Psync {
             replid: args.bulk(0)?.to_owned(),
             offset: args
@@ -1204,14 +1232,6 @@ impl Server {
     /// is now a replica, until it closes.
     async fn start_replication(&mut self, psync: &Psync) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        // A client that hung up may not have sent the elements it put back
-        // yet (see `propagate_returns`): they go out before this replica's
-        // feed starts, or before a snapshot holds them, so it gets each once.
-        self.log.propagate(&self.config, None);
-        if let Some(aof) = &self.config.aof {
-            // Visible to other clients, they must not wait for a later write.
-            let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
-        }
         if let Some((id, feed)) = hub.partial_sync(&psync.replid, psync.offset) {
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
