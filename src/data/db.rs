@@ -1173,6 +1173,9 @@ impl Store {
             let Some(ahead) = ahead else {
                 return;
             };
+            // A change of its own: a save since the pop, which counted
+            // one, holds the list without the element.
+            self.dirtied(1);
             // Still open only if putting it back dropped no expired key,
             // whose `DEL` must then come before this change.
             let open = open.and(self.open_return(key));

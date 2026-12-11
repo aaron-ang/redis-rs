@@ -40,23 +40,26 @@ fn unix_secs() -> i64 {
     now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// A temporary file in `dir` for a save to write, as Redis' `temp-<pid>.rdb`.
-fn temp_path(dir: &Path) -> PathBuf {
+/// The directory `path` is in: `.` for a bare file name.
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// A temporary file for a save to write, as Redis' `temp-<pid>.rdb`: in
+/// the directory of `rdb`, the file it replaces, so the rename stays on
+/// one filesystem.
+fn temp_path(rdb: &Path) -> PathBuf {
     let n = TEMP_FILES.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("temp-{}-{n}.rdb", std::process::id()))
+    parent(rdb).join(format!("temp-{}-{n}.rdb", std::process::id()))
 }
 
 /// What Redis' forked child does for `BGSAVE`, and `SAVE` itself: write
-/// `rdb` to `temp` in `dir`, fsync it, and rename it over `dbfilename`,
-/// so the file is always either the old save or the new. Unless
-/// `cancelled` is set before the rename.
-fn write_rdb(
-    dir: &Path,
-    temp: &Path,
-    dbfilename: &str,
-    rdb: &[u8],
-    cancelled: &AtomicBool,
-) -> Result<()> {
+/// `rdb` to `temp`, fsync it, and rename it over `path`, so the file is
+/// always either the old save or the new. Unless `cancelled` is set
+/// before the rename.
+fn write_rdb(path: &Path, temp: &Path, rdb: &[u8], cancelled: &AtomicBool) -> Result<()> {
     let written = (|| -> Result<()> {
         // Created under the lock, so a kill either finds the file to
         // remove or stops it being created.
@@ -66,7 +69,13 @@ fn write_rdb(
         if cancelled.load(Ordering::Relaxed) {
             bail!("Save cancelled");
         }
-        let mut file = File::create(temp)
+        // Created afresh, so a file or link left at the name is replaced,
+        // not written through.
+        let _ = fs::remove_file(temp);
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(temp)
             .with_context(|| format!("Opening {} to save the RDB", temp.display()))?;
         drop(creating);
         file.write_all(rdb).context("Writing the RDB")?;
@@ -77,13 +86,10 @@ fn write_rdb(
         if cancelled.load(Ordering::Relaxed) {
             bail!("Save cancelled");
         }
-        let path = dir.join(dbfilename);
-        fs::rename(temp, &path).context("Renaming the saved RDB")?;
+        fs::rename(temp, path).context("Renaming the saved RDB")?;
         drop(renaming);
-        // So the rename itself survives a crash, as Redis' `fsyncFileDir`:
-        // the directory the file is in, which a `dbfilename` with a
-        // directory in it moves.
-        File::open(path.parent().unwrap_or(dir))
+        // So the rename itself survives a crash, as Redis' `fsyncFileDir`.
+        File::open(parent(path))
             .and_then(|dir| dir.sync_all())
             .context("Fsyncing the RDB directory")
     })();
@@ -169,9 +175,9 @@ impl Persistence {
     /// Returns an error if the file cannot be written.
     pub fn save(&self, config: &Config) -> Result<()> {
         let rdb = config.dbs.snapshot().into_rdb(&AtomicBool::new(false))?;
-        let temp = temp_path(&config.dir);
-        let not_cancelled = AtomicBool::new(false);
-        write_rdb(&config.dir, &temp, &config.dbfilename, &rdb, &not_cancelled)?;
+        let path = config.dir.join(&config.dbfilename);
+        let temp = temp_path(&path);
+        write_rdb(&path, &temp, &rdb, &AtomicBool::new(false))?;
         config.dbs.saved(config.dbs.dirty());
         self.lastsave.set(unix_secs());
         self.last_bgsave_ok.set(true);
@@ -186,7 +192,8 @@ impl Persistence {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let cancelled = Arc::new(AtomicBool::new(false));
-        let temp = temp_path(&config.dir);
+        let path = config.dir.join(&config.dbfilename);
+        let temp = temp_path(&path);
         *self.running.borrow_mut() = Some(BgSave {
             id,
             started: unix_secs(),
@@ -198,7 +205,6 @@ impl Persistence {
         self.last_try.set(unix_secs());
         config.replication.count_rdb_save();
         let hold = self.hold.borrow().clone();
-        let (dir, dbfilename) = (config.dir.clone(), config.dbfilename.clone());
         let this = Rc::clone(self);
         let dbs = Rc::clone(&config.dbs);
         tokio::task::spawn_local(async move {
@@ -207,7 +213,7 @@ impl Persistence {
                     drop(hold.lock());
                 }
                 let rdb = snapshot.into_rdb(&cancelled)?;
-                write_rdb(&dir, &temp, &dbfilename, &rdb, &cancelled)
+                write_rdb(&path, &temp, &rdb, &cancelled)
             })
             .await
             .map_err(anyhow::Error::from)
@@ -349,7 +355,7 @@ impl Shutdown {
                 eprintln!("Errors trying to shut down the server: {e:?}");
                 return;
             } else {
-                self.exit();
+                self.exit(config);
             }
         }
         failed.await;
@@ -368,7 +374,8 @@ impl Shutdown {
             hub.request_acks();
         }
         config.clients.pause_for_shutdown(&config.dbs);
-        let deadline = Instant::now() + config.shutdown_timeout;
+        // A timeout past what an `Instant` holds never passes.
+        let deadline = Instant::now().checked_add(config.shutdown_timeout);
         let (this, config) = (Rc::clone(self), config.clone());
         let wait = self.ended.get();
         tokio::task::spawn_local(async move {
@@ -376,7 +383,7 @@ impl Shutdown {
                 if this.ended.get() != wait {
                     return;
                 }
-                if hub.replicas_caught_up() || Instant::now() >= deadline {
+                if hub.replicas_caught_up() || deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
                 tokio::select! {
@@ -386,7 +393,7 @@ impl Shutdown {
                 }
             }
             match finish(&config, flags) {
-                Ok(()) => this.exit(),
+                Ok(()) => this.exit(&config),
                 Err(e) => {
                     eprintln!("Errors trying to shut down the server: {e:?}");
                     this.cancel(&config);
@@ -421,7 +428,10 @@ impl Shutdown {
         self.exiting.get()
     }
 
-    fn exit(&self) {
+    /// Exit, with the follower stopped, so nothing it receives from the
+    /// leader is applied after the shutdown saved.
+    fn exit(&self, config: &Config) {
+        config.role.stop_following();
         self.exiting.set(true);
         self.exit.notify_waiters();
     }

@@ -596,13 +596,14 @@ impl Follower {
                 // This server's own replicas could not continue onto the
                 // new dataset, so they must resync too.
                 self.hub.attach_to_new_leader();
+                let stream_db = self.dbs.load_rdb(&rdb)?;
                 // Until the AOF restarts from the snapshot, it holds the
-                // dataset the snapshot replaces, even if loading fails.
+                // dataset the snapshot replaced, as Redis'
+                // `AOF_WAIT_REWRITE`, which only a successful load starts.
                 self.role.set_aof_stale(self.aof.is_some());
                 if let Some(aof) = &self.aof {
                     aof.dataset_replaced();
                 }
-                let stream_db = self.dbs.load_rdb(&rdb)?;
                 self.hub.adopt(replid, offset);
                 // The stream starts in the database the snapshot names, as
                 // a replica of a replica's needs: the leader's `SELECT` came

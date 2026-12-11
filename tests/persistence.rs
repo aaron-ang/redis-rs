@@ -40,24 +40,27 @@ async fn changes(client: &mut Client) -> i64 {
 }
 
 async fn wait_for_info(client: &mut Client, field: &str, value: &str) {
+    let mut last = String::new();
     for _ in 0..250 {
-        if info_field(client, field).await == value {
+        last = info_field(client, field).await;
+        if last == value {
             return;
         }
         sleep(Duration::from_millis(20)).await;
     }
-    let last = info_field(client, field).await;
     panic!("{field} never became {value}, it is {last}");
 }
 
 async fn wait_for_reply(client: &mut Client, command: &[&str], expected: &Value) {
+    let mut last = None;
     for _ in 0..250 {
-        if &client.call(command).await == expected {
+        let reply = client.call(command).await;
+        if &reply == expected {
             return;
         }
+        last = Some(reply);
         sleep(Duration::from_millis(20)).await;
     }
-    let last = client.call(command).await;
     panic!("{command:?} never replied {expected:?}, it replies {last:?}");
 }
 
@@ -629,10 +632,10 @@ async fn role_on_a_replica_reports_its_leader_and_link() {
 
 #[tokio::test]
 async fn role_on_a_replica_without_a_link_has_no_offset() {
-    // A port nothing listens on.
+    // A leader that never answers: the listener is kept, so no other test
+    // takes its port, and never accepts.
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = dead.local_addr().unwrap().port();
-    drop(dead);
     let replica_port = common::start_server(Some(dead_port));
     let mut replica = Client::connect(replica_port).await;
     let Value::Array(role) = replica.call(&["ROLE"]).await else {
@@ -643,11 +646,12 @@ async fn role_on_a_replica_without_a_link_has_no_offset() {
     assert_eq!(role[1], bulk("127.0.0.1"));
     assert_eq!(role[2], int(i64::from(dead_port)));
     assert!(
-        [bulk("connect"), bulk("connecting")].contains(&role[3]),
+        [bulk("connect"), bulk("connecting"), bulk("handshake")].contains(&role[3]),
         "{role:?}"
     );
     assert_eq!(role[4], int(-1));
     replica.finish().await;
+    drop(dead);
 }
 
 /// ROLE follows `REPLICAOF` at runtime, as in Redis.

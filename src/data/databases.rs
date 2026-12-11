@@ -58,8 +58,16 @@ impl Databases {
         let dbs = Self::new(count);
         let dir = dir.map_or_else(crate::config::default_dir, Path::to_path_buf);
         let path = dir.join(dbfilename.unwrap_or(crate::config::DEFAULT_DBFILE));
-        if path.exists() {
-            let file = io::BufReader::new(fs::File::open(&path)?);
+        let file = match fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("Opening the RDB file {}", path.display())));
+            }
+        };
+        if let Some(file) = file {
+            let file = io::BufReader::new(file);
             let mut loaded = rdb::load_dbs(file)?.0;
             if leader {
                 let now = Store::clock_ms().get();
@@ -346,6 +354,22 @@ mod tests {
         let loaded = Databases::new(4);
         loaded.load_rdb(&rdb).unwrap();
         assert_eq!(sizes(&loaded), [3, 3]);
+    }
+
+    /// Only a missing RDB file starts the server empty. One that cannot be
+    /// looked up, here as its directory is a file, is an error.
+    #[test]
+    fn only_a_missing_rdb_file_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Databases::from_path(Some(dir.path()), Some("dump.rdb"), 1, true).unwrap();
+        assert_eq!(empty.db(0).db_size(), 0);
+
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let err = Databases::from_path(Some(&file), Some("dump.rdb"), 1, true)
+            .err()
+            .expect("an RDB under a file is an error");
+        assert!(format!("{err:#}").contains("dump.rdb"), "{err:#}");
     }
 
     #[test]

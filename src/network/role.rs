@@ -139,7 +139,7 @@ impl Role {
     /// Stop following the leader, if this is a replica, and return whether
     /// it was. The follower task is cancelled, so it applies nothing more,
     /// and its link is down from now on.
-    fn stop_following(&self) -> bool {
+    pub(super) fn stop_following(&self) -> bool {
         let Some(following) = self.following.borrow_mut().take() else {
             return false;
         };

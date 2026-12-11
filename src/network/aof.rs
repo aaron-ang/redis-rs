@@ -899,13 +899,17 @@ impl AofWriter {
     /// policy, as Redis does before it exits.
     ///
     /// # Errors
-    /// Returns an error if the bytes cannot be written or fsynced.
+    /// Returns an error if the bytes cannot be written or fsynced. The
+    /// fsync is tried even when the write fails, so the bytes written
+    /// before it reach the disk, and the write's error is returned.
     pub fn flush_and_sync(&self) -> Result<(), RedisError> {
-        self.write_pending()?;
-        self.file
+        let written = self.write_pending();
+        let synced = self
+            .file
             .borrow_mut()
             .sync_data()
-            .map_err(|e| RedisError::AofWrite(e.to_string()))
+            .map_err(|e| RedisError::AofWrite(e.to_string()));
+        written.and(synced)
     }
 
     /// Make the first `mark` frames written, and fsynced when configured,
