@@ -72,7 +72,9 @@ async fn start_with_defaults(dir: &Path) -> (Server, Client) {
     for _ in 0..5 {
         let port = free_port();
         let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
-        command.args(["--port", &port.to_string()]).current_dir(&dir);
+        command
+            .args(["--port", &port.to_string()])
+            .current_dir(&dir);
         if let Some(started) = try_spawn(port, command, &dir).await {
             return started;
         }

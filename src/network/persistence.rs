@@ -53,8 +53,14 @@ fn parent(path: &Path) -> &Path {
 /// the directory of `rdb`, the file it replaces, so the rename stays on
 /// one filesystem.
 fn temp_path(rdb: &Path) -> PathBuf {
-    let n = TEMP_FILES.fetch_add(1, Ordering::Relaxed);
-    parent(rdb).join(format!("temp-{}-{n}.rdb", std::process::id()))
+    loop {
+        let n = TEMP_FILES.fetch_add(1, Ordering::Relaxed);
+        let name = format!("temp-{}-{n}.rdb", std::process::id());
+        // Never the file it replaces, which a `dbfilename` may name.
+        if rdb.file_name() != Some(name.as_ref()) {
+            return parent(rdb).join(name);
+        }
+    }
 }
 
 /// What Redis' forked child does for `BGSAVE`, and `SAVE` itself: write
@@ -504,8 +510,9 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
             eprintln!("Writing initial AOF. Exit anyway.");
         }
         // The AOF holds the dataset without it, as Redis kills its AOF
-        // child here.
-        if aof.cancel_rewrite() {
+        // child here. A restart, past the refusal only when forced, is
+        // stopped too, so it names no files once the server is done.
+        if aof.cancel_rewrite() || aof.cancel_restart() {
             eprintln!("There is a child rewriting the AOF. Killing it!");
         }
         if let Err(e) = aof.flush_and_sync() {

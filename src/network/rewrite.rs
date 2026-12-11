@@ -268,7 +268,8 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 /// `auto-aof-rewrite-percentage` since the last rewrite, past
 /// `auto-aof-rewrite-min-size`.
 pub(super) fn cron(config: &Config) {
-    if in_progress(config) || must_wait(config) {
+    // Nor once a `SHUTDOWN` succeeded: the AOF has had its final flush.
+    if config.shutdown.exiting() || in_progress(config) || must_wait(config) {
         return;
     }
     let rewrites = &config.aof_rewrites;

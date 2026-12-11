@@ -540,9 +540,19 @@ async fn bgsave_in_a_transaction_is_scheduled() {
     client.finish().await;
 }
 
+/// A leader that sends its replicas no periodic `PING`, which would move
+/// the offset between two reads of it.
+fn leader_without_pings() -> u16 {
+    common::start_server_with(None, |config| {
+        config.replication = std::rc::Rc::new(
+            redis_rs::ReplicationHub::default().with_ping_period(Duration::from_secs(3600)),
+        );
+    })
+}
+
 #[tokio::test]
 async fn role_on_a_leader_lists_its_online_replicas() {
-    let port = common::start_server(None);
+    let port = leader_without_pings();
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["ROLE"]).await,
@@ -606,7 +616,7 @@ async fn role_lists_the_port_a_replica_announced() {
 
 #[tokio::test]
 async fn role_on_a_replica_reports_its_leader_and_link() {
-    let leader_port = common::start_server(None);
+    let leader_port = leader_without_pings();
     let replica_port = common::start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
@@ -952,7 +962,10 @@ async fn shutdown_lets_replicas_catch_up() {
     let start = Instant::now();
     leader.send_many(&[&["SET", "k", "v"], &["SHUTDOWN"]]).await;
     let (read, _) = leader.read_to_close().await;
-    assert_eq!(String::from_utf8_lossy(&read), "+OK\r\n");
+    // With I/O threads, the reply may still be queued when the server
+    // exits, as Redis may not write it either.
+    let read = String::from_utf8_lossy(&read);
+    assert!(read == "+OK\r\n" || read.is_empty(), "{read}");
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(replica.call(&["GET", "k"]).await, bulk("v"));
     replica.finish().await;
@@ -1008,8 +1021,13 @@ async fn shutdown_refuses_while_the_aof_is_being_started() {
         err(SHUTDOWN_FAILED)
     );
     assert_eq!(replica.call(&["PING"]).await, simple("PONG"));
+    let manifest = dir.path().join("appendonlydir/appendonly.aof.manifest");
+    let before = std::fs::read(&manifest).unwrap();
     shut_down(replica_port, &["NOW", "FORCE"]).await;
+    // The restart, stopped by the shutdown, names no files once let go.
     drop(guard);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
 }
 
 /// Nor once the start has failed, until one succeeds, as Redis keeps

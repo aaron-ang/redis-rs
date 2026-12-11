@@ -135,6 +135,9 @@ pub struct AofWriter {
     /// Set to cancel the rewrite in progress (see
     /// [`cancel_rewrite`](Self::cancel_rewrite)).
     rewrite_cancelled: Arc<AtomicBool>,
+    /// Set to cancel the restart in progress (see
+    /// [`cancel_restart`](Self::cancel_restart)).
+    restart_cancelled: Arc<AtomicBool>,
     /// Held by a test to hold up every restart until it lets go.
     restart_hold: Option<Arc<Mutex<()>>>,
     /// Makes the sink each restart writes its new incr file through, so
@@ -463,6 +466,7 @@ impl AofWriter {
             *self.error.borrow_mut() = None;
         }
         self.restarting.set(true);
+        self.restart_cancelled.store(false, Ordering::Relaxed);
         self.unsafe_base.set(true);
         self.rename_unsynced.set(false);
         Ok(AofRestart {
@@ -472,7 +476,7 @@ impl AofWriter {
             manifest,
             old: old.paths(&files.dir),
             hold: self.restart_hold.clone(),
-            cancelled: Arc::default(),
+            cancelled: Arc::clone(&self.restart_cancelled),
         })
     }
 
@@ -496,6 +500,16 @@ impl AofWriter {
             self.rewrite_cancelled.store(true, Ordering::Relaxed);
         }
         self.rewriting.get()
+    }
+
+    /// Stop the restart in progress, if any, before it names its files, as
+    /// a forced `SHUTDOWN` kills Redis' initial AOF rewrite: the manifest
+    /// keeps naming the old files. Return whether one was running.
+    pub(crate) fn cancel_restart(&self) -> bool {
+        if self.restarting.get() {
+            self.restart_cancelled.store(true, Ordering::Relaxed);
+        }
+        self.restarting.get()
     }
 
     /// Rewrite the AOF from `snapshot`, the dataset as of now, as Redis'
@@ -783,6 +797,7 @@ impl AofWriter {
             rewriting: Cell::new(false),
             rewritten: Notify::default(),
             rewrite_cancelled: Arc::default(),
+            restart_cancelled: Arc::default(),
             restart_hold: None,
             restart_sink: None,
             size: Cell::new(0),
