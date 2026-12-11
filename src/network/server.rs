@@ -27,6 +27,7 @@ use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
+use super::aof::AppendFsync;
 use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
@@ -730,13 +731,30 @@ impl Server {
         .await;
 
         self.propagate(propagate.as_deref().filter(|_| response.is_ok()));
+        // On a replica with `appendfsync always`, what the leader's
+        // commands appended must be written before a read sees it, as
+        // Redis writes `aof_buf` before any reply, and exits if it cannot.
+        // Here the reply is `MISCONF` instead, while the bytes stay
+        // buffered and retried. Leaders' reads do not wait: a write's own
+        // reply is the error there (see `release_replies`).
+        if self.config.role != ReplicaType::Leader
+            && command.spec().has_flag("readonly")
+            && self
+                .config
+                .aof
+                .as_ref()
+                .is_some_and(|aof| aof.fsync() == AppendFsync::Always)
+        {
+            self.await_logged_writes();
+        }
         response
     }
 
     /// Make the reply wait for every write appended to the AOF so far, and
     /// be the error if writing them fails, as if this command wrote. For
     /// the reply of a duplicate `XADD`, which appends nothing but names an
-    /// entry an earlier write appended, perhaps in this same batch.
+    /// entry an earlier write appended, perhaps in this same batch, and
+    /// for reads on a replica with `appendfsync always` (see `process`).
     fn await_logged_writes(&mut self) {
         if let Some(aof) = &self.config.aof {
             self.log.aof_owed = self.log.aof_owed.max(aof.appended());
@@ -2568,7 +2586,8 @@ struct Log {
     /// The AOF mark just after this client's last appended frame, which
     /// must be flushed before the replies that follow it go out. Zero once
     /// a flush has tried, so a failure is reported once, not retried by
-    /// each later batch.
+    /// each later batch, unless that batch owes the bytes again, as a
+    /// read on a replica with `appendfsync always` does.
     aof_owed: u64,
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.

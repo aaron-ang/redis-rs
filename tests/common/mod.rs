@@ -22,7 +22,7 @@ use tokio::{
 };
 
 use redis_rs::{
-    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, InputLimits,
+    serve, AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config, Follower, InputLimits,
     ReplicaType, ReplicationHub, Store,
 };
 
@@ -84,6 +84,21 @@ pub fn start_replica_with_aof_restart_held(
         let (aof, _) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::Always).unwrap();
         config.aof = Some(Rc::new(aof.with_restart_held(hold)));
+    })
+}
+
+/// Start a replica of the server on `leader_port` with an AOF in
+/// `dir`/`appendonlydir`, fsynced as `fsync` says, whose incr file after
+/// each full resync is written through the sink `sink` makes.
+pub fn start_replica_with_aof_sink(
+    leader_port: u16,
+    dir: PathBuf,
+    fsync: AppendFsync,
+    sink: impl Fn() -> Box<dyn AofSink> + Send + 'static,
+) -> u16 {
+    start(Some(leader_port), move |config| {
+        let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
+        config.aof = Some(Rc::new(aof.with_restart_sink(move |_| sink())));
     })
 }
 

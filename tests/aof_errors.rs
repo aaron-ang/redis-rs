@@ -799,3 +799,121 @@ async fn a_blpop_gets_its_element_once_its_expiry_del_is_written() {
     blocked.finish().await;
     writer.finish().await;
 }
+
+/// A replica of `leader` whose AOF, after its first full resync, writes
+/// through `sink`, with `GET a` already showing the leader's `SET a 1`.
+async fn replica_on(
+    sink: &FlakySink,
+    fsync: AppendFsync,
+    dir: &std::path::Path,
+    leader: &mut Client,
+    leader_port: u16,
+) -> Client {
+    let sink = sink.clone();
+    let replica =
+        common::start_replica_with_aof_sink(leader_port, dir.to_owned(), fsync, move || {
+            Box::new(sink.clone())
+        });
+    let mut reader = Client::connect(replica).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", "a"]).await != bulk("1") {
+        assert!(Instant::now() < deadline, "the replica never synced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    reader
+}
+
+#[tokio::test]
+async fn an_always_replica_neither_acks_nor_serves_what_its_aof_lacks() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::Always,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    // A Redis replica exits here; this one holds its offset back, so
+    // `WAIT` does not count it for a write its disk does not hold.
+    assert_eq!(leader.call(&["WAIT", "1", "500"]).await, int(0));
+    // Nor does it show the write to its own clients, once it applies it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reply = reader.call(&["GET", "b"]).await;
+    while reply == Value::Null {
+        assert!(Instant::now() < deadline, "the replica never applied SET b");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reply = reader.call(&["GET", "b"]).await;
+    }
+    assert_eq!(reply, err(MISCONF));
+
+    // Once the disk takes the bytes, the retry writes them.
+    sink.allow(usize::MAX);
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(reader.call(&["GET", "b"]).await, bulk("2"));
+    assert!(sink.contents().ends_with(&frame(&["SET", "b", "2"])));
+    leader.finish().await;
+    reader.finish().await;
+}
+
+#[tokio::test]
+async fn an_always_replica_gives_a_woken_xread_the_error() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::Always,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+
+    // From ID 0, so the reply is the entry, or the error, even if the
+    // XREAD reaches the replica only after the entry does.
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "0"])
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sink.allow(0);
+    assert_eq!(
+        leader.call(&["XADD", "s", "1-1", "f", "v"]).await,
+        bulk("1-1")
+    );
+    assert_eq!(reader.reply().await, err(MISCONF));
+    sink.allow(usize::MAX);
+    leader.finish().await;
+    reader.finish().await;
+}
+
+#[tokio::test]
+async fn an_everysec_replica_acks_and_serves_while_its_aof_fails() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::EverySec,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(reader.call(&["GET", "b"]).await, bulk("2"));
+    leader.finish().await;
+    reader.finish().await;
+}
