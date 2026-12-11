@@ -514,6 +514,17 @@ async fn populate_adds_the_keys_redis_does() {
                 &["debug", "populate", "1", "p", "-1"],
                 err("ERR value is out of range, must be positive"),
             ),
+            // Unlike Redis, which tries to allocate the value and aborts
+            // when it cannot, a size past `proto-max-bulk-len` is refused.
+            (
+                &["debug", "populate", "1", "big", "536870913"],
+                err("ERR string exceeds maximum allowed size (proto-max-bulk-len)"),
+            ),
+            (
+                &["debug", "populate", "1", "big", "9223372036854775807"],
+                err("ERR string exceeds maximum allowed size (proto-max-bulk-len)"),
+            ),
+            (&["exists", "big:0"], int(0)),
         ],
     )
     .await;

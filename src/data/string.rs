@@ -23,7 +23,7 @@ pub enum Ttl {
 }
 
 /// Redis' error for a string that would pass `proto-max-bulk-len`.
-const TOO_LONG: &str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
+pub const TOO_LONG: &str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
 
 /// The length a string has after writing `added` bytes at `offset`, or
 /// an error if it would pass `max_len`, as Redis' `checkStringLength`.

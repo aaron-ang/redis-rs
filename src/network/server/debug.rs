@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
-use crate::data::{dataset_digest, set_packed_threshold, Store};
+use crate::data::{dataset_digest, set_packed_threshold, Store, TOO_LONG};
 use crate::network::{aof::write_durably, rewrite, AofReplayer, AofWriter};
 use crate::types::{quotable, Command};
 
@@ -215,6 +215,11 @@ impl Server {
                 Some(size) => usize::try_from(positive(size)?)?,
                 None => 0,
             };
+            // Unlike Redis, which allocates any size and aborts when it
+            // cannot, a value longer than a client could write is refused.
+            if size > self.config.input_limits.max_bulk_len {
+                bail!(TOO_LONG);
+            }
             let prefix = args.get(2).map_or(&b"key"[..], |prefix| &prefix[..]);
             store.populate(count, prefix, size);
             Value::String("OK".into())

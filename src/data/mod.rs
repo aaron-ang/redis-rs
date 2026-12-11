@@ -27,4 +27,4 @@ pub use stream::{
     parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XReadLimits,
 };
 pub(crate) use stream::{string2ll, until_nul};
-pub use string::{Current, Ttl};
+pub use string::{Current, Ttl, TOO_LONG};
