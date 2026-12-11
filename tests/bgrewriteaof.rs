@@ -466,9 +466,9 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "1");
 }
 
-/// A full resync that lands while the replica's rewrite runs waits for
-/// it, then restarts the AOF from the new dataset, so the rewrite of the
-/// old dataset never replaces the restart's manifest.
+/// A full resync that lands while the replica's rewrite runs cancels it
+/// and waits for it to end, then restarts the AOF from the new dataset, so
+/// the rewrite of the old dataset never replaces the restart's manifest.
 #[tokio::test]
 // The lock is what holds up the rewrite and the restart, on another thread.
 #[allow(clippy::await_holding_lock)]
@@ -512,10 +512,13 @@ async fn a_full_resync_during_a_rewrite_waits_for_it() {
     drop(rewrite_held);
     wait_for_info(&mut replica, "master_link_status", "up").await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
-    assert_eq!(
-        info_field(&mut replica, "aof_last_bgrewrite_status").await,
-        "ok"
-    );
+    // The rewrite was cancelled, which is not a failure.
+    for (field, value) in [
+        ("aof_last_bgrewrite_status", "ok"),
+        ("aof_rewrites_consecutive_failures", "0"),
+    ] {
+        assert_eq!(info_field(&mut replica, field).await, value, "{field}");
+    }
     assert_eq!(
         second_leader.call(&["SET", "streamed", "3"]).await,
         simple("OK")

@@ -155,8 +155,10 @@ impl Follower {
     /// sends nothing for the replication timeout, as Redis' `repl-timeout`
     /// does, so a leader that stalls, or a link that dies without closing,
     /// is tried again. The AOF restart after a full resync runs while the
-    /// synced link is read, so it is within that deadline too. Once synced,
-    /// the leader's pings keep an idle link from timing out.
+    /// synced link is read, so it is within that deadline too; only a
+    /// rewrite in progress, cancelled first, is waited for before it
+    /// begins. Once synced, the leader's pings keep an idle link from
+    /// timing out.
     async fn replicate(&mut self) -> Result<()> {
         // A block the last link left open is dropped, as Redis'
         // `replicationCacheMaster` discards the master's transaction. The
@@ -193,11 +195,16 @@ impl Follower {
         };
         let mut restart = None;
         if let Some(replid) = resynced {
-            // A rewrite that began before the snapshot came ends first, as
-            // its worker would replace the restart's manifest. The AOF is
-            // stale meanwhile, so no other begins. The leader's stream
-            // waits unread, so the snapshot is still the dataset.
+            // A rewrite that began before the snapshot came is cancelled,
+            // as Redis' `restartAOFAfterSYNC` kills its rewrite child, and
+            // ends first, as its worker would replace the restart's
+            // manifest. It stops between keys, so the wait is short. The
+            // AOF is stale meanwhile, so no other begins. The leader's
+            // stream waits unread, so the snapshot is still the dataset.
             if let Some(aof) = &self.aof {
+                if aof.cancel_rewrite() {
+                    println!("Cancelling the AOF rewrite to restart the AOF after a full resync");
+                }
                 aof.until_rewritten().await;
             }
             match self.begin_aof_restart()? {

@@ -28,8 +28,9 @@ const LIMIT_MAX_MINUTES: u64 = 60;
 pub struct Rewrites {
     /// When the rewrite in progress began, if one is.
     started: Cell<Option<Instant>>,
-    /// Whether a rewrite waits for a snapshot or transaction to end, as
-    /// Redis' `aof_rewrite_scheduled`.
+    /// Whether a rewrite waits to start, as Redis'
+    /// `aof_rewrite_scheduled`: for a snapshot or transaction to end, for
+    /// a stale AOF to restart, or for the wait after repeated failures.
     scheduled: Cell<bool>,
     /// Rewrites started, as Redis' `stat_aof_rewrites`.
     count: Cell<u64>,
@@ -79,12 +80,15 @@ impl Rewrites {
         self.failures.set(self.failures.get() + 1);
     }
 
-    fn finish<T>(&self, result: &Result<T>) {
+    /// Record how a rewrite ended. One cancelled on purpose, as Redis'
+    /// child killed with `SIGUSR1`, counts as neither success nor failure.
+    fn finish<T>(&self, result: &Result<T>, cancelled: bool) {
         if let Some(started) = self.started.take() {
             let secs = started.elapsed().as_secs();
             self.last_secs.set(i64::try_from(secs).unwrap_or(i64::MAX));
         }
         match result {
+            Err(_) if cancelled => println!("Background AOF rewrite cancelled"),
             Ok(_) => {
                 println!("Background AOF rewrite finished successfully");
                 self.last_failed.set(false);
@@ -185,7 +189,7 @@ fn start(config: &Config) -> Result<()> {
         tokio::task::spawn_local(async move {
             let written = run_blocking(move || rewrite.run()).await;
             aof.finish_restart(&written);
-            rewrites.finish(&written);
+            rewrites.finish(&written, aof.rewrite_cancelled());
         });
     } else {
         let dir = config.dir.clone();
@@ -196,7 +200,7 @@ fn start(config: &Config) -> Result<()> {
             let written =
                 run_blocking(move || rewrite_without_aof(&dir, &dirname, &filename, snapshot))
                     .await;
-            rewrites.finish(&written);
+            rewrites.finish(&written, false);
         });
     }
     println!("Background append only file rewriting started");
@@ -261,8 +265,8 @@ pub(super) fn cron(config: &Config) {
 }
 
 /// The `aof_*` fields of Redis' `INFO` persistence section, each after a
-/// line break, for the one block `INFO` gives here. Those of the AOF's size follow only
-/// with the AOF on.
+/// line break, for the one block `INFO` gives here. Those of the AOF's
+/// size follow only with the AOF on.
 pub(super) fn info(config: &Config) -> String {
     let rewrites = &config.aof_rewrites;
     let aof = config.aof.as_deref();
