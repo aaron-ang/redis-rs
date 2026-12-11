@@ -316,10 +316,12 @@ pub enum RedisError {
     XReadGroupOnly(&'static str),
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
+    /// A command, by its full name such as `client|info`, that a
+    /// subscribed RESP2 client may not run.
     #[error(
         "ERR Can't execute '{0}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
     )]
-    CommandWithoutSubscribe(Command),
+    CommandWithoutSubscribe(&'static str),
     /// Six decimals, as Redis' `%f`.
     #[error("ERR invalid longitude,latitude pair {0:.6},{1:.6}")]
     InvalidCoordinates(f64, f64),

@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{array, bulk, int, Client};
+use common::{array, bulk, err, int, Client};
 use tokio::time::Instant;
 
 const MIB: usize = 1024 * 1024;
@@ -63,6 +63,22 @@ async fn a_subscriber_that_falls_behind_loses_no_messages() {
     }
     finish_subscriber(sub, "ch").await;
     publisher.finish().await;
+}
+
+#[tokio::test]
+async fn a_subscriber_is_refused_other_commands_by_their_full_name() {
+    let port = common::start_server(None);
+    let mut sub = subscriber(port, "ch").await;
+    let refused = |name: &str| {
+        err(&format!(
+            "ERR Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / \
+             RESET are allowed in this context"
+        ))
+    };
+    assert_eq!(sub.call(&["GET", "k"]).await, refused("get"));
+    assert_eq!(sub.call(&["client", "info"]).await, refused("client|info"));
+    sub.call(&["UNSUBSCRIBE"]).await;
+    sub.finish().await;
 }
 
 #[tokio::test]

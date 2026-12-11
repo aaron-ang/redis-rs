@@ -24,6 +24,30 @@ async fn exec_aborts_when_watched_key_is_modified_by_another_client() {
 }
 
 #[tokio::test]
+async fn a_subscribed_clients_refused_exec_drops_its_watches() {
+    let port = common::start_server(None);
+    let mut a = Client::connect(port).await;
+    let mut b = Client::connect(port).await;
+
+    assert_eq!(a.call(&["WATCH", "k"]).await, ok());
+    let reply = a.call(&["SUBSCRIBE", "ch"]).await;
+    assert_eq!(reply, array(vec![bulk("subscribe"), bulk("ch"), int(1)]));
+    // As Redis' `execCommandAbort`, which discards the transaction.
+    let Value::Error(e) = a.call(&["EXEC"]).await else {
+        panic!("EXEC in subscribed mode did not fail");
+    };
+    assert!(e.starts_with("EXECABORT "), "{e}");
+    let reply = a.call(&["UNSUBSCRIBE"]).await;
+    assert_eq!(reply, array(vec![bulk("unsubscribe"), bulk("ch"), int(0)]));
+    assert_eq!(b.call(&["SET", "k", "from-b"]).await, ok());
+    a.send_many(&[&["MULTI"], &["GET", "k"], &["EXEC"]]).await;
+    assert_eq!(
+        a.replies(3).await,
+        [ok(), simple("QUEUED"), array(vec![bulk("from-b")])]
+    );
+}
+
+#[tokio::test]
 async fn exec_commits_when_watched_key_is_unchanged() {
     let port = common::start_server(None);
     let mut a = Client::connect(port).await;

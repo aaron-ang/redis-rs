@@ -671,13 +671,7 @@ impl Server {
                     .await
                     .map_err(|e| name_arity_error(e, command, args))
                 }
-                Err(e) => {
-                    // As Redis' `execCommandAbort` shows a refused `EXEC`.
-                    if command == Command::Exec {
-                        self.feed_monitors(command, request);
-                    }
-                    Err(self.reject(Some(command), e))
-                }
+                Err(e) => Err(self.refuse(command, request, e)),
             },
             Err(e) => Err(self.reject(None, e)),
         };
@@ -704,6 +698,21 @@ impl Server {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
         })
+    }
+
+    /// Refuse a known command before it runs, as Redis' `rejectCommand`
+    /// does, and show a refused `EXEC` to the monitors, as its
+    /// `execCommandAbort` does.
+    fn refuse(
+        &mut self,
+        command: Command,
+        request: &Request,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if command == Command::Exec {
+            self.feed_monitors(command, request);
+        }
+        self.reject(Some(command), error)
     }
 
     /// Refuse a command that does not exist, or has the wrong number of
@@ -736,11 +745,14 @@ impl Server {
 
         // `AUTH`, `HELLO`, `QUIT` and `RESET`, as Redis flags them.
         if !self.authenticated && !command.spec().has_flag("no_auth") {
-            bail!("NOAUTH Authentication required.")
+            let error = anyhow::anyhow!("NOAUTH Authentication required.");
+            return Err(self.refuse(command, request, error));
         }
 
         if matches!(self.mode, ClientMode::Subscribed { .. }) && !allowed_when_subscribed(command) {
-            bail!(RedisError::CommandWithoutSubscribe(command))
+            let name = full_name(Some(command), args).unwrap_or(command.spec().name);
+            let error = RedisError::CommandWithoutSubscribe(name).into();
+            return Err(self.refuse(command, request, error));
         }
 
         if self.refused_to_monitor(command, args) {
@@ -750,7 +762,7 @@ impl Server {
                 .check_writable(command)
                 .err()
                 .unwrap_or_else(|| anyhow::anyhow!("ERR Replica can't interact with the keyspace"));
-            return Err(self.reject(Some(command), error));
+            return Err(self.refuse(command, request, error));
         }
 
         // As in Redis, `QUIT` and `RESET` run at once inside `MULTI`.
