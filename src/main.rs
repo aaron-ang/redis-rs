@@ -47,6 +47,16 @@ struct Args {
     #[arg(long)]
     appendfsync: Option<String>,
 
+    /// How much the AOF must grow since the last rewrite, in percent, for
+    /// another to start, or 0 never to: from 0 to `INT_MAX`, as Redis
+    /// allows.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=i64::from(i32::MAX)))]
+    auto_aof_rewrite_percentage: Option<u32>,
+
+    /// The size the AOF must pass for that, such as `64mb`.
+    #[arg(long, value_parser = parse_memory_or_zero)]
+    auto_aof_rewrite_min_size: Option<usize>,
+
     /// Number of databases, as Redis' `databases`: from 1 to 2147483647.
     #[arg(long, default_value_t = DEFAULT_DATABASES, value_parser = parse_databases)]
     databases: usize,
@@ -118,6 +128,14 @@ fn parse_limit(s: &str) -> Result<usize, String> {
 /// Parse a positive amount of memory as Redis does, such as `1048576`,
 /// `64kb` or `1gb` (`k`, `m` and `g` are powers of 1000).
 fn parse_memory(s: &str) -> Result<usize, String> {
+    parse_memory_or_zero(s)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("invalid memory amount '{s}'"))
+}
+
+/// Parse an amount of memory as [`parse_memory`] does, or 0.
+fn parse_memory_or_zero(s: &str) -> Result<usize, String> {
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = s.split_at(digits);
     let unit: usize = match unit.to_ascii_lowercase().as_str() {
@@ -134,7 +152,6 @@ fn parse_memory(s: &str) -> Result<usize, String> {
         .parse::<usize>()
         .ok()
         .and_then(|n| n.checked_mul(unit))
-        .filter(|&n| n > 0)
         .ok_or_else(|| format!("invalid memory amount '{s}'"))?;
     Ok(bytes)
 }
@@ -217,6 +234,12 @@ fn setup_config(args: Args) -> Result<Config> {
         args.replicaof,
     );
     config.input_limits = input_limits;
+    if let Some(percentage) = args.auto_aof_rewrite_percentage {
+        config.auto_aof_rewrite_percentage = percentage;
+    }
+    if let Some(size) = args.auto_aof_rewrite_min_size {
+        config.auto_aof_rewrite_min_size = size as u64;
+    }
     let hub = ReplicationHub::default();
     let backlog_size = args.repl_backlog_size.unwrap_or(hub.backlog_size());
     let backlog_ttl = args
@@ -235,7 +258,7 @@ fn setup_config(args: Args) -> Result<Config> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_databases, parse_limit, parse_memory};
+    use super::{parse_databases, parse_limit, parse_memory, parse_memory_or_zero};
 
     #[test]
     fn a_database_count_is_between_one_and_i32_max() {
@@ -269,5 +292,9 @@ mod tests {
         assert_eq!(parse_memory("1"), Ok(1));
         assert!(parse_memory("0").is_err());
         assert!(parse_memory("0mb").is_err());
+        // `auto-aof-rewrite-min-size` may be 0.
+        assert_eq!(parse_memory_or_zero("0"), Ok(0));
+        assert_eq!(parse_memory_or_zero("64mb"), Ok(64 * 1024 * 1024));
+        assert!(parse_memory_or_zero("-1").is_err());
     }
 }

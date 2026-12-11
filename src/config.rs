@@ -3,12 +3,16 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 use ahash::RandomState;
 
 use crate::data::Databases;
-use crate::network::{AofWriter, Clients, InputLimits, PubSub, ReplicationHub, Role};
+use crate::network::{AofWriter, Clients, InputLimits, PubSub, ReplicationHub, Rewrites, Role};
 
 const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
 const DEFAULT_APPENDFILENAME: &str = "appendonly.aof";
 const DEFAULT_APPENDFSYNC: &str = "everysec";
+/// Redis' default `auto-aof-rewrite-percentage`.
+pub const DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE: u32 = 100;
+/// Redis' default `auto-aof-rewrite-min-size`: 64 MiB.
+pub const DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Flag names by index; index i uses bit (1 << i). Index 0 reserved (empty).
 const FLAG_NAMES: &[&str] = &["", "nopass"];
@@ -86,6 +90,13 @@ pub struct Config {
     pub clients: Rc<Clients>,
     pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
     pub aof: Option<Rc<AofWriter>>,
+    /// The state of AOF rewrites, with the AOF on or off.
+    pub aof_rewrites: Rc<Rewrites>,
+    /// How much the AOF must grow since the last rewrite, in percent, for
+    /// another to start, or 0 never to: `auto-aof-rewrite-percentage`.
+    pub auto_aof_rewrite_percentage: u32,
+    /// The size the AOF must pass for that: `auto-aof-rewrite-min-size`.
+    pub auto_aof_rewrite_min_size: u64,
     pub input_limits: InputLimits,
 }
 
@@ -130,6 +141,9 @@ impl Config {
             clients: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),
             aof: None,
+            aof_rewrites: Rc::default(),
+            auto_aof_rewrite_percentage: DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE,
+            auto_aof_rewrite_min_size: DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE,
             input_limits: InputLimits::default(),
         }
     }

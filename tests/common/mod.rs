@@ -39,6 +39,12 @@ pub fn start_server_with_aof(aof: impl FnOnce() -> AofWriter + Send + 'static) -
     start(None, |config| config.aof = Some(Rc::new(aof())))
 }
 
+/// Start a leader, letting `setup` change its config on the server's
+/// thread.
+pub fn start_server_with_config(setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
+    start(None, setup)
+}
+
 /// Start a leader that drops a replica after `timeout` without progress.
 pub fn start_server_with_repl_timeout(timeout: Duration) -> u16 {
     start(None, move |config| {

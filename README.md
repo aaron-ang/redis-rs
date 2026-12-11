@@ -133,6 +133,10 @@ One GET at a time per connection.
 - `WAIT`: Blocks until write commands are acknowledged by replicas.
 - `WAITAOF`: Blocks until write commands are fsynced to the local AOF and to the AOFs of replicas.
 
+## Persistence
+
+- `BGREWRITEAOF`: With the AOF on, rewrites it in the background into a new base and incr file, without losing writes made meanwhile. With `--appendonly no`, writes only a base of the dataset as of the command, with no incr file and none of the writes made after it, which a server started later with the AOF on loads. With `--auto-aof-rewrite-percentage` and `--auto-aof-rewrite-min-size`, the AOF is also rewritten automatically as it grows.
+
 ## Architecture
 
 - **Concurrency**: Async I/O with Tokio for concurrent client connections.

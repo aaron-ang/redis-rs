@@ -95,6 +95,11 @@ impl Role {
         *self.psync_replid.borrow_mut() = replid;
     }
 
+    /// Whether the AOF still holds a dataset a full resync replaced.
+    pub(super) fn aof_stale(&self) -> bool {
+        self.aof_stale.get()
+    }
+
     pub(super) fn set_aof_stale(&self, stale: bool) {
         self.aof_stale.set(stale);
     }
@@ -199,7 +204,9 @@ pub(super) fn restart_stale_aof(config: &Config) {
     let Some(aof) = &config.aof else {
         return;
     };
-    if !role.is_leader() || !role.aof_stale.get() || aof.restarting() {
+    // A rewrite running ends first: its worker would replace the
+    // restart's manifest.
+    if !role.is_leader() || !role.aof_stale.get() || aof.restarting() || aof.rewriting() {
         return;
     }
     let snapshot = config.dbs.snapshot();
