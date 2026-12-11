@@ -1928,12 +1928,20 @@ async fn at_command_time<F: Future>(store: &Store, rerun: bool, command: F) -> F
             _ => Store::clock_ms(),
         };
         began = Some(time);
-        let outer = store.set_command_time(Some(time));
-        let poll = command.as_mut().poll(cx);
-        store.set_command_time(outer);
-        poll
+        let _restore = RestoreTime(store, store.set_command_time(Some(time)));
+        command.as_mut().poll(cx)
     })
     .await
+}
+
+/// Puts the store's time back when dropped, so a command that panics does
+/// not leave its time set for whatever runs next.
+struct RestoreTime<'a>(&'a Store, Option<std::num::NonZeroU64>);
+
+impl Drop for RestoreTime<'_> {
+    fn drop(&mut self) {
+        self.0.set_command_time(self.1);
+    }
 }
 
 /// The key, value and expiry of `SET key value [PX milliseconds | PXAT
