@@ -18,6 +18,7 @@ use super::super::args::{arg_str, is_option, Args};
 use super::super::replication::ReplicaType;
 use super::super::request::Request;
 use super::super::resp::{encode_bulk_bytes, encode_header};
+use super::StoreCommands;
 use super::{Response, Server};
 
 /// What a write sends to replicas and the AOF.
@@ -725,7 +726,7 @@ impl Server {
         request: &Request,
     ) -> Result<(Response, Propagate)> {
         let args = request.args();
-        let store = &self.config.store;
+        let store = self.store();
         match command {
             Command::Set | Command::SetNx | Command::SetEx | Command::PSetEx | Command::GetSet => {
                 self.handle_set(command, request)
@@ -821,7 +822,7 @@ impl Server {
     fn handle_set(&self, command: Command, request: &Request) -> Result<(Response, Propagate)> {
         let set = SetCommand::parse(command, request.args(), false)?;
         let leader = self.config.role == ReplicaType::Leader;
-        let (old, outcome) = set.run(&self.config.store, leader, false)?;
+        let (old, outcome) = set.run(self.store(), leader, false)?;
         let propagate = set.propagate(request, &outcome);
         // With `GET`, the old value is the only reply, whatever was done.
         let reply = match (command, &outcome) {
@@ -839,7 +840,7 @@ impl Server {
         let key = args.bulk(0)?;
         let start = integer_arg(&args[1])?;
         let end = integer_arg(&args[2])?;
-        let part = self.config.store.with_string(key, |value| {
+        let part = self.store().with_string(key, |value| {
             value.map(|value| substring(value, start, end).to_vec())
         })?;
         Ok(Value::BufBulk(part.unwrap_or_default()).into())
