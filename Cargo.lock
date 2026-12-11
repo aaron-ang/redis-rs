@@ -471,6 +471,7 @@ dependencies = [
  "anyhow",
  "byteorder",
  "bytes",
+ "cc",
  "clap",
  "compact_str",
  "futures",
