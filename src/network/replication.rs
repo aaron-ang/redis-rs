@@ -14,6 +14,7 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::data::Snapshot;
 
+use super::aof::AofWriter;
 use super::io_threads::{clock, ClientConn, ConnWriter};
 use super::output_limit::OutputLimit;
 use super::request::Request;
@@ -901,6 +902,11 @@ impl ReplicationHub {
 
     /// Serve `conn` as registered replica `id`, whose snapshot has been
     /// sent: forward the stream to it and record its acknowledgements.
+    /// Each part of the stream waits until `aof` holds it (see
+    /// [`AofWriter::until_written`]), so with `appendfsync always` a
+    /// replica never gets a write this server's AOF lacks, as Redis
+    /// writes `aof_buf` before it writes to replicas, and exits if it
+    /// cannot.
     ///
     /// # Errors
     /// Returns an error if writing to the replica fails, if it sends
@@ -910,6 +916,7 @@ impl ReplicationHub {
         conn: &mut ClientConn,
         id: usize,
         feed: ReplicaFeed,
+        aof: Option<&AofWriter>,
     ) -> Result<()> {
         if let Some(replica) = self.replicas.borrow_mut().get_mut(&id) {
             // Like Redis, which counts only online replicas for `WAIT`.
@@ -917,12 +924,18 @@ impl ReplicationHub {
         }
         // Its snapshot is encoded, so no replica may join it any more.
         self.drop_stale_sync();
-        let result = self.forward(conn, id, feed).await;
+        let result = self.forward(conn, id, feed, aof).await;
         self.unregister(id);
         result
     }
 
-    async fn forward(&self, conn: &mut ClientConn, id: usize, feed: ReplicaFeed) -> Result<()> {
+    async fn forward(
+        &self,
+        conn: &mut ClientConn,
+        id: usize,
+        feed: ReplicaFeed,
+        aof: Option<&AofWriter>,
+    ) -> Result<()> {
         let ReplicaFeed { mut rx, state } = feed;
         let (mut reader, mut writer) = conn.split();
         // As in Redis, any bytes a replica sends are a sign of life, even
@@ -945,6 +958,11 @@ impl ReplicationHub {
         let silence = silence(&heard, self.timeout);
         let writing = async {
             while let Some(msg) = rx.recv().await {
+                // Published once its AOF bytes were appended, so this
+                // waits for them too.
+                if let Some(aof) = aof {
+                    aof.until_written().await;
+                }
                 state.queued.set(state.queued.get() - msg.len());
                 self.write_to_replica(&mut writer, &msg).await?;
             }
