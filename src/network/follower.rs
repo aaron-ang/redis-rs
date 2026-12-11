@@ -319,16 +319,19 @@ impl Follower {
         // checks every command, its master client's too: one with the wrong
         // number of arguments is neither applied nor logged. Inside a block,
         // `PSYNC` is refused too, as Redis refuses its `no-multi` commands.
-        // Redis queues a master's `SUBSCRIBE`.
+        // Redis queues a master's `SUBSCRIBE`. The reason is a fixed one,
+        // since the check's error may quote an argument.
         let rejected = match &command {
-            Ok(command) => check_arity(*command, request.args()).err().or_else(|| {
-                (*command == Command::PSync && self.transaction.is_some())
-                    .then(|| anyhow::anyhow!("ERR Command not allowed inside a transaction"))
-            }),
-            Err(_) => None,
+            Ok(command) if check_arity(*command, request.args()).is_err() => {
+                Some("wrong number of arguments or unknown subcommand")
+            }
+            Ok(Command::PSync) if self.transaction.is_some() => {
+                Some("not allowed inside a transaction")
+            }
+            _ => None,
         };
-        if let Some(e) = rejected {
-            eprintln!("Refused {name} from the leader: {e}");
+        if let Some(reason) = rejected {
+            eprintln!("Refused {name} from the leader: {reason}");
             // As Redis' `execCommandAbort` shows it.
             if matches!(command, Ok(Command::Exec)) {
                 self.feed_monitors(Command::Exec, request);

@@ -2410,6 +2410,8 @@ async fn a_replica_neither_applies_nor_logs_a_command_of_the_wrong_arity() {
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(replica.call(&["GET", "applied-marker"]).await, bulk("1"));
     assert_eq!(replica.call(&["GET", "n"]).await, Value::Null);
+    // The AOF restart after the full resync may still remove old files.
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
     let mut logged = Vec::new();
     for file in std::fs::read_dir(dir.path().join("appendonlydir")).unwrap() {
         logged.extend(std::fs::read(file.unwrap().path()).unwrap());
