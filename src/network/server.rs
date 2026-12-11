@@ -235,32 +235,6 @@ impl Response {
             Response::Replicate(_) => unreachable!("PSYNC is handled before encoding"),
         }
     }
-
-    /// How many bytes [`encode`](Self::encode) writes without an AOF
-    /// error.
-    fn encoded_len(&self) -> usize {
-        fn header_len(len: usize) -> usize {
-            // The type byte, the digits and CRLF.
-            1 + len.checked_ilog10().unwrap_or(0) as usize + 1 + 2
-        }
-        let value_len = |value: &Value| {
-            let mut buf = Vec::new();
-            encode_into(value, &mut buf);
-            buf.len()
-        };
-        match self {
-            Response::Logged(reply) => reply.encoded_len(),
-            Response::Value(value) => value_len(value),
-            Response::Bulk(value) => header_len(value.len()) + value.len() + 2,
-            Response::Static(bytes) => bytes.len(),
-            Response::Many(values) => values.iter().map(value_len).sum(),
-            Response::Messages(messages, reply) => messages.len() + reply.encoded_len(),
-            Response::Array(replies) => {
-                header_len(replies.len()) + replies.iter().map(Response::encoded_len).sum::<usize>()
-            }
-            Response::Replicate(_) => 0,
-        }
-    }
 }
 
 #[allow(clippy::struct_excessive_bools)] // Independent flags of one connection.
@@ -4063,6 +4037,8 @@ struct Log {
     /// While `EXEC` runs, what its commands propagate, sent as one block
     /// when it ends.
     exec: Option<Block>,
+    /// How many bytes this client has sent to replicas, for `HOTKEYS`.
+    published: usize,
 }
 
 impl Log {
@@ -4168,8 +4144,10 @@ impl Log {
             return;
         }
         if config.role.is_leader() {
+            let before = config.replication.offset();
             config.replication.publish_block(&block);
             self.write_offset = config.replication.offset();
+            self.published += self.write_offset - before;
         }
         if let Some(aof) = &config.aof {
             aof.append_block(&block);
@@ -4182,7 +4160,10 @@ impl Log {
     /// the `SELECT` it may need.
     fn send(&mut self, config: &Config, db: usize, frame: &[u8]) -> usize {
         let start = if config.role.is_leader() {
-            config.replication.publish_in(db, frame)
+            let before = config.replication.offset();
+            let start = config.replication.publish_in(db, frame);
+            self.published += config.replication.offset() - before;
+            start
         } else {
             config.replication.offset()
         };
@@ -4322,6 +4303,15 @@ async fn unless_closed<T>(
         client.set_blocked(Some(Blocked::Command));
     }
     let blocked_at = Instant::now();
+    // The time spent in polls of `wait` once blocked, as a stream read run
+    // after a wake-up: work of the command, not waiting.
+    let mut busy = Duration::ZERO;
+    let timed = poll_fn(|cx| {
+        let polled_at = Instant::now();
+        let poll = wait.as_mut().poll(cx);
+        busy += polled_at.elapsed();
+        poll
+    });
     let unblocked = async {
         match client {
             Some(client) => client.unblocked().await,
@@ -4342,11 +4332,11 @@ async fn unless_closed<T>(
             Err(anyhow::anyhow!("Client closed the connection"))
         }
         reason = unblocked => Ok(Waited::Unblocked(reason)),
-        done = &mut wait => Ok(Waited::Done(done)),
+        done = timed => Ok(Waited::Done(done)),
     };
     if let Some(client) = client {
         client.set_blocked(None);
-        client.add_waited(blocked_at.elapsed());
+        client.add_waited(blocked_at.elapsed().saturating_sub(busy));
     }
     waited
 }

@@ -15,10 +15,12 @@ use super::{ClientMode, Request, Response, Server};
 
 /// A command being measured for `HOTKEYS`.
 pub(super) struct Measure {
+    /// The session it is measured for.
+    session: u64,
     keys: Vec<Bytes>,
     start: Instant,
-    /// The replication offset before the command.
-    offset: usize,
+    /// What the client had sent to replicas before the command.
+    published: usize,
 }
 
 impl Server {
@@ -60,9 +62,7 @@ impl Server {
         request: &Request,
     ) -> Option<Measure> {
         let command = command?;
-        if !self.config.hotkeys.active() {
-            return None;
-        }
+        let session = self.config.hotkeys.tracking()?;
         // Queued, or refused before it reaches `process`: not counted.
         let queued = matches!(self.mode, ClientMode::Transaction { .. })
             && !matches!(command, Command::Exec | Command::Quit | Command::Reset);
@@ -80,9 +80,10 @@ impl Server {
         self.client.take_waited();
         self.dispatched = false;
         Some(Measure {
+            session,
             keys,
             start: Instant::now(),
-            offset: self.config.replication.offset(),
+            published: self.log.published,
         })
     }
 
@@ -99,13 +100,22 @@ impl Server {
             .start
             .elapsed()
             .saturating_sub(self.client.take_waited());
+        // Only what this client sent: others may send while it waits.
         let replicated = if hub.has_backlog() {
-            hub.offset().saturating_sub(measure.offset)
+            self.log.published - measure.published
         } else {
             0
         };
-        let bytes = request.raw().len() + response.encoded_len() + replicated;
+        // As Redis, which counts only what it queues for the client.
+        // A subscriber's messages still go, as `hold` lets them through.
+        let replied = match response {
+            _ if !self.reply_mode.silenced() => response.encoded_len(),
+            Response::Messages(messages, _) => messages.len(),
+            _ => 0,
+        };
+        let bytes = request.raw().len() + replied + replicated;
         self.config.hotkeys.record(
+            measure.session,
             &measure.keys,
             Usage {
                 cpu_us: u64::try_from(time.as_micros()).unwrap_or(u64::MAX),

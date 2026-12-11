@@ -110,6 +110,31 @@ async fn net_bytes_are_redis_bytes() {
 }
 
 #[tokio::test]
+async fn a_reply_not_sent_is_not_counted() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    assert_eq!(
+        c.call(&["hotkeys", "start", "metrics", "1", "net"]).await,
+        ok()
+    );
+    c.send_many(&[
+        &["client", "reply", "off"],
+        &["set", "k", "v"],
+        &["client", "reply", "skip"],
+        &["set", "j", "v"],
+        &["client", "reply", "on"],
+    ])
+    .await;
+    assert_eq!(c.reply().await, ok());
+    let fields = get(&mut c).await;
+    // The request's bytes only, without the `+OK` not sent.
+    assert_eq!(
+        ranking(field(&fields, "by-net-bytes")),
+        HashMap::from([("k".to_owned(), 27), ("j".to_owned(), 27)])
+    );
+    assert_eq!(field(&fields, "total-net-bytes"), &int(54));
+}
+
+#[tokio::test]
 async fn cpu_time_ranks_keys() {
     let mut c = Client::connect(common::start_server(None)).await;
     assert_eq!(
@@ -265,7 +290,7 @@ async fn start_refuses_what_redis_refuses() {
 
 #[tokio::test]
 async fn a_session_stops_once_its_duration_has_passed() {
-    let port = common::start_server_with(|config| {
+    let port = common::start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut c = Client::connect(port).await;
@@ -361,6 +386,43 @@ async fn help_and_command_info_are_redis_ones() {
         };
         assert_eq!(fields.first(), Some(&bulk(&name)));
     }
+}
+
+#[tokio::test]
+async fn a_blocked_command_counts_only_what_it_sent_to_replicas() {
+    let port = common::start_server(None);
+    let mut waiter = Client::connect(port).await;
+    let mut c = Client::connect(port).await;
+    // A replica, for which the leader keeps a backlog.
+    common::start_server(Some(port));
+    let mut tries = 0;
+    loop {
+        let Value::Bulk(info) = c.call(&["info", "replication"]).await else {
+            panic!("INFO replies with a bulk string");
+        };
+        if info.contains("connected_slaves:1") {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 250, "the replica never connected");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        c.call(&["hotkeys", "start", "metrics", "1", "net"]).await,
+        ok()
+    );
+    let id = waiter.id().await;
+    waiter.send(&["blpop", "l", "0"]).await;
+    c.wait_until_blocked(id).await;
+    let big = "x".repeat(2000);
+    assert_eq!(c.call(&["set", "x", &big]).await, ok());
+    assert_eq!(c.call(&["lpush", "l", "v"]).await, int(1));
+    assert_eq!(waiter.reply().await, array(vec![bulk("l"), bulk("v")]));
+    let fields = get(&mut c).await;
+    let by_net = ranking(field(&fields, "by-net-bytes"));
+    // What another client sent while `BLPOP` waited is its own.
+    assert!(by_net["x"] > 2000, "{by_net:?}");
+    assert!(by_net["l"] < 2000, "{by_net:?}");
 }
 
 #[tokio::test]

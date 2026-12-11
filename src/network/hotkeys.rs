@@ -80,7 +80,10 @@ impl TopK {
             self.weights.remove(&lightest);
             floor
         };
-        self.weights.insert(key.clone(), floor + weight);
+        // A copy: the key is a slice of the whole batch of requests read,
+        // which must not stay in memory for the ranking.
+        self.weights
+            .insert(Bytes::copy_from_slice(key), floor + weight);
     }
 
     /// The `count` heaviest keys with a weight, heaviest first.
@@ -100,6 +103,9 @@ impl TopK {
 /// One tracking session, from `HOTKEYS START` until `HOTKEYS RESET`.
 #[derive(Debug)]
 struct Session {
+    /// Which session this is, so a command measured in an earlier one is
+    /// not added to it.
+    id: u64,
     active: bool,
     count: usize,
     /// Until it stops, how long it is to track, or zero for ever; then how
@@ -121,7 +127,7 @@ struct Session {
 impl Session {
     /// Stop the session if its duration has passed, as Redis' cron does.
     fn expire(&mut self, now_ms: i64) {
-        let elapsed = now_ms - self.start_ms;
+        let elapsed = now_ms.saturating_sub(self.start_ms);
         if self.active && self.duration_ms > 0 && elapsed >= self.duration_ms {
             self.active = false;
             self.duration_ms = elapsed;
@@ -133,33 +139,40 @@ impl Session {
 #[derive(Default)]
 pub struct HotKeys {
     session: RefCell<Option<Session>>,
+    /// The ID of the last session started.
+    last_id: Cell<u64>,
     /// The state of the generator that samples keys.
     random: Cell<u64>,
 }
 
 impl HotKeys {
-    /// Whether a session is tracking, so commands should be measured.
+    /// The ID of the session tracking now, if one is, so commands should
+    /// be measured for it.
     #[must_use]
-    pub fn active(&self) -> bool {
+    pub fn tracking(&self) -> Option<u64> {
         let mut session = self.session.borrow_mut();
-        session.as_mut().is_some_and(|session| {
-            session.expire(now_ms());
-            session.active
-        })
+        let session = session.as_mut()?;
+        session.expire(now_ms());
+        session.active.then_some(session.id)
+    }
+
+    fn active(&self) -> bool {
+        self.tracking().is_some()
     }
 
     /// Add what a command with `keys` used, split evenly between them, as
-    /// Redis' `hotkeyStatsUpdateCurrentCmd`. The keys are sampled together,
+    /// Redis' `hotkeyStatsUpdateCurrentCmd`, if session `id`, which it was
+    /// measured for, is still tracking. The keys are sampled together,
     /// with probability `1 / SAMPLE`.
-    pub fn record(&self, keys: &[Bytes], usage: Usage) {
-        if keys.is_empty() {
+    pub fn record(&self, id: u64, keys: &[Bytes], usage: Usage) {
+        if keys.is_empty() || self.tracking() != Some(id) {
             return;
         }
         let sampled = {
             let session = self.session.borrow();
             match session.as_ref() {
-                Some(session) if session.active => session.sample_ratio,
-                _ => return,
+                Some(session) => session.sample_ratio,
+                None => return,
             }
         };
         let sampled = sampled <= 1 || self.next_random().is_multiple_of(u64::from(sampled));
@@ -255,7 +268,10 @@ impl HotKeys {
         let count = usize::try_from(count)?;
         // As Redis, which tracks ten times the keys it reports.
         let topk = |on: bool| on.then(|| TopK::new(count * 10));
+        let id = self.last_id.get() + 1;
+        self.last_id.set(id);
         *self.session.borrow_mut() = Some(Session {
+            id,
             active: true,
             count,
             duration_ms,
@@ -281,7 +297,7 @@ impl HotKeys {
             return false;
         };
         session.active = false;
-        session.duration_ms = now_ms() - session.start_ms;
+        session.duration_ms = now_ms().saturating_sub(session.start_ms);
         true
     }
 
@@ -322,7 +338,7 @@ impl HotKeys {
         };
         session.expire(now);
         let duration = if session.active {
-            now - session.start_ms
+            now.saturating_sub(session.start_ms)
         } else {
             session.duration_ms
         };
@@ -494,6 +510,61 @@ mod tests {
         topk.add(&key("b"), 1);
         topk.add(&key("c"), 3);
         assert_eq!(topk.top(10), vec![(&key("a"), 5), (&key("c"), 4)]);
+    }
+
+    fn started(args: &str) -> HotKeys {
+        let hotkeys = HotKeys::default();
+        let args: Vec<Bytes> = args.split(' ').map(key).collect();
+        hotkeys.start(&args).unwrap();
+        hotkeys
+    }
+
+    fn all_cpu_us(hotkeys: &HotKeys) -> u64 {
+        hotkeys.session.borrow().as_ref().unwrap().all_cpu_us
+    }
+
+    const USAGE: Usage = Usage {
+        cpu_us: 10,
+        net_bytes: 20,
+    };
+
+    #[test]
+    fn a_command_measured_in_an_earlier_session_is_not_counted() {
+        let hotkeys = started("METRICS 1 CPU");
+        let earlier = hotkeys.tracking().unwrap();
+        assert!(hotkeys.stop());
+        hotkeys.reset().unwrap();
+        hotkeys
+            .start(&[key("METRICS"), key("1"), key("CPU")])
+            .unwrap();
+        let now = hotkeys.tracking().unwrap();
+        assert_ne!(earlier, now);
+        hotkeys.record(earlier, &[key("a")], USAGE);
+        assert_eq!(all_cpu_us(&hotkeys), 0);
+        hotkeys.record(now, &[key("a")], USAGE);
+        assert_eq!(all_cpu_us(&hotkeys), 10);
+    }
+
+    #[test]
+    fn a_command_ending_after_the_duration_is_not_counted() {
+        let hotkeys = started("METRICS 1 CPU DURATION 1");
+        let id = hotkeys.tracking().unwrap();
+        hotkeys.shift_start(2000).unwrap();
+        hotkeys.record(id, &[key("a")], USAGE);
+        assert_eq!(all_cpu_us(&hotkeys), 0);
+        assert_eq!(hotkeys.tracking(), None);
+    }
+
+    #[test]
+    fn shifting_the_start_by_any_amount_does_not_panic() {
+        for ms in [i64::MAX, i64::MIN] {
+            let hotkeys = started("METRICS 1 CPU DURATION 1");
+            hotkeys.shift_start(ms).unwrap();
+            let _ = hotkeys.get();
+            let _ = hotkeys.tracking();
+            let _ = hotkeys.stop();
+            let _ = hotkeys.get();
+        }
     }
 
     #[test]
