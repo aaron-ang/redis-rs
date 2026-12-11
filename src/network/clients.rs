@@ -144,6 +144,8 @@ pub struct Client {
     pipeline_count: Cell<u64>,
     killed: Cell<bool>,
     kill: Notify,
+    /// Drops the output queued for the client's socket.
+    abort_output: RefCell<Option<Box<dyn Fn()>>>,
     unblock: Cell<Option<Unblock>>,
     unblock_notify: Notify,
 }
@@ -323,11 +325,20 @@ impl Client {
         }
     }
 
-    /// Close the client, as `CLIENT KILL` does: its task drops the
-    /// connection once it runs.
+    /// Close the client, as `CLIENT KILL` does: what is queued for its
+    /// socket is dropped at once, as Redis frees its output, and its task
+    /// drops the connection once it runs.
     pub fn kill(&self) {
         self.killed.set(true);
+        if let Some(abort) = &*self.abort_output.borrow() {
+            abort();
+        }
         self.kill.notify_one();
+    }
+
+    /// How [`kill`](Self::kill) drops the output queued for the socket.
+    pub fn set_abort_output(&self, abort: Box<dyn Fn()>) {
+        *self.abort_output.borrow_mut() = Some(abort);
     }
 
     #[must_use]
@@ -594,6 +605,7 @@ impl Clients {
             pipeline_count: Cell::new(0),
             killed: Cell::new(false),
             kill: Notify::new(),
+            abort_output: RefCell::new(None),
             unblock: Cell::new(None),
             unblock_notify: Notify::new(),
         });

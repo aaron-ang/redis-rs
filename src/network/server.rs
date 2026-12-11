@@ -284,6 +284,7 @@ impl Server {
         let client = config
             .clients
             .register(peer, conn.io_thread(), conn.unwritten_check());
+        client.set_abort_output(conn.abort_handle());
         Server {
             config,
             conn,

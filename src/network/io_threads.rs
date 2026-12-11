@@ -612,6 +612,23 @@ impl ClientConn {
         }
     }
 
+    /// A handle that does what [`abort`](Self::abort) does, for use where
+    /// the connection is not at hand.
+    pub fn abort_handle(&self) -> Box<dyn Fn()> {
+        match self {
+            ClientConn::Direct(_) => Box::new(|| {}),
+            ClientConn::Threaded(conn) => {
+                let (id, batches, link) =
+                    (conn.id, Rc::clone(&conn.batches), Rc::clone(&conn.link));
+                Box::new(move || {
+                    if !batches.closed.get() {
+                        link.outbox.push(ToIo::Abort(id));
+                    }
+                })
+            }
+        }
+    }
+
     /// A check of how many bytes written without waiting the socket has
     /// not taken yet, or, on the threaded path, of how many bytes pushed
     /// or replied its I/O thread has not yet written.

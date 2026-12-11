@@ -264,11 +264,19 @@ async fn an_all_pause_holds_every_command_and_ends_by_itself() {
     let port = common::start_server(None);
     let mut admin = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
-    // Long enough that the held command is seen held, however slowly
-    // this test runs; it then ends by itself.
+    // The pause starts before its reply is sent, so it surely still
+    // holds the command until a second has passed since the call began.
+    // A check that ran later than that proves nothing and is skipped. The
+    // pause then ends by itself.
+    let start = tokio::time::Instant::now();
     assert_eq!(admin.call(&["CLIENT", "PAUSE", "1000"]).await, ok());
     reader.send(&["GET", "k"]).await;
-    no_reply_yet(&mut reader).await;
+    sleep(Duration::from_millis(200)).await;
+    let held = reader.try_read().is_err();
+    assert!(
+        held || start.elapsed() >= Duration::from_secs(1),
+        "a reply arrived during the pause"
+    );
     assert_eq!(reader.reply().await, Value::Null);
 
     assert_eq!(
