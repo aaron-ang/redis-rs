@@ -396,13 +396,23 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
             &["LPOP", "m"],
         ]))
         .await;
-    // The SET's absolute expiry is not known here: only its length line
-    // and digits are read without a check.
+    // The SET's absolute expiry is not known here: it must only be a bulk
+    // string of digits as long as its length line says.
     replica
         .expect_raw(b"*5\r\n$3\r\nSET\r\n$1\r\ne\r\n$1\r\n1\r\n$4\r\nPXAT\r\n")
         .await;
-    replica.read_until(b"\r\n").await;
-    replica.read_until(b"\r\n").await;
+    let line = replica.read_until(b"\r\n").await;
+    let len: usize = std::str::from_utf8(&line[..line.len() - 2])
+        .ok()
+        .and_then(|l| l.strip_prefix('$'))
+        .and_then(|l| l.parse().ok())
+        .unwrap_or_else(|| panic!("bad length line {:?}", String::from_utf8_lossy(&line)));
+    let at = replica.read_exact(len + 2).await;
+    assert!(
+        at.ends_with(b"\r\n") && at[..len].iter().all(u8::is_ascii_digit),
+        "bad PXAT {:?}",
+        String::from_utf8_lossy(&at)
+    );
     replica
         .expect_raw(frames(&[
             &["SELECT", "0"],

@@ -657,7 +657,7 @@ impl Server {
                 Command::GeoSearch => self.handle_geosearch(args)?.into(),
                 Command::Get => self.handle_get(args)?,
                 Command::Incr => self.handle_incr(args)?.into(),
-                Command::Info => self.handle_info(args).into(),
+                Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
                 Command::LLen => self.handle_llen(args)?.into(),
                 Command::LPop => {
@@ -1135,7 +1135,7 @@ impl Server {
         Ok(Value::Integer(i64::try_from(found).unwrap_or(i64::MAX)))
     }
 
-    fn handle_info(&self, args: &[Bytes]) -> Value {
+    fn handle_info(&self, args: &[Bytes]) -> Result<Value> {
         // Like Redis, a replica reports right after its role whether its
         // link to the leader is up.
         let link = match self.config.role {
@@ -1187,7 +1187,12 @@ impl Server {
                     .any(|name| section.eq_ignore_ascii_case(name.as_bytes()))
             });
         if !keyspace {
-            return Value::Bulk(value);
+            return Ok(Value::Bulk(value));
+        }
+        // Key counts are a read: with `appendfsync always`, refused as
+        // reads are while the AOF holds back writes, which they would show.
+        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+            bail!(e);
         }
         let mut value = value + "\r\n\r\n# Keyspace";
         for (db, keys, expires) in self.config.dbs.keyspace() {
@@ -1196,7 +1201,7 @@ impl Server {
                 "\r\ndb{db}:keys={keys},expires={expires},avg_ttl=0,subexpiry=0"
             );
         }
-        Value::Bulk(value)
+        Ok(Value::Bulk(value))
     }
 
     // KEYS pattern

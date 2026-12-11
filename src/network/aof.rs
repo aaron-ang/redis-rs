@@ -388,7 +388,15 @@ impl AofWriter {
     /// written. Nothing reaches the file until [`flush`](Self::flush), so
     /// a batch of commands costs one write (and one fsync with `always`),
     /// as Redis writes its `aof_buf` once per event loop turn.
+    /// Bytes buffered this way may hold a `SELECT`, so the next
+    /// [`append_in`](Self::append_in) selects its database again.
     pub fn append(&self, buf: &[u8]) {
+        self.selected.set(None);
+        self.push_frame(buf);
+    }
+
+    /// Buffer `buf` as one frame, keeping the database the file is in.
+    fn push_frame(&self, buf: &[u8]) {
         self.pending.borrow_mut().extend_from_slice(buf);
         self.appended.set(self.appended.get() + 1);
     }
@@ -415,7 +423,7 @@ impl AofWriter {
         let bytes = block.encode(&mut selected);
         self.selected.set(selected);
         if !bytes.is_empty() {
-            self.append(&bytes);
+            self.push_frame(&bytes);
         }
     }
 
@@ -874,5 +882,26 @@ mod tests {
         drop(dirty);
         wait_until("thread outlived the writer", || thread.is_finished());
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_raw_append_makes_the_next_write_select_again() {
+        use super::super::block::select_frame as select;
+
+        let writer = AofWriter::with_sink(tempfile::tempfile().unwrap(), AppendFsync::No);
+        writer.append_in(1, b"a");
+        writer.append(&select(0));
+        writer.append_in(1, b"b");
+        writer.append_in(1, b"c");
+        let expected = [
+            select(1),
+            b"a".to_vec(),
+            select(0),
+            select(1),
+            b"bc".to_vec(),
+        ]
+        .concat();
+        assert_eq!(*writer.pending.borrow(), expected);
+        assert_eq!(writer.appended(), 4);
     }
 }
