@@ -102,19 +102,22 @@ impl Store {
     /// up with [`Store::current`]. With `Ttl::Keep`, the key keeps the
     /// expiry it had then, even one that has passed since.
     pub fn store_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) {
+        self.put_string(key, value, ttl, false);
+    }
+
+    /// [`Store::store_string`], held as Redis' `raw` encoding if `raw`, as
+    /// Redis leaves a string that `APPEND` or `SETRANGE` changed in place.
+    fn put_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl, raw: bool) {
         let mut entries = self.entries.borrow_mut();
         let expiry = match ttl {
             Ttl::Clear => None,
             Ttl::Keep => entries.get(key).and_then(|entry| entry.expiry),
             Ttl::At(time) => Some(unix_millis(time)),
         };
-        let old = entries.insert(
-            Key::from(key),
-            Entry {
-                value: Value::String(value),
-                expiry,
-            },
-        );
+        let mut entry = Entry::with_expiry(Value::String(value), expiry);
+        entry.raw = raw;
+        entry.touch(self.lru_clock());
+        let old = entries.insert(Key::from(key), entry);
         drop(entries);
         self.notify_watchers(key);
         if let Some(old) = old {
@@ -145,14 +148,19 @@ impl Store {
     }
 
     fn add(&self, key: &str, delta: i64, parse: impl Fn(&[u8]) -> Option<i64>) -> Result<i64> {
-        self.with_value_mut(key, |value: &mut Arc<[u8]>| {
+        let n = self.with_value_mut(key, |value: &mut Arc<[u8]>| {
             let n = parse(value).ok_or(RedisError::InvalidInteger)?;
             let n = n
                 .checked_add(delta)
                 .ok_or_else(|| anyhow!("ERR increment or decrement would overflow"))?;
             *value = Arc::from(itoa::Buffer::new().format(n).as_bytes());
             Ok((n, true))
-        })
+        })?;
+        // As Redis, which stores the sum as a new integer string.
+        if let Some(entry) = self.entries.borrow_mut().get_mut(key) {
+            entry.raw = false;
+        }
+        Ok(n)
     }
 
     /// `APPEND`: add `tail` to the end of the string at `key`, creating it
@@ -175,7 +183,7 @@ impl Store {
         let mut value = buffer(total)?;
         value.extend_from_slice(&current);
         value.extend_from_slice(tail);
-        self.store_string(key, value.into(), Ttl::Keep);
+        self.put_string(key, value.into(), Ttl::Keep, true);
         Ok(total)
     }
 
@@ -218,7 +226,8 @@ impl Store {
         } else {
             Ttl::Clear
         };
-        self.store_string(key, value.into(), ttl);
+        // As Redis, which makes a new string `raw` too.
+        self.put_string(key, value.into(), ttl, true);
         Ok(len)
     }
 }

@@ -1006,6 +1006,36 @@ async fn string_writes_fail_a_watch() {
     }
 }
 
+/// `APPEND` to an existing string and `SETRANGE` leave it `raw`, as Redis
+/// changes it in place. An `APPEND` that creates the key and `INCR` encode
+/// it as `SET` would.
+#[tokio::test]
+async fn string_writes_leave_the_encoding_redis_does() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let cases: &[(&[&str], Value)] = &[
+        (&["SET", "a", "1"], ok()),
+        (&["APPEND", "a", "2"], int(2)),
+        (&["OBJECT", "ENCODING", "a"], bulk("raw")),
+        (&["APPEND", "b", "12"], int(2)),
+        (&["OBJECT", "ENCODING", "b"], bulk("int")),
+        (&["APPEND", "g", "abc"], int(3)),
+        (&["OBJECT", "ENCODING", "g"], bulk("embstr")),
+        (&["SETRANGE", "c", "0", "12"], int(2)),
+        (&["OBJECT", "ENCODING", "c"], bulk("raw")),
+        (&["SET", "d", "12"], ok()),
+        (&["SETRANGE", "d", "0", "3"], int(2)),
+        (&["OBJECT", "ENCODING", "d"], bulk("raw")),
+        (&["SET", "h", "12"], ok()),
+        (&["SETRANGE", "h", "0", ""], int(2)),
+        (&["OBJECT", "ENCODING", "h"], bulk("int")),
+        (&["INCR", "a"], int(13)),
+        (&["OBJECT", "ENCODING", "a"], bulk("int")),
+    ];
+    for (command, expected) in cases {
+        assert_eq!(&c.call(command).await, expected, "{command:?}");
+    }
+}
+
 /// In a transaction, every string write counts a relative expiry from the
 /// time `EXEC` began, as Redis' `commandTimeSnapshot`.
 #[tokio::test]
