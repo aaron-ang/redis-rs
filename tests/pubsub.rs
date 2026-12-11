@@ -153,6 +153,28 @@ async fn messages_held_in_exec_count_toward_the_limit_of_a_new_subscription() {
 }
 
 #[tokio::test]
+async fn replies_in_exec_count_toward_the_limit_of_a_subscription_it_ends() {
+    // As Redis 8.12, which checks the limit as it adds the `GET` reply,
+    // past the 32 MiB hard limit, before `UNSUBSCRIBE` ends the
+    // subscription, and closes the client without the `EXEC` reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(33 * MIB);
+    assert_eq!(client.call(&["SET", "big", &value]).await, common::ok());
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["GET", "big"],
+            &["UNSUBSCRIBE", "a"],
+            &["EXEC"],
+        ])
+        .await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
 async fn a_subscriber_that_reads_is_not_closed() {
     // More than the hard limit in all, read as it arrives.
     const COUNT: usize = 48;

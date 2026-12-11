@@ -49,7 +49,9 @@ use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::replication::{ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
+use super::resp::{
+    encode_bulk_bytes, encode_header, encode_into, encoded_len, header_len, ParseError,
+};
 use super::rewrite;
 use super::role;
 use super::settings;
@@ -175,6 +177,25 @@ impl Response {
         }
     }
 
+    /// The length of the reply encoded, which counts toward a
+    /// subscriber's output limit.
+    fn encoded_len(&self) -> usize {
+        match self {
+            Response::Value(value) => encoded_len(value),
+            Response::Bulk(value) => header_len(value.len()) + value.len() + 2,
+            Response::Static(bytes) => bytes.len(),
+            Response::Many(values) => values.iter().map(encoded_len).sum(),
+            Response::Messages(messages, reply) | Response::Then(reply, messages) => {
+                messages.len() + reply.encoded_len()
+            }
+            Response::Array(replies) => {
+                header_len(replies.len()) + replies.iter().map(Response::encoded_len).sum::<usize>()
+            }
+            Response::Logged(reply) | Response::Pushed(reply) => reply.encoded_len(),
+            Response::Replicate(_) => 0,
+        }
+    }
+
     /// Encode the reply. With `aof_error`, the AOF bytes of the commands
     /// in EXEC that appended to it could not be made durable, so their
     /// replies, marked [`Response::Logged`], get the error.
@@ -231,6 +252,9 @@ pub struct Server {
     in_exec: bool,
     /// Messages an `UNSUBSCRIBE` inside `EXEC` took, sent after its reply.
     exec_messages: Vec<u8>,
+    /// The bytes of the replies `EXEC` has gathered so far, which Redis
+    /// would have in the output buffer already.
+    exec_reply_bytes: usize,
     /// The commands the current request ran, for `tot-cmds`: as Redis
     /// counts in `call`, not one refused before it runs, nor one queued
     /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
@@ -419,6 +443,7 @@ impl Server {
             log: Log::default(),
             in_exec: false,
             exec_messages: Vec::new(),
+            exec_reply_bytes: 0,
             ran: 0,
             accepted: Rc::default(),
             hung_up: false,
@@ -651,6 +676,13 @@ impl Server {
             self.conn.state().set_authenticated(self.authenticated);
             let subscribed = matches!(self.mode, ClientMode::Subscribed { .. });
             self.conn.state().set_subscribed(subscribed);
+            // Closed for its output limit while the batch ran, as a
+            // subscriber in `EXEC` can be: freed, as Redis frees it,
+            // without the replies.
+            if queued_output(&self.mode, self.monitor.as_ref()).is_some_and(Output::is_closed) {
+                self.forward_messages(&Event::Closed)?;
+                return Ok(());
+            }
             self.client.replied(out.len());
             // Handed over without waiting for a subscriber.
             self.conn.finish_batch(&mut out, &mut requests).await?;
@@ -1343,6 +1375,18 @@ impl Server {
             reply if pubsub => Response::Pushed(Box::new(reply)),
             reply => reply,
         };
+        // As Redis adds the reply to the output buffer, and checks the
+        // limit of a subscribed client then, before a later command in
+        // `EXEC` can end the subscription. Not a reply `CLIENT REPLY`
+        // drops.
+        if !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_)) {
+            let bytes = reply.encoded_len();
+            self.exec_reply_bytes += bytes;
+            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+                output.hold(bytes);
+                output.check();
+            }
+        }
         // Marked per command, so a failed AOF flush errors only the
         // replies of the commands that appended to it.
         if self.log.logged {
@@ -1417,6 +1461,7 @@ impl Server {
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
                 self.ran = exec_ran;
+                self.exec_reply_bytes = 0;
                 // As Redis sends what a `SUBSCRIBE` in it let in after the
                 // reply.
                 let mut messages = std::mem::take(&mut self.exec_messages);
@@ -2181,11 +2226,12 @@ impl Server {
                 Some(self.conn.unwritten_check()),
                 self.monitor.as_deref(),
             );
-            // The messages an earlier subscription in this `EXEC` let in
-            // still wait to go out, so they count toward this one's limit.
-            // A monitor's output, shared, counts them already.
+            // The replies this `EXEC` gathered so far, and the messages an
+            // earlier subscription in it let in, still wait to go out, so
+            // they count toward this one's limit. A monitor's output,
+            // shared, counts them already.
             if self.monitor.is_none() {
-                subscriber.hold(self.exec_messages.len());
+                subscriber.hold(self.exec_reply_bytes + self.exec_messages.len());
             }
             self.mode = ClientMode::Subscribed { subscriber };
         }
