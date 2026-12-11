@@ -259,6 +259,11 @@ impl Client {
     /// refused or queued, more if it was an `EXEC`.
     pub fn end_command(&self, ran: usize) {
         self.argv_mem.set(0);
+        self.count_commands(ran);
+    }
+
+    /// `ran` more commands ran, as each in an `EXEC` does.
+    pub fn count_commands(&self, ran: usize) {
         add(&self.commands, ran);
     }
 

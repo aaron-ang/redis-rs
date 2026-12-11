@@ -1226,6 +1226,10 @@ impl Server {
                 if watch_violated {
                     return Ok(Value::NullArray.into());
                 }
+                // The `EXEC` counts once it is done, but each command in it
+                // as it ends, as Redis' `call` counts them, so a later one
+                // sees the earlier ones.
+                let exec_ran = std::mem::take(&mut self.ran);
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
                 // What `begin_exec` sends for others, before the block,
@@ -1235,6 +1239,7 @@ impl Server {
                 for cmd in &commands {
                     self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
+                    self.client.count_commands(std::mem::take(&mut self.ran));
                     // Marked per command, so a failed AOF flush errors only
                     // the replies of the commands that appended to it.
                     replies.push(if self.log.logged {
@@ -1250,6 +1255,7 @@ impl Server {
                 self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
+                self.ran = exec_ran;
                 Ok(Response::Array(replies))
             }
             Command::Discard => {

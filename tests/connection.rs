@@ -232,6 +232,29 @@ async fn tot_cmds_counts_only_commands_that_ran() {
 }
 
 #[tokio::test]
+async fn each_command_in_exec_counts_as_it_ends() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    c.send_many(&[
+        &["MULTI"],
+        &["CLIENT", "INFO"],
+        &["CLIENT", "INFO"],
+        &["EXEC"],
+    ])
+    .await;
+    let Value::Array(replies) = c.replies(4).await.pop().unwrap() else {
+        panic!("EXEC did not reply with an array");
+    };
+    let counts: Vec<String> = replies
+        .into_iter()
+        .map(|r| field(&text(r), "tot-cmds"))
+        .collect();
+    // As Redis 8.12: `MULTI`, then the first `CLIENT INFO`.
+    assert_eq!(counts, ["1", "2"]);
+    assert_eq!(tot_cmds(&mut c).await, 4);
+}
+
+#[tokio::test]
 async fn kill_frees_another_client_and_closes_itself_after_the_reply() {
     let port = common::start_server(None);
     let mut killer = Client::connect(port).await;
