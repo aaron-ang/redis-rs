@@ -106,6 +106,8 @@ const REPLICA_IP_MAX: usize = 256;
 
 const NOMASTERLINK: &str = "NOMASTERLINK Can't SYNC while not connected with my master";
 
+const FAILING_OVER: &str = "NOMASTERLINK Can't SYNC while failing over";
+
 /// What a replica asked for with `PSYNC <replid> <offset>`.
 struct Psync {
     replid: String,
@@ -114,6 +116,9 @@ struct Psync {
     /// Asked with `SYNC`, the protocol before `PSYNC`: a full resync,
     /// without the `FULLRESYNC` line, to a replica that never acknowledges.
     legacy: bool,
+    /// Asked by a leader failing over, which this server took over from.
+    /// Once promoted, it must not refuse.
+    failover: bool,
 }
 
 impl From<Value> for Response {
@@ -550,17 +555,8 @@ impl Server {
                             // for a later write. A failure is seen below.
                             let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
                         }
-                        // The link may have gone down while those were
-                        // written, and must be up as the feed starts.
-                        if self.leader_link_down() {
-                            let error = Value::Error(NOMASTERLINK.to_owned());
-                            self.hold(known, error.into());
-                            continue;
-                        }
-                        // So may the AOF have failed, perhaps flushing the
-                        // writes pipelined before (see `handle_psync`).
-                        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
-                            self.hold(known, Value::Error(e.to_string()).into());
+                        if let Some(error) = self.sync_refusal(&psync) {
+                            self.hold(known, Value::Error(error).into());
                             continue;
                         }
                         self.client.set_flag(flag::REPLICA, true);
@@ -1728,9 +1724,16 @@ impl Server {
         if self.monitor.is_some() {
             return Ok(no_reply());
         }
+        let offset = || -> Result<i64> {
+            Ok(args
+                .bulk(1)?
+                .parse()
+                .map_err(|_| RedisError::InvalidInteger)?)
+        };
         // As Redis: a leader failing over asks its replica, which it now
         // follows, to take over, naming the ID they share.
-        if args.len() > 2 && args[2].eq_ignore_ascii_case(b"failover") {
+        let failover = args.len() > 2 && args[2].eq_ignore_ascii_case(b"failover");
+        if failover {
             println!(
                 "Failover request received for replid {}.",
                 String::from_utf8_lossy(&args[0])
@@ -1741,6 +1744,14 @@ impl Server {
             if !args[0].eq_ignore_ascii_case(self.config.replication.replid().as_bytes()) {
                 bail!("ERR PSYNC FAILOVER replid must match my replid.");
             }
+            // Checked before the promotion, as `check_syncable` would
+            // refuse it after, and the old leader, refused, would lead
+            // again too. Redis exits on such an AOF error instead.
+            if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+                bail!(e);
+            }
+            // So is the offset, read below.
+            offset()?;
             role::replicaof_no_one(&self.config);
             println!(
                 "MASTER MODE enabled (failover request from client {})",
@@ -1750,11 +1761,9 @@ impl Server {
         self.check_syncable()?;
         Ok(Response::Replicate(Psync {
             replid: args.bulk(0)?.to_owned(),
-            offset: args
-                .bulk(1)?
-                .parse()
-                .map_err(|_| RedisError::InvalidInteger)?,
+            offset: offset()?,
             legacy: false,
+            failover,
         }))
     }
 
@@ -1769,7 +1778,33 @@ impl Server {
             replid: "?".to_owned(),
             offset: -1,
             legacy: true,
+            failover: false,
         }))
+    }
+
+    /// Why `psync`, which `check_syncable` passed, may not start now that
+    /// the replies before it are written, if it may not.
+    fn sync_refusal(&self, psync: &Psync) -> Option<String> {
+        // A failover may have started while those were written, which no
+        // replica may sync during.
+        if self.config.role.failover.active() {
+            return Some(FAILING_OVER.to_owned());
+        }
+        // The link may have gone down too, and must be up as the feed
+        // starts.
+        if self.leader_link_down() {
+            return Some(NOMASTERLINK.to_owned());
+        }
+        // So may the AOF have failed, perhaps flushing the writes pipelined
+        // before (see `handle_psync`). Not once a failover promoted this
+        // server: the refused leader would lead again too. The feed still
+        // waits for the AOF to hold each write.
+        if psync.failover {
+            return None;
+        }
+        self.aof_always()
+            .and_then(AofWriter::unwritten_error)
+            .map(|e| e.to_string())
     }
 
     /// Whether a replica may sync from this server now, with `PSYNC` or
@@ -1777,7 +1812,7 @@ impl Server {
     fn check_syncable(&self) -> Result<()> {
         // As in Redis, nor while it fails over.
         if self.config.role.failover.active() {
-            bail!("NOMASTERLINK Can't SYNC while failing over");
+            bail!(FAILING_OVER);
         }
         // As in Redis: a replica serves no replica of its own while it has
         // no synced link to its leader, as what it would send could not
