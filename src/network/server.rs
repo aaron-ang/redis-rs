@@ -3252,10 +3252,11 @@ async fn unless_closed<T>(
     let waited = tokio::select! {
         // A close seen first wins over a wake-up, so a client that closes
         // while blocked takes nothing. A pending `CLIENT UNBLOCK` wins over
-        // a result: one run once the wait had its result found the client
-        // served and set no reason (see `Client::unblock`), so a reason
+        // a result: one run once the wait had its result left the client
+        // to take it and set no reason (see `Client::unblock`), so a reason
         // means the result came after it. A `BLPOP` unblocked first is
-        // never served.
+        // never served. A timeout not yet seen loses too, as Redis handles
+        // timeouts between event loop runs, after the commands of the last.
         biased;
         () = conn.closed() => {
             *hung_up = true;

@@ -302,9 +302,10 @@ impl Client {
     /// return whether it was waiting in one. As in Redis, the client is
     /// unblocked at once, so a second `CLIENT UNBLOCK` finds it not
     /// blocked and keeps the first reason. A wait that already has its
-    /// result, such as an `XREAD` woken by an earlier `XADD`, counts as
-    /// served, since Redis serves a client right after the command that
-    /// readies it, so the client keeps its result.
+    /// result, such as an `XREAD` woken by an earlier `XADD`, is left to
+    /// take it, since Redis serves a client right after the command that
+    /// readies it. It stays blocked until it runs, as a woken `XREAD` may
+    /// find nothing to read and wait again, to be unblocked later.
     pub fn unblock(&self, reason: Unblock) -> bool {
         if self.blocked.get() != Some(Blocked::Command) {
             return false;
@@ -315,7 +316,6 @@ impl Client {
             .as_ref()
             .is_some_and(|ready| ready())
         {
-            self.served();
             return false;
         }
         self.blocked.set(None);
@@ -895,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn unblock_finds_a_wait_with_its_result_served() {
+    fn unblock_leaves_a_wait_with_its_result_to_take_it() {
         let clients = clients();
         let client = clients.register(peer(), 0, Box::new(|| 0));
         let ready = Rc::new(Cell::new(false));
@@ -904,8 +904,11 @@ mod tests {
         client.set_ready_check(Box::new(move || check.get()));
         ready.set(true);
         assert!(!client.unblock(Unblock::Error));
-        assert_eq!(client.blocked(), None);
+        assert_eq!(client.blocked(), Some(Blocked::Command));
         assert!(client.may_serve());
+        // A wait woken that finds nothing waits on, and is unblocked.
+        ready.set(false);
+        assert!(client.unblock(Unblock::Error));
         // The check ends with the wait, so a later wait without one is
         // unblocked.
         client.set_blocked(None);
