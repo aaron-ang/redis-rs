@@ -210,6 +210,14 @@ impl Databases {
         taken
     }
 
+    /// Whether the list changes and expired keys' `DEL`s of every database
+    /// have been taken (see
+    /// [`Store::list_effects_taken`]).
+    #[must_use]
+    pub fn list_effects_taken(&self) -> bool {
+        self.iter().all(Store::list_effects_taken)
+    }
+
     /// Whether the list changes not yet taken, in every database, put
     /// elements back and served no waiter (see
     /// [`Store::only_returns_pending`]).

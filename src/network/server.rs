@@ -30,13 +30,16 @@ use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::aof::{AofWriter, AppendFsync};
-use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
+use super::args::{
+    arg_str, check_arity, integer_arg, is_option, name_arity_error, parse_score, Args,
+};
 use super::block::Block;
 use super::clients::{flag, Blocked, Client, Peer, Unblock};
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
 use super::dump::{handle_dump, handle_restore, Propagate};
 use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
+use super::failover::failover_command;
 use super::io_threads::{clock, ClientConn, IoThreads};
 use super::lolwut::lolwut;
 use super::migrate::handle_migrate;
@@ -97,8 +100,14 @@ enum Response {
     Replicate(Psync),
 }
 
+/// The longest `REPLCONF ip-address` taken: Redis' `NET_HOST_STR_LEN`.
+const REPLICA_IP_MAX: usize = 256;
+
 /// Redis' reply to PSYNC on a replica whose link to its leader is down.
 const NOMASTERLINK: &str = "NOMASTERLINK Can't SYNC while not connected with my master";
+
+/// Redis' reply to PSYNC while a `FAILOVER` runs.
+const FAILING_OVER: &str = "NOMASTERLINK Can't SYNC while failing over";
 
 /// What a replica asked for with `PSYNC <replid> <offset>`.
 struct Psync {
@@ -108,6 +117,9 @@ struct Psync {
     /// Asked with `SYNC`, the protocol before `PSYNC`: a full resync,
     /// without the `FULLRESYNC` line, to a replica that never acknowledges.
     legacy: bool,
+    /// Asked by a leader failing over, which this server took over from.
+    /// Once promoted, it must not refuse.
+    failover: bool,
 }
 
 impl From<Value> for Response {
@@ -181,6 +193,10 @@ pub struct Server {
     replica_id: Option<usize>,
     /// Set while the client is in `MONITOR` mode.
     monitor: Option<Monitor>,
+    /// The address `REPLCONF ip-address` gave, and the port `REPLCONF
+    /// listening-port` gave, 0 until it does: how `FAILOVER TO` names the
+    /// replica this connection becomes.
+    replica_addr: (Option<String>, u16),
 }
 
 /// The output waiting for a client, as a subscriber or as a monitor: one
@@ -344,6 +360,7 @@ impl Server {
             refused: None,
             replica_id: None,
             monitor: None,
+            replica_addr: (None, 0),
         }
     }
 
@@ -539,17 +556,8 @@ impl Server {
                             // for a later write. A failure is seen below.
                             let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
                         }
-                        // The link may have gone down while those were
-                        // written, and must be up as the feed starts.
-                        if self.leader_link_down() {
-                            let error = Value::Error(NOMASTERLINK.to_owned());
-                            self.hold(known, error.into());
-                            continue;
-                        }
-                        // So may the AOF have failed, perhaps flushing the
-                        // writes pipelined before (see `handle_psync`).
-                        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
-                            self.hold(known, Value::Error(e.to_string()).into());
+                        if let Some(error) = self.sync_refusal(&psync) {
+                            self.hold(known, Value::Error(error).into());
                             continue;
                         }
                         self.client.set_flag(flag::REPLICA, true);
@@ -881,6 +889,10 @@ impl Server {
                 Command::ExpireTime => {
                     Value::Integer(ttl(self.store(), args.bulk(0)?, false, true)).into()
                 }
+                Command::Failover => {
+                    failover_command(&self.config, args)?;
+                    Response::Static(b"+OK\r\n")
+                }
                 Command::FlushAll => self.handle_flushall(args)?.into(),
                 Command::FlushDb => self.handle_flushdb(args)?.into(),
                 Command::GeoAdd => {
@@ -967,7 +979,10 @@ impl Server {
                     }
                     reply.into()
                 }
-                Command::ReplConf => Value::String("OK".into()).into(),
+                Command::ReplConf => {
+                    self.handle_replconf(args)?;
+                    Value::String("OK".into()).into()
+                }
                 Command::ReplicaOf | Command::SlaveOf => self.handle_replicaof(args)?,
                 Command::Sync => self.handle_sync()?,
                 Command::Reset => self.handle_reset(),
@@ -1491,13 +1506,14 @@ impl Server {
             None => ("0".repeat(40), "-1".to_owned()),
         };
         let value = format!(
-            "role:{}{link}\r\nmaster_failover_state:no-failover\r\nmaster_replid:{}\r\n\
+            "role:{}{link}\r\nmaster_failover_state:{}\r\nmaster_replid:{}\r\n\
              master_replid2:{replid2}\r\nmaster_repl_offset:{}\r\n\
              second_repl_offset:{second_offset}\r\n\
              repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\n\
              repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n\
              connected_slaves:{}\r\nrdb_saves:{}\r\naof_rewrite_in_progress:{}",
             role.kind(),
+            role.failover.state(),
             hub.replid(),
             hub.offset(),
             u8::from(backlog.active),
@@ -1709,14 +1725,53 @@ impl Server {
         if self.monitor.is_some() {
             return Ok(no_reply());
         }
+        let offset = || -> Result<i64> {
+            Ok(args
+                .bulk(1)?
+                .parse()
+                .map_err(|_| RedisError::InvalidInteger)?)
+        };
+        // As Redis: a leader failing over asks its replica, which it now
+        // follows, to take over, naming the ID they share.
+        let failover = args.len() > 2 && args[2].eq_ignore_ascii_case(b"failover");
+        if failover {
+            println!(
+                "Failover request received for replid {}.",
+                String::from_utf8_lossy(&args[0])
+            );
+            if self.config.role.is_leader() {
+                bail!("ERR PSYNC FAILOVER can't be sent to a master.");
+            }
+            if !args[0].eq_ignore_ascii_case(self.config.replication.replid().as_bytes()) {
+                bail!("ERR PSYNC FAILOVER replid must match my replid.");
+            }
+            // A leader handing over, now a replica sharing the ID, refuses
+            // this as `check_syncable` would, but before promoting itself,
+            // which would cancel its own handover. Redis promotes first,
+            // and is left paused until `FAILOVER ABORT`.
+            if self.config.role.failover.active() {
+                bail!(FAILING_OVER);
+            }
+            // Checked before the promotion, as `check_syncable` would
+            // refuse it after, and the old leader, refused, would lead
+            // again too. Redis exits on such an AOF error instead.
+            if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+                bail!(e);
+            }
+            // So is the offset, read below.
+            offset()?;
+            role::replicaof_no_one(&self.config);
+            println!(
+                "MASTER MODE enabled (failover request from client {})",
+                self.client.id
+            );
+        }
         self.check_syncable()?;
         Ok(Response::Replicate(Psync {
             replid: args.bulk(0)?.to_owned(),
-            offset: args
-                .bulk(1)?
-                .parse()
-                .map_err(|_| RedisError::InvalidInteger)?,
+            offset: offset()?,
             legacy: false,
+            failover,
         }))
     }
 
@@ -1731,12 +1786,42 @@ impl Server {
             replid: "?".to_owned(),
             offset: -1,
             legacy: true,
+            failover: false,
         }))
+    }
+
+    /// Why `psync`, which `check_syncable` passed, may not start now that
+    /// the replies before it are written, if it may not.
+    fn sync_refusal(&self, psync: &Psync) -> Option<String> {
+        // A failover may have started while those were written, which no
+        // replica may sync during.
+        if self.config.role.failover.active() {
+            return Some(FAILING_OVER.to_owned());
+        }
+        // The link may have gone down too, and must be up as the feed
+        // starts.
+        if self.leader_link_down() {
+            return Some(NOMASTERLINK.to_owned());
+        }
+        // So may the AOF have failed, perhaps flushing the writes pipelined
+        // before (see `handle_psync`). Not once a failover promoted this
+        // server: the refused leader would lead again too. The feed still
+        // waits for the AOF to hold each write.
+        if psync.failover {
+            return None;
+        }
+        self.aof_always()
+            .and_then(AofWriter::unwritten_error)
+            .map(|e| e.to_string())
     }
 
     /// Whether a replica may sync from this server now, with `PSYNC` or
     /// `SYNC`.
     fn check_syncable(&self) -> Result<()> {
+        // As in Redis, nor while it fails over.
+        if self.config.role.failover.active() {
+            bail!(FAILING_OVER);
+        }
         // As in Redis: a replica serves no replica of its own while it has
         // no synced link to its leader, as what it would send could not
         // follow from its leader's stream.
@@ -1755,8 +1840,39 @@ impl Server {
         Ok(())
     }
 
+    // REPLCONF option value [option value ...]
+    /// Note the address a replica gives, as Redis' `replconfCommand` does.
+    /// The other options are taken without a check.
+    fn handle_replconf(&mut self, args: &[Bytes]) -> Result<()> {
+        let (pairs, odd) = args.as_chunks::<2>();
+        if !odd.is_empty() {
+            bail!(RedisError::SyntaxError);
+        }
+        for pair in pairs {
+            if pair[0].eq_ignore_ascii_case(b"listening-port") {
+                let port = integer_arg(&pair[1])?;
+                // No replica listens beyond a TCP port.
+                self.replica_addr.1 = u16::try_from(port).unwrap_or_default();
+            } else if pair[0].eq_ignore_ascii_case(b"ip-address") {
+                // Room for its terminator, as Redis keeps it in C.
+                if pair[1].len() >= REPLICA_IP_MAX {
+                    bail!(
+                        "ERR REPLCONF ip-address provided by replica instance is too long: {} bytes",
+                        pair[1].len()
+                    );
+                }
+                self.replica_addr.0 = Some(String::from_utf8_lossy(&pair[1]).into_owned());
+            }
+        }
+        Ok(())
+    }
+
     // REPLICAOF host port | REPLICAOF NO ONE
     fn handle_replicaof(&mut self, args: &[Bytes]) -> Result<Response> {
+        // As in Redis: only `FAILOVER ABORT` stops a failover.
+        if self.config.role.failover.active() {
+            bail!("ERR REPLICAOF not allowed while failing over.");
+        }
         let (host, port) = (&args[0], &args[1]);
         if host.eq_ignore_ascii_case(b"no") && port.eq_ignore_ascii_case(b"one") {
             if !self.config.role.is_leader() {
@@ -1803,6 +1919,17 @@ impl Server {
     fn became_replica(&mut self, id: usize) {
         self.replica_id = Some(id);
         let hub = Rc::clone(&self.config.replication);
+        // As Redis names a replica that gave no address by its
+        // connection's.
+        let (ip, port) = self.replica_addr.clone();
+        let ip = ip.unwrap_or_else(|| {
+            self.client
+                .peer()
+                .addr
+                .parse::<std::net::SocketAddr>()
+                .map_or_default(|addr| addr.ip().to_string())
+        });
+        hub.set_replica_addr(id, ip, port);
         self.client
             .set_unregister_replica(Box::new(move || hub.unregister(id)));
     }

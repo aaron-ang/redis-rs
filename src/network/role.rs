@@ -13,6 +13,7 @@ use tokio::task::AbortHandle;
 use crate::config::Config;
 
 use super::clients::Unblock;
+use super::failover::Failover;
 use super::follower::{spawn_aof_restart, Follower};
 use super::replication::ReplicaType;
 
@@ -47,6 +48,8 @@ pub struct Role {
     /// Whether the AOF still holds a dataset that a full resync replaced:
     /// from the load of a leader's snapshot until the AOF restarts from it.
     aof_stale: Cell<bool>,
+    /// A `FAILOVER` under way.
+    pub failover: Failover,
 }
 
 impl Role {
@@ -160,6 +163,13 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     }
     follow(config, host.to_owned(), port);
     true
+}
+
+/// Follow the replica a `FAILOVER` hands over to, as Redis'
+/// `replicationSetMaster` does for it.
+pub(super) fn follow_for_failover(config: &Config, host: &str, port: u16) {
+    // A leader follows no one, so it always starts following.
+    replicaof(config, host, port);
 }
 
 /// `REPLICAOF NO ONE`: stop following the leader and take writes, as

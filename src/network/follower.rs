@@ -17,6 +17,7 @@ use super::aof::{AofWriter, AppendFsync};
 use super::args::check_arity;
 use super::block::Block;
 use super::connection::Connection;
+use super::failover;
 use super::io_threads::clock;
 use super::replication::{silence, ReplicationHub};
 use super::request::Request;
@@ -66,6 +67,8 @@ pub struct Follower {
     /// the furthest offset this replica may acknowledge. `None` once
     /// every byte appended is written (see `flush_aof`).
     unwritten_from: Cell<Option<usize>>,
+    /// For a `FAILOVER` to end once the leader replies to `PSYNC`.
+    config: Config,
 }
 
 /// A `MULTI` block from the leader, queued as Redis queues a master
@@ -119,6 +122,7 @@ impl Follower {
             transaction: None,
             exec_log: None,
             unwritten_from: Cell::new(owed.then_some(0)),
+            config: config.clone(),
         }
     }
 
@@ -492,8 +496,30 @@ impl Follower {
             Some(replid) => (replid, (self.hub.offset() + 1).to_string()),
             None => ("?".to_owned(), "-1".to_owned()),
         };
-        send(leader, &["PSYNC", &replid, &offset]).await?;
-        let reply = leader.read_line().await?;
+        // As Redis: a leader failing over asks the replica it hands over
+        // to, and now follows, to take over.
+        let failover = self.config.role.failover.in_progress();
+        let mut psync = vec!["PSYNC", replid.as_str(), offset.as_str()];
+        if failover {
+            psync.push("FAILOVER");
+        }
+        if let Err(e) = send(leader, &psync).await {
+            failover::psync_replied(&self.config, false, "Write error to failover target");
+            return Err(e);
+        }
+        let reply = leader.read_line().await;
+        if failover {
+            // Either sync will do, though Redis expects it to continue.
+            let accepted = reply.as_ref().is_ok_and(|reply| {
+                reply.starts_with("+FULLRESYNC") || reply.starts_with("+CONTINUE")
+            });
+            failover::psync_replied(
+                &self.config,
+                accepted,
+                "Failover target rejected psync request",
+            );
+        }
+        let reply = reply?;
         match reply.split_ascii_whitespace().collect::<Vec<_>>()[..] {
             ["+FULLRESYNC", replid, offset] => {
                 let offset = offset.parse().context("Invalid PSYNC offset")?;
