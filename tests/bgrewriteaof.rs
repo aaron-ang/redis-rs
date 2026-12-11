@@ -533,3 +533,68 @@ async fn a_full_resync_during_a_rewrite_waits_for_it() {
     assert_eq!(loaded.call(&["GET", "new"]).await, bulk("2"));
     assert_eq!(loaded.call(&["GET", "streamed"]).await, bulk("3"));
 }
+
+/// A replica promoted after loading a full resync's snapshot, while its
+/// AOF still holds the dataset the snapshot replaced, counts no write as
+/// fsynced for `WAITAOF` until the AOF restarts from the new dataset: a
+/// crash before then would load the old dataset under the new writes.
+#[tokio::test]
+// The lock is what holds up the rewrite and the restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_replica_promoted_with_a_stale_aof_counts_no_write_until_it_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = common::start_server(None);
+    let mut first_leader = Client::connect(first).await;
+    assert_eq!(first_leader.call(&["SET", "old", "1"]).await, simple("OK"));
+    let second = common::start_server(None);
+    let mut second_leader = Client::connect(second).await;
+    assert_eq!(second_leader.call(&["SET", "new", "2"]).await, simple("OK"));
+    let hold = Arc::new(Mutex::new(()));
+    let port = common::start_replica_with_aof_restart_held(
+        first,
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let mut replica = Client::connect(port).await;
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
+
+    // A rewrite held up keeps the AOF from restarting after the resync.
+    let rewrite_held = hold.lock().unwrap();
+    assert_eq!(replica.call(&["BGREWRITEAOF"]).await, simple(STARTED));
+    let second_port = second.to_string();
+    assert_eq!(
+        replica
+            .call(&["REPLICAOF", "127.0.0.1", &second_port])
+            .await,
+        simple("OK")
+    );
+    for _ in 0..250 {
+        if replica.call(&["GET", "new"]).await == bulk("2") {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(replica.call(&["GET", "new"]).await, bulk("2"));
+    assert_eq!(
+        replica.call(&["REPLICAOF", "NO", "ONE"]).await,
+        simple("OK")
+    );
+    assert_eq!(replica.call(&["SET", "promoted", "4"]).await, simple("OK"));
+    assert_eq!(
+        replica.call(&["WAITAOF", "1", "0", "300"]).await,
+        array(vec![int(0), int(0)])
+    );
+
+    // Once the rewrite ends, the AOF restarts from the new dataset.
+    drop(rewrite_held);
+    assert_eq!(
+        replica.call(&["WAITAOF", "1", "0", "10000"]).await,
+        array(vec![int(1), int(0)])
+    );
+    let copy = copy_aof(dir.path());
+    let mut loaded = load(copy.path().to_owned()).await;
+    assert_eq!(loaded.call(&["GET", "old"]).await, Value::Null);
+    assert_eq!(loaded.call(&["GET", "new"]).await, bulk("2"));
+    assert_eq!(loaded.call(&["GET", "promoted"]).await, bulk("4"));
+}
