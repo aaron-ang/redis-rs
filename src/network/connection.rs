@@ -971,6 +971,29 @@ mod tests {
         assert_eq!(answer(&mut conn, 1).await, 1);
     }
 
+    #[tokio::test]
+    async fn replies_the_socket_has_not_taken_count_into_the_next_read() {
+        let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
+        let mut bytes = PING.repeat(481);
+        bytes.extend_from_slice(&PING[..6]);
+        peer.write_all(&bytes).await.unwrap();
+        buffer(&mut conn, bytes.len()).await.unwrap();
+        assert_eq!(answer(&mut conn, 481).await, 481);
+        // As before, but the replies still wait for the socket, as an I/O
+        // thread notes: Redis' reply buffer empties only once it is all
+        // written, so the next reply passes the limit.
+        peer.write_all(&PING[6..]).await.unwrap();
+        let (mut reader, _) = conn.split();
+        reader.set_output_pending(true);
+        let mut out = Vec::new();
+        reader.read_requests(&mut out).await.unwrap();
+        assert_eq!(out.len(), 1);
+        let mut reply = Reply::default();
+        reply.extend_from_slice(NOAUTH);
+        let e = reader.count_reply(&reply).unwrap_err();
+        assert!(e.is::<OutputBufferLimit>(), "{e}");
+    }
+
     /// An `ECHO` request of `len` bytes in all.
     fn echo(len: usize) -> Vec<u8> {
         let framing = b"*2\r\n$4\r\nECHO\r\n$\r\n\r\n".len();
