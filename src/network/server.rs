@@ -103,6 +103,12 @@ enum Response {
     Array(Vec<Response>),
     /// The reply of a command inside EXEC that appended to the AOF.
     Logged(Box<Response>),
+    /// The reply of a `SUBSCRIBE` or `UNSUBSCRIBE` inside EXEC, which
+    /// Redis sends as a push even while `CLIENT REPLY` drops replies.
+    Pushed(Box<Response>),
+    /// A reply, then encoded messages: those a subscriber got while an
+    /// `EXEC` ran, which Redis sends after its reply.
+    Then(Box<Response>, Vec<u8>),
     /// No reply: the connection becomes a replication stream (PSYNC).
     Replicate(Psync),
 }
@@ -136,6 +142,38 @@ impl From<Value> for Response {
 }
 
 impl Response {
+    /// Whether this is an `EXEC` reply, an array, perhaps with messages
+    /// after it.
+    fn is_array(&self) -> bool {
+        match self {
+            Response::Array(_) => true,
+            Response::Then(reply, _) => reply.is_array(),
+            _ => false,
+        }
+    }
+
+    /// What Redis still sends of an `EXEC` reply while `CLIENT REPLY`
+    /// drops replies: the replies of the `SUBSCRIBE` and `UNSUBSCRIBE` in
+    /// it, which it pushes, and the messages after it.
+    fn pushed_only(self) -> Response {
+        match self {
+            Response::Pushed(reply) => *reply,
+            Response::Then(reply, messages) => {
+                Response::Then(Box::new(reply.pushed_only()), messages)
+            }
+            Response::Array(replies) => Response::Many(
+                replies
+                    .into_iter()
+                    .flat_map(|reply| match reply.pushed_only() {
+                        Response::Many(values) => values,
+                        _ => Vec::new(),
+                    })
+                    .collect(),
+            ),
+            _ => Response::Many(Vec::new()),
+        }
+    }
+
     /// Encode the reply. With `aof_error`, the AOF bytes of the commands
     /// in EXEC that appended to it could not be made durable, so their
     /// replies, marked [`Response::Logged`], get the error.
@@ -163,6 +201,11 @@ impl Response {
                     reply.encode(out, aof_error);
                 }
             }
+            Response::Pushed(reply) => reply.encode(out, aof_error),
+            Response::Then(reply, messages) => {
+                reply.encode(out, aof_error);
+                out.extend_from_slice(&messages);
+            }
             Response::Replicate(_) => unreachable!("PSYNC is handled before encoding"),
         }
     }
@@ -185,6 +228,8 @@ pub struct Server {
     log: Log,
     /// `EXEC` is running the queued commands, so none may block.
     in_exec: bool,
+    /// Messages an `UNSUBSCRIBE` inside `EXEC` took, sent after its reply.
+    exec_messages: Vec<u8>,
     /// The commands the current request ran, for `tot-cmds`: as Redis
     /// counts in `call`, not one refused before it runs, nor one queued
     /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
@@ -372,6 +417,7 @@ impl Server {
             held: Vec::new(),
             log: Log::default(),
             in_exec: false,
+            exec_messages: Vec::new(),
             ran: 0,
             accepted: Rc::default(),
             hung_up: false,
@@ -665,7 +711,7 @@ impl Server {
             match &aof_error {
                 // An `EXEC`, the only command that replies `Array`: only
                 // the replies in it that appended.
-                Some(error) if unwritten && matches!(response, Response::Array(_)) => {
+                Some(error) if unwritten && response.is_array() => {
                     response.encode(out, Some(error));
                 }
                 Some(error) if unwritten => out.push_value(error),
@@ -831,6 +877,15 @@ impl Server {
             return Err(self.refuse(command, request, error));
         }
 
+        // `PSYNC` and `SYNC`, as Redis flags them: refused, which marks
+        // the transaction to fail.
+        if matches!(self.mode, ClientMode::Transaction { .. })
+            && command.spec().has_flag("no_multi")
+        {
+            let error = anyhow::anyhow!("ERR Command not allowed inside a transaction");
+            return Err(self.refuse(command, request, error));
+        }
+
         // As Redis refuses a write for the disk or on a read-only replica
         // before it checks the client's mode, and an `EXEC` so for the
         // commands it queued.
@@ -838,7 +893,12 @@ impl Server {
             return Err(self.refuse(command, request, error));
         }
 
-        if matches!(self.mode, ClientMode::Subscribed { .. }) && !allowed_when_subscribed(command) {
+        // As Redis checks only what a client sends: a command `EXEC` runs
+        // after a `SUBSCRIBE` in it still runs.
+        if !self.in_exec
+            && matches!(self.mode, ClientMode::Subscribed { .. })
+            && !allowed_when_subscribed(command)
+        {
             let name = full_name(Some(command), args).unwrap_or(command.spec().name);
             let error = RedisError::CommandWithoutSubscribe(name).into();
             return Err(self.refuse(command, request, error));
@@ -1265,6 +1325,27 @@ impl Server {
         })
     }
 
+    /// Run a command `EXEC` queued, counting it as it ends.
+    async fn run_queued(&mut self, cmd: &Request) -> Response {
+        self.log.logged = false;
+        let command = extract_command(cmd);
+        let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
+        let reply = Box::pin(self.execute(command, cmd)).await;
+        self.client.count_commands(std::mem::take(&mut self.ran));
+        let reply = match reply {
+            Response::Value(Value::Error(_)) => reply,
+            reply if pubsub => Response::Pushed(Box::new(reply)),
+            reply => reply,
+        };
+        // Marked per command, so a failed AOF flush errors only the
+        // replies of the commands that appended to it.
+        if self.log.logged {
+            Response::Logged(Box::new(reply))
+        } else {
+            reply
+        }
+    }
+
     async fn process_transaction(
         &mut self,
         command: Command,
@@ -1319,17 +1400,9 @@ impl Server {
                 self.log.begin_exec(&self.config);
                 let mut any_logged = false;
                 for cmd in &commands {
-                    self.log.logged = false;
-                    let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
-                    self.client.count_commands(std::mem::take(&mut self.ran));
-                    // Marked per command, so a failed AOF flush errors only
-                    // the replies of the commands that appended to it.
-                    replies.push(if self.log.logged {
-                        any_logged = true;
-                        Response::Logged(Box::new(reply))
-                    } else {
-                        reply
-                    });
+                    let reply = self.run_queued(cmd).await;
+                    any_logged |= matches!(reply, Response::Logged(_));
+                    replies.push(reply);
                 }
                 // The `EXEC` reply waits on the block, which `end_exec`
                 // appends; if that is not written, only the marked replies
@@ -1338,7 +1411,17 @@ impl Server {
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
                 self.ran = exec_ran;
-                Ok(Response::Array(replies))
+                // As Redis sends what a `SUBSCRIBE` in it let in after the
+                // reply.
+                let mut messages = std::mem::take(&mut self.exec_messages);
+                if let ClientMode::Subscribed { subscriber } = &self.mode {
+                    messages.extend(subscriber.take_all());
+                }
+                let reply = Response::Array(replies);
+                if messages.is_empty() {
+                    return Ok(reply);
+                }
+                Ok(Response::Then(Box::new(reply), messages))
             }
             Command::Discard => {
                 self.accept();
@@ -1355,10 +1438,6 @@ impl Server {
             Command::Multi => {
                 self.accept();
                 bail!("ERR MULTI calls can not be nested")
-            }
-            // These reply more than once, or not at all, so they cannot fit EXEC's reply array.
-            Command::PSync | Command::Subscribe | Command::Sync | Command::Unsubscribe => {
-                bail!("ERR Command not allowed inside a transaction")
             }
             // A write refused for the disk or on a replica was refused
             // before, which marked the transaction to fail.
@@ -2171,6 +2250,11 @@ impl Server {
         let messages = subscriber.take_all();
         if subscriber.channels().is_empty() {
             self.mode = ClientMode::Normal;
+        }
+        // Inside `EXEC`, after its whole reply, as Redis sends them.
+        if self.in_exec {
+            self.exec_messages.extend(messages);
+            return Ok(Response::Many(replies));
         }
         if messages.is_empty() {
             return Ok(Response::Many(replies));

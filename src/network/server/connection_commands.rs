@@ -552,17 +552,25 @@ impl Server {
         let mode = &mut self.reply_mode;
         let silenced =
             std::mem::replace(&mut mode.skip_this, std::mem::take(&mut mode.skip_next)) || mode.off;
+        // Not the `QUEUED` of one sent inside `MULTI`.
         let pushed = matches!(command, Some(Command::Subscribe | Command::Unsubscribe))
-            && !matches!(response, Response::Value(Value::Error(_)));
+            && !matches!(response, Response::Value(Value::Error(_)))
+            && !matches!(self.mode, ClientMode::Transaction { .. });
+        let mut mark = self.log.logged.then_some(self.log.aof_owed);
         let response = match response {
             response if pushed => response,
             Response::Messages(messages, _) if silenced => {
                 Response::Messages(messages, Box::new(no_reply()))
             }
+            // An `EXEC` still sends what Redis pushes, with no AOF error
+            // in place of the replies dropped.
+            response if silenced && response.is_array() => {
+                mark = None;
+                response.pushed_only()
+            }
             _ if silenced => return,
             response => response,
         };
-        let mark = self.log.logged.then_some(self.log.aof_owed);
         self.held.push((response, mark));
     }
 

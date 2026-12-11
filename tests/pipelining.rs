@@ -216,13 +216,120 @@ async fn test_binary_and_shared_values_round_trip() {
 }
 
 #[tokio::test]
-async fn test_subscribe_inside_multi_is_rejected() {
+async fn subscribe_inside_multi_runs_at_exec() {
+    // As Redis 8.12: `EXEC` declares one reply per command, but
+    // `SUBSCRIBE` adds one per channel, and the client stays subscribed,
+    // so a `PING` after it in the transaction replies as a subscriber's.
     let mut client = Client::connect(common::start_server(None)).await;
     client
-        .raw_write(b"*1\r\n$5\r\nMULTI\r\n*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n*1\r\n$4\r\nEXEC\r\n")
+        .send_many(&[&["MULTI"], &["SUBSCRIBE", "a", "b"], &["PING"], &["EXEC"]])
         .await;
     client
-        .expect_raw("+OK\r\n-ERR Command not allowed inside a transaction\r\n*0\r\n")
+        .expect_raw(
+            "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n\
+             *3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+             *3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n\
+             *2\r\n$4\r\npong\r\n$0\r\n\r\n",
+        )
+        .await;
+    client.send(&["GET", "x"]).await;
+    client
+        .expect_raw(
+            "-ERR Can't execute 'get': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / \
+             RESET are allowed in this context\r\n",
+        )
+        .await;
+    // Commands after `SUBSCRIBE` in the same transaction still run, and
+    // `UNSUBSCRIBE` with no subscription replies with a nil channel.
+    client
+        .send_many(&[
+            &["UNSUBSCRIBE", "a", "b"],
+            &["MULTI"],
+            &["UNSUBSCRIBE"],
+            &["SUBSCRIBE", "c"],
+            &["GET", "x"],
+            &["EXEC"],
+        ])
+        .await;
+    client
+        .expect_raw(
+            "*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:1\r\n\
+             *3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:0\r\n\
+             +OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n\
+             *3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n\
+             *3\r\n$9\r\nsubscribe\r\n$1\r\nc\r\n:1\r\n$-1\r\n",
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn messages_a_subscribe_in_exec_lets_in_follow_its_reply() {
+    // As Redis 8.12: after the whole `EXEC` reply, even past an
+    // `UNSUBSCRIBE` later in it.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", "x"],
+            &["UNSUBSCRIBE", "a"],
+            &["EXEC"],
+        ])
+        .await;
+    client
+        .expect_raw(
+            "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n\
+             *3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n:1\r\n\
+             *3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n\
+             *3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nx\r\n",
+        )
+        .await;
+    // A subscription that outlives the `EXEC` delivers what others publish.
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", "x"],
+            &["EXEC"],
+        ])
+        .await;
+    client
+        .expect_raw(
+            "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n\
+             *3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n:1\r\n\
+             *3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nx\r\n",
+        )
+        .await;
+    let mut publisher = Client::connect(port).await;
+    assert_eq!(publisher.call(&["PUBLISH", "a", "y"]).await, int(1));
+    client
+        .expect_raw("*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\ny\r\n")
+        .await;
+}
+
+#[tokio::test]
+async fn client_reply_off_keeps_what_a_subscribe_in_exec_pushes() {
+    // As Redis 8.12, which drops the `EXEC` reply but pushes the
+    // subscription changes, then the messages.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["CLIENT", "REPLY", "OFF"],
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", "x"],
+            &["UNSUBSCRIBE", "a"],
+            &["EXEC"],
+            &["CLIENT", "REPLY", "ON"],
+        ])
+        .await;
+    client
+        .expect_raw(
+            "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n\
+             *3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n\
+             *3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nx\r\n+OK\r\n",
+        )
         .await;
 }
 
