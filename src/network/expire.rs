@@ -44,16 +44,15 @@ impl Conditions {
     fn parse(options: &[Bytes]) -> Result<Self> {
         let [mut nx, mut xx, mut gt, mut lt] = [false; 4];
         for option in options {
-            let flag = match option.to_ascii_lowercase().as_slice() {
-                b"nx" => &mut nx,
-                b"xx" => &mut xx,
-                b"gt" => &mut gt,
-                b"lt" => &mut lt,
-                // As Redis' `%s`, the option is cut at a NUL.
-                _ => bail!(
-                    "ERR Unsupported option {}",
-                    until_nul(&String::from_utf8_lossy(option))
-                ),
+            // As Redis' `strcasecmp` and `%s`, the option ends at a NUL.
+            let option = String::from_utf8_lossy(option);
+            let option = until_nul(&option);
+            let flag = match option.to_ascii_lowercase().as_str() {
+                "nx" => &mut nx,
+                "xx" => &mut xx,
+                "gt" => &mut gt,
+                "lt" => &mut lt,
+                _ => bail!("ERR Unsupported option {option}"),
             };
             *flag = true;
         }
@@ -280,6 +279,9 @@ mod tests {
         assert!(!gt.allow(None, 5) && !gt.allow(Some(10), 10) && gt.allow(Some(10), 11));
         let lt = Conditions::parse(&args(&["lt"])).unwrap();
         assert!(lt.allow(None, 5) && !lt.allow(Some(10), 10) && lt.allow(Some(10), 9));
+        // Read up to a NUL, as Redis' `strcasecmp` reads it.
+        let nx = Conditions::parse(&args(&["nx\0z"])).unwrap();
+        assert!(nx.allow(None, 5) && !nx.allow(Some(10), 5));
         let xx_gt = Conditions::parse(&args(&["XX", "gt", "gt"])).unwrap();
         assert!(!xx_gt.allow(None, 5) && xx_gt.allow(Some(10), 11));
     }

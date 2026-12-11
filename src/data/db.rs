@@ -1423,6 +1423,8 @@ impl Store {
                     let (key, entry) = entries.iter().nth(n)?;
                     (key.to_string(), self.expired(entry))
                 } else {
+                    // Counting first costs a pass, but drawing a number
+                    // for each key, as a one-pass sample does, costs more.
                     let live = entries.iter().filter(|(_, entry)| !self.expired(entry));
                     let key = match random_below(live.clone().count()) {
                         Some(n) => live.map(|(key, _)| key).nth(n),

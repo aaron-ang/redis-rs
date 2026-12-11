@@ -74,7 +74,9 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
     };
     assert!(ttl > 0, "{ttl}");
     assert_eq!(c.call(&["TOUCH", "k", "nokey"]).await, int(1));
-    assert_eq!(c.call(&["RANDOMKEY"]).await, bulk("k"));
+    // The leader test holds a key written before these.
+    let picked = c.call(&["RANDOMKEY"]).await;
+    assert!(picked == bulk("k") || picked == bulk("start"), "{picked:?}");
     assert_eq!(c.call(&["PERSIST", "k"]).await, int(1));
     frame(&["PERSIST", "k"]);
     assert_eq!(c.call(&["PERSIST", "k"]).await, int(0));
