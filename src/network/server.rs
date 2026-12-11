@@ -642,6 +642,9 @@ impl Server {
                 self.store()
                     .prefetch_strings(requests.iter().filter_map(get_key));
             }
+            // A client that subscribes in this batch had its earlier
+            // replies added before it was a subscriber.
+            let subscribed_before = matches!(self.mode, ClientMode::Subscribed { .. });
             let mut out = std::mem::take(&mut self.response_buf);
             let mut unrun: usize = requests.iter().map(|r| r.raw().len()).sum();
             for request in &requests {
@@ -718,18 +721,35 @@ impl Server {
                 // Dropping the connection sends what is queued, then closes it.
                 return Ok(());
             }
-            self.exec_reply_bytes = 0;
-            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
-                output.replies_written();
-                // As Redis checks the limit once it adds replies.
-                if output.check() {
-                    self.forward_messages(&Event::Closed)?;
-                    return Ok(());
-                }
+            if !self.replies_handed_over(subscribed_before)? {
+                return Ok(());
             }
             self.response_buf = out;
         }
         Ok(())
+    }
+
+    /// The batch's replies, and the messages taken into them, have been
+    /// handed to the connection: check the output limit. Return whether
+    /// the connection stays open.
+    fn replies_handed_over(&mut self, subscribed_before: bool) -> Result<bool> {
+        self.exec_reply_bytes = 0;
+        let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) else {
+            return Ok(true);
+        };
+        output.replies_written();
+        // As Redis checks the limit once it adds replies to a subscriber,
+        // and, for one that just subscribed, later.
+        let closed = if subscribed_before {
+            output.check()
+        } else {
+            output.check_later()
+        };
+        if closed {
+            self.forward_messages(&Event::Closed)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Hand the messages waiting for this subscriber or monitor to the
