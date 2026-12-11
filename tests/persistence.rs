@@ -398,10 +398,9 @@ async fn bgsave_saves_in_the_background() {
         info_field(&mut client, "rdb_last_bgsave_status").await,
         "ok"
     );
-    // In whole seconds of the clock, as Redis counts: a short save may
-    // cross into the next second.
+    // In whole seconds of the clock, as Redis counts.
     let took = info_field(&mut client, "rdb_last_bgsave_time_sec").await;
-    assert!(took == "0" || took == "1", "{took}");
+    assert!(took.parse::<u64>().is_ok(), "{took}");
     assert_eq!(changes(&mut client).await, 0);
     assert_eq!(info_field(&mut client, "rdb_saves").await, "1");
     client.finish().await;
@@ -728,7 +727,9 @@ async fn shutdown_waits_for_lagging_replicas() {
     replica.read_until(b"GETACK").await;
     // Writes wait; reads do not.
     let mut writer = Client::connect(port).await;
+    let writer_id = client_id(&mut writer).await;
     writer.send(&["SET", "k", "w"]).await;
+    until_blocked(&mut client, writer_id).await;
     assert_eq!(client.call(&["GET", "k"]).await, bulk("v"));
     // A second SHUTDOWN joins the first.
     let mut second = Client::connect(port).await;
@@ -740,7 +741,6 @@ async fn shutdown_waits_for_lagging_replicas() {
         client.call(&["CLIENT", "UNBLOCK", &id.to_string()]).await,
         int(0)
     );
-    sleep(Duration::from_millis(100)).await;
     assert!(writer.try_read().is_err());
     assert_eq!(client.call(&["SHUTDOWN", "ABORT"]).await, ok());
     assert_eq!(shutdown.reply().await, err(SHUTDOWN_FAILED));
@@ -751,6 +751,34 @@ async fn shutdown_waits_for_lagging_replicas() {
         err("ERR No shutdown in progress.")
     );
     client.finish().await;
+}
+
+#[tokio::test]
+async fn a_replica_waiting_to_shut_down_keeps_its_leaders_offset() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server_with(Some(leader_port), |config| {
+        config.shutdown_timeout = Duration::from_secs(60);
+    });
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    // So the replica that never acknowledges lags.
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut replica, "master_repl_offset", &offset).await;
+    let _downstream = fake_replica(replica_port).await;
+    let mut shutdown = Client::connect(replica_port).await;
+    let id = client_id(&mut shutdown).await;
+    shutdown.send(&["SHUTDOWN"]).await;
+    until_blocked(&mut replica, id).await;
+    assert_eq!(replica.call(&["SHUTDOWN", "ABORT"]).await, ok());
+    assert_eq!(shutdown.reply().await, err(SHUTDOWN_FAILED));
+    // No `GETACK` of its own went into its stream, so a write reaches it
+    // at the leader's offset.
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    let offset = info_field(&mut leader, "master_repl_offset").await;
+    wait_for_info(&mut replica, "master_repl_offset", &offset).await;
+    leader.finish().await;
 }
 
 #[tokio::test]

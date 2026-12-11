@@ -41,7 +41,8 @@ impl Databases {
     }
 
     /// `count` databases holding the RDB file at `dir/dbfilename`, if
-    /// there is one. A `leader` drops the keys that had expired, as Redis'
+    /// there is one, with the defaults `SAVE` writes to for either left
+    /// out. A `leader` drops the keys that had expired, as Redis'
     /// `rdbLoad` does on a master; a replica keeps them until its leader's
     /// `DEL`.
     ///
@@ -55,19 +56,18 @@ impl Databases {
         leader: bool,
     ) -> Result<Rc<Self>> {
         let dbs = Self::new(count);
-        if let (Some(dir), Some(filename)) = (dir, dbfilename) {
-            let path = dir.join(filename);
-            if path.exists() {
-                let file = io::BufReader::new(fs::File::open(&path)?);
-                let mut loaded = rdb::load_dbs(file)?.0;
-                if leader {
-                    let now = Store::clock_ms().get();
-                    for entries in loaded.values_mut() {
-                        entries.retain(|_, entry| !entry.is_expired(now));
-                    }
+        let dir = dir.map_or_else(crate::config::default_dir, Path::to_path_buf);
+        let path = dir.join(dbfilename.unwrap_or(crate::config::DEFAULT_DBFILE));
+        if path.exists() {
+            let file = io::BufReader::new(fs::File::open(&path)?);
+            let mut loaded = rdb::load_dbs(file)?.0;
+            if leader {
+                let now = Store::clock_ms().get();
+                for entries in loaded.values_mut() {
+                    entries.retain(|_, entry| !entry.is_expired(now));
                 }
-                dbs.replace(loaded)?;
             }
+            dbs.replace(loaded)?;
         }
         Ok(Rc::new(dbs))
     }

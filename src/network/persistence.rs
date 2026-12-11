@@ -19,6 +19,7 @@ use tokio::{sync::Notify, time::Instant};
 
 use crate::config::Config;
 use crate::data::Databases;
+use crate::network::ReplicaType;
 
 /// How long a `BGSAVE SCHEDULE` waits after a failed `BGSAVE` before it
 /// tries again, as Redis' `CONFIG_BGSAVE_RETRY_DELAY`.
@@ -62,13 +63,14 @@ fn write_rdb(
             .with_context(|| format!("Opening {} to save the RDB", temp.display()))?;
         file.write_all(rdb).context("Writing the RDB")?;
         file.sync_all().context("Fsyncing the RDB")?;
-        let _renaming = RENAME
+        let renaming = RENAME
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cancelled.load(Ordering::Relaxed) {
             bail!("Save cancelled");
         }
         fs::rename(temp, dir.join(dbfilename)).context("Renaming the saved RDB")?;
+        drop(renaming);
         // So the rename itself survives a crash, as Redis' `fsyncFileDir`.
         File::open(dir)
             .and_then(|dir| dir.sync_all())
@@ -228,7 +230,13 @@ impl Persistence {
     /// leaves no file, and changes no status but its time.
     pub fn kill_bgsave(&self) {
         if let Some(bgsave) = self.running.borrow_mut().take() {
+            // Under the lock, so a save is either renamed already, as a
+            // Redis child killed after its rename, or never is.
+            let renaming = RENAME
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             bgsave.cancelled.store(true, Ordering::Relaxed);
+            drop(renaming);
             self.last_bgsave_secs.set(unix_secs() - bgsave.started);
             // As Redis' `rdbRemoveTempFile`, so none is left if the server
             // exits before the save stops.
@@ -342,8 +350,9 @@ impl Shutdown {
         self.waiting.set(true);
         let hub = Rc::clone(&config.replication);
         // As in Redis, not while a `CLIENT PAUSE` holds writes, which the
-        // `GETACK` would be.
-        if !config.clients.holds(true) {
+        // `GETACK` would be, and not on a replica, whose stream must stay its
+        // leader's byte for byte. Its replicas acknowledge on their own.
+        if config.role == ReplicaType::Leader && !config.clients.holds(true) {
             hub.request_acks();
         }
         config.clients.pause_for_shutdown(&config.dbs);

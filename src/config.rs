@@ -8,7 +8,7 @@ use crate::network::{
     Shutdown, SlowLog,
 };
 
-const DEFAULT_DBFILE: &str = "dump.rdb";
+pub(crate) const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
 const DEFAULT_APPENDFILENAME: &str = "appendonly.aof";
 const DEFAULT_APPENDFSYNC: &str = "everysec";
@@ -134,8 +134,7 @@ impl Config {
         );
         Config {
             port,
-            dir: dir
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+            dir: dir.unwrap_or_else(default_dir),
             dbfilename: dbfilename.unwrap_or_else(|| DEFAULT_DBFILE.to_string()),
             appendonly: aof.appendonly.unwrap_or(false),
             appenddirname: aof
@@ -166,4 +165,10 @@ impl Config {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
+}
+
+/// Where the RDB file is without `--dir`, as Redis' `dir` default: the
+/// working directory.
+pub(crate) fn default_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }

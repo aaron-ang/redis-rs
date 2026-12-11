@@ -165,7 +165,10 @@ fn parse_memory_or_zero(s: &str) -> Result<usize, String> {
 /// Once `SHUTDOWN` succeeds, exit at once, as Redis does, rather than
 /// wait for work left on other threads, such as a killed `BGSAVE`.
 fn main() -> Result<()> {
-    redis_rs::command_runtime()?.block_on(LocalSet::new().run_until(run()))?;
+    // Bound, so it is not dropped, which waits for those threads, before
+    // the exit.
+    let runtime = redis_rs::command_runtime()?;
+    runtime.block_on(LocalSet::new().run_until(run()))?;
     std::process::exit(0)
 }
 
