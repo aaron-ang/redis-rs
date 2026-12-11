@@ -53,10 +53,9 @@ async fn arity_errors_name_the_subcommand() {
         err("ERR unknown subcommand 'foo'. Try ACL HELP.")
     );
     // A Redis subcommand not implemented here is checked, then refused.
-    assert_eq!(c.call(&["CONFIG", "set", "a"]).await, arity("config|set"));
     assert_eq!(
-        c.call(&["CONFIG", "set", "a", "b"]).await,
-        err("ERR Unsupported CONFIG subcommand: SET")
+        c.call(&["CONFIG", "resetstat", "a"]).await,
+        arity("config|resetstat")
     );
     assert_eq!(
         c.call(&["CONFIG", "RESETSTAT"]).await,

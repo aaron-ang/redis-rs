@@ -3,7 +3,9 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 use ahash::RandomState;
 
 use crate::data::Databases;
-use crate::network::{AofWriter, Clients, InputLimits, PubSub, ReplicationHub, Rewrites, Role};
+use crate::network::{
+    AofWriter, Clients, InputLimits, Latency, PubSub, ReplicationHub, Rewrites, Role, SlowLog,
+};
 
 const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
@@ -98,6 +100,8 @@ pub struct Config {
     /// The size the AOF must pass for that: `auto-aof-rewrite-min-size`.
     pub auto_aof_rewrite_min_size: u64,
     pub input_limits: InputLimits,
+    pub slowlog: Rc<SlowLog>,
+    pub latency: Rc<Latency>,
 }
 
 impl Config {
@@ -145,6 +149,8 @@ impl Config {
             auto_aof_rewrite_percentage: DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE,
             auto_aof_rewrite_min_size: DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE,
             input_limits: InputLimits::default(),
+            slowlog: Rc::default(),
+            latency: Rc::default(),
         }
     }
 }

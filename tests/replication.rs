@@ -1924,7 +1924,8 @@ async fn config_get_reports_the_repl_timeout() {
     let mut set = Client::connect(port).await;
     assert_eq!(
         set.call(&["CONFIG", "GET", "REPL-TIMEOUT"]).await,
-        array(vec![bulk("repl-timeout"), bulk("5")])
+        // As Redis echoes a name without glob characters as given.
+        array(vec![bulk("REPL-TIMEOUT"), bulk("5")])
     );
     set.finish().await;
 }
