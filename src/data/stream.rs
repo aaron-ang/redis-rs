@@ -219,7 +219,9 @@ impl StreamRecord {
     }
 
     /// Copies of the entries from `start` to `end`, inclusive, leaving out
-    /// `start` itself if `start_exclusive`.
+    /// `start` itself if `start_exclusive`. Only tests use it;
+    /// `XRANGE` reads through `Store::stream_range`.
+    #[cfg(test)]
     pub fn xrange(
         &self,
         start: StreamEntryId,
