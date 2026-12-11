@@ -106,6 +106,15 @@ pub struct AofWriter {
     /// the manifest names the old files, so what the new incr file holds
     /// is not safe, however it is fsynced.
     unsafe_base: Cell<bool>,
+    /// Whether the dataset is no longer the one the AOF holds, as once a
+    /// replica loads a full resync's snapshot (see
+    /// [`dataset_replaced`](Self::dataset_replaced)), until a restart from
+    /// the new dataset succeeds. Unlike `unsafe_base`, a rewrite that ends
+    /// meanwhile does not clear it, as it wrote the old dataset. It mirrors
+    /// the role's `aof_stale`: the follower sets both at the load, and the
+    /// same successful restart clears both, so a change to one needs the
+    /// other.
+    replaced: Cell<bool>,
     /// Whether the last restart or rewrite renamed its manifest into place
     /// but could not fsync the directory: once
     /// [`finish_rename`](Self::finish_rename) does, its files are safe. A
@@ -467,6 +476,16 @@ impl AofWriter {
         })
     }
 
+    /// Note that the dataset no longer matches what the AOF holds, as when
+    /// a replica loads a full resync's snapshot: from now until a restart
+    /// from the dataset succeeds, [`fsynced_offset`](Self::fsynced_offset)
+    /// is 0 and no rewrite begins, since a crash would load the old dataset
+    /// under any write made meanwhile, as on a replica promoted before its
+    /// AOF restarted.
+    pub(crate) fn dataset_replaced(&self) {
+        self.replaced.set(true);
+    }
+
     /// Stop the rewrite in progress, if any, before it names its files,
     /// as Redis' `restartAOFAfterSYNC` kills its rewrite child: it then
     /// ends with an error that counts as neither success nor failure,
@@ -517,7 +536,7 @@ impl AofWriter {
         // After a restart failed, the manifest names files of a dataset a
         // full resync replaced, which the new one must not follow: only
         // another restart replaces them.
-        if self.unsafe_base.get() {
+        if self.unsafe_base.get() || self.replaced.get() {
             bail!("the AOF holds a dataset a full resync replaced");
         }
         if self.fsync != AppendFsync::Always {
@@ -632,12 +651,18 @@ impl AofWriter {
     /// failing as they do while the AOF cannot be written, until it works.
     pub(crate) fn finish_restart(&self, restarted: &Result<RestartedAof>) {
         self.restarting.set(false);
-        if self.rewriting.replace(false) {
+        let rewrite = self.rewriting.replace(false);
+        if rewrite {
             self.rewritten.notify_waiters();
         }
         let (Some(files), Ok(restarted)) = (&self.files, restarted) else {
             return;
         };
+        // A restart wrote the dataset as of now; a rewrite, the one the
+        // AOF held, which may have been replaced since it began.
+        if !rewrite {
+            self.replaced.set(false);
+        }
         files.manifest.replace(restarted.manifest.clone());
         self.size.set(restarted.base_len + self.incr_size.get());
         self.base_size.set(self.size.get());
@@ -750,6 +775,7 @@ impl AofWriter {
             offset: RefCell::default(),
             fsynced: Arc::default(),
             unsafe_base: Cell::new(false),
+            replaced: Cell::new(false),
             rename_unsynced: Cell::new(false),
             files: None,
             stale: RefCell::default(),
@@ -808,10 +834,12 @@ impl AofWriter {
     /// the offset of its base, which it fsyncs, and a rewrite to the
     /// offset it began at, fsyncing the old incr file, as Redis' rewrite
     /// does. It is 0 while a restart has not succeeded, as Redis' is
-    /// during its rewrite.
+    /// during its rewrite, and from a full resync's load until a restart
+    /// from the new dataset succeeds (see
+    /// [`dataset_replaced`](Self::dataset_replaced)).
     #[must_use]
     pub fn fsynced_offset(&self) -> usize {
-        if self.unsafe_base.get() {
+        if self.unsafe_base.get() || self.replaced.get() {
             return 0;
         }
         self.sync.borrow().fsynced.load(Ordering::Acquire)
