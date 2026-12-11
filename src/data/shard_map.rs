@@ -187,6 +187,21 @@ where
         self.len
     }
 
+    /// The bytes of the map's own tables, apart from what its keys and
+    /// values point to: its shards' buckets with their control bytes, then
+    /// the shards' headers and the table of shards and groups.
+    pub fn table_bytes(&self) -> (usize, usize) {
+        let buckets: usize = self
+            .groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(|shard| shard.allocation_size())
+            .sum();
+        let shards = self.shards * (size_of::<Arc<Shard<K, V>>>() + size_of::<Shard<K, V>>())
+            + self.groups.len() * size_of::<Group<K, V>>();
+        (buckets, shards)
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.iter().map(|(key, _)| key)
     }

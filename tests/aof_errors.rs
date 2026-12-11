@@ -246,6 +246,12 @@ async fn reads_do_no_aof_io_while_it_fails() {
     }
     // INFO keyspace counts keys, so it would show `SET b`.
     assert_eq!(client.call(&["INFO", "keyspace"]).await, err(MISCONF));
+    // As does `MEMORY STATS`, but not `MEMORY HELP`.
+    assert_eq!(client.call(&["MEMORY", "STATS"]).await, err(MISCONF));
+    assert!(matches!(
+        client.call(&["MEMORY", "HELP"]).await,
+        Value::Array(_)
+    ));
     // So do the subcommands that read keys, but not `OBJECT HELP`.
     assert_eq!(
         client.call(&["OBJECT", "ENCODING", "b"]).await,

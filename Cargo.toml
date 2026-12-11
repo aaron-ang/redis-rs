@@ -20,6 +20,8 @@ sha2 = "0.10.9"
 smallvec = "1.15"
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = "2.0.18"
+tikv-jemalloc-ctl = { version = "0.6.1", features = ["stats", "use_std"] }
+tikv-jemalloc-sys = "0.6.1"
 tikv-jemallocator = { version = "0.6.1", features = [
     "unprefixed_malloc_on_supported_platforms",
     "background_threads",

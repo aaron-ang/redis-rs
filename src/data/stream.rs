@@ -6,7 +6,10 @@ use std::{cmp::Ordering, collections::VecDeque, fmt, str::FromStr, sync::Arc};
 
 use anyhow::{bail, Result};
 
-use super::idmp::Idmp;
+use super::{
+    idmp::Idmp,
+    list::{listpack_entry_size, listpack_int_size, LISTPACK_OVERHEAD},
+};
 use crate::types::RedisError;
 
 /// The most entries a chunk holds. A first write after a snapshot copies a
@@ -17,6 +20,90 @@ use crate::types::RedisError;
 const CHUNK: usize = 100;
 
 type Chunk = Vec<(StreamEntryId, StreamFields)>;
+
+/// Redis' `stream-node-max-entries` and `stream-node-max-bytes` defaults:
+/// when a stream's listpack node is full, so a new one starts.
+const NODE_MAX_ENTRIES: usize = 100;
+const NODE_MAX_BYTES: usize = 4096;
+
+/// The bytes Redis counts for a stream's struct and its radix tree of one
+/// node, as fitted to what Redis 8.12 counts.
+const STREAM_SIZE: usize = 232;
+
+/// About the bytes the radix tree grows by for each further node.
+const STREAM_NODE_SIZE: usize = 43;
+
+/// Redis' `STREAM_ITEM_FLAG_SAMEFIELDS`: an entry with its node's master
+/// fields stores only their values.
+const SAMEFIELDS: i64 = 2;
+
+/// A stream listpack node as Redis' `streamAppendItem` builds it, for
+/// [`StreamRecord::alloc_size`].
+struct NodeLayout<'a> {
+    master: StreamEntryId,
+    fields: &'a StreamFields,
+    entries: usize,
+    bytes: usize,
+}
+
+impl<'a> NodeLayout<'a> {
+    /// A node whose master entry is `id`'s: its count, its deleted count,
+    /// its fields and their number, then a terminating 0.
+    fn new(id: StreamEntryId, fields: &'a StreamFields) -> Self {
+        let names: usize = fields.iter().map(|(f, _)| listpack_entry_size(f)).sum();
+        let bytes = LISTPACK_OVERHEAD
+            + listpack_int_size(1)
+            + listpack_int_size(0)
+            + listpack_int_size(i64::try_from(fields.len()).unwrap_or(i64::MAX))
+            + names
+            + listpack_int_size(0);
+        Self {
+            master: id,
+            fields,
+            entries: 0,
+            bytes,
+        }
+    }
+
+    /// Whether Redis starts a new node rather than append an entry whose
+    /// fields and values are `added` bytes long.
+    fn full(&self, added: usize) -> bool {
+        self.bytes + added >= NODE_MAX_BYTES || self.entries >= NODE_MAX_ENTRIES
+    }
+
+    /// Append an entry: its flags, its ID as deltas from the master's, its
+    /// values, with its fields and their number unless they are the
+    /// master's, and the number of listpack entries it took.
+    fn append(&mut self, id: StreamEntryId, fields: &StreamFields) {
+        let same = fields.len() == self.fields.len()
+            && fields
+                .iter()
+                .zip(self.fields)
+                .all(|((a, _), (b, _))| a == b);
+        let ms = id.ts_ms.wrapping_sub(self.master.ts_ms).cast_signed();
+        let seq = id.seq_no.wrapping_sub(self.master.seq_no).cast_signed();
+        let n = i64::try_from(fields.len()).unwrap_or(i64::MAX);
+        let mut bytes = listpack_int_size(if same { SAMEFIELDS } else { 0 })
+            + listpack_int_size(ms)
+            + listpack_int_size(seq);
+        let mut count = n + 3;
+        if same {
+            bytes += fields
+                .iter()
+                .map(|(_, v)| listpack_entry_size(v))
+                .sum::<usize>();
+        } else {
+            bytes += listpack_int_size(n)
+                + fields
+                    .iter()
+                    .map(|(f, v)| listpack_entry_size(f) + listpack_entry_size(v))
+                    .sum::<usize>();
+            count += n + 1;
+        }
+        self.bytes += bytes + listpack_int_size(count);
+        self.entries += 1;
+    }
+}
 
 /// A stream's entries, in ID order, in chunks that clones share until one
 /// is written.
@@ -85,6 +172,40 @@ impl StreamRecord {
 
     pub fn last_entry_id(&self) -> StreamEntryId {
         self.last_entry_id
+    }
+
+    /// The bytes Redis counts for this stream, estimated by laying its
+    /// entries out in listpack nodes as Redis' `streamAppendItem` would.
+    /// Only the entries of the first `samples` nodes, or all for 0, are
+    /// laid out; the rest are reckoned at their mean. Redis also counts the
+    /// entries `XDEL` left flagged in its nodes, and its IDMP history,
+    /// which this leaves out.
+    pub(super) fn alloc_size(&self, samples: usize) -> usize {
+        let mut nodes = 0;
+        let mut bytes = 0;
+        let mut laid = 0;
+        let mut node: Option<NodeLayout> = None;
+        for (&id, fields) in self.entries() {
+            let added: usize = fields.iter().map(|(f, v)| f.len() + v.len()).sum();
+            if node.as_ref().is_none_or(|node| node.full(added)) {
+                if samples != 0 && nodes == samples {
+                    break;
+                }
+                bytes += node.map_or(0, |node| node.bytes);
+                node = Some(NodeLayout::new(id, fields));
+                nodes += 1;
+            }
+            if let Some(node) = &mut node {
+                node.append(id, fields);
+            }
+            laid += 1;
+        }
+        bytes += node.map_or(0, |node| node.bytes);
+        let laid_out = bytes + nodes.saturating_sub(1) * STREAM_NODE_SIZE;
+        let laid = laid.max(1);
+        STREAM_SIZE
+            + (laid_out / laid).saturating_mul(self.len)
+            + (laid_out % laid) * self.len / laid
     }
 
     /// Appends an entry with the ID `XADD` asks for, and returns the ID.

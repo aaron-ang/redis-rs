@@ -44,6 +44,7 @@ use super::failover::failover_command;
 use super::io_threads::{clock, ClientConn, IoThreads};
 use super::latency::Latency;
 use super::lolwut::lolwut;
+use super::memory;
 use super::migrate::handle_migrate;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::replication::{ReplicationHub, SharedSnapshot};
@@ -374,6 +375,8 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         })
         .abort_handle(),
     );
+    // `MEMORY STATS` reports what was allocated once set up.
+    memory::note_startup();
     // A replica passes on its leader's pings rather than sending its own,
     // so its replicas count the same offsets: the task pings only while
     // the server is a leader.
@@ -1141,6 +1144,13 @@ impl Server {
                 }
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
+                Command::Memory => {
+                    // `MEMORY STATS` counts keys; `MEMORY USAGE` is a read.
+                    if is_option(&args[0], b"stats") {
+                        self.key_counts_barrier()?;
+                    }
+                    memory::memory(&self.config, self.store(), args)?.into()
+                }
                 Command::Migrate => {
                     let migrated = handle_migrate(self.store(), args)?;
                     // As Redis, the keys moved are propagated as deleted.
@@ -1334,6 +1344,19 @@ impl Server {
             self.await_logged_writes();
         }
         response
+    }
+
+    /// Key counts are a read: with `appendfsync always`, refused as reads
+    /// are while the AOF holds back writes, which they would show, and held,
+    /// as reads are, until the writes appended so far land.
+    fn key_counts_barrier(&mut self) -> Result<()> {
+        if let Some(aof) = self.aof_always() {
+            if let Some(e) = aof.unwritten_error() {
+                bail!(e);
+            }
+            self.await_logged_writes();
+        }
+        Ok(())
     }
 
     /// The AOF, if it is fsynced always: the only policy under which reads
@@ -1739,15 +1762,7 @@ impl Server {
         if !keyspace {
             return Ok(Value::Bulk(value));
         }
-        // Key counts are a read: with `appendfsync always`, refused as
-        // reads are while the AOF holds back writes, which they would show,
-        // and held, as reads are, until the writes appended so far land.
-        if let Some(aof) = self.aof_always() {
-            if let Some(e) = aof.unwritten_error() {
-                bail!(e);
-            }
-            self.await_logged_writes();
-        }
+        self.key_counts_barrier()?;
         let mut value = value + "\r\n\r\n# Keyspace";
         for (db, keys, expires) in self.config.dbs.keyspace() {
             let _ = write!(
