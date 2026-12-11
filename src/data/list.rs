@@ -12,6 +12,175 @@ const CHUNK: usize = 128;
 
 type Chunk = VecDeque<String>;
 
+/// The bytes of a listpack Redis' default `list-max-listpack-size` of -2
+/// allows: a list larger than this is a quicklist, and so is each node of
+/// one.
+const LISTPACK_MAX: usize = 8192;
+
+/// A listpack's header and end marker.
+const LISTPACK_OVERHEAD: usize = 7;
+
+/// What Redis' quicklist adds to an element's length to guess what it
+/// costs a node (`SIZE_ESTIMATE_OVERHEAD`).
+const SIZE_ESTIMATE_OVERHEAD: usize = 8;
+
+/// `text` as the integer it spells, if it spells one exactly as Redis'
+/// `string2ll` reads it: an optional `-`, then digits with no leading zero
+/// unless the number is 0 itself, at most 20 bytes, within an `i64`. Redis
+/// stores such a string as an integer, in a listpack or as a string key's
+/// `int` encoding. It allocates nothing, as lists call it on every push.
+pub(super) fn as_integer(text: &[u8]) -> Option<i64> {
+    if text.is_empty() || text.len() > 20 {
+        return None;
+    }
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    let first = *digits.first()?;
+    if !digits.iter().all(u8::is_ascii_digit)
+        || (first == b'0' && (digits.len() > 1 || digits.len() < text.len()))
+    {
+        return None;
+    }
+    std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+/// The bytes `element` takes in a listpack, as Redis' `lpInsert` encodes
+/// it: as an integer if it reads as one, else as a string, then the
+/// length of the two, backwards.
+fn listpack_entry_size(element: &str) -> usize {
+    let encoded = match as_integer(element.as_bytes()) {
+        Some(0..=127) => 1,
+        Some(-4096..=4095) => 2,
+        Some(-32_768..=32_767) => 3,
+        Some(-8_388_608..=8_388_607) => 4,
+        Some(n) if i32::try_from(n).is_ok() => 5,
+        Some(_) => 9,
+        None => match element.len() {
+            len @ 0..64 => 1 + len,
+            len @ 64..4096 => 2 + len,
+            len => 5 + len,
+        },
+    };
+    let back = match encoded {
+        0..=127 => 1,
+        128..16_383 => 2,
+        16_383..2_097_151 => 3,
+        2_097_151..268_435_455 => 4,
+        _ => 5,
+    };
+    encoded + back
+}
+
+/// How Redis would hold this list now, for `OBJECT ENCODING`. Redis
+/// converts a listpack to a quicklist when a push would take it past
+/// [`LISTPACK_MAX`], and back when a pop leaves a quicklist of one node
+/// of at most half that, so the quicklist's nodes are followed too.
+#[derive(Clone, Debug, PartialEq)]
+enum Encoding {
+    /// The listpack's bytes, without [`LISTPACK_OVERHEAD`].
+    Listpack(usize),
+    Quicklist(VecDeque<Node>),
+}
+
+impl Default for Encoding {
+    fn default() -> Self {
+        Encoding::Listpack(0)
+    }
+}
+
+/// One node of a quicklist, as Redis' `quicklistNode`.
+#[derive(Clone, Debug, PartialEq)]
+struct Node {
+    /// The bytes of its listpack, or of its one element if plain.
+    bytes: usize,
+    count: usize,
+    /// Holds one element too large for a listpack, as is.
+    plain: bool,
+}
+
+impl Node {
+    fn packed(element: &str) -> Self {
+        Node {
+            bytes: LISTPACK_OVERHEAD + listpack_entry_size(element),
+            count: 1,
+            plain: false,
+        }
+    }
+
+    /// Whether Redis' `_quicklistNodeAllowInsert` lets `element` join it.
+    fn takes(&self, element: &str) -> bool {
+        !self.plain && self.bytes + element.len() + SIZE_ESTIMATE_OVERHEAD <= LISTPACK_MAX
+    }
+}
+
+impl Encoding {
+    /// Account for `element` pushed at the front or back, as Redis'
+    /// `quicklistPushHead` and `quicklistPushTail` do.
+    fn push(&mut self, element: &str, front: bool) {
+        match self {
+            Encoding::Listpack(bytes) => *bytes += listpack_entry_size(element),
+            Encoding::Quicklist(nodes) => {
+                if element.len() > LISTPACK_MAX {
+                    let node = Node {
+                        bytes: element.len(),
+                        count: 1,
+                        plain: true,
+                    };
+                    if front {
+                        nodes.push_front(node);
+                    } else {
+                        nodes.push_back(node);
+                    }
+                    return;
+                }
+                let end = if front {
+                    nodes.front_mut()
+                } else {
+                    nodes.back_mut()
+                };
+                match end {
+                    Some(node) if node.takes(element) => {
+                        node.bytes += listpack_entry_size(element);
+                        node.count += 1;
+                    }
+                    _ if front => nodes.push_front(Node::packed(element)),
+                    _ => nodes.push_back(Node::packed(element)),
+                }
+            }
+        }
+    }
+
+    /// Account for `element` popped from the front, then convert as
+    /// Redis' `listTypeTryConversion` does for a list shrinking.
+    fn pop_front(&mut self, element: &str) {
+        match self {
+            Encoding::Listpack(bytes) => *bytes -= listpack_entry_size(element),
+            Encoding::Quicklist(nodes) => {
+                if let Some(node) = nodes.front_mut() {
+                    node.count -= 1;
+                    if node.count == 0 {
+                        nodes.pop_front();
+                    } else {
+                        node.bytes -= listpack_entry_size(element);
+                    }
+                }
+                self.try_listpack(LISTPACK_MAX / 2);
+            }
+        }
+    }
+
+    /// Become a listpack if the quicklist has one packed node of at most
+    /// `limit` bytes, as Redis' `listTypeTryConvertQuicklist`.
+    fn try_listpack(&mut self, limit: usize) {
+        if let Encoding::Quicklist(nodes) = self {
+            if let (1, Some(node)) = (nodes.len(), nodes.front()) {
+                if !node.plain && node.bytes <= limit {
+                    *self = Encoding::Listpack(node.bytes - LISTPACK_OVERHEAD);
+                }
+            }
+        }
+    }
+}
+
 /// A list of strings, in chunks that clones share until one is written.
 ///
 /// Elements are only added and removed at the ends, so every chunk but the
@@ -21,9 +190,94 @@ type Chunk = VecDeque<String>;
 pub struct ListRecord {
     chunks: VecDeque<Arc<Chunk>>,
     len: usize,
+    encoding: Encoding,
 }
 
 impl ListRecord {
+    /// Redis' `OBJECT ENCODING` for this list.
+    pub fn encoding(&self) -> &'static str {
+        match self.encoding {
+            Encoding::Listpack(_) => "listpack",
+            Encoding::Quicklist(_) => "quicklist",
+        }
+    }
+
+    /// Convert as Redis' `listTypeTryConversionAppend` does before a
+    /// command pushes `elements`: a listpack becomes a quicklist of itself
+    /// if their lengths would take it past [`LISTPACK_MAX`].
+    pub fn before_push<'a>(&mut self, elements: impl IntoIterator<Item = &'a str>) {
+        let Encoding::Listpack(bytes) = self.encoding else {
+            return;
+        };
+        let added: usize = elements.into_iter().map(str::len).sum();
+        if LISTPACK_OVERHEAD + bytes + added > LISTPACK_MAX {
+            let mut nodes = VecDeque::new();
+            if self.len > 0 {
+                nodes.push_back(Node {
+                    bytes: LISTPACK_OVERHEAD + bytes,
+                    count: self.len,
+                    plain: false,
+                });
+            }
+            self.encoding = Encoding::Quicklist(nodes);
+        }
+    }
+
+    /// Settle the encoding of a list just loaded, as Redis'
+    /// `LIST_CONV_AUTO`: a listpack if it fits one, else a quicklist
+    /// filled from the back.
+    pub fn settle(&mut self) {
+        let Encoding::Listpack(bytes) = self.encoding else {
+            return;
+        };
+        if LISTPACK_OVERHEAD + bytes <= LISTPACK_MAX {
+            return;
+        }
+        let mut encoding = Encoding::Quicklist(VecDeque::new());
+        for element in self.iter() {
+            encoding.push(element, false);
+        }
+        self.encoding = encoding;
+    }
+
+    /// Append a quicklist node read from an RDB file, keeping it as the
+    /// file has it, as Redis' loader does: a plain node holds one element
+    /// as is. An empty node is skipped, as in Redis. Call
+    /// [`ListRecord::finish_load`] once every node is in.
+    pub fn push_loaded_node(&mut self, elements: Vec<String>, plain: bool) {
+        if elements.is_empty() {
+            return;
+        }
+        let node = Node {
+            bytes: if plain {
+                elements.iter().map(String::len).sum()
+            } else {
+                LISTPACK_OVERHEAD
+                    + elements
+                        .iter()
+                        .map(|e| listpack_entry_size(e))
+                        .sum::<usize>()
+            },
+            count: elements.len(),
+            plain,
+        };
+        let mut nodes = match std::mem::take(&mut self.encoding) {
+            Encoding::Quicklist(nodes) => nodes,
+            Encoding::Listpack(_) => VecDeque::new(),
+        };
+        // Pushed with the encoding set aside, so it counts the node alone.
+        self.extend(elements);
+        nodes.push_back(node);
+        self.encoding = Encoding::Quicklist(nodes);
+    }
+
+    /// Settle the encoding of a quicklist just loaded node by node, as
+    /// Redis' `LIST_CONV_AUTO`: a listpack only if it is one packed node
+    /// that fits one.
+    pub fn finish_load(&mut self) {
+        self.encoding.try_listpack(LISTPACK_MAX);
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -33,6 +287,7 @@ impl ListRecord {
     }
 
     pub fn push_back(&mut self, element: String) {
+        self.encoding.push(&element, false);
         match self.chunks.back_mut() {
             Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push_back(element),
             _ => {
@@ -44,6 +299,7 @@ impl ListRecord {
     }
 
     pub fn push_front(&mut self, element: String) {
+        self.encoding.push(&element, true);
         match self.chunks.front_mut() {
             Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push_front(element),
             _ => {
@@ -83,6 +339,9 @@ impl ListRecord {
             Arc::make_mut(chunk).pop_front()
         };
         self.len -= 1;
+        if let Some(element) = &element {
+            self.encoding.pop_front(element);
+        }
         element
     }
 
@@ -139,9 +398,11 @@ impl Extend<String> for ListRecord {
 }
 
 impl FromIterator<String> for ListRecord {
+    /// A list of `elements`, encoded as Redis encodes one it loads.
     fn from_iter<I: IntoIterator<Item = String>>(elements: I) -> Self {
         let mut list = Self::default();
         list.extend(elements);
+        list.settle();
         list
     }
 }
@@ -257,5 +518,87 @@ mod tests {
         assert_eq!(list.chunks.len(), 1);
         assert!(Arc::ptr_eq(&list.chunks[0], &shared.chunks[1]));
         assert_eq!(shared.len(), CHUNK + 1);
+    }
+
+    /// `RPUSH key` with `n` copies of `element`, as the store runs it.
+    fn rpush(list: &mut ListRecord, n: usize, element: &str) {
+        list.before_push(std::iter::repeat_n(element, n));
+        for _ in 0..n {
+            list.push_back(element.to_owned());
+        }
+    }
+
+    /// Each case is what Redis 8.12 reports for the same pushes and pops.
+    #[test]
+    fn the_encoding_converts_as_in_redis() {
+        for (n, size, pops, pushed, popped) in [
+            (1, 8100, 0, "listpack", "listpack"),
+            (1, 8200, 0, "quicklist", "quicklist"),
+            (100, 80, 1, "listpack", "listpack"),
+            (2, 5000, 1, "quicklist", "quicklist"),
+            (3, 3000, 1, "quicklist", "quicklist"),
+            (3, 3000, 2, "quicklist", "listpack"),
+            (20, 1000, 12, "quicklist", "quicklist"),
+            (20, 1000, 18, "quicklist", "listpack"),
+        ] {
+            let mut list = ListRecord::default();
+            rpush(&mut list, n, &"w".repeat(size));
+            assert_eq!(list.encoding(), pushed, "{n}x{size}");
+            for _ in 0..pops {
+                list.pop_front();
+            }
+            assert_eq!(list.encoding(), popped, "{n}x{size} after {pops} pops");
+        }
+        // Pushed one at a time, a list converts once its listpack is full.
+        let mut list = ListRecord::default();
+        for _ in 0..90 {
+            rpush(&mut list, 1, &"z".repeat(90));
+        }
+        assert_eq!(list.encoding(), "quicklist");
+    }
+
+    /// As Redis loads a quicklist: node by node, a listpack only if it is
+    /// one packed node that fits one.
+    #[test]
+    fn a_loaded_quicklist_keeps_its_nodes() {
+        let small = |n: usize| vec!["v".to_owned(); n];
+        let mut one = ListRecord::default();
+        one.push_loaded_node(small(3), false);
+        one.push_loaded_node(Vec::new(), false);
+        one.finish_load();
+        assert_eq!(one.encoding(), "listpack");
+        assert_eq!(one.len(), 3);
+
+        let mut plain = ListRecord::default();
+        plain.push_loaded_node(small(1), true);
+        plain.finish_load();
+        assert_eq!(plain.encoding(), "quicklist");
+
+        let mut two = ListRecord::default();
+        two.push_loaded_node(small(2), false);
+        two.push_loaded_node(small(2), false);
+        two.finish_load();
+        assert_eq!(two.encoding(), "quicklist");
+        assert_eq!(two.iter().count(), 4);
+        // Once the first node is popped away, one small node is left.
+        two.pop_front();
+        assert_eq!(two.encoding(), "quicklist");
+        two.pop_front();
+        assert_eq!(two.encoding(), "listpack");
+        assert_eq!(two.len(), 2);
+    }
+
+    #[test]
+    fn integers_are_read_as_string2ll_reads_them() {
+        for text in ["0", "-1", "9223372036854775807", "-9223372036854775808"] {
+            assert_eq!(as_integer(text.as_bytes()), text.parse().ok(), "{text}");
+        }
+        for text in ["", "-0", "01", "+1", " 1", "1 ", "-", "9223372036854775808"] {
+            assert_eq!(as_integer(text.as_bytes()), None, "{text:?}");
+        }
+        assert_eq!(listpack_entry_size("127"), 2);
+        assert_eq!(listpack_entry_size("128"), 3);
+        assert_eq!(listpack_entry_size(&"a".repeat(63)), 65);
+        assert_eq!(listpack_entry_size(&"a".repeat(64)), 67);
     }
 }

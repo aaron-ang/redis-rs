@@ -230,6 +230,15 @@ async fn reads_do_no_aof_io_while_it_fails() {
     }
     // INFO keyspace counts keys, so it would show `SET b`.
     assert_eq!(client.call(&["INFO", "keyspace"]).await, err(MISCONF));
+    // So do the subcommands that read keys, but not `OBJECT HELP`.
+    assert_eq!(
+        client.call(&["OBJECT", "ENCODING", "b"]).await,
+        err(MISCONF)
+    );
+    assert!(matches!(
+        client.call(&["OBJECT", "HELP"]).await,
+        Value::Array(_)
+    ));
     // Only the once-a-second retry may have run meanwhile.
     assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
     client.finish().await;

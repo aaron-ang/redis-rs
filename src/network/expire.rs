@@ -181,7 +181,7 @@ pub(super) fn pexpireat_frame(args: &[Bytes], when: i64) -> Vec<u8> {
 /// and otherwise the time left, or the time it expires at with `absolute`,
 /// never below 0. Seconds are rounded to the nearest.
 pub(super) fn ttl(store: &Store, key: &str, millis: bool, absolute: bool) -> i64 {
-    let Some(expiry) = store.expiry(key) else {
+    let Some(expiry) = store.expiry_untouched(key) else {
         return -2;
     };
     let Some(expiry) = expiry else {

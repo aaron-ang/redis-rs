@@ -2,13 +2,13 @@
 //! value-type destructuring, and watcher notification for `Store` value
 //! variants.
 
-use std::{collections::hash_map::Entry as Slot, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
 use crate::types::RedisError;
 
-use super::db::{Entry, ExpiryMode, Key, Store, Value};
+use super::db::{Entry, ExpiryMode, Store, Value};
 use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
@@ -91,18 +91,14 @@ impl Store {
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
         let mut entries = self.entries.borrow_mut();
-        let (entry, created, expired) = match entries.entry(Key::from(key)) {
-            Slot::Occupied(slot) => {
-                let entry = slot.into_mut();
-                let expired = self.expired(entry);
-                if expired {
-                    let old = std::mem::replace(entry, T::default_entry());
-                    self.free_value(old.value);
-                }
-                (entry, expired, expired)
-            }
-            Slot::Vacant(slot) => (slot.insert(T::default_entry()), true, false),
-        };
+        let (entry, inserted) = entries.get_or_insert_with(key, T::default_entry);
+        let expired = !inserted && self.expired(entry);
+        if expired {
+            let old = std::mem::replace(entry, T::default_entry());
+            self.free_value(old.value);
+        }
+        let created = inserted || expired;
+        entry.touch(self.lru_clock());
         let outcome = T::from_value_mut(&mut entry.value).and_then(f);
         if outcome.is_err() && created {
             entries.remove(key);
@@ -132,6 +128,7 @@ impl Store {
             let Some(entry) = entries.get_mut(key) else {
                 return Ok(R::default());
             };
+            entry.touch(self.lru_clock());
             if self.expired(entry) {
                 // Only a leader removes it; a replica waits for its `DEL`.
                 if self.expiry_mode() == ExpiryMode::Drop {
