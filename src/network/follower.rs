@@ -395,9 +395,11 @@ impl Follower {
             .unwritten_from
             .get()
             .unwrap_or_else(|| self.hub.offset());
+        // With an AOF, how far it is fsynced, for the leader's `WAITAOF`.
+        let fsynced = self.aof.as_ref().map(|aof| aof.fsynced_offset());
         let limit = self.timeout;
         tokio::select! {
-            sent = send_ack(leader, offset) => sent,
+            sent = send_ack(leader, offset, fsynced) => sent,
             () = silence(&self.link.heard, limit) => {
                 bail!("Leader timed out: nothing received for {limit:?}");
             }
@@ -709,9 +711,17 @@ async fn send(leader: &mut Connection, parts: &[&str]) -> Result<()> {
     leader.write_value(&value).await
 }
 
-async fn send_ack(leader: &mut Connection, offset: usize) -> Result<()> {
+/// Send `REPLCONF ACK <offset>`, followed by `FACK <fsynced>` if given,
+/// as Redis' `replicationSendAck`.
+async fn send_ack(leader: &mut Connection, offset: usize, fsynced: Option<usize>) -> Result<()> {
     let offset = offset.to_string();
-    send(leader, &["REPLCONF", "ACK", &offset]).await
+    match fsynced {
+        Some(fsynced) => {
+            let fsynced = fsynced.to_string();
+            send(leader, &["REPLCONF", "ACK", &offset, "FACK", &fsynced]).await
+        }
+        None => send(leader, &["REPLCONF", "ACK", &offset]).await,
+    }
 }
 
 /// The leader answered `PSYNC` with an error, as one whose AOF is failing

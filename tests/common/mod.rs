@@ -87,6 +87,20 @@ pub fn start_replica_with_aof_restart_held(
     })
 }
 
+/// Start a leader, or a replica of the server on `leader_port` if given,
+/// with an AOF in `dir`/`appendonlydir` fsynced as `fsync` says, as the
+/// binary sets one up.
+pub fn start_server_with_aof_dir(
+    leader_port: Option<u16>,
+    dir: PathBuf,
+    fsync: AppendFsync,
+) -> u16 {
+    start(leader_port, move |config| {
+        let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
+        config.aof = Some(Rc::new(aof));
+    })
+}
+
 /// Start a replica of the server on `leader_port` with an AOF in
 /// `dir`/`appendonlydir`, fsynced as `fsync` says, whose incr file after
 /// each full resync is written through the sink `sink` makes.
@@ -400,6 +414,15 @@ impl Client {
 /// `parts` as a RESP command.
 pub fn encode(parts: &[&str]) -> Vec<u8> {
     resp::encode_slice(parts)
+}
+
+/// What a replica's `REPLCONF ACK <offset>` holds after its array length,
+/// to read for it: a replica with an AOF follows the offset with a
+/// `FACK`, which makes the array longer.
+pub fn ack(offset: &str) -> Vec<u8> {
+    let frame = encode(&["REPLCONF", "ACK", offset]);
+    let header = frame.iter().position(|&b| b == b'\n').unwrap() + 1;
+    frame[header..].to_vec()
 }
 
 /// The length of the complete RESP frame at the start of `buf`, if any.

@@ -707,8 +707,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     ])
     .await;
     let open = applied + encode(&["SET", "marker", "1"]).len();
-    conn.read_until(&encode(&["REPLCONF", "ACK", &open.to_string()]))
-        .await;
+    conn.read_until(&common::ack(&open.to_string())).await;
     assert_eq!(replica.call(&["GET", "one"]).await, bulk("1"));
     assert_eq!(replica.call(&["TYPE", "cut"]).await, simple("none"));
     // The AOF restart of the full resync runs while the stream is applied:

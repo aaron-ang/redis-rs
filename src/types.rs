@@ -108,6 +108,7 @@ pub enum Command {
     Unsubscribe,
     Unwatch,
     Wait,
+    WaitAof,
     Watch,
     XAdd,
     XCfgSet,
@@ -163,7 +164,10 @@ impl Command {
     /// Whether the command can wait for other clients or replicas.
     #[must_use]
     pub fn may_block(self) -> bool {
-        matches!(self, Command::BLPop | Command::Wait | Command::XRead)
+        matches!(
+            self,
+            Command::BLPop | Command::Wait | Command::WaitAof | Command::XRead
+        )
     }
 }
 

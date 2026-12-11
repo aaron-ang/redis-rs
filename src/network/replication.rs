@@ -58,6 +58,9 @@ struct Replica {
     feed: Rc<FeedState>,
     /// Last replication offset the replica acknowledged, 0 until it does.
     acked: usize,
+    /// Last replication offset the replica reported its AOF fsynced up
+    /// to, in a `FACK`: 0 until it does, and for good without an AOF.
+    aof_acked: usize,
     /// Whether its snapshot has been sent, so `WAIT` may count it.
     online: bool,
 }
@@ -834,6 +837,17 @@ impl ReplicationHub {
             .count()
     }
 
+    /// How many online replicas reported their AOF fsynced up to `offset`,
+    /// in a `FACK`, as Redis' `replicationCountAOFAcksByOffset`.
+    #[must_use]
+    pub fn num_aof_acked(&self, offset: usize) -> usize {
+        self.replicas
+            .borrow()
+            .values()
+            .filter(|replica| replica.online && replica.aof_acked >= offset)
+            .count()
+    }
+
     /// Wait until some replica acknowledges again.
     pub async fn ack_received(&self) {
         self.acked.notified().await;
@@ -952,6 +966,7 @@ impl ReplicationHub {
                 // Like Redis, which counts a replica for `WAIT` only once it
                 // acknowledges the offset.
                 acked: 0,
+                aof_acked: 0,
                 online: false,
             },
         );
@@ -1065,22 +1080,36 @@ impl ReplicationHub {
         }
     }
 
-    /// Record `REPLCONF ACK <offset>` messages from replica `id`.
+    /// Record `REPLCONF ACK <offset> [FACK <aof-offset>]` messages from
+    /// replica `id`, as Redis' `replconfCommand`: the offset it applied,
+    /// and the one its AOF is fsynced up to, if it has an AOF.
     fn record_acks(&self, id: usize, requests: &[Request]) {
-        let offsets = requests.iter().filter_map(|request| {
-            let [kind, offset] = request.args() else {
-                return None;
+        let parse = |offset: &[u8]| std::str::from_utf8(offset).ok()?.parse::<usize>().ok();
+        let mut acked = None;
+        let mut aof_acked = None;
+        for request in requests {
+            let [kind, offset, rest @ ..] = request.args() else {
+                continue;
             };
             if !kind.eq_ignore_ascii_case(b"ACK") {
-                return None;
+                continue;
             }
-            std::str::from_utf8(offset).ok()?.parse::<usize>().ok()
-        });
-        let Some(offset) = offsets.max() else {
+            let Some(offset) = parse(offset) else {
+                continue;
+            };
+            acked = acked.max(Some(offset));
+            if let [fack, offset, ..] = rest {
+                if fack.eq_ignore_ascii_case(b"FACK") {
+                    aof_acked = aof_acked.max(parse(offset));
+                }
+            }
+        }
+        let Some(offset) = acked else {
             return;
         };
         if let Some(replica) = self.replicas.borrow_mut().get_mut(&id) {
             replica.acked = replica.acked.max(offset);
+            replica.aof_acked = replica.aof_acked.max(aof_acked.unwrap_or(0));
         }
         self.acked.notify_waiters();
     }

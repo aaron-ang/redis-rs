@@ -200,6 +200,12 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     } else {
         None
     };
+    // The AOF reaches the offsets of the stream, for `WAITAOF` and `FACK`.
+    // Set before any task runs, so no write goes untracked.
+    if let Some(aof) = &config.aof {
+        let hub = Rc::clone(&config.replication);
+        aof.track_offset(move || hub.offset());
+    }
     // As Redis' serverCron: buffered AOF bytes land once the file can be
     // written again, even if no command comes to retry them. Stopped when
     // this returns or is dropped, so it writes nothing for a server gone.
@@ -963,6 +969,7 @@ impl Server {
                 Command::Unsubscribe => self.handle_unsubscribe(args)?,
                 Command::Unwatch => self.handle_unwatch().into(),
                 Command::Wait => self.handle_wait(args).await?.into(),
+                Command::WaitAof => self.handle_waitaof(args).await?.into(),
                 Command::Watch => self.handle_watch(args)?.into(),
                 Command::XAdd | Command::XTrim => {
                     let (reply, frame) = self.handle_stream_write(command, args, false)?;
@@ -2090,6 +2097,93 @@ impl Server {
         Ok(Value::Integer(count(hub)))
     }
 
+    // WAITAOF numlocal numreplicas timeout
+    async fn handle_waitaof(&mut self, args: &[Bytes]) -> Result<Value> {
+        args.exact_len(3)?;
+        // Checked in Redis' order: the arguments, then the role, then the
+        // AOF.
+        let num_local = parse_whole(&args[0]).ok_or(RedisError::InvalidInteger)?;
+        if !(0..=1).contains(&num_local) {
+            bail!("ERR value is out of range, value must between 0 and 1");
+        }
+        let num_local = usize::from(num_local == 1);
+        let num_replicas = parse_whole(&args[1])
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(RedisError::NotPositive)?;
+        let wait = args.bulk(2)?.parse::<XReadBlockType>()?;
+        if !self.config.role.is_leader() {
+            bail!(
+                "ERR WAITAOF cannot be used with replica instances. Please also note that writes \
+                 to replicas are just local and are not propagated."
+            );
+        }
+        let aof = self.config.aof.clone();
+        if num_local == 1 && aof.is_none() {
+            bail!("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
+        }
+        let hub = Rc::clone(&self.config.replication);
+        // This client's writes must be fsynced, not later ones.
+        let fsynced = FsyncedCounts {
+            aof,
+            hub,
+            target: self.log.write_offset,
+        };
+        let enough = move |fsynced: &FsyncedCounts| {
+            fsynced.local() >= num_local && fsynced.replicas() >= num_replicas
+        };
+        // Inside EXEC, as in Redis, report the counts without waiting.
+        if self.in_exec || enough(&fsynced) {
+            return Ok(fsynced.reply());
+        }
+
+        fsynced
+            .hub
+            .publish(b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
+        let satisfied = async {
+            loop {
+                // Enabled before the check, as the fsync thread may fsync
+                // in between.
+                let next_fsync = fsynced.aof.as_ref().map(|aof| aof.next_fsync());
+                tokio::pin!(next_fsync);
+                if let Some(next_fsync) = next_fsync.as_mut().as_pin_mut() {
+                    next_fsync.enable();
+                }
+                if enough(&fsynced) {
+                    return;
+                }
+                let fsync = async {
+                    match next_fsync.as_mut().as_pin_mut() {
+                        Some(next_fsync) => next_fsync.await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = fsynced.hub.ack_received() => {}
+                    () = fsync => {}
+                }
+            }
+        };
+        let waited = async {
+            match wait {
+                XReadBlockType::Wait(limit) => {
+                    let _ = timeout(limit, satisfied).await;
+                }
+                // A timeout of 0 waits forever, as in Redis.
+                XReadBlockType::WaitIndefinitely | XReadBlockType::NoWait => satisfied.await,
+            }
+        };
+        let client = Rc::clone(&self.client);
+        // Satisfied before a `CLIENT UNBLOCK` runs, the wait counts as
+        // served, as for `WAIT`.
+        let ready = fsynced.clone();
+        client.set_ready_check(Box::new(move || enough(&ready)));
+        // Unblocked, it replies as when its timeout passes.
+        unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), waited)
+            .await?
+            .done()?;
+        Ok(fsynced.reply())
+    }
+
     // XLEN key
     fn handle_xlen(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
@@ -2389,6 +2483,42 @@ fn get_key(request: &Request) -> Option<&str> {
         [key] if request.name().eq_ignore_ascii_case(b"GET") => std::str::from_utf8(key).ok(),
         _ => None,
     }
+}
+
+/// What `WAITAOF` counts: whether this server, and how many of its
+/// replicas, fsynced their AOF up to `target`.
+#[derive(Clone)]
+struct FsyncedCounts {
+    aof: Option<Rc<AofWriter>>,
+    hub: Rc<ReplicationHub>,
+    target: usize,
+}
+
+impl FsyncedCounts {
+    /// 1 if this server's AOF is fsynced up to the target. Without an AOF
+    /// it is 0, as Redis' fsynced offset is then -1.
+    fn local(&self) -> usize {
+        usize::from(
+            self.aof
+                .as_ref()
+                .is_some_and(|aof| aof.fsynced_offset() >= self.target),
+        )
+    }
+
+    fn replicas(&self) -> usize {
+        self.hub.num_aof_acked(self.target)
+    }
+
+    /// `WAITAOF`'s reply: the local count, then the replicas'.
+    fn reply(&self) -> Value {
+        let count = |n: usize| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+        Value::Array(vec![count(self.local()), count(self.replicas())])
+    }
+}
+
+/// A whole number as Redis' `string2ll` reads one.
+fn parse_whole(arg: &[u8]) -> Option<i64> {
+    std::str::from_utf8(arg).ok().and_then(string2ll)
 }
 
 /// The keys and timeout, in seconds, of `BLPOP key [key ...] timeout`.
