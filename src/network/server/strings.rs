@@ -256,20 +256,27 @@ impl<'a> StringOptions<'a> {
         Some(2)
     }
 
-    /// When the key is to expire, if an expiry was given. `name` is the
-    /// command's, for the error.
-    fn expiry(&self, name: &str, lenient: bool) -> Result<Option<SystemTime>> {
+    /// When the key is to expire, if an expiry was given, a relative one
+    /// counting from `now_ms`. `name` is the command's, for the error.
+    fn expiry(&self, name: &str, lenient: bool, now_ms: u64) -> Result<Option<SystemTime>> {
         self.expire
-            .map(|(kind, word)| expire_time(kind, word, name, lenient))
+            .map(|(kind, word)| expire_time(kind, word, name, lenient, now_ms))
             .transpose()
     }
 }
 
 /// The time `word` names, given as `kind`, as Redis'
-/// `getExpireMillisecondsOrReply` reads it. With `lenient`, the number is
-/// read as older versions did, which logged and relayed such forms as
-/// `+5`.
-fn expire_time(kind: ExpireKind, word: &[u8], name: &str, lenient: bool) -> Result<SystemTime> {
+/// `getExpireMillisecondsOrReply` reads it: a relative time counts from
+/// `now_ms`, the command's time in Unix milliseconds. With `lenient`, the
+/// number is read as older versions did, which logged and relayed such
+/// forms as `+5`.
+fn expire_time(
+    kind: ExpireKind,
+    word: &[u8],
+    name: &str,
+    lenient: bool,
+    now_ms: u64,
+) -> Result<SystemTime> {
     let n = if lenient {
         arg_str(&Bytes::copy_from_slice(word))?
             .parse::<i64>()
@@ -283,13 +290,7 @@ fn expire_time(kind: ExpireKind, word: &[u8], name: &str, lenient: bool) -> Resu
     }
     let mut ms = if kind.in_seconds() { n * 1000 } else { n };
     if kind.relative() {
-        let now = i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(i64::MAX);
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         ms = ms.checked_add(now).ok_or_else(invalid)?;
     }
     let ms = u64::try_from(ms).map_err(|_| invalid())?;
@@ -372,7 +373,8 @@ impl<'a> SetCommand<'a> {
         lenient: bool,
     ) -> Result<(Option<Arc<[u8]>>, SetOutcome)> {
         let name = self.command.to_string().to_ascii_lowercase();
-        let expiry = self.options.expiry(&name, lenient)?;
+        let now_ms = store.now_ms();
+        let expiry = self.options.expiry(&name, lenient, now_ms)?;
         // One lookup decides the command, so the key cannot expire
         // between a condition that found it and the write.
         let current = store.current(self.key);
@@ -400,7 +402,8 @@ impl<'a> SetCommand<'a> {
                 return Ok((old, SetOutcome::Aborted));
             }
         }
-        if expiry.is_some_and(|at| delete_expired && at <= SystemTime::now()) {
+        let now = UNIX_EPOCH + Duration::from_millis(now_ms);
+        if expiry.is_some_and(|at| delete_expired && at <= now) {
             let deleted = found && store.del(&[self.key]) > 0;
             return Ok((old, SetOutcome::Expired { deleted }));
         }
@@ -518,7 +521,7 @@ impl<'a> MSetEx<'a> {
     /// the keys' time to live, or `None` if `NX` or `XX` failed for any
     /// key, so none was set.
     fn run(&self, store: &Store, lenient: bool) -> Result<Option<Ttl>> {
-        let expiry = self.options.expiry("msetex", lenient)?;
+        let expiry = self.options.expiry("msetex", lenient, store.now_ms())?;
         let wanted = match self.options.condition {
             Some(Condition::Nx) => Some(false),
             Some(Condition::Xx) => Some(true),
@@ -884,6 +887,10 @@ mod tests {
     use super::super::super::request::split_requests;
     use super::*;
 
+    fn now() -> u64 {
+        Store::clock_ms().get()
+    }
+
     fn words(parts: &[&'static str]) -> Vec<Bytes> {
         parts
             .iter()
@@ -948,7 +955,7 @@ mod tests {
     #[test]
     fn expire_times_are_checked_as_redis_does() {
         let error = |kind, word: &str| {
-            expire_time(kind, word.as_bytes(), "set", false)
+            expire_time(kind, word.as_bytes(), "set", false, now())
                 .unwrap_err()
                 .to_string()
         };
@@ -977,12 +984,12 @@ mod tests {
             error(ExpireKind::Ex, "1.5"),
             "ERR value is not an integer or out of range"
         );
-        let at = expire_time(ExpireKind::ExAt, b"10", "set", false).unwrap();
+        let at = expire_time(ExpireKind::ExAt, b"10", "set", false, now()).unwrap();
         assert_eq!(at, UNIX_EPOCH + Duration::from_secs(10));
-        let at = expire_time(ExpireKind::PxAt, b"10", "set", false).unwrap();
+        let at = expire_time(ExpireKind::PxAt, b"10", "set", false, now()).unwrap();
         assert_eq!(at, UNIX_EPOCH + Duration::from_millis(10));
         // Older versions relayed what `str::parse` takes.
-        assert!(expire_time(ExpireKind::PxAt, b"+10", "set", true).is_ok());
+        assert!(expire_time(ExpireKind::PxAt, b"+10", "set", true, now()).is_ok());
     }
 
     #[test]

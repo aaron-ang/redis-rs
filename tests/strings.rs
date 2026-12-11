@@ -991,6 +991,47 @@ async fn string_writes_fail_a_watch() {
     }
 }
 
+/// In a transaction, every string write counts a relative expiry from the
+/// time `EXEC` began, as Redis' `commandTimeSnapshot`.
+#[tokio::test]
+async fn string_writes_in_a_transaction_count_from_one_time() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let mut commands: Vec<&[&str]> = vec![
+        &["MULTI"],
+        &["SET", "a", "v", "PX", "100000"],
+        &["SETEX", "b", "100", "v"],
+        &["PSETEX", "c", "100000", "v"],
+        &["MSETEX", "1", "d", "v", "PX", "100000"],
+        &["SET", "e", "v", "PX", "1"],
+    ];
+    // Enough work that the transaction takes a few milliseconds.
+    commands.extend(std::iter::repeat_n(&["MGET", "a", "b", "c", "d"][..], 2000));
+    commands.extend([
+        &["PTTL", "a"][..],
+        &["PTTL", "b"],
+        &["PTTL", "c"],
+        &["PTTL", "d"],
+        &["GET", "e"],
+        &["EXEC"],
+    ]);
+    c.send_many(&commands).await;
+    let replies = c.replies(commands.len()).await;
+    let Some(Value::Array(results)) = replies.last() else {
+        panic!("EXEC did not reply an array: {:?}", replies.last());
+    };
+    assert_eq!(
+        results[results.len() - 5..],
+        [
+            int(100_000),
+            int(100_000),
+            int(100_000),
+            int(100_000),
+            bulk("v")
+        ]
+    );
+    c.finish().await;
+}
+
 /// String commands queue in a transaction and run in order.
 #[tokio::test]
 async fn string_commands_run_in_a_transaction() {
