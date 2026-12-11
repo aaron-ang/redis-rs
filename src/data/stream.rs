@@ -2,7 +2,7 @@
 //! `ValueVariant::from_value_mut`) costs a pointer per chunk plus the last
 //! chunk, not the whole stream, as with `ListRecord`.
 
-use std::{cmp::Ordering, collections::VecDeque, fmt, str::FromStr, sync::Arc, time::SystemTime};
+use std::{cmp::Ordering, collections::VecDeque, fmt, str::FromStr, sync::Arc};
 
 use anyhow::{bail, Result};
 
@@ -88,12 +88,13 @@ impl StreamRecord {
     }
 
     /// Appends an entry with the ID `XADD` asks for, and returns the ID.
+    /// `*` dates the entry at `now_ms`, in Unix milliseconds.
     ///
     /// # Errors
     /// Returns the `XADD` errors of `generate_entry_id` and
     /// `validate_entry_id`.
-    pub fn add(&mut self, id: XAddId, values: StreamFields) -> Result<StreamEntryId> {
-        let entry_id = self.generate_entry_id(id)?;
+    pub fn add(&mut self, id: XAddId, values: StreamFields, now_ms: u64) -> Result<StreamEntryId> {
+        let entry_id = self.generate_entry_id(id, now_ms)?;
         self.validate_entry_id(entry_id)?;
 
         self.push(entry_id, values);
@@ -106,7 +107,7 @@ impl StreamRecord {
     /// Returns `InvalidStreamId`, or an error from `add`.
     #[cfg(test)]
     pub fn xadd(&mut self, id: &str, values: StreamFields) -> Result<StreamEntryId> {
-        self.add(id.parse()?, values)
+        self.add(id.parse()?, values, super::idmp::now_ms())
     }
 
     /// The stream's idempotent producers, if it ever had any.
@@ -373,8 +374,8 @@ impl StreamRecord {
         Trimmed { deleted, threshold }
     }
 
-    /// The ID an `XADD` asking for `requested` appends with: the current
-    /// time for `Auto`, the next sequence number in the millisecond for
+    /// The ID an `XADD` asking for `requested` appends with: `now_ms` for
+    /// `Auto`, the next sequence number in the millisecond for
     /// `NextIn`, or the explicit ID, which `validate_entry_id` then checks.
     ///
     /// # Errors
@@ -383,7 +384,7 @@ impl StreamRecord {
     /// possible; then `XAddIdInvalidSequence` for an `ms-*` whose
     /// millisecond is before the last ID's, or equal to it while the last
     /// sequence number is already the largest possible.
-    fn generate_entry_id(&self, requested: XAddId) -> Result<StreamEntryId> {
+    fn generate_entry_id(&self, requested: XAddId, now_ms: u64) -> Result<StreamEntryId> {
         if requested.is_zero() {
             anyhow::bail!(RedisError::XAddIdTooSmall);
         }
@@ -394,10 +395,8 @@ impl StreamRecord {
 
         match requested {
             XAddId::Auto => {
-                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-                let ts_ms = u64::try_from(now.as_millis())?;
-                if ts_ms > last.ts_ms {
-                    Ok(StreamEntryId::new(ts_ms, 0))
+                if now_ms > last.ts_ms {
+                    Ok(StreamEntryId::new(now_ms, 0))
                 } else {
                     // The clock is not past the last ID, so the new ID comes
                     // right after it, in the next millisecond if the last
