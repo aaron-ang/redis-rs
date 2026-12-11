@@ -2252,3 +2252,28 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     sub.finish().await;
     late.finish().await;
 }
+
+/// A list keeps its quicklist nodes through the snapshot of a full resync,
+/// as Redis saves each node: two packed nodes that would fit one listpack
+/// together still make a quicklist on the replica, as on the leader.
+#[tokio::test]
+async fn a_quicklist_reaches_a_replica_as_a_quicklist() {
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let (big, a, b) = ("x".repeat(9000), "a".repeat(4090), "b".repeat(4084));
+    assert_eq!(leader.call(&["RPUSH", "l", &big, &a]).await, int(2));
+    assert_eq!(leader.call(&["RPUSH", "l", &b]).await, int(3));
+    assert_eq!(leader.call(&["LPOP", "l"]).await, bulk(&big));
+    let quicklist = bulk("quicklist");
+    assert_eq!(leader.call(&["OBJECT", "ENCODING", "l"]).await, quicklist);
+
+    // Started after the writes, so it gets the list in the snapshot.
+    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    wait_for_link_status(&mut replica, "master_link_status:up").await;
+    assert_eq!(
+        replica.call(&["LRANGE", "l", "0", "-1"]).await,
+        array(vec![bulk(&a), bulk(&b)])
+    );
+    assert_eq!(replica.call(&["OBJECT", "ENCODING", "l"]).await, quicklist);
+    leader.finish().await;
+}

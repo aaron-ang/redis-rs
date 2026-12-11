@@ -1,8 +1,8 @@
 //! Writing RDB snapshots, as a leader sends to a replica on a full resync.
 //!
 //! Each value uses the simplest encoding that Redis still loads: plain
-//! strings, a list as a sequence of strings, a sorted set with binary
-//! scores, and a stream as listpack nodes. The checksum is zero, which
+//! strings, a list as quicklist nodes as Redis saves them, a sorted set
+//! with binary scores, and a stream as listpack nodes. The checksum is zero, which
 //! Redis reads as "saved without a checksum" and does not verify.
 
 use std::borrow::Borrow;
@@ -12,11 +12,13 @@ use anyhow::{Context, Result};
 
 use super::crc64::crc64;
 use super::{
-    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, RDB_VERSION, REPL_STREAM_DB, SELECTDB,
-    STREAM_ITEM_SAMEFIELDS, TYPE_LIST, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING,
+    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, QUICKLIST_NODE_PACKED,
+    QUICKLIST_NODE_PLAIN, RDB_VERSION, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS,
+    TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING,
     TYPE_ZSET_2,
 };
 use crate::data::idmp::Idmp;
+use crate::data::list::{as_integer, ListRecord};
 use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
 use crate::data::string2ll;
@@ -123,7 +125,7 @@ pub(in crate::data) fn dump(value: &Value) -> Result<Vec<u8>> {
 fn value_type(value: &Value) -> u8 {
     match value {
         Value::String(_) => TYPE_STRING,
-        Value::List(_) => TYPE_LIST,
+        Value::List(_) => TYPE_LIST_QUICKLIST_2,
         Value::SortedSet(_) => TYPE_ZSET_2,
         Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
         Value::Stream(_) => TYPE_STREAM_LISTPACKS,
@@ -134,13 +136,7 @@ fn value_type(value: &Value) -> u8 {
 fn write_value(w: &mut impl Write, value: &Value) -> Result<()> {
     match value {
         Value::String(s) => write_string(w, s),
-        Value::List(list) => {
-            write_len(w, list.len())?;
-            for item in list.iter() {
-                write_string(w, item.as_bytes())?;
-            }
-            Ok(())
-        }
+        Value::List(list) => write_list(w, list),
         Value::SortedSet(set) => write_sorted_set(w, set),
         Value::Stream(stream) => write_stream(w, stream),
     }
@@ -192,6 +188,37 @@ fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
     }
     write_len(w, bytes.len())?;
     w.write_all(bytes)?;
+    Ok(())
+}
+
+/// A list as Redis' `rdbSaveObject` saves one, as type
+/// `TYPE_LIST_QUICKLIST_2`: node by node, so the nodes, and with them
+/// `OBJECT ENCODING`, load back as they were. A packed node is a listpack
+/// of its elements; a plain node is its one element as is.
+fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
+    let nodes = list.node_layout();
+    write_len(w, nodes.len())?;
+    let mut elements = list.iter();
+    for (count, plain) in nodes {
+        if plain {
+            write_len(w, QUICKLIST_NODE_PLAIN)?;
+            let element = elements.next().context("A list node past its elements")?;
+            write_string(w, element.as_bytes())?;
+            continue;
+        }
+        write_len(w, QUICKLIST_NODE_PACKED)?;
+        let mut lp = Listpack::default();
+        for element in elements.by_ref().take(count) {
+            // As Redis' `lpAppend`, a string that reads as an integer is
+            // stored as one.
+            match as_integer(element.as_bytes()) {
+                Some(n) => lp.int(n),
+                None => lp.string(element.as_bytes()),
+            }
+        }
+        write_string(w, &lp.finish()?)?;
+    }
+    anyhow::ensure!(elements.next().is_none(), "A list longer than its nodes");
     Ok(())
 }
 
@@ -406,7 +433,7 @@ impl Listpack {
     /// Returns an error if the listpack is too large for its 32-bit size.
     fn finish(self) -> Result<Vec<u8>> {
         let total = 4 + 2 + self.body.len() + 1;
-        let size = u32::try_from(total).context("Stream node too large for a listpack")?;
+        let size = u32::try_from(total).context("Node too large for a listpack")?;
         // Past `u16::MAX - 1`, the count is 65535: "unknown, walk the list".
         let count = u16::try_from(self.count).unwrap_or(u16::MAX);
         let mut out = Vec::with_capacity(total);
@@ -533,6 +560,92 @@ mod tests {
         assert_eq!(list.len(), items.len());
         assert!(list.iter().eq(items.iter()));
         assert_eq!(list.range(120, 260), items[120..=260]);
+    }
+
+    /// A list built as Redis builds it from pushes and pops.
+    fn pushed(elements: &[String], pops: usize) -> ListRecord {
+        let mut list = ListRecord::default();
+        for element in elements {
+            list.before_push([element.as_str()]);
+            list.push_back(element.clone());
+        }
+        for _ in 0..pops {
+            list.pop_front();
+        }
+        list
+    }
+
+    /// A quicklist keeps its nodes through a snapshot, as Redis saves each
+    /// node, packed or plain: two packed nodes that would fit one listpack
+    /// together load back as two, so as a quicklist, and a plain node
+    /// stays plain. A listpack stays a listpack. As in Redis, a quicklist
+    /// of a single small packed node still loads back as a listpack.
+    #[test]
+    fn a_list_keeps_its_nodes_through_a_snapshot() {
+        let text = |n: usize| "x".repeat(n);
+        let lists = [
+            (
+                "two packed nodes",
+                pushed(&[text(9000), text(4090), text(4084)], 1),
+            ),
+            ("a plain node", pushed(&[text(10), text(9000), text(10)], 0)),
+            (
+                "integers",
+                pushed(
+                    &[
+                        "1",
+                        "-5000",
+                        "12345678901",
+                        "007",
+                        "-0",
+                        "+1",
+                        "9223372036854775808",
+                        "-9223372036854775808",
+                    ]
+                    .map(String::from),
+                    0,
+                ),
+            ),
+        ];
+        let entries: HashMap<String, Entry> = lists
+            .iter()
+            .map(|(name, list)| {
+                let entry = Entry::new(Value::List(Arc::new(list.clone())), None);
+                ((*name).to_owned(), entry)
+            })
+            .collect();
+        let loaded = round_trip(&entries);
+        for (name, list) in &lists {
+            let Value::List(back) = &loaded[*name].value else {
+                panic!("{name} is not a list")
+            };
+            assert_eq!(back.encoding(), list.encoding(), "{name}");
+            assert_eq!(back.node_layout(), list.node_layout(), "{name}");
+            assert!(back.iter().eq(list.iter()), "{name}");
+        }
+        assert_eq!(lists[0].1.encoding(), "quicklist");
+        assert_eq!(lists[2].1.encoding(), "listpack");
+    }
+
+    /// A quicklist left with one packed node that fits a listpack, as after
+    /// pushing a large element and a smaller one and popping the large one,
+    /// loads back as a listpack, as Redis 8.12 does after DEBUG RELOAD.
+    #[test]
+    fn a_quicklist_of_one_small_node_loads_as_a_listpack() {
+        let text = |n: usize| "x".repeat(n);
+        for size in [5000, 8100] {
+            let list = pushed(&[text(9000), text(size)], 1);
+            assert_eq!(list.encoding(), "quicklist", "{size}");
+            let entries = HashMap::from([(
+                "l".to_owned(),
+                Entry::new(Value::List(Arc::new(list.clone())), None),
+            )]);
+            let Value::List(back) = &round_trip(&entries)["l"].value else {
+                panic!("not a list")
+            };
+            assert_eq!(back.encoding(), "listpack", "{size}");
+            assert!(back.iter().eq(list.iter()), "{size}");
+        }
     }
 
     #[test]

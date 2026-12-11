@@ -278,6 +278,18 @@ impl ListRecord {
         self.encoding.try_listpack(LISTPACK_MAX);
     }
 
+    /// The nodes Redis would hold this list in, in order, as each one's
+    /// number of elements and whether it is plain: a listpack is one packed
+    /// node. An RDB snapshot saves the list node by node, as Redis does.
+    pub fn node_layout(&self) -> Vec<(usize, bool)> {
+        match &self.encoding {
+            Encoding::Listpack(_) => vec![(self.len, false)],
+            Encoding::Quicklist(nodes) => {
+                nodes.iter().map(|node| (node.count, node.plain)).collect()
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

@@ -30,7 +30,7 @@ const WRITES: &[&[&str]] = &[
 
 /// The type byte of each value as the snapshot writes it.
 const TYPE_STRING: u8 = 0;
-const TYPE_LIST: u8 = 1;
+const TYPE_LIST_QUICKLIST_2: u8 = 18;
 const TYPE_STREAM: u8 = 15;
 
 /// The RDB opcode that sets the next key's expiry, in milliseconds.
@@ -67,7 +67,7 @@ fn expiring_rdb(at: SystemTime) -> Vec<u8> {
     for (value_type, key) in [
         (TYPE_STREAM, b's'),
         (TYPE_STREAM, b't'),
-        (TYPE_LIST, b'l'),
+        (TYPE_LIST_QUICKLIST_2, b'l'),
         (TYPE_STRING, b'n'),
     ] {
         let record = [value_type, 1, key];
