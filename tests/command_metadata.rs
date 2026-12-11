@@ -92,9 +92,47 @@ async fn command_info_lists_implemented_subcommands() {
         array(vec![]),
         array(vec![]),
     ]);
+    // As Redis 8.12 lists them.
+    let others = vec![
+        array(vec![
+            bulk("config|help"),
+            int(2),
+            statuses(&["loading", "stale"]),
+            int(0),
+            int(0),
+            int(0),
+            statuses(&["@slow"]),
+            array(vec![]),
+            array(vec![]),
+            array(vec![]),
+        ]),
+        array(vec![
+            bulk("config|set"),
+            int(-4),
+            statuses(&["admin", "noscript", "loading", "stale"]),
+            int(0),
+            int(0),
+            int(0),
+            statuses(&["@admin", "@slow", "@dangerous"]),
+            bulks(&["request_policy:all_nodes", "response_policy:all_succeeded"]),
+            array(vec![]),
+            array(vec![]),
+        ]),
+    ];
     assert_eq!(
-        c.call(&["COMMAND", "INFO", "config", "CONFIG|GET", "config|set"])
+        c.call(&["COMMAND", "INFO", "config|help", "config|set"])
             .await,
+        array(others.clone())
+    );
+    assert_eq!(
+        c.call(&[
+            "COMMAND",
+            "INFO",
+            "config",
+            "CONFIG|GET",
+            "config|resetstat"
+        ])
+        .await,
         array(vec![
             array(vec![
                 bulk("config"),
@@ -106,7 +144,7 @@ async fn command_info_lists_implemented_subcommands() {
                 statuses(&["@slow"]),
                 array(vec![]),
                 array(vec![]),
-                array(vec![config_get.clone()]),
+                array(std::iter::once(config_get.clone()).chain(others).collect()),
             ]),
             config_get,
             // Redis has it, but it is not implemented here.
@@ -186,7 +224,9 @@ async fn command_docs_shows_history_and_nested_arguments() {
         panic!("no subcommands");
     };
     assert_eq!(subcommands[0], bulk("config|get"));
-    assert_eq!(subcommands.len(), 2);
+    assert_eq!(subcommands[2], bulk("config|help"));
+    assert_eq!(subcommands[4], bulk("config|set"));
+    assert_eq!(subcommands.len(), 6);
     c.finish().await;
 }
 

@@ -477,6 +477,7 @@ dependencies = [
  "futures",
  "hashbrown",
  "itoa",
+ "libc",
  "ordered-float",
  "resp",
  "sha2",
