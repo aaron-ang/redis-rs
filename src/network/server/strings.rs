@@ -1056,7 +1056,7 @@ struct LcsOptions {
     len: bool,
     idx: bool,
     with_match_len: bool,
-    min_match_len: usize,
+    min_match_len: u64,
 }
 
 impl LcsOptions {
@@ -1074,7 +1074,7 @@ impl LcsOptions {
             } else if is_option(word, b"minmatchlen") && i + 1 < words.len() {
                 // As Redis, a negative length counts as 0.
                 let n = integer_arg(&words[i + 1])?;
-                options.min_match_len = usize::try_from(n).unwrap_or(0);
+                options.min_match_len = u64::try_from(n).unwrap_or(0);
                 i += 1;
             } else {
                 bail!(RedisError::SyntaxError);
@@ -1122,6 +1122,10 @@ pub(super) fn lcs(store: &Store, args: &[Bytes], max_table: usize) -> Result<Val
     if cells.saturating_mul(std::mem::size_of::<u32>()) > max_table {
         bail!("ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
     }
+    // With an empty string the result is known: skip building the table.
+    if a.is_empty() || b.is_empty() {
+        return Ok(lcs_reply(&options, 0, Vec::new(), Vec::new()));
+    }
     let mut table: Vec<u32> = Vec::new();
     table
         .try_reserve_exact(cells)
@@ -1142,15 +1146,24 @@ pub(super) fn lcs(store: &Store, args: &[Bytes], max_table: usize) -> Result<Val
         return Ok(Value::Integer(total));
     }
     let (common, matches) = lcs_walk(&a, &b, &table, &options);
-    if options.idx {
-        return Ok(Value::Array(vec![
+    Ok(lcs_reply(&options, total, common, matches))
+}
+
+/// The `LCS` reply the options ask for: the length, the matches with `IDX`,
+/// or the common subsequence.
+fn lcs_reply(options: &LcsOptions, total: i64, common: Vec<u8>, matches: Vec<Value>) -> Value {
+    if options.len {
+        Value::Integer(total)
+    } else if options.idx {
+        Value::Array(vec![
             Value::Bulk("matches".into()),
             Value::Array(matches),
             Value::Bulk("len".into()),
             Value::Integer(total),
-        ]));
+        ])
+    } else {
+        Value::BufBulk(common)
     }
-    Ok(Value::BufBulk(common))
 }
 
 /// Walk `table` back from its end, as Redis does: the common subsequence,
@@ -1196,7 +1209,7 @@ fn lcs_walk(a: &[u8], b: &[u8], table: &[u32], options: &LcsOptions) -> (Vec<u8>
         }
         if let Some((a_start, a_end, b_start, b_end)) = range.take() {
             let len = a_end - a_start + 1;
-            if options.idx && len >= options.min_match_len {
+            if options.idx && u64::try_from(len).unwrap_or(u64::MAX) >= options.min_match_len {
                 let mut entry = vec![
                     Value::Array(vec![int(a_start), int(a_end)]),
                     Value::Array(vec![int(b_start), int(b_end)]),

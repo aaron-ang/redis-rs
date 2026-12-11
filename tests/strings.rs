@@ -1061,6 +1061,7 @@ async fn lcs_errors_and_missing_keys_reply_as_redis() {
         (&["LCS", "a", "b", "FOO"], err("ERR syntax error")),
         (&["LCS", "a", "b", "MINMATCHLEN"], err("ERR syntax error")),
         (&["LCS", "a", "missing"], bulk("")),
+        (&["LCS", "missing", "a", "LEN"], int(0)),
         (
             &["LCS", "missing", "missing2", "IDX"],
             array(vec![bulk("matches"), array(vec![]), bulk("len"), int(0)]),
@@ -1381,6 +1382,8 @@ async fn getex_and_float_writes_propagate_as_redis() {
         &["increx", "x", "pxat", "1"],
         &["increx", "nx", "pxat", "1"],
         &["increx", "y", "exat", "4102444801"],
+        // A last write as received: any extra frame above shifts it.
+        &["set", "end", "v"],
     ];
     for command in commands {
         c.call(command).await;
@@ -1401,6 +1404,7 @@ async fn getex_and_float_writes_propagate_as_redis() {
         &["SET", "x", "5", "KEEPTTL"],
         &["DEL", "x"],
         &["SET", "y", "1", "PXAT", "4102444801000"],
+        &["set", "end", "v"],
     ];
     let mut frames = Vec::new();
     for frame in expected {
@@ -1888,6 +1892,8 @@ fn replay_reads_every_set_option() {
         // Redis never logs these as received, but runs them from an AOF.
         &["INCRBYFLOAT", "f", "1.5"],
         &["INCREX", "x", "BYINT", "2", "PXAT", "1"],
+        // The next command still sees the value with a past deadline.
+        &["PERSIST", "x"],
         &["GETEX", "a", "PERSIST"],
     ] {
         log.extend(encode(command));
@@ -1918,6 +1924,7 @@ fn replay_reads_every_set_option() {
     assert_eq!(get("e").as_deref(), Some(&b"v"[..]));
     assert_eq!(get("n").as_deref(), Some(&b"2"[..]));
     assert_eq!(get("f").as_deref(), Some(&b"1.5"[..]));
-    assert_eq!(get("x"), None);
+    assert_eq!(get("x").as_deref(), Some(&b"2"[..]));
+    assert_eq!(store.expiry("x"), Some(None));
     assert_eq!(store.expiry("a"), Some(None));
 }
