@@ -478,7 +478,8 @@ struct InFlight {
     changed_at: u64,
     /// Where the elements put back at its head stand in the order of the
     /// pops from it, ascending, so the next one put back goes in its place
-    /// among them. Any change to the list ends the run.
+    /// among them. Any change to the list outside serving, or its drop on
+    /// expiry, ends the run.
     runs: VecDeque<u64>,
 }
 
@@ -653,7 +654,8 @@ pub struct Store {
     /// The ID of the next blocked `BLPOP`.
     next_list_wait: Cell<u64>,
     /// Counts changes to the keyspace, except those made in serving
-    /// blocked `BLPOP`s, while `serving` is set: an element popped for a
+    /// blocked `BLPOP`s, while `serving` is set, other than keys dropped on
+    /// expiry: an element popped for a
     /// waiter is put back only if its list has not changed since (see
     /// [`InFlight::changed_at`]).
     changes: Cell<u64>,
@@ -1041,9 +1043,14 @@ impl Store {
     /// Count a change to `key` against the elements popped from it for
     /// waiters (see [`InFlight::changed_at`]).
     fn list_changed(&self, key: &str) {
-        if self.serving.get() {
-            return;
+        if !self.serving.get() {
+            self.list_replaced(key);
         }
+    }
+
+    /// [`Store::list_changed`], even while serving: the elements popped
+    /// from `key` before stay popped.
+    fn list_replaced(&self, key: &str) {
         if let Some(list) = self.in_flight.borrow_mut().get_mut(key) {
             list.changed_at = self.changes.get();
             list.runs.clear();
@@ -1399,10 +1406,11 @@ impl Store {
     /// Record that `key` was dropped because it had expired. Its watches
     /// see it gone even if a write put a new value in its place, as Redis
     /// deletes the key before the write recreates it. An element popped
-    /// from it for a waiter stays popped.
+    /// from it for a waiter stays popped, even if the drop happens while
+    /// serving `BLPOP`s, as Redis has propagated its `DEL`.
     pub(super) fn expired_dropped(&self, key: &str) {
-        self.changed();
-        self.list_changed(key);
+        self.changes.set(self.changes.get() + 1);
+        self.list_replaced(key);
         self.touch_watchers(key, true);
         self.list_pending();
         let mut lists = self.list_effects.borrow_mut();
@@ -4031,6 +4039,26 @@ mod tests {
         assert_eq!(store.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
         store.set_command_time(None);
         drop(waiter);
+        assert!(!store.entries.borrow().contains_key("k"));
+    }
+
+    /// The same when the list is dropped by another element's return, as
+    /// it is served: the next waiter dropped does not revive it.
+    #[tokio::test]
+    async fn an_expiry_drop_while_returning_makes_other_returns_final() {
+        let at = NonZeroU64::new(u64::MAX >> 1).unwrap();
+        let store = Store::default();
+        let first = pending_pop(&store, &["k"]).await;
+        let second = pending_pop(&store, &["k"]).await;
+        store.rpush("k", &["a", "b", "c"]).unwrap();
+        store.entries.borrow_mut().get_mut("k").unwrap().expiry = Some(at);
+        store.serve_blocked_lists();
+        store.set_command_time(at.checked_add(1));
+        // Putting `a` back finds the list expired, and drops it.
+        drop(first);
+        assert!(!store.entries.borrow().contains_key("k"));
+        store.set_command_time(None);
+        drop(second);
         assert!(!store.entries.borrow().contains_key("k"));
     }
 
