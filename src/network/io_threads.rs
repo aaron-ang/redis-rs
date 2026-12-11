@@ -613,7 +613,9 @@ impl ClientConn {
     }
 
     /// A handle that does what [`abort`](Self::abort) does, for use where
-    /// the connection is not at hand.
+    /// the connection is not at hand. The abort is sent to the I/O thread
+    /// at once, not with the next flush, so the thread stops writing as
+    /// soon as it reads it.
     pub fn abort_handle(&self) -> Box<dyn Fn()> {
         match self {
             ClientConn::Direct(_) => Box::new(|| {}),
@@ -623,6 +625,7 @@ impl ClientConn {
                 Box::new(move || {
                     if !batches.closed.get() {
                         link.outbox.push(ToIo::Abort(id));
+                        link.outbox.send();
                     }
                 })
             }
