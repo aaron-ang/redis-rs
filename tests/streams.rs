@@ -1106,3 +1106,34 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
     reader.finish().await;
     writer.finish().await;
 }
+
+/// As in Redis, where `streamNextID` reads `commandTimeSnapshot`, every
+/// `XADD *` in a transaction dates its entry at the transaction's time, so
+/// the later ones take the next sequence numbers in that millisecond.
+#[tokio::test]
+async fn xadd_in_a_transaction_dates_its_entries_at_one_time() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    // Keys for the filler to list, so the transaction takes a few
+    // milliseconds.
+    let fill: Vec<String> = (0..2000).map(|i| format!("fill{i}")).collect();
+    let sets: Vec<Vec<&str>> = fill.iter().map(|key| vec!["SET", key, "v"]).collect();
+    let sets: Vec<&[&str]> = sets.iter().map(Vec::as_slice).collect();
+    c.send_many(&sets).await;
+    c.replies(sets.len()).await;
+
+    let filler = 100;
+    let mut commands: Vec<&[&str]> = vec![&["MULTI"], &["XADD", "s", "*", "f", "v"]];
+    commands.extend(std::iter::repeat_n(&["KEYS", "*"][..], filler));
+    commands.extend([&["XADD", "s", "*", "f", "v"][..], &["EXEC"]]);
+    c.send_many(&commands).await;
+    let replies = c.replies(commands.len()).await;
+    let Some(Value::Array(results)) = replies.last() else {
+        panic!("EXEC did not reply an array: {:?}", replies.last());
+    };
+    let (Value::Bulk(first), Value::Bulk(last)) = (&results[0], &results[filler + 1]) else {
+        panic!("XADD did not reply IDs: {results:?}");
+    };
+    let ms = first.strip_suffix("-0").expect("a new millisecond");
+    assert_eq!(*last, format!("{ms}-1"));
+}
