@@ -1112,20 +1112,22 @@ impl Store {
         };
         self.list_pending();
         self.while_serving(|| {
-            let mut recreated = None;
+            let mut recreated = false;
             // The elements a change still open already holds need no copy.
             let open = self.open_return(key);
             let from = open.map_or(0, |len| len.min(at));
             let ahead = if at == 0 {
+                // Created only if absent: a list present, even one that
+                // expires as it is looked up, is only pushed to.
                 let now = self.now_ms();
                 let live = served.expiry.is_none_or(|expiry| expiry.get() >= now);
                 let absent = !self.entries.borrow().contains_key(key);
-                let pushed = self.push_front(key, value.clone(), live);
+                let pushed = self.push_front(key, value.clone(), absent && live);
                 if pushed && absent {
                     if let Some(entry) = self.entries.borrow_mut().get_mut(key) {
                         entry.expiry = served.expiry;
                     }
-                    recreated = served.expiry;
+                    recreated = true;
                 }
                 pushed.then(Vec::new)
             } else {
@@ -1157,9 +1159,24 @@ impl Store {
             if let Some(list) = self.in_flight.borrow_mut().get_mut(key) {
                 list.runs.insert(at, served.pop);
             }
+            // A change that creates the list, or replaces elements, which
+            // may be all it holds, sends its expiry too.
+            let current = self
+                .entries
+                .borrow()
+                .get(key)
+                .and_then(|entry| entry.expiry);
             let mut lists = self.list_effects.borrow_mut();
             match (open, lists.effects.last_mut()) {
-                (Some(len), Some(ListEffect::Returned { replaced, head, .. })) => {
+                (
+                    Some(len),
+                    Some(ListEffect::Returned {
+                        replaced,
+                        head,
+                        expiry,
+                        ..
+                    }),
+                ) => {
                     if at <= len {
                         head.insert(at, value);
                     } else {
@@ -1168,13 +1185,14 @@ impl Store {
                         *replaced += at - len;
                         head.extend(ahead);
                         head.push_back(value);
+                        *expiry = current;
                     }
                 }
                 _ => lists.effects.push(ListEffect::Returned {
                     key: key.to_owned(),
                     replaced: at,
                     head: ahead.into_iter().chain([value]).collect(),
-                    expiry: recreated,
+                    expiry: if recreated || at > 0 { current } else { None },
                 }),
             }
             drop(lists);
@@ -3980,15 +3998,48 @@ mod tests {
                 store.set_command_time(far.checked_add(1));
             }
             drop(waiter);
-            assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{what}");
-            replay(&replica, &store.take_list_effects().effects);
+            let effects = store.take_list_effects().effects;
+            replay(&replica, &effects);
             if expired {
+                // Not created again at all, so nothing goes back.
+                assert!(!store.entries.borrow().contains_key("k"), "{what}");
+                assert_eq!(effects, [ListEffect::Popped("k".into())], "{what}");
+                assert!(!replica.entries.borrow().contains_key("k"), "{what}");
                 continue;
             }
+            assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{what}");
             assert_eq!(expiry_of(&store, "k"), Some(far), "{what}");
             assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected, "{what}");
             assert_eq!(expiry_of(&replica, "k"), Some(far), "{what}");
         }
+    }
+
+    /// Two waiters empty a list with an expiry. The first drops, and its
+    /// change creating the list again is taken; then the second drops, and
+    /// its element goes behind the first, so its change replaces the whole
+    /// list on a replica. Both changes send the expiry, so the replica
+    /// keeps it after each.
+    #[tokio::test]
+    async fn a_change_replacing_a_whole_list_sends_its_expiry() {
+        let far = NonZeroU64::new(u64::MAX >> 1).unwrap();
+        let store = Store::default();
+        let replica = Store::default();
+        let first = pending_pop(&store, &["k"]).await;
+        let second = pending_pop(&store, &["k"]).await;
+        for store in [&store, &replica] {
+            store.rpush("k", &["a", "b"]).unwrap();
+            store.entries.borrow_mut().get_mut("k").unwrap().expiry = Some(far);
+        }
+        store.serve_blocked_lists();
+        replay(&replica, &store.take_list_effects().effects);
+        for (waiter, expected) in [(first, &["a"][..]), (second, &["a", "b"])] {
+            drop(waiter);
+            replay(&replica, &store.take_list_effects().effects);
+            assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected);
+            assert_eq!(expiry_of(&replica, "k"), Some(far), "{expected:?}");
+        }
+        assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+        assert_eq!(expiry_of(&store, "k"), Some(far));
     }
 
     /// A key that no longer holds a list serves no one, and the waiter is

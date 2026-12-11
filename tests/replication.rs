@@ -985,6 +985,25 @@ async fn the_element_of_a_gone_client_goes_back_with_its_lists_expiry() {
             assert!((1..=100_000).contains(&ttl), "{ttl}");
         }
     }
+    if io_threads <= 1 {
+        // It was served, and went back with the list's expiry.
+        let aof = sink.bytes.lock().unwrap().clone();
+        let find = |from: usize, bytes: &[u8]| {
+            aof[from..]
+                .windows(bytes.len())
+                .position(|w| w == bytes)
+                .map_or_else(
+                    || panic!("{}", String::from_utf8_lossy(&aof)),
+                    |at| from + at + bytes.len(),
+                )
+        };
+        let popped = find(0, &encode(&["LPOP", "k"]));
+        // Other writes may come between, then a `PEXPIREAT k` of some time.
+        let mut returned = encode(&["MULTI"]);
+        returned.extend(encode(&["LPUSH", "k", "a"]));
+        returned.extend(b"*3\r\n$9\r\nPEXPIREAT\r\n$1\r\nk\r\n");
+        find(popped, &returned);
+    }
     for client in [writer, pusher, other, replica] {
         client.finish().await;
     }
