@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
-use crate::data::Store;
+use crate::data::{SortSource, Store};
 use crate::types::RedisError;
 
 use super::args::{is_option, Args};
@@ -251,7 +251,7 @@ enum Weight<'a> {
 fn weights<'a>(
     store: &Store,
     options: &SortOptions,
-    elements: &'a [String],
+    elements: &[&'a str],
 ) -> Result<Vec<Weight<'a>>> {
     let mut conversion_error = false;
     let weights = elements
@@ -308,13 +308,13 @@ fn limit_range(limit: Option<(i64, i64)>, len: usize) -> std::ops::Range<usize> 
 }
 
 /// The elements of `elements` that `LIMIT` selects once sorted by their
-/// weights, as Redis' `sortCompare`: ties of scores fall back to the
+/// weights, still borrowed, so only those are copied for the reply, as Redis' `sortCompare`: ties of scores fall back to the
 /// elements' bytes, and `DESC` reverses the whole order. `ALPHA` compares
 /// bytes; Redis does too with `STORE`, but otherwise uses `strcoll`, which
 /// orders the same only in the C locale.
-fn sort(store: &Store, options: &SortOptions, elements: Vec<String>) -> Result<Vec<String>> {
+fn sort<'a>(store: &Store, options: &SortOptions, elements: &[&'a str]) -> Result<Vec<&'a str>> {
     let range = limit_range(options.limit, elements.len());
-    let weights = weights(store, options, &elements)?;
+    let weights = weights(store, options, elements)?;
     let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by(|&a, &b| {
         let by_element = || elements[a].as_bytes().cmp(elements[b].as_bytes());
@@ -336,13 +336,7 @@ fn sort(store: &Store, options: &SortOptions, elements: Vec<String>) -> Result<V
             cmp
         }
     });
-    // The weights borrow the elements.
-    drop(weights);
-    let mut slots: Vec<Option<String>> = elements.into_iter().map(Some).collect();
-    Ok(order[range]
-        .iter()
-        .filter_map(|&i| slots[i].take())
-        .collect())
+    Ok(order[range].iter().map(|&i| elements[i]).collect())
 }
 
 /// The reply of `SORT`, and whether it changed the store, which only
@@ -362,7 +356,8 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
     let options = sort_options(&args[1..], readonly)?;
     // A `BY` with no `*` names no key, so there is nothing to sort by.
     let dontsort = options.by.is_some_and(|by| !c_str(by).contains(&b'*'));
-    let mut elements = store.sort_elements(key)?.unwrap_or_default();
+    let source = store.sort_source(key)?;
+    let mut elements = source.as_ref().map_or_default(SortSource::elements);
 
     if dontsort {
         // Lists and sorted sets keep their order, reversed by `DESC`.
@@ -373,14 +368,14 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
         elements.truncate(range.end);
         elements.drain(..range.start);
     } else {
-        elements = sort(store, &options, elements)?;
+        elements = sort(store, &options, &elements)?;
     }
 
     let Some(destination) = options.store else {
         let mut reply = Vec::with_capacity(elements.len() * options.gets.len().max(1));
         for element in &elements {
             if options.gets.is_empty() {
-                reply.push(Value::Bulk(element.clone()));
+                reply.push(Value::Bulk((*element).to_owned()));
             }
             for get in &options.gets {
                 reply.push(match lookup(store, get, element) {
@@ -396,7 +391,7 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
     };
 
     let stored = if options.gets.is_empty() {
-        elements
+        elements.iter().map(|&element| element.to_owned()).collect()
     } else {
         let mut stored = Vec::with_capacity(elements.len() * options.gets.len());
         for element in &elements {
@@ -415,6 +410,10 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
         }
         stored
     };
+    // Let go of the sorted key before it may be replaced, so the store,
+    // not this, drops its value, freeing a large one in the background.
+    drop(elements);
+    drop(source);
     let len = i64::try_from(stored.len()).unwrap_or(i64::MAX);
     let dirty = if stored.is_empty() {
         store.del(&[destination]) > 0
@@ -441,7 +440,7 @@ mod tests {
         let store = dbs.db(0);
         let value: Arc<[u8]> = Arc::from(&b"a weight of many bytes"[..]);
         store.set("w_x", Arc::clone(&value), None);
-        let elements = vec!["x".to_owned(), "y".to_owned()];
+        let elements = ["x", "y"];
         let options = SortOptions {
             alpha: true,
             by: Some(b"w_*"),
@@ -453,6 +452,42 @@ mod tests {
         };
         assert!(Arc::ptr_eq(shared, &value));
         assert!(matches!(weights[1], Weight::By(None)));
+    }
+
+    /// Sorting borrows the elements of the list or sorted set in place,
+    /// as Redis sorts its elements' shared objects: what `LIMIT` selects
+    /// is the stored strings themselves, so no element is copied before
+    /// the reply copies those.
+    #[test]
+    fn sorting_borrows_the_stored_elements() {
+        let dbs = crate::data::Databases::default();
+        let store = dbs.db(0);
+        store.rpush("l", &["3", "1", "2"]).unwrap();
+        store
+            .zadd("z", &[(3.0, "c"), (1.0, "a"), (2.0, "b")])
+            .unwrap();
+        // The greatest element: "3" is first in the list, "c" last in the
+        // sorted set.
+        for (key, alpha, greatest) in [("l", false, 0), ("z", true, 2)] {
+            let source = store.sort_source(key).unwrap().unwrap();
+            let elements = source.elements();
+            let options = SortOptions {
+                alpha,
+                limit: Some((0, 1)),
+                desc: true,
+                ..SortOptions::default()
+            };
+            let sorted = sort(store, &options, &elements).unwrap();
+            assert_eq!(sorted.len(), 1, "{key}");
+            // A second, independent read of the source yields the same
+            // bytes: copies would sit at a new address each time.
+            let stored = source.elements()[greatest];
+            assert!(std::ptr::eq(sorted[0], stored), "{key}");
+            if let SortSource::List(list) = &source {
+                let stored = list.iter().next().unwrap();
+                assert!(std::ptr::eq(sorted[0], stored.as_str()));
+            }
+        }
     }
 
     #[test]

@@ -7,21 +7,22 @@ use anyhow::{bail, Result};
 
 use super::db::{Store, Value};
 use super::list::ListRecord;
+use super::sorted_set::SortedSetRecord;
 use crate::types::RedisError;
 
 impl Store {
-    /// The elements of the list or sorted set at `key`, in their native
-    /// order, or `None` if the key is absent or has expired.
+    /// The list or sorted set at `key`, shared rather than copied, or
+    /// `None` if the key is absent or has expired.
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
-    pub fn sort_elements(&self, key: &str) -> Result<Option<Vec<String>>> {
+    pub fn sort_source(&self, key: &str) -> Result<Option<SortSource>> {
         let Some(entry) = self.live(key) else {
             return Ok(None);
         };
         match &entry.value {
-            Value::List(list) => Ok(Some(list.iter().cloned().collect())),
-            Value::SortedSet(sorted_set) => Ok(Some(sorted_set.range(0, -1))),
+            Value::List(list) => Ok(Some(SortSource::List(Arc::clone(list)))),
+            Value::SortedSet(sorted_set) => Ok(Some(SortSource::SortedSet(Arc::clone(sorted_set)))),
             _ => bail!(RedisError::WrongType),
         }
     }
@@ -42,5 +43,24 @@ impl Store {
     pub fn sort_store(&self, key: &str, elements: Vec<String>) {
         let list: ListRecord = elements.into_iter().collect();
         self.restore(key, Value::List(Arc::new(list)), None, None);
+    }
+}
+
+/// The list or sorted set `SORT` reads, held as Redis holds its elements'
+/// objects while it sorts them: shared, so sorting borrows the elements
+/// and only those `LIMIT` selects are copied.
+pub enum SortSource {
+    List(Arc<ListRecord>),
+    SortedSet(Arc<SortedSetRecord>),
+}
+
+impl SortSource {
+    /// The elements, in their native order.
+    #[must_use]
+    pub fn elements(&self) -> Vec<&str> {
+        match self {
+            Self::List(list) => list.iter().map(String::as_str).collect(),
+            Self::SortedSet(sorted_set) => sorted_set.members().collect(),
+        }
     }
 }
