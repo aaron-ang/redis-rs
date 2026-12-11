@@ -180,7 +180,8 @@ pub struct Server {
     in_exec: bool,
     /// The commands the current request ran, for `tot-cmds`: as Redis
     /// counts in `call`, not one refused before it runs, nor one queued
-    /// in `MULTI`, but each that `EXEC` runs as well as the `EXEC`.
+    /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
+    /// each command in it is added to the client as it ends.
     ran: usize,
     /// The connection is to close without another reply: the client closed
     /// it while a command waited, or it queued more than the query buffer

@@ -256,7 +256,8 @@ impl Client {
     }
 
     /// The request is done, having run `ran` commands: none if it was
-    /// refused or queued, more if it was an `EXEC`.
+    /// refused or queued, one otherwise. The commands an `EXEC` runs are
+    /// counted as each ends, with `count_commands`.
     pub fn end_command(&self, ran: usize) {
         self.argv_mem.set(0);
         self.count_commands(ran);
