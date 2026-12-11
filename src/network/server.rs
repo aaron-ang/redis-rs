@@ -2549,6 +2549,7 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             key,
             replaced,
             head,
+            expiry,
         } => {
             // Replicas hold the same list: the elements replaced come off
             // its head and go back with those put back among them. `LPUSH`
@@ -2559,18 +2560,27 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
                 .map(|part| Value::Bulk(part.to_owned()))
                 .collect();
             let push = Value::Array(push).encode();
-            if *replaced == 0 {
+            if *replaced == 0 && expiry.is_none() {
                 return push;
             }
             // Inside `MULTI` and `EXEC`, as Redis wraps what must apply as
-            // one: an AOF cut between the two is reverted on load, rather
-            // than losing the elements replaced.
-            let pop = ["LPOP", key, &replaced.to_string()]
-                .map(|part| Value::Bulk(part.to_owned()))
-                .into();
+            // one: an AOF cut between them is reverted on load, rather than
+            // losing the elements replaced, or keeping a list created again
+            // without its expiry.
             let mut frame = Value::Array(vec![Value::Bulk("MULTI".into())]).encode();
-            frame.extend(Value::Array(pop).encode());
+            if *replaced > 0 {
+                let pop = ["LPOP", key, &replaced.to_string()]
+                    .map(|part| Value::Bulk(part.to_owned()))
+                    .into();
+                frame.extend(Value::Array(pop).encode());
+            }
             frame.extend(push);
+            if let Some(expiry) = expiry {
+                let expire = ["PEXPIREAT", key, &expiry.to_string()]
+                    .map(|part| Value::Bulk(part.to_owned()))
+                    .into();
+                frame.extend(Value::Array(expire).encode());
+            }
             frame.extend(Value::Array(vec![Value::Bulk("EXEC".into())]).encode());
             frame
         }
@@ -3626,6 +3636,7 @@ mod tests {
             key: "k".into(),
             replaced: 0,
             head: head.iter().map(|&e| e.to_owned()).collect::<VecDeque<_>>(),
+            expiry: None,
         }
     }
 
@@ -3667,6 +3678,28 @@ mod tests {
         assert_eq!(
             changes.frame,
             [resp(&["DEL", "k"]), resp(&["DEL", "y"])].concat()
+        );
+    }
+
+    /// A list created again by an element put back gets its expiry back
+    /// in the same transaction as the push.
+    #[test]
+    fn a_list_created_again_is_sent_with_its_expiry() {
+        let effect = ListEffect::Returned {
+            key: "k".into(),
+            replaced: 0,
+            head: ["b", "a"].map(String::from).into(),
+            expiry: std::num::NonZeroU64::new(1234),
+        };
+        let expected = [
+            resp(&["MULTI"]),
+            resp(&["LPUSH", "k", "a", "b"]),
+            resp(&["PEXPIREAT", "k", "1234"]),
+            resp(&["EXEC"]),
+        ];
+        assert_eq!(
+            String::from_utf8_lossy(&list_effect_frame(&effect)),
+            String::from_utf8_lossy(&expected.concat())
         );
     }
 }
