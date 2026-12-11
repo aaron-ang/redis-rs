@@ -11,7 +11,7 @@ use super::connection_commands::{may_replicate, no_reply, parse_ll, valid_name};
 use super::{ClientMode, Response, Server, StoreCommands};
 use crate::network::args::is_option;
 use crate::network::clients::flag;
-use crate::network::pubsub::{Monitor, Subscriber};
+use crate::network::pubsub::{Monitor, PubSub, Subscriber};
 use crate::network::request::Request;
 use crate::types::Command;
 
@@ -99,29 +99,47 @@ impl Server {
     pub(super) fn feed_monitors(&self, command: Command, request: &Request) {
         // Its own line, too, is dropped while its output is.
         self.mute_monitor();
-        let pubsub = &self.config.pubsub;
-        if !pubsub.monitored() {
-            return;
-        }
-        let args = request.args();
-        let spec = command.spec();
-        let spec = args
-            .first()
-            .and_then(|name| spec.subcommand(name))
-            .unwrap_or(spec);
-        if spec.has_flag("admin") || spec.has_flag("skip_monitor") {
-            return;
-        }
-        let line = monitor_line(
-            SystemTime::now(),
+        feed(
+            &self.config.pubsub,
             self.db_index(),
             &self.client.peer().addr,
-            request.name(),
-            args,
-            &redacted(command, args),
+            command,
+            request,
         );
-        pubsub.feed_monitors(&line);
     }
+}
+
+/// Show `request`, a `command` that the client at `addr` ran, to every
+/// monitor in `pubsub`, with `db`, the database selected after it, unless
+/// the command is administrative or one Redis does not show.
+pub(in crate::network) fn feed(
+    pubsub: &PubSub,
+    db: usize,
+    addr: &str,
+    command: Command,
+    request: &Request,
+) {
+    if !pubsub.monitored() {
+        return;
+    }
+    let args = request.args();
+    let spec = command.spec();
+    let spec = args
+        .first()
+        .and_then(|name| spec.subcommand(name))
+        .unwrap_or(spec);
+    if spec.has_flag("admin") || spec.has_flag("skip_monitor") {
+        return;
+    }
+    let line = monitor_line(
+        SystemTime::now(),
+        db,
+        addr,
+        request.name(),
+        args,
+        &redacted(command, args),
+    );
+    pubsub.feed_monitors(&line);
 }
 
 /// The line a monitor shows for a command: when it ran, the database and

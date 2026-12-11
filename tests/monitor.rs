@@ -5,7 +5,13 @@ mod common;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
+use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
+use tokio::net::TcpListener;
+
+const RDB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/redis-8.12-all-types.rdb"
+));
 
 /// A new client in `MONITOR` mode.
 async fn monitor(port: u16) -> Client {
@@ -573,5 +579,79 @@ async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
         format!("[0 {from}] \"SUBSCRIBE\" \"ch\"")
     );
     assert_eq!(monitor.call(&["RESET"]).await, simple("RESET"));
+    monitor.finish().await;
+}
+
+/// A replica's monitors see the commands it applies from its leader's
+/// stream, from the leader's address, as a Redis 8.12 replica shows its
+/// master client's: those that run, in the order they run, but not
+/// `REPLCONF`, nor those refused before they run.
+#[tokio::test]
+async fn a_replica_shows_the_commands_it_applies_from_its_leader() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let from = leader.local_addr().unwrap().to_string();
+    let port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), leader.accept());
+    let mut conn = Client::from(accepted.await.expect("the replica connects").unwrap().0);
+    let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
+    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    burst.extend(RDB);
+    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.raw_write(&burst).await;
+    conn.read_until(&common::ack("100")).await;
+
+    let mut monitor = monitor(port).await;
+    let stream: &[&[&str]] = &[
+        &["PING"],
+        &["SET", "k", "v"],
+        &["SELECT", "2"],
+        &["SELECT", "99"],
+        &["SET", "a", "b"],
+        &["MULTI"],
+        &["SET", "x", "1"],
+        &["INCR", "x"],
+        &["EXEC"],
+        &["REPLCONF", "GETACK", "*"],
+        &["NOSUCH"],
+        &["GET"],
+        &["MULTI"],
+        &["NOSUCH"],
+        &["SET", "y", "1"],
+        &["EXEC"],
+        &["EXEC", "x"],
+        &["DISCARD"],
+        &["MULTI"],
+        &["WATCH", "k"],
+        &["MULTI"],
+        &["GET"],
+        &["EXEC", "x"],
+        &["AUTH", "pw"],
+        &["ECHO", "done"],
+    ];
+    let bytes: Vec<u8> = stream.iter().flat_map(|command| encode(command)).collect();
+    conn.raw_write(&bytes).await;
+    for line in [
+        "[0 {}] \"PING\"",
+        "[0 {}] \"SET\" \"k\" \"v\"",
+        "[2 {}] \"SELECT\" \"2\"",
+        "[2 {}] \"SELECT\" \"99\"",
+        "[2 {}] \"SET\" \"a\" \"b\"",
+        "[2 {}] \"MULTI\"",
+        "[2 {}] \"SET\" \"x\" \"1\"",
+        "[2 {}] \"INCR\" \"x\"",
+        "[2 {}] \"EXEC\"",
+        "[2 {}] \"MULTI\"",
+        "[2 {}] \"EXEC\"",
+        "[2 {}] \"EXEC\" \"x\"",
+        "[2 {}] \"DISCARD\"",
+        "[2 {}] \"MULTI\"",
+        "[2 {}] \"WATCH\" \"k\"",
+        "[2 {}] \"MULTI\"",
+        "[2 {}] \"EXEC\" \"x\"",
+        "[2 {}] \"AUTH\" \"(redacted)\"",
+        "[2 {}] \"ECHO\" \"done\"",
+    ] {
+        assert_eq!(next_line(&mut monitor).await, line.replace("{}", &from));
+    }
     monitor.finish().await;
 }
