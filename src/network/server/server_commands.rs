@@ -92,6 +92,11 @@ impl Server {
             }
             bail!("ERR No shutdown in progress.");
         }
+        // Elements put back by clients that hung up, which other clients
+        // already see, go to the AOF and replicas before the final flush
+        // and before the wait for replicas, as `SHUTDOWN` never finishes to
+        // send them with its own write.
+        self.propagate(None);
         // Blocked, but not for `CLIENT UNBLOCK` to end, as in Redis. Once
         // the server exits, it never replies.
         let config = self.config.clone();

@@ -511,6 +511,13 @@ impl Server {
             () = shutdown.exited() => Ok(()),
             result = self.serve_requests() => result,
         };
+        // A replica's connection that the shutdown closed never got to
+        // unregister it, for a caller that keeps the server's state.
+        if shutdown.exiting() {
+            if let Some(id) = self.replica_id.take() {
+                self.config.replication.unregister(id);
+            }
+        }
         if client.is_killed() {
             self.drop_killed().await;
         }
