@@ -1130,16 +1130,7 @@ impl Server {
                 }
                 // So is one that writes, queued before the server became a
                 // replica.
-                if !self.config.role.is_leader()
-                    && commands
-                        .iter()
-                        .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write))
-                {
-                    bail!(
-                        "EXECABORT Transaction discarded because of: {}",
-                        RedisError::ReadOnlyReplica
-                    );
-                }
+                self.check_exec_writable(&commands)?;
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
                 // What `begin_exec` sends for others, before the block,
@@ -1607,6 +1598,22 @@ impl Server {
         Ok(Value::Integer(
             i64::try_from(subscribed).unwrap_or(i64::MAX),
         ))
+    }
+
+    /// Refuse an `EXEC` whose queued commands write, on a server that
+    /// became a replica after they were queued, as Redis does.
+    fn check_exec_writable(&self, commands: &[Request]) -> Result<()> {
+        if !self.config.role.is_leader()
+            && commands
+                .iter()
+                .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write))
+        {
+            bail!(
+                "EXECABORT Transaction discarded because of: {}",
+                RedisError::ReadOnlyReplica
+            );
+        }
+        Ok(())
     }
 
     // PSYNC replid offset
