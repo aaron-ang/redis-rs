@@ -231,13 +231,57 @@ fn hex_float(s: &str) -> Option<f64> {
 }
 
 /// The sort key of an element.
-enum Weight {
+enum Weight<'a> {
     /// Its score, for a numeric sort.
     Score(f64),
-    /// What `BY` found, for `ALPHA` with `BY`; nothing sorts first.
-    By(Option<Vec<u8>>),
+    /// What `BY` found, for `ALPHA` with `BY`; nothing sorts first. A
+    /// stored string is shared, not copied, as Redis shares a weight held
+    /// as a raw string, so a small `LIMIT` does not pay for a copy of
+    /// each.
+    By(Option<Found<'a>>),
     /// The element itself, for `ALPHA` alone.
     Element,
+}
+
+/// The weight of each of `elements`, as Redis' `sortCommandGeneric` loads
+/// them before sorting.
+///
+/// # Errors
+/// Returns an error if a numeric sort finds a weight that is not a number.
+fn weights<'a>(
+    store: &Store,
+    options: &SortOptions,
+    elements: &'a [String],
+) -> Result<Vec<Weight<'a>>> {
+    let mut conversion_error = false;
+    let weights = elements
+        .iter()
+        .map(|element| {
+            let found = match options.by {
+                Some(by) => match lookup(store, by, element) {
+                    Some(found) => Some(found),
+                    None if options.alpha => return Weight::By(None),
+                    None => return Weight::Score(0.0),
+                },
+                None => None,
+            };
+            if options.alpha {
+                return match found {
+                    Some(found) => Weight::By(Some(found)),
+                    None => Weight::Element,
+                };
+            }
+            let bytes = found.as_ref().map_or(element.as_bytes(), Found::bytes);
+            Weight::Score(string2d(bytes).unwrap_or_else(|| {
+                conversion_error = true;
+                0.0
+            }))
+        })
+        .collect();
+    if conversion_error {
+        bail!("ERR One or more scores can't be converted into double");
+    }
+    Ok(weights)
 }
 
 /// The range of `len` elements that `LIMIT` selects, as Redis clamps it.
@@ -270,34 +314,7 @@ fn limit_range(limit: Option<(i64, i64)>, len: usize) -> std::ops::Range<usize> 
 /// orders the same only in the C locale.
 fn sort(store: &Store, options: &SortOptions, elements: Vec<String>) -> Result<Vec<String>> {
     let range = limit_range(options.limit, elements.len());
-    let mut conversion_error = false;
-    let weights: Vec<Weight> = elements
-        .iter()
-        .map(|element| {
-            let found = match options.by {
-                Some(by) => match lookup(store, by, element) {
-                    Some(found) => Some(found),
-                    None if options.alpha => return Weight::By(None),
-                    None => return Weight::Score(0.0),
-                },
-                None => None,
-            };
-            if options.alpha {
-                return match found {
-                    Some(found) => Weight::By(Some(found.bytes().to_vec())),
-                    None => Weight::Element,
-                };
-            }
-            let bytes = found.as_ref().map_or(element.as_bytes(), Found::bytes);
-            Weight::Score(string2d(bytes).unwrap_or_else(|| {
-                conversion_error = true;
-                0.0
-            }))
-        })
-        .collect();
-    if conversion_error {
-        bail!("ERR One or more scores can't be converted into double");
-    }
+    let weights = weights(store, options, &elements)?;
     let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by(|&a, &b| {
         let by_element = || elements[a].as_bytes().cmp(elements[b].as_bytes());
@@ -307,7 +324,10 @@ fn sort(store: &Store, options: &SortOptions, elements: Vec<String>) -> Result<V
                 .unwrap_or(Ordering::Equal)
                 .then_with(by_element),
             // Equal `BY` values keep no order, as in Redis.
-            (Weight::By(x), Weight::By(y)) => x.cmp(y),
+            (Weight::By(x), Weight::By(y)) => x
+                .as_ref()
+                .map(Found::bytes)
+                .cmp(&y.as_ref().map(Found::bytes)),
             _ => by_element(),
         };
         if options.desc {
@@ -316,6 +336,8 @@ fn sort(store: &Store, options: &SortOptions, elements: Vec<String>) -> Result<V
             cmp
         }
     });
+    // The weights borrow the elements.
+    drop(weights);
     let mut slots: Vec<Option<String>> = elements.into_iter().map(Some).collect();
     Ok(order[range]
         .iter()
@@ -409,6 +431,29 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ALPHA` weights `BY` finds are the store's strings, shared rather
+    /// than copied, as Redis shares the weight objects: the same
+    /// allocation, so loading them costs no copy of each.
+    #[test]
+    fn alpha_by_weights_share_the_stored_strings() {
+        let dbs = crate::data::Databases::default();
+        let store = dbs.db(0);
+        let value: Arc<[u8]> = Arc::from(&b"a weight of many bytes"[..]);
+        store.set("w_x", Arc::clone(&value), None);
+        let elements = vec!["x".to_owned(), "y".to_owned()];
+        let options = SortOptions {
+            alpha: true,
+            by: Some(b"w_*"),
+            ..SortOptions::default()
+        };
+        let weights = weights(store, &options, &elements).unwrap();
+        let Weight::By(Some(Found::Stored(shared))) = &weights[0] else {
+            panic!("x has no stored weight");
+        };
+        assert!(Arc::ptr_eq(shared, &value));
+        assert!(matches!(weights[1], Weight::By(None)));
+    }
 
     #[test]
     fn string2d_reads_as_redis() {
