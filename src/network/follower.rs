@@ -130,8 +130,12 @@ impl Follower {
     pub async fn run(mut self) {
         let _link_down = LinkDownOnDrop(Rc::clone(&self.link_up));
         loop {
-            if let Err(e) = self.replicate().await {
-                eprintln!("Lost the link to the leader: {e:?}");
+            match self.replicate().await {
+                Ok(()) => {}
+                Err(e) => match e.downcast_ref::<PsyncRefused>() {
+                    Some(refused) => eprintln!("{refused}; retrying"),
+                    None => eprintln!("Lost the link to the leader: {e:?}"),
+                },
             }
             self.link_up.set(false);
             time::sleep(RECONNECT_DELAY).await;
@@ -534,6 +538,7 @@ impl Follower {
                 }
                 self.replid = Some(replid.to_owned());
             }
+            _ if reply.starts_with('-') => return Err(PsyncRefused(reply[1..].to_owned()).into()),
             _ => bail!("Unexpected reply to PSYNC: {reply}"),
         }
         Ok(None)
@@ -719,6 +724,13 @@ fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
     }
 }
 
+/// The leader answered `PSYNC` with an error, as one whose AOF is failing
+/// under `always` does until a retry writes it. Not a fault of the link:
+/// the follower connects again after the usual delay.
+#[derive(Debug, thiserror::Error)]
+#[error("The leader refused PSYNC: {0}")]
+struct PsyncRefused(String);
+
 /// Marks the link down when dropped: the link ends with the follower task
 /// that runs it, even one cancelled mid-sync, so the server stops reporting
 /// it up and serving `PSYNC` from it.
@@ -738,7 +750,19 @@ impl StoreCommands for Follower {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_replicaof;
+    use anyhow::Context;
+
+    use super::{parse_replicaof, PsyncRefused};
+
+    /// `run` tells a refused `PSYNC` from a lost link by downcasting, which
+    /// must still work should the error gain context on its way up.
+    #[test]
+    fn a_refused_psync_is_found_through_context() {
+        let e = Err::<(), _>(PsyncRefused("MISCONF".to_owned()))
+            .context("syncing")
+            .unwrap_err();
+        assert_eq!(e.downcast_ref::<PsyncRefused>().unwrap().0, "MISCONF");
+    }
 
     #[test]
     fn replicaof_takes_a_host_and_a_port() {
