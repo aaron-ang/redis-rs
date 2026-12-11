@@ -753,7 +753,8 @@ impl Server {
     /// Make the reply wait for every write appended to the AOF so far, and
     /// be the error if writing them fails, as if this command wrote. For
     /// the reply of a duplicate `XADD`, which appends nothing but names an
-    /// entry an earlier write appended, perhaps in this same batch.
+    /// entry an earlier write appended, perhaps in this same batch, and
+    /// for reads on a replica with `appendfsync always` (see `process`).
     fn await_logged_writes(&mut self) {
         if let Some(aof) = &self.config.aof {
             self.log.aof_owed = self.log.aof_owed.max(aof.appended());

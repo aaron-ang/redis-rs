@@ -641,7 +641,7 @@ impl Follower {
     fn flush_aof(&self) {
         if let Some(aof) = &self.aof {
             // Only with `always` can it fail; with the other policies
-            // everything appended counts as written.
+            // nothing waits on the AOF, so `unwritten_from` stays unset.
             if aof.flush().is_ok() {
                 self.unwritten_from.set(None);
             }
