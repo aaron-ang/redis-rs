@@ -46,6 +46,12 @@ impl Request {
         &self.parts[1..]
     }
 
+    /// The command's name, then its arguments.
+    #[must_use]
+    pub fn argv(&self) -> &[Bytes] {
+        &self.parts
+    }
+
     #[must_use]
     pub fn raw(&self) -> &Bytes {
         &self.raw

@@ -16,7 +16,7 @@ use resp::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
-    time::{timeout, Duration},
+    time::{timeout, Duration, Instant},
 };
 
 use crate::commands::CommandSpec;
@@ -61,6 +61,7 @@ use super::sort::handle_sort;
 
 mod connection_commands;
 mod debug;
+mod hotkeys;
 mod server_commands;
 
 use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
@@ -234,8 +235,35 @@ impl Response {
             Response::Replicate(_) => unreachable!("PSYNC is handled before encoding"),
         }
     }
+
+    /// How many bytes [`encode`](Self::encode) writes without an AOF
+    /// error.
+    fn encoded_len(&self) -> usize {
+        fn header_len(len: usize) -> usize {
+            // The type byte, the digits and CRLF.
+            1 + len.checked_ilog10().unwrap_or(0) as usize + 1 + 2
+        }
+        let value_len = |value: &Value| {
+            let mut buf = Vec::new();
+            encode_into(value, &mut buf);
+            buf.len()
+        };
+        match self {
+            Response::Logged(reply) => reply.encoded_len(),
+            Response::Value(value) => value_len(value),
+            Response::Bulk(value) => header_len(value.len()) + value.len() + 2,
+            Response::Static(bytes) => bytes.len(),
+            Response::Many(values) => values.iter().map(value_len).sum(),
+            Response::Messages(messages, reply) => messages.len() + reply.encoded_len(),
+            Response::Array(replies) => {
+                header_len(replies.len()) + replies.iter().map(Response::encoded_len).sum::<usize>()
+            }
+            Response::Replicate(_) => 0,
+        }
+    }
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent flags of one connection.
 pub struct Server {
     config: Config,
     conn: ClientConn,
@@ -286,6 +314,9 @@ pub struct Server {
     /// listening-port` gave, 0 until it does: how `FAILOVER TO` names the
     /// replica this connection becomes.
     replica_addr: (Option<String>, u16),
+    /// The running command passed the checks that would refuse it, as
+    /// Redis' `processCommand` does before `call`: `HOTKEYS` counts it.
+    dispatched: bool,
 }
 
 /// The output waiting for a client, as a subscriber or as a monitor: one
@@ -468,6 +499,7 @@ impl Server {
             replica_id: None,
             monitor: None,
             replica_addr: (None, 0),
+            dispatched: false,
         }
     }
 
@@ -817,6 +849,7 @@ impl Server {
         // Whether it ran, as `tot-cmds` counts it.
         let ran_before = self.ran;
         let mut timing = None;
+        let measure = self.begin_hotkeys(known, request);
         // Replies that what is propagated after them must not hold.
         let is_exec = matches!(command, Ok(Command::Exec));
         let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
@@ -872,10 +905,14 @@ impl Server {
                 self.log.logged = false;
             }
         }
-        response.unwrap_or_else(|e| {
+        let response = response.unwrap_or_else(|e| {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
-        })
+        });
+        if let Some(measure) = measure {
+            self.end_hotkeys(&measure, request, &response);
+        }
+        response
     }
 
     /// Refuse a known command before it runs, as Redis' `rejectCommand`
@@ -1030,6 +1067,7 @@ impl Server {
                 bail!(e);
             }
         }
+        self.dispatched = true;
 
         // As Redis shows a command that blocks once, as it starts to.
         let blocks = command.may_block();
@@ -1078,6 +1116,7 @@ impl Server {
                 }
                 Command::DbSize => self.handle_db_size().into(),
                 Command::Debug => self.handle_debug(args)?,
+                Command::Hotkeys => self.handle_hotkeys(args)?.into(),
                 Command::Del | Command::Unlink => {
                     let reply = self.handle_del(args)?;
                     // As in Redis, a write that changed nothing is not propagated.
@@ -4282,6 +4321,7 @@ async fn unless_closed<T>(
     if let Some(client) = client {
         client.set_blocked(Some(Blocked::Command));
     }
+    let blocked_at = Instant::now();
     let unblocked = async {
         match client {
             Some(client) => client.unblocked().await,
@@ -4306,6 +4346,7 @@ async fn unless_closed<T>(
     };
     if let Some(client) = client {
         client.set_blocked(None);
+        client.add_waited(blocked_at.elapsed());
     }
     waited
 }
