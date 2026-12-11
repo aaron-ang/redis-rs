@@ -339,7 +339,9 @@ impl Server {
     }
 
     fn clear_watches(&mut self) {
-        for (db, key) in self.watched_keys.drain() {
+        // Taken, not drained, so a set grown large frees its storage: `EXEC`
+        // walks the whole of it.
+        for (db, key) in std::mem::take(&mut self.watched_keys) {
             self.config.dbs.db(db).remove_watcher(&key, &self.dirty);
         }
         self.dirty.set(false);
