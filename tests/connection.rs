@@ -163,6 +163,74 @@ async fn subscribers_and_transactions_show_in_their_fields() {
     assert_eq!(pubsub.lines().count(), 1);
 }
 
+/// The commands `client` has run, from its `tot-cmds`, which does not
+/// count the `CLIENT INFO` asking.
+async fn tot_cmds(client: &mut Client) -> u64 {
+    field(&info(client).await, "tot-cmds").parse().unwrap()
+}
+
+#[tokio::test]
+async fn tot_cmds_counts_only_commands_that_ran() {
+    // As Redis 8.12 counts in `call`: neither a command refused before it
+    // runs nor one queued in `MULTI`, but each that `EXEC` runs. Each
+    // check also counts the `CLIENT INFO` of the one before.
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(tot_cmds(&mut c).await, 0);
+    let _ = c.call(&["NOSUCH"]).await;
+    let _ = c.call(&["GET"]).await;
+    let _ = c.call(&["CLIENT", "NOSUCH"]).await;
+    let _ = c.call(&["CONFIG", "GET"]).await;
+    assert_eq!(tot_cmds(&mut c).await, 1);
+    c.send_many(&[&["MULTI"], &["SET", "a", "1"], &["GET", "a"], &["EXEC"]])
+        .await;
+    let replies = c.replies(4).await;
+    assert_eq!(replies[3], array(vec![ok(), bulk("1")]));
+    assert_eq!(tot_cmds(&mut c).await, 6);
+    // A command refused while queued is not counted, nor one queued in
+    // a transaction that `EXEC` then aborts; the `EXEC` is.
+    c.send_many(&[&["MULTI"], &["SET", "a"], &["GET", "a"], &["EXEC"]])
+        .await;
+    let replies = c.replies(4).await;
+    let abort = err("EXECABORT Transaction discarded because of previous errors.");
+    assert_eq!(replies[3], abort);
+    assert_eq!(tot_cmds(&mut c).await, 9);
+    // So is an `EXEC` that a changed watched key fails.
+    assert_eq!(c.call(&["WATCH", "w"]).await, ok());
+    let mut other = Client::connect(port).await;
+    assert_eq!(other.call(&["SET", "w", "1"]).await, ok());
+    c.send_many(&[&["MULTI"], &["GET", "w"], &["EXEC"]]).await;
+    assert_eq!(c.replies(3).await[2], Value::NullArray);
+    assert_eq!(tot_cmds(&mut c).await, 13);
+    // Commands that run and fail are counted, also inside `EXEC`.
+    c.send_many(&[&["MULTI"], &["MULTI"], &["WATCH", "x"], &["EXEC"]])
+        .await;
+    assert_eq!(c.replies(4).await[3], array(vec![]));
+    assert_eq!(tot_cmds(&mut c).await, 18);
+    let _ = c.call(&["DISCARD"]).await;
+    let _ = c.call(&["EXEC"]).await;
+    assert_eq!(tot_cmds(&mut c).await, 21);
+    assert_eq!(c.call(&["LPUSH", "l", "x"]).await, int(1));
+    c.send_many(&[&["MULTI"], &["GET", "l"], &["EXEC"]]).await;
+    let replies = c.replies(3).await;
+    assert!(matches!(&replies[2], Value::Array(r) if matches!(r[0], Value::Error(_))));
+    assert_eq!(tot_cmds(&mut c).await, 26);
+    // A subscribed client's refused command is not counted.
+    c.call(&["SUBSCRIBE", "ch"]).await;
+    let _ = c.call(&["GET", "k"]).await;
+    c.call(&["PING"]).await;
+    c.call(&["UNSUBSCRIBE"]).await;
+    assert_eq!(tot_cmds(&mut c).await, 30);
+    // Nor one refused by `NOAUTH`.
+    let reply = c.call(&["ACL", "SETUSER", "default", ">pw"]).await;
+    assert_eq!(reply, ok());
+    let mut d = Client::connect(port).await;
+    let _ = d.call(&["GET", "k"]).await;
+    let _ = d.call(&["EXEC"]).await;
+    assert_eq!(d.call(&["AUTH", "pw"]).await, ok());
+    assert_eq!(tot_cmds(&mut d).await, 1);
+}
+
 #[tokio::test]
 async fn kill_frees_another_client_and_closes_itself_after_the_reply() {
     let port = common::start_server(None);

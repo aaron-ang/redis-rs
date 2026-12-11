@@ -521,7 +521,7 @@ impl Server {
     /// command.
     pub(super) fn after_command(&mut self, command: Option<Command>) {
         let client = &self.client;
-        client.end_command(command.is_some());
+        client.end_command(std::mem::take(&mut self.ran));
         let subscriptions = match &self.mode {
             ClientMode::Subscribed { subscriber } => subscriber.channels().len(),
             _ => 0,
