@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 109] = [
+pub(super) static COMMANDS: [CommandSpec; 110] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -2552,6 +2552,75 @@ pub(super) static COMMANDS: [CommandSpec; 109] = [
                     kind: "key",
                     display_text: Some("key"),
                     key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "failover",
+        arity: -1,
+        flags: &["admin", "noscript", "stale"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["admin", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Starts a coordinated failover from a server to one of its replicas."),
+            since: Some("6.2.0"),
+            group: "server",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "target",
+                    kind: "block",
+                    token: Some("TO"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "host",
+                            kind: "string",
+                            display_text: Some("host"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "port",
+                            kind: "integer",
+                            display_text: Some("port"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "force",
+                            kind: "pure-token",
+                            display_text: Some("force"),
+                            token: Some("FORCE"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "abort",
+                    kind: "pure-token",
+                    display_text: Some("abort"),
+                    token: Some("ABORT"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "milliseconds",
+                    kind: "integer",
+                    display_text: Some("milliseconds"),
+                    token: Some("TIMEOUT"),
+                    flags: &["optional"],
                     ..Arg::NONE
                 },
             ]),

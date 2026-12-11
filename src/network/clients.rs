@@ -599,6 +599,9 @@ pub struct Clients {
     last_id: Cell<u64>,
     by_id: RefCell<BTreeMap<u64, Rc<Client>>>,
     pause: Cell<Option<Pause>>,
+    /// Writes wait for a `FAILOVER`, as Redis' `PAUSE_DURING_FAILOVER`:
+    /// a pause of its own, which `CLIENT UNPAUSE` does not end.
+    failover: Cell<bool>,
     /// The pause ended, or now holds fewer commands.
     pause_eased: Notify,
     /// The databases whose expiry the pause held, to be restored.
@@ -705,10 +708,7 @@ impl Clients {
             return;
         }
         self.pause.set(Some(Pause { end, all }));
-        if dbs.expiry_mode() == ExpiryMode::Drop {
-            dbs.set_expiry_mode(ExpiryMode::Hide);
-            *self.held_expiry.borrow_mut() = Some(Rc::clone(dbs));
-        }
+        self.hold_expiry(dbs);
         // One timer for the pause in effect, replaced when its end moves.
         let unchanged = current.is_some_and(|p| p.end == end);
         if !unchanged {
@@ -724,6 +724,29 @@ impl Clients {
         }
     }
 
+    /// Hold a leader's expiry while a pause is in effect.
+    fn hold_expiry(&self, dbs: &Rc<Databases>) {
+        if dbs.expiry_mode() == ExpiryMode::Drop {
+            dbs.set_expiry_mode(ExpiryMode::Hide);
+            *self.held_expiry.borrow_mut() = Some(Rc::clone(dbs));
+        }
+    }
+
+    /// Hold writes, and expiry, until
+    /// [`end_failover_pause`](Self::end_failover_pause), as Redis pauses
+    /// them for a `FAILOVER`.
+    pub fn pause_for_failover(&self, dbs: &Rc<Databases>) {
+        self.failover.set(true);
+        self.hold_expiry(dbs);
+    }
+
+    /// End the pause of a `FAILOVER`. A `CLIENT PAUSE` in effect stays.
+    pub fn end_failover_pause(&self) {
+        if self.failover.replace(false) {
+            self.eased();
+        }
+    }
+
     fn stop_timer(&self) {
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.abort();
@@ -736,7 +759,8 @@ impl Clients {
         self.end_pause();
     }
 
-    /// The pause in effect at `now`, ending one whose time has passed.
+    /// The `CLIENT PAUSE` in effect at `now`, ending one whose time has
+    /// passed.
     fn current_pause(&self, now: Instant) -> Option<Pause> {
         let pause = self.pause.get()?;
         if pause.end.is_some_and(|end| end <= now) {
@@ -747,12 +771,26 @@ impl Clients {
         Some(pause)
     }
 
+    /// What waits at `now`, for `CLIENT PAUSE` and `FAILOVER` together, as
+    /// Redis joins the actions each purpose pauses: writes for good while
+    /// a `FAILOVER` runs, and every command while a `CLIENT PAUSE ALL` does.
+    fn effective_pause(&self, now: Instant) -> Option<Pause> {
+        let pause = self.current_pause(now);
+        if self.failover.get() {
+            return Some(Pause {
+                end: None,
+                all: pause.is_some_and(|p| p.all),
+            });
+        }
+        pause
+    }
+
     /// Set the expiry mode for a role the server takes: a replica hides
     /// expired keys until its leader deletes them, and a leader deletes
     /// them, once a pause in effect ends. A pause that ends on a replica
     /// leaves its keys alone.
     pub fn set_role_expiry(&self, leader: bool, dbs: &Rc<Databases>) {
-        let held = leader && self.current_pause(Instant::now()).is_some();
+        let held = leader && self.effective_pause(Instant::now()).is_some();
         *self.held_expiry.borrow_mut() = held.then(|| Rc::clone(dbs));
         let mode = if leader && !held {
             ExpiryMode::Drop
@@ -764,9 +802,16 @@ impl Clients {
 
     fn end_pause(&self) {
         self.stop_timer();
-        if let Some(dbs) = self.held_expiry.borrow_mut().take() {
-            if dbs.expiry_mode() == ExpiryMode::Hide {
-                dbs.set_expiry_mode(ExpiryMode::Drop);
+        self.eased();
+    }
+
+    /// A pause ended: once none is left, a leader's expiry deletes again.
+    fn eased(&self) {
+        if !self.failover.get() && self.pause.get().is_none() {
+            if let Some(dbs) = self.held_expiry.borrow_mut().take() {
+                if dbs.expiry_mode() == ExpiryMode::Hide {
+                    dbs.set_expiry_mode(ExpiryMode::Drop);
+                }
             }
         }
         self.pause_eased.notify_waiters();
@@ -776,7 +821,7 @@ impl Clients {
     /// paused, else one that may write, as Redis' `processCommand`.
     #[must_use]
     pub fn holds(&self, may_replicate: bool) -> bool {
-        self.current_pause(Instant::now())
+        self.effective_pause(Instant::now())
             .is_some_and(|pause| pause.all || may_replicate)
     }
 
@@ -785,7 +830,7 @@ impl Clients {
     pub async fn until_released(&self, may_replicate: bool) {
         loop {
             let eased = self.pause_eased.notified();
-            let Some(pause) = self.current_pause(Instant::now()) else {
+            let Some(pause) = self.effective_pause(Instant::now()) else {
                 return;
             };
             if !(pause.all || may_replicate) {

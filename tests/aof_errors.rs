@@ -940,6 +940,54 @@ async fn an_always_replica_neither_acks_nor_serves_what_its_aof_lacks() {
     reader.finish().await;
 }
 
+/// An `always` replica whose AOF is failing refuses to take over in a
+/// `FAILOVER` before it promotes itself, so its leader, refused, is the
+/// only one to lead again.
+#[tokio::test]
+async fn an_always_replica_with_a_failing_aof_refuses_psync_failover() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::Always,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", "b"]).await != err(MISCONF) {
+        assert!(Instant::now() < deadline, "the replica never applied SET b");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let Value::Bulk(info) = reader.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let replid = info
+        .lines()
+        .find_map(|line| line.strip_prefix("master_replid:"))
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        reader.call(&["PSYNC", &replid, "1", "FAILOVER"]).await,
+        err(MISCONF)
+    );
+    let Value::Bulk(info) = reader.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    assert!(info.contains("role:slave"), "{info}");
+
+    sink.allow(usize::MAX);
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    leader.finish().await;
+    reader.finish().await;
+}
+
 /// A follower replaced by `REPLICAOF`, which continues the stream, still
 /// holds back what the previous one could not write.
 #[tokio::test]

@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
+use crate::data::string2ll;
 use crate::types::{quotable, Command, RedisError};
 
 /// A sorted set score. NaN is rejected, as Redis does, since it has no order.
@@ -61,6 +62,14 @@ pub(crate) fn name_arity_error(
         }
         _ => error,
     }
+}
+
+/// An integer argument, as Redis' `getLongLongFromObjectOrReply` reads it.
+pub(crate) fn integer_arg(word: &[u8]) -> Result<i64> {
+    std::str::from_utf8(word)
+        .ok()
+        .and_then(string2ll)
+        .ok_or_else(|| RedisError::InvalidInteger.into())
 }
 
 /// Whether `word` names the option `name`, compared as Redis's `strcasecmp`

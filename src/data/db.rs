@@ -1238,6 +1238,16 @@ impl Store {
             .then_some(head.len())
     }
 
+    /// Whether every list change and expired key's `DEL` has been taken
+    /// for propagation: nothing the replicas could still miss, as a
+    /// `FAILOVER` must find before it hands over. An element popped for a
+    /// waiter that has not taken it yet does not count: the hand-over
+    /// makes it final (see [`Store::end_returns`]).
+    #[must_use]
+    pub fn list_effects_taken(&self) -> bool {
+        self.list_effects.borrow().is_empty()
+    }
+
     /// Whether the list changes not yet taken put elements back and served
     /// no waiter. Their propagation can then wait for other elements put
     /// back to join them; a served waiter must instead learn where its pop
@@ -3657,11 +3667,14 @@ mod tests {
                 // Not yet taken, the pop served a waiter.
                 assert!(!store.only_returns_pending());
                 store.take_list_effects();
+                assert!(store.list_effects_taken());
                 waiter.abort();
                 assert!(waiter.await.unwrap_err().is_cancelled());
                 assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
                 assert!(store.only_returns_pending());
+                assert!(!store.list_effects_taken());
                 assert_eq!(store.take_list_effects().effects, [returned(0, &["a"])]);
+                assert!(store.list_effects_taken());
                 assert!(store.list_waiters.borrow().is_empty());
             })
             .await;

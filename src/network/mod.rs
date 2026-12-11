@@ -6,6 +6,7 @@ mod command;
 mod connection;
 mod dump;
 mod expire;
+mod failover;
 mod follower;
 mod io_threads;
 mod lolwut;
