@@ -548,6 +548,7 @@ async fn xread_count_limits_a_blocked_reader_woken_by_a_burst() {
     let port = common::start_server(None);
     let mut reader = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
+    let id = reader.id().await;
     reader
         .send(&[
             "XREAD", "COUNT", "2", "BLOCK", "0", "STREAMS", "k", "j", "$", "$",
@@ -555,8 +556,8 @@ async fn xread_count_limits_a_blocked_reader_woken_by_a_burst() {
         .await;
     // Read from `$`, a read that ran only after the transaction would wait
     // for later entries, and never reply: a reply proves the transaction
-    // woke the reader.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // woke the reader. So the transaction waits until the reader blocks.
+    writer.wait_until_blocked(id).await;
     writer
         .send_many(&[
             &["MULTI"],
