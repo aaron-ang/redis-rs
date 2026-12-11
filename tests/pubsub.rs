@@ -129,6 +129,98 @@ async fn a_subscriber_that_does_not_read_is_closed_at_the_hard_limit() {
 }
 
 #[tokio::test]
+async fn messages_held_in_exec_count_toward_the_limit_of_a_new_subscription() {
+    // As Redis 8.12: the first message stays in the output across the
+    // subscriptions, so the second takes it past the 32 MiB hard limit,
+    // and the client is closed without the `EXEC` reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let payload = "x".repeat(20 * MIB);
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", &payload],
+            &["UNSUBSCRIBE", "a"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", &payload],
+            &["EXEC"],
+        ])
+        .await;
+    // The `QUEUED` replies read with `EXEC` may go with it.
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 20 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
+async fn replies_in_exec_count_toward_the_limit_of_a_subscription_it_ends() {
+    // As Redis 8.12, which checks the limit as it adds the `GET` reply,
+    // past the 32 MiB hard limit, before `UNSUBSCRIBE` ends the
+    // subscription, and closes the client without the `EXEC` reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(33 * MIB);
+    assert_eq!(client.call(&["SET", "big", &value]).await, common::ok());
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["GET", "big"],
+            &["UNSUBSCRIBE", "a"],
+            &["EXEC"],
+        ])
+        .await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
+async fn replies_of_an_earlier_exec_in_the_batch_count_toward_the_limit() {
+    // As Redis 8.12, where the first `EXEC` reply is still in the output
+    // when the second adds its own, which takes it past the hard limit.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(20 * MIB);
+    assert_eq!(client.call(&["SET", "p", &value]).await, common::ok());
+    let transaction: [&[&str]; 5] = [
+        &["MULTI"],
+        &["SUBSCRIBE", "a"],
+        &["GET", "p"],
+        &["UNSUBSCRIBE", "a"],
+        &["EXEC"],
+    ];
+    client.send_many(&[transaction, transaction].concat()).await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 20 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
+async fn unsubscribe_names_each_channel_without_a_subscription() {
+    // As Redis 8.12, also inside `EXEC`.
+    let mut client = Client::connect(common::start_server(None)).await;
+    let replies = [
+        array(vec![bulk("unsubscribe"), bulk("a"), int(0)]),
+        array(vec![bulk("unsubscribe"), bulk("b"), int(0)]),
+    ];
+    client.send(&["UNSUBSCRIBE", "a", "b"]).await;
+    assert_eq!(client.replies(2).await, replies);
+    client
+        .send_many(&[&["MULTI"], &["UNSUBSCRIBE", "a", "b"], &["EXEC"]])
+        .await;
+    assert_eq!(
+        client.replies(2).await,
+        [common::ok(), common::simple("QUEUED")]
+    );
+    client
+        .expect_raw(
+            "*1\r\n*3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n\
+             *3\r\n$11\r\nunsubscribe\r\n$1\r\nb\r\n:0\r\n",
+        )
+        .await;
+    client.finish().await;
+}
+
+#[tokio::test]
 async fn a_subscriber_that_reads_is_not_closed() {
     // More than the hard limit in all, read as it arrives.
     const COUNT: usize = 48;

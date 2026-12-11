@@ -813,11 +813,14 @@ async fn sync_is_refused_inside_multi_and_without_a_link() {
     let port = common::start_server(None);
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["MULTI"]).await, ok());
+    let refused = err("ERR Command not allowed inside a transaction");
+    assert_eq!(client.call(&["SYNC"]).await, refused);
+    assert_eq!(client.call(&["PSYNC", "?", "-1"]).await, refused);
+    // As Redis' `rejectCommand`, which marks the transaction to fail.
     assert_eq!(
-        client.call(&["SYNC"]).await,
-        err("ERR Command not allowed inside a transaction")
+        client.call(&["EXEC"]).await,
+        err("EXECABORT Transaction discarded because of previous errors.")
     );
-    assert_eq!(client.call(&["DISCARD"]).await, ok());
 
     // A replica whose leader never answers: the listener stays bound,
     // so no other server can take its port, but accepts nobody.
