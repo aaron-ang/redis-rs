@@ -57,6 +57,8 @@ use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMod
 
 mod monitor;
 
+pub(super) use monitor::feed as feed_monitors;
+
 mod strings;
 
 /// How often a replica waiting for its snapshot is sent a newline, as

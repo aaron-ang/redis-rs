@@ -40,6 +40,10 @@ pub struct Follower {
     port: u16,
     /// Leader host and port, from `replicaof`.
     leader_addr: (String, u16),
+    /// The address of the current link's leader end, as Redis' peer ID
+    /// has it. Monitors show it for the commands applied from the link, as
+    /// Redis shows its master client's.
+    leader_peer: String,
     dbs: Rc<Databases>,
     /// The link to the leader, as `INFO` reports it. The time bytes last
     /// arrived over it also times out the link.
@@ -112,6 +116,7 @@ impl Follower {
         });
         Self {
             port: config.port,
+            leader_peer: String::new(),
             leader_addr,
             dbs: Rc::clone(&config.dbs),
             link,
@@ -170,6 +175,10 @@ impl Follower {
             .await
             .context("Timed out connecting to the leader")?
             .context("Connecting to the leader")?;
+        self.leader_peer = stream
+            .peer_addr()
+            .context("Reading the leader's address")?
+            .to_string();
         let mut leader = Connection::new(stream);
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
@@ -310,6 +319,10 @@ impl Follower {
         };
         if let Some(e) = rejected {
             eprintln!("Error queueing {name} from the leader: {e}");
+            // As Redis' `execCommandAbort` shows it.
+            if matches!(command, Ok(Command::Exec)) {
+                self.feed_monitors(Command::Exec, request);
+            }
             match (&command, &mut self.transaction) {
                 // As Redis' `execCommandAbort`: the block ends, unapplied.
                 (Ok(Command::Exec), Some(_)) => {
@@ -325,6 +338,9 @@ impl Follower {
             return Ok(());
         }
         let mut woke = false;
+        // Monitors see the commands that run, after they do, as Redis'
+        // `call` shows them: not those queued, refused or unknown.
+        let mut runs = None;
         match (command, &mut self.transaction) {
             // The acknowledged offset excludes the GETACK itself, as in
             // Redis, and the open block, which is not applied yet. Passed
@@ -333,7 +349,10 @@ impl Follower {
             // and answer at `EXEC`. The offset is the same either way, and
             // leaders send none inside a block.
             (Ok(Command::ReplConf), _) => self.ack(leader).await?,
-            (Ok(Command::Multi), None) => self.transaction = Some(Transaction::default()),
+            (Ok(Command::Multi), None) => {
+                self.transaction = Some(Transaction::default());
+                runs = Some(Command::Multi);
+            }
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
                 transaction.bytes.extend_from_slice(request.raw());
@@ -341,17 +360,20 @@ impl Follower {
                     self.exec(&transaction, &name);
                     self.dbs.end_leader_command()
                 };
+                self.feed_monitors(command, request);
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
                 self.serve_woken_readers(woke).await;
                 return Ok(());
             }
             // Errors that Redis replies to without marking the block.
-            (Ok(Command::Multi | Command::Watch), Some(_)) => {
+            (Ok(command @ (Command::Multi | Command::Watch)), Some(_)) => {
                 eprintln!("{name} from the leader inside MULTI: ignored");
+                runs = Some(command);
             }
             (Ok(command @ (Command::Exec | Command::Discard)), None) => {
                 eprintln!("{command} from the leader without MULTI: ignored");
+                runs = Some(command);
             }
             (Ok(_), Some(transaction)) => {
                 if !transaction.aborted {
@@ -364,6 +386,11 @@ impl Follower {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
                 woke = self.dbs.end_leader_command();
+                // Hidden with the wrong arity, which Redis refuses before
+                // it runs (see `apply` for the rest).
+                runs = check_arity(command, request.args())
+                    .is_ok()
+                    .then_some(command);
             }
             (Err(_), transaction) => {
                 eprintln!("Unknown command {name} from the leader");
@@ -371,6 +398,9 @@ impl Follower {
                     transaction.aborted = true;
                 }
             }
+        }
+        if let Some(command) = runs {
+            self.feed_monitors(command, request);
         }
         // Without yielding since the command was applied, so a snapshot
         // taken for a replica of this one holds exactly the stream up to the
@@ -428,6 +458,7 @@ impl Follower {
                     let name = String::from_utf8_lossy(request.name());
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
+                self.feed_monitors(command, request);
             }
         }
         if let (Some(block), Some(aof)) = (self.exec_log.take(), &self.aof) {
@@ -452,6 +483,19 @@ impl Follower {
             self.relay(&NEWLINES[..n]);
             skipped -= n;
         }
+    }
+
+    /// Show `request`, a `command` applied from the leader, to this
+    /// server's monitors, from the leader's address and with the stream's
+    /// database after it, as Redis shows its master client's.
+    fn feed_monitors(&self, command: Command, request: &Request) {
+        server::feed_monitors(
+            &self.config.pubsub,
+            self.db_index(),
+            &self.leader_peer,
+            command,
+            request,
+        );
     }
 
     fn apply(&mut self, command: Command, request: &Request) -> Result<()> {
