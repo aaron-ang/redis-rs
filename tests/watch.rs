@@ -273,3 +273,27 @@ async fn deleting_a_key_watched_after_it_expired_is_no_change() {
     );
     c.finish().await;
 }
+
+/// A key named twice, in one `WATCH` or two, is watched once: a change
+/// still aborts `EXEC`, and after it nothing is left watched.
+#[tokio::test]
+async fn a_key_watched_twice_is_watched_once() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    let mut other = Client::connect(port).await;
+    assert_eq!(c.call(&["WATCH", "k", "k"]).await, ok());
+    assert_eq!(c.call(&["WATCH", "k"]).await, ok());
+    assert_eq!(other.call(&["SET", "k", "1"]).await, ok());
+    c.send_many(&[&["MULTI"], &["PING"], &["EXEC"]]).await;
+    assert_eq!(
+        c.replies(3).await,
+        [ok(), simple("QUEUED"), Value::NullArray]
+    );
+    assert_eq!(other.call(&["SET", "k", "2"]).await, ok());
+    c.send_many(&[&["MULTI"], &["PING"], &["EXEC"]]).await;
+    assert_eq!(
+        c.replies(3).await,
+        [ok(), simple("QUEUED"), array(vec![simple("PONG")])]
+    );
+    c.finish().await;
+}
