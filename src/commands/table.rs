@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 51] = [
+pub(super) static COMMANDS: [CommandSpec; 63] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -1120,6 +1120,206 @@ pub(super) static COMMANDS: [CommandSpec; 51] = [
         },
     },
     CommandSpec {
+        name: "expire",
+        arity: -3,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets the expiration time of a key in seconds."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("7.0.0", "Added options: `NX`, `XX`, `GT` and `LT`.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "seconds",
+                    kind: "integer",
+                    display_text: Some("seconds"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "condition",
+                    kind: "oneof",
+                    since: Some("7.0.0"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "nx",
+                            kind: "pure-token",
+                            display_text: Some("nx"),
+                            token: Some("NX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "xx",
+                            kind: "pure-token",
+                            display_text: Some("xx"),
+                            token: Some("XX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "gt",
+                            kind: "pure-token",
+                            display_text: Some("gt"),
+                            token: Some("GT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "lt",
+                            kind: "pure-token",
+                            display_text: Some("lt"),
+                            token: Some("LT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "expireat",
+        arity: -3,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets the expiration time of a key to a Unix timestamp."),
+            since: Some("1.2.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("7.0.0", "Added options: `NX`, `XX`, `GT` and `LT`.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "unix-time-seconds",
+                    kind: "unix-time",
+                    display_text: Some("unix-time-seconds"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "condition",
+                    kind: "oneof",
+                    since: Some("7.0.0"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "nx",
+                            kind: "pure-token",
+                            display_text: Some("nx"),
+                            token: Some("NX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "xx",
+                            kind: "pure-token",
+                            display_text: Some("xx"),
+                            token: Some("XX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "gt",
+                            kind: "pure-token",
+                            display_text: Some("gt"),
+                            token: Some("GT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "lt",
+                            kind: "pure-token",
+                            display_text: Some("lt"),
+                            token: Some("LT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "expiretime",
+        arity: 2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "read", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the expiration time of a key as a Unix timestamp."),
+            since: Some("7.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "flushall",
         arity: -1,
         flags: &["write"],
@@ -1969,6 +2169,244 @@ pub(super) static COMMANDS: [CommandSpec; 51] = [
         },
     },
     CommandSpec {
+        name: "persist",
+        arity: 2,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Removes the expiration time of a key."),
+            since: Some("2.2.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "pexpire",
+        arity: -3,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets the expiration time of a key in milliseconds."),
+            since: Some("2.6.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("7.0.0", "Added options: `NX`, `XX`, `GT` and `LT`.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "milliseconds",
+                    kind: "integer",
+                    display_text: Some("milliseconds"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "condition",
+                    kind: "oneof",
+                    since: Some("7.0.0"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "nx",
+                            kind: "pure-token",
+                            display_text: Some("nx"),
+                            token: Some("NX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "xx",
+                            kind: "pure-token",
+                            display_text: Some("xx"),
+                            token: Some("XX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "gt",
+                            kind: "pure-token",
+                            display_text: Some("gt"),
+                            token: Some("GT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "lt",
+                            kind: "pure-token",
+                            display_text: Some("lt"),
+                            token: Some("LT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "pexpireat",
+        arity: -3,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets the expiration time of a key to a Unix milliseconds timestamp."),
+            since: Some("2.6.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("7.0.0", "Added options: `NX`, `XX`, `GT` and `LT`.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "unix-time-milliseconds",
+                    kind: "unix-time",
+                    display_text: Some("unix-time-milliseconds"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "condition",
+                    kind: "oneof",
+                    since: Some("7.0.0"),
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "nx",
+                            kind: "pure-token",
+                            display_text: Some("nx"),
+                            token: Some("NX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "xx",
+                            kind: "pure-token",
+                            display_text: Some("xx"),
+                            token: Some("XX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "gt",
+                            kind: "pure-token",
+                            display_text: Some("gt"),
+                            token: Some("GT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "lt",
+                            kind: "pure-token",
+                            display_text: Some("lt"),
+                            token: Some("LT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "pexpiretime",
+        arity: 2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "read", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the expiration time of a key as a Unix milliseconds timestamp."),
+            since: Some("7.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "ping",
         arity: -1,
         flags: &["fast"],
@@ -1994,6 +2432,44 @@ pub(super) static COMMANDS: [CommandSpec; 51] = [
                     kind: "string",
                     display_text: Some("message"),
                     flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "pttl",
+        arity: 2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "read", "fast"],
+        tips: &["nondeterministic_output"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the expiration time in milliseconds of a key."),
+            since: Some("2.6.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("2.8.0", "Added the -2 reply.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
                     ..Arg::NONE
                 },
             ]),
@@ -2054,6 +2530,29 @@ pub(super) static COMMANDS: [CommandSpec; 51] = [
                 },
                 Arg { name: "offset", kind: "integer", display_text: Some("offset"), ..Arg::NONE },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "randomkey",
+        arity: 1,
+        flags: &["readonly"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["keyspace", "read", "slow"],
+        tips: &["request_policy:all_shards", "response_policy:special", "nondeterministic_output"],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns a random key name from the database."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {
@@ -2338,6 +2837,83 @@ pub(super) static COMMANDS: [CommandSpec; 51] = [
         },
     },
     CommandSpec {
+        name: "touch",
+        arity: -2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: -1,
+        key_step: 1,
+        acl_categories: &["keyspace", "read", "fast"],
+        tips: &["request_policy:multi_shard", "response_policy:agg_sum"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: -1, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the number of existing keys out of those specified after updating the time they were last accessed."),
+            since: Some("3.2.1"),
+            group: "generic",
+            complexity: Some("O(N) where N is the number of keys that will be touched."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    flags: &["multiple"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "ttl",
+        arity: 2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "read", "fast"],
+        tips: &["nondeterministic_output"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the expiration time in seconds of a key."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("2.8.0", "Added the -2 reply.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "type",
         arity: 2,
         flags: &["readonly", "fast"],
@@ -2370,6 +2946,45 @@ pub(super) static COMMANDS: [CommandSpec; 51] = [
                     kind: "key",
                     display_text: Some("key"),
                     key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "unlink",
+        arity: -2,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: -1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &["request_policy:multi_shard", "response_policy:agg_sum"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RM", "delete"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: -1, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Asynchronously deletes one or more keys."),
+            since: Some("4.0.0"),
+            group: "generic",
+            complexity: Some("O(1) for each key removed regardless of its size. Then the command does O(N) work in a different thread in order to reclaim memory, where N is the number of allocations the deleted objects where composed of."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    flags: &["multiple"],
                     ..Arg::NONE
                 },
             ]),

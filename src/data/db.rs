@@ -112,6 +112,16 @@ fn incr(value: &mut Arc<[u8]>) -> Result<i64> {
     Ok(n)
 }
 
+/// A number picked at random below `n`, or `None` if `n` is 0. Each
+/// `std` hasher state has new random keys, so the hash of a constant is
+/// as good as random.
+fn random_below(n: usize) -> Option<usize> {
+    use std::hash::BuildHasher;
+    let n = u64::try_from(n).ok().filter(|&n| n > 0)?;
+    let random = std::hash::RandomState::new().hash_one(0u8);
+    usize::try_from(random % n).ok()
+}
+
 /// `time` in Unix milliseconds. Times before 1970 become 1 ms, which has
 /// already passed.
 fn unix_millis(time: SystemTime) -> NonZeroU64 {
@@ -1348,6 +1358,86 @@ impl Store {
             Value::SortedSet(_) => "zset",
         };
         type_.into()
+    }
+
+    /// The expiry of `key` in Unix milliseconds, looked up as `TTL` and
+    /// `EXPIRE` look keys up: `None` if the key is absent or has expired,
+    /// and `Some(None)` if it has no expiry.
+    #[must_use]
+    pub fn expiry(&self, key: &str) -> Option<Option<u64>> {
+        self.live(key)
+            .map(|entry| entry.expiry.map(NonZeroU64::get))
+    }
+
+    /// Make `key` expire at `when`, in Unix milliseconds, if it holds an
+    /// entry. A time at or before 1970 is kept as 1 ms, which has passed
+    /// too. Watchers count the key as modified, even if the expiry is the
+    /// same, as in Redis.
+    pub fn expire_at(&self, key: &str, when: i64) {
+        let when = u64::try_from(when)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .unwrap_or(NonZeroU64::MIN);
+        let set = match self.entries.borrow_mut().get_mut(key) {
+            Some(entry) => {
+                entry.expiry = Some(when);
+                true
+            }
+            None => false,
+        };
+        if set {
+            self.notify_watchers(key);
+        }
+    }
+
+    /// `PERSIST`: remove the expiry of `key`, if it is live and has one.
+    /// Returns whether it did.
+    pub fn persist(&self, key: &str) -> bool {
+        if self.expire_if_needed(key) {
+            return false;
+        }
+        let removed = self
+            .entries
+            .borrow_mut()
+            .get_mut(key)
+            .and_then(|entry| entry.expiry.take())
+            .is_some();
+        if removed {
+            self.notify_watchers(key);
+        }
+        removed
+    }
+
+    /// `RANDOMKEY`: a key picked at random, or `None` if there are none.
+    /// As in Redis, a leader drops each expired key it picks and picks
+    /// again, while a replica, which keeps expired keys until the leader's
+    /// `DEL`, picks among live keys and returns an expired one only if no
+    /// key is live.
+    #[must_use]
+    pub fn random_key(&self) -> Option<String> {
+        loop {
+            let picked = {
+                let entries = self.entries.borrow();
+                if self.expiry_mode.get() == ExpiryMode::Drop {
+                    let n = random_below(entries.len())?;
+                    let (key, entry) = entries.iter().nth(n)?;
+                    (key.to_string(), self.expired(entry))
+                } else {
+                    let live = entries.iter().filter(|(_, entry)| !self.expired(entry));
+                    let key = match random_below(live.clone().count()) {
+                        Some(n) => live.map(|(key, _)| key).nth(n),
+                        None => random_below(entries.len()).and_then(|n| entries.keys().nth(n)),
+                    };
+                    return key.map(ToString::to_string);
+                }
+            };
+            match picked {
+                (key, false) => return Some(key),
+                (key, true) => {
+                    self.expire_if_needed(&key);
+                }
+            }
+        }
     }
 
     /// `XADD` with its options: unless the stream exists, `None` if
