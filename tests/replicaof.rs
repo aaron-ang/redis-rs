@@ -56,6 +56,17 @@ async fn wait_for_value(client: &mut Client, key: &str, value: &Value) {
 
 /// Make the server `client` is connected to a replica of the one on `port`,
 /// and wait until its link is up.
+/// The IDs of the replica connections `client` serves.
+async fn replica_ids(client: &mut Client) -> Vec<String> {
+    let Value::Bulk(list) = client.call(&["CLIENT", "LIST", "TYPE", "replica"]).await else {
+        panic!("CLIENT LIST did not reply a bulk string");
+    };
+    list.lines()
+        .filter_map(|line| line.split(' ').next())
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn replicate(client: &mut Client, port: u16) {
     let port = port.to_string();
     assert_eq!(client.call(&["REPLICAOF", "127.0.0.1", &port]).await, ok());
@@ -128,8 +139,10 @@ async fn replicaof_makes_a_leader_replicate_and_no_one_promotes_it() {
     // It keeps the data it had and takes writes again.
     assert_eq!(server.call(&["GET", "later"]).await, bulk("2"));
     assert_eq!(server.call(&["SET", "k", "v"]).await, ok());
+    // Its link to the leader is closed, so nothing written there after
+    // can reach it.
+    wait_for_field(&mut leader, "connected_slaves", "0").await;
     assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
-    sleep(Duration::from_millis(100)).await;
     assert_eq!(server.call(&["GET", "after"]).await, Value::Null);
     // Promoting a leader does nothing.
     assert_eq!(server.call(&["SLAVEOF", "no", "one"]).await, ok());
@@ -145,14 +158,17 @@ async fn replicaof_the_same_leader_again_changes_nothing() {
     let mut server = Client::connect(port).await;
     replicate(&mut server, leader_port).await;
 
+    let ids = replica_ids(&mut leader).await;
     let port_text = leader_port.to_string();
     assert_eq!(
         server.call(&["SLAVEOF", "127.0.0.1", &port_text]).await,
         simple("OK Already connected to specified master")
     );
-    // The link was kept, so the leader took no second snapshot.
-    sleep(Duration::from_millis(100)).await;
-    assert_eq!(info_field(&mut server, "master_link_status").await, "up");
+    // The link was kept: a write still arrives, and the leader saw no new
+    // replica connection before sending it.
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
+    wait_for_value(&mut server, "after", &bulk("1")).await;
+    assert_eq!(replica_ids(&mut leader).await, ids);
     assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
     server.finish().await;
 }
@@ -568,10 +584,10 @@ async fn sync_is_refused_inside_multi_and_without_a_link() {
     );
     assert_eq!(client.call(&["DISCARD"]).await, ok());
 
-    // A replica whose leader is not there yet.
+    // A replica whose leader never answers: the listener stays bound,
+    // so no other server can take its port, but accepts nobody.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let nowhere = listener.local_addr().unwrap().port().to_string();
-    drop(listener);
     assert_eq!(
         client.call(&["REPLICAOF", "127.0.0.1", &nowhere]).await,
         ok()
@@ -581,4 +597,5 @@ async fn sync_is_refused_inside_multi_and_without_a_link() {
         err("NOMASTERLINK Can't SYNC while not connected with my master")
     );
     client.finish().await;
+    drop(listener);
 }
