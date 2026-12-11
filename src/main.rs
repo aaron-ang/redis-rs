@@ -32,7 +32,9 @@ struct Args {
     #[arg(long)]
     dir: Option<PathBuf>,
 
-    #[arg(long)]
+    /// The RDB file's name in `dir`: a file name, not a path, as Redis'
+    /// `dbfilename`.
+    #[arg(long, value_parser = parse_dbfilename)]
     dbfilename: Option<String>,
 
     #[arg(long, value_parser = parse_yes_no)]
@@ -108,6 +110,16 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
         "no" => Ok(false),
         other => Err(format!("expected 'yes' or 'no', got '{other}'")),
     }
+}
+
+/// Take a `dbfilename` only as a file name, as Redis' `isValidDBfilename`:
+/// a save renames over it, so a path could name any file, an AOF's
+/// among them.
+fn parse_dbfilename(s: &str) -> Result<String, String> {
+    if s.contains(['/', '\\']) {
+        return Err("dbfilename can't be a path, just a filename".into());
+    }
+    Ok(s.to_owned())
 }
 
 /// Parse a database count, from 1 up to `i32::MAX` as Redis accepts.

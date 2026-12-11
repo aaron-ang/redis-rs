@@ -80,6 +80,26 @@ async fn start_with_defaults(dir: &Path) -> (Server, Client) {
     panic!("every port tried was taken before the server could bind it");
 }
 
+/// As Redis refuses it, a `dbfilename` that is a path stops the server
+/// before it starts: a save would rename over whatever file it names.
+#[test]
+fn a_dbfilename_that_is_a_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["sub/dump.rdb", "..\\dump.rdb"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+            .args(["--port", "0", "--dbfilename", name])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("dbfilename can't be a path, just a filename"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
 /// Start the binary on `port` and connect to it, or `None` if another
 /// process holds the port.
 async fn try_start(port: u16, dir: &Path, args: &[&str]) -> Option<(Server, Client)> {
