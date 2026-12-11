@@ -494,7 +494,8 @@ async fn scan_returns_every_key_kept_while_others_come_and_go() {
             break;
         }
     }
-    assert!(round > 40, "the scan ended before the keyspace shrank");
+    // Still running once the keyspace has shrunk and grown again.
+    assert!(round > 80, "the scan ended before the keyspace changed");
     let unique: HashSet<&String> = seen.iter().collect();
     for key in &kept {
         assert!(unique.contains(key), "{key} was never returned");
@@ -535,10 +536,11 @@ async fn object_replies_as_redis() {
     assert_eq!(c.call(&["OBJECT", "encoding", "nokey"]).await, Value::Null);
     assert_eq!(c.call(&["OBJECT", "REFCOUNT", "i"]).await, int(1));
     assert_eq!(c.call(&["OBJECT", "REFCOUNT", "nokey"]).await, Value::Null);
-    // The LRU clock may tick a second between the two.
+    // The LRU clock may tick between the two; the store's tests check the
+    // exact idle time with a clock they set.
     assert!(matches!(
         c.call(&["OBJECT", "IDLETIME", "s"]).await,
-        Value::Integer(0 | 1)
+        Value::Integer(idle) if idle >= 0
     ));
     assert_eq!(c.call(&["OBJECT", "IDLETIME", "nokey"]).await, Value::Null);
     assert_eq!(c.call(&["OBJECT", "FREQ", "nokey"]).await, Value::Null);
