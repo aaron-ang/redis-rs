@@ -133,6 +133,43 @@ impl Databases {
         Ok(stream_db.filter(|&db| db < self.len()))
     }
 
+    /// Load an RDB file over the databases, as `DEBUG RELOAD` does with
+    /// Redis' `rdbLoad`: emptied first if `flush`, with a key in both taking
+    /// the loaded value if `merge`. A `leader` drops the keys that had
+    /// expired, as on startup.
+    ///
+    /// # Errors
+    /// Returns an error if the RDB cannot be parsed, holds a database past
+    /// the last one, or, without `merge`, a key a database holds already.
+    /// The databases are emptied first anyway if `flush`, as in Redis; a
+    /// duplicate key leaves the databases before its own loaded, where
+    /// Redis stops the server.
+    pub fn reload(&self, rdb: &[u8], flush: bool, merge: bool, leader: bool) -> Result<()> {
+        if flush {
+            self.flush(false);
+        }
+        let mut loaded = rdb::load_dbs(rdb)?.0;
+        if let Some((&last, _)) = loaded.last_key_value() {
+            ensure!(
+                last < self.len(),
+                "RDB holds database {last}, but there are only {}",
+                self.len()
+            );
+        }
+        if leader {
+            let now = Store::clock_ms().get();
+            for entries in loaded.values_mut() {
+                entries.retain(|_, entry| !entry.is_expired(now));
+            }
+        }
+        for (index, entries) in loaded {
+            if !entries.is_empty() {
+                self.db(index).merge_entries(entries, merge)?;
+            }
+        }
+        Ok(())
+    }
+
     fn replace(&self, mut loaded: rdb::Databases) -> Result<()> {
         if let Some((&last, _)) = loaded.last_key_value() {
             ensure!(

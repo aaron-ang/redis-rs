@@ -109,6 +109,16 @@ static SETTINGS: &[Setting] = &[
         set: Set::Refused(PROTECTED),
     },
     Setting {
+        names: &["enable-debug-command"],
+        get: |config| config.enable_debug_command.name().to_owned(),
+        set: Set::Refused(IMMUTABLE),
+    },
+    Setting {
+        names: &["enable-module-command"],
+        get: |config| config.enable_module_command.name().to_owned(),
+        set: Set::Refused(IMMUTABLE),
+    },
+    Setting {
         names: &["latency-monitor-threshold"],
         get: |config| config.latency.threshold().to_string(),
         set: Set::Integer {

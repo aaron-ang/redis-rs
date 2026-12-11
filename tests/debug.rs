@@ -1,0 +1,486 @@
+//! `DEBUG` and `MODULE`, and the options that guard them. The expected
+//! replies, digests included, are what Redis 8.12 sent for the same
+//! commands and dataset.
+
+mod common;
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use common::{array, bulk, err, int, ok, simple, Client, Value};
+use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
+use tempfile::tempdir;
+
+const DEBUG_REFUSED: &str = "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.";
+const MODULE_REFUSED: &str = "ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.";
+
+/// A leader that lets every client run `DEBUG`, saving RDB files in `dir`.
+fn start_debug_server(dir: PathBuf) -> u16 {
+    common::start_server_with(move |config| {
+        config.dir = dir;
+        config.enable_debug_command = ProtectedAction::Yes;
+    })
+}
+
+/// Send each command and check its reply.
+async fn check(c: &mut Client, steps: &[(&[&str], Value)]) {
+    for (command, expected) in steps {
+        assert_eq!(&c.call(command).await, expected, "{command:?}");
+    }
+}
+
+/// The dataset the digests were taken of in Redis.
+async fn load_dataset(c: &mut Client) {
+    let commands: &[&[&str]] = &[
+        &["set", "k", "1"],
+        &["set", "str", "hello"],
+        &["rpush", "l", "a", "b", "c", "12", "-5"],
+        &[
+            "zadd", "z", "1.5", "m", "2", "n", "-3", "o", "1e20", "p", "0.1", "q",
+        ],
+        &["xadd", "s", "1-1", "f", "v", "g", "w"],
+        &["xadd", "s", "2-0", "a", "b"],
+        &["pexpire", "str", "1000000"],
+        &["select", "3"],
+        &["set", "other", "x"],
+        &["select", "0"],
+    ];
+    for command in commands {
+        c.call(command).await;
+    }
+}
+
+const DATASET_DIGEST: &str = "dc0e67f1fdd046e3bcf55997609f45c95872968d";
+
+#[tokio::test]
+async fn debug_and_module_writes_are_refused_by_default() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    check(
+        &mut c,
+        &[
+            (
+                &["config", "get", "enable-debug-command"],
+                array(vec![bulk("enable-debug-command"), bulk("no")]),
+            ),
+            (
+                &["config", "get", "enable-module-command"],
+                array(vec![bulk("enable-module-command"), bulk("no")]),
+            ),
+            (&["debug", "help"], err(DEBUG_REFUSED)),
+            (&["debug", "sleep", "0"], err(DEBUG_REFUSED)),
+            // The arity check comes first, as in Redis.
+            (
+                &["debug"],
+                err("ERR wrong number of arguments for 'debug' command"),
+            ),
+            // Listing and help are not guarded.
+            (&["module", "list"], array(vec![])),
+            (&["module", "load", "/x.so"], err(MODULE_REFUSED)),
+            (&["module", "loadex", "/x.so"], err(MODULE_REFUSED)),
+            (&["module", "unload", "x"], err(MODULE_REFUSED)),
+            (
+                &["module", "unload"],
+                err("ERR wrong number of arguments for 'module|unload' command"),
+            ),
+            (
+                &["module", "foo"],
+                err("ERR unknown subcommand 'foo'. Try MODULE HELP."),
+            ),
+        ],
+    )
+    .await;
+    // Refused as an unknown command is: the transaction is aborted.
+    check(
+        &mut c,
+        &[
+            (&["multi"], ok()),
+            (&["set", "a", "1"], simple("QUEUED")),
+            (&["debug", "sleep", "0"], err(DEBUG_REFUSED)),
+            (
+                &["exec"],
+                err("EXECABORT Transaction discarded because of previous errors."),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_lets_a_loopback_client_run_them() {
+    let port = common::start_server_with(|config| {
+        config.enable_debug_command = ProtectedAction::Local;
+        config.enable_module_command = ProtectedAction::Local;
+    });
+    let mut c = Client::connect(port).await;
+    check(
+        &mut c,
+        &[
+            (
+                &["config", "get", "enable-debug-command"],
+                array(vec![bulk("enable-debug-command"), bulk("local")]),
+            ),
+            (&["debug", "set-active-expire", "1"], ok()),
+            (
+                &["module", "load", "/x.so"],
+                err("ERR Error loading the extension. Please check the server logs."),
+            ),
+            (
+                &["module", "loadex", "/x.so", "CONFIG", "a", "b"],
+                err("ERR Error loading the extension. Please check the server logs."),
+            ),
+            (
+                &["module", "unload", "x"],
+                err("ERR Error unloading module: no such module with that name"),
+            ),
+        ],
+    )
+    .await;
+    let Value::Array(help) = c.call(&["module", "help"]).await else {
+        panic!("MODULE HELP replies with an array");
+    };
+    assert_eq!(help.len(), 11);
+    assert_eq!(
+        help[0],
+        simple("MODULE <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+    );
+}
+
+#[tokio::test]
+async fn digests_are_redis_digests() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    check(
+        &mut c,
+        &[
+            (&["debug", "digest"], simple(&"0".repeat(40))),
+            (&["debug", "digest-value"], array(vec![])),
+        ],
+    )
+    .await;
+    load_dataset(&mut c).await;
+    check(
+        &mut c,
+        &[
+            (&["debug", "digest"], simple(DATASET_DIGEST)),
+            (
+                &["debug", "digest-value", "k", "str", "l", "z", "s", "nokey"],
+                array(
+                    [
+                        "b4fc66738120fba0b5aa500ab5c2bf89cea1c5da",
+                        "d037c4eb8a8b36b602fbced4000daeab0714c1e3",
+                        "ce238eff222d1fb123ec39d25c536172f5ef950d",
+                        "d31315d40a87765c003c7478f9d9754ef7080b90",
+                        "8bbcdc2dcdcccbe66e5b51ba9c4583ae2a3b96a4",
+                        "0000000000000000000000000000000000000000",
+                    ]
+                    .into_iter()
+                    .map(simple)
+                    .collect(),
+                ),
+            ),
+            (&["select", "3"], ok()),
+            (
+                &["debug", "digest-value", "other"],
+                array(vec![simple("e1c099d36d86ec50b7f83540e7e59065055be33d")]),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A `DEBUG OBJECT` reply with its address and LRU fields, which vary,
+/// cut out.
+async fn debug_object(c: &mut Client, key: &str) -> String {
+    let Value::String(reply) = c.call(&["debug", "object", key]).await else {
+        panic!("DEBUG OBJECT {key} replies with a status");
+    };
+    let (address, rest) = reply.split_once(" refcount:").unwrap();
+    assert!(address.starts_with("Value at:0x"), "{reply}");
+    let (head, lru) = rest.split_once(" lru:").unwrap();
+    let (_, tail) = lru.split_once(" lru_seconds_idle:").unwrap();
+    let tail = tail.split_once(' ').map_or("", |(_, extra)| extra);
+    format!("refcount:{head} {tail}").trim_end().to_owned()
+}
+
+#[tokio::test]
+async fn debug_object_shows_encodings_and_quicklist_nodes() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    let elements: Vec<String> = (0..2000).map(|i| format!("element-{i}")).collect();
+    let mut rpush = vec!["rpush", "ql"];
+    rpush.extend(elements.iter().map(String::as_str));
+    c.call(&rpush).await;
+    let large = "x".repeat(9000);
+    c.call(&["rpush", "big", "a", &large, "b"]).await;
+    c.call(&["set", "s", "hello"]).await;
+    c.call(&["set", "n", "12345"]).await;
+    assert_eq!(
+        debug_object(&mut c, "ql").await,
+        // Redis' serialized length is smaller, as it compresses with LZF.
+        "refcount:1 encoding:quicklist serializedlength:26931 ql_nodes:4 ql_avg_node:500.00 ql_listpack_max:-2 ql_compressed:0 ql_uncompressed_size:26918"
+    );
+    assert_eq!(
+        debug_object(&mut c, "big").await,
+        "refcount:1 encoding:quicklist serializedlength:9028 ql_nodes:3 ql_avg_node:1.00 ql_listpack_max:-2 ql_compressed:0 ql_uncompressed_size:9020"
+    );
+    assert_eq!(
+        debug_object(&mut c, "s").await,
+        "refcount:1 encoding:embstr serializedlength:6"
+    );
+    assert_eq!(
+        debug_object(&mut c, "n").await,
+        "refcount:1 encoding:int serializedlength:3"
+    );
+    check(
+        &mut c,
+        &[
+            (&["debug", "object", "nokey"], err("ERR no such key")),
+            (&["debug", "listpack", "nokey"], err("ERR no such key")),
+            (
+                &["debug", "listpack", "ql"],
+                err("ERR Not a listpack encoded object."),
+            ),
+            (
+                &["debug", "quicklist", "s"],
+                err("ERR Not a quicklist encoded object."),
+            ),
+            (
+                &["debug", "quicklist", "ql", "1"],
+                simple("Quicklist structure printed on stdout"),
+            ),
+            (&["zadd", "z", "1", "a"], int(1)),
+            (
+                &["debug", "listpack", "z"],
+                simple("Listpack structure printed on stdout"),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reload_saves_and_loads_the_rdb_file_back() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    load_dataset(&mut c).await;
+    check(
+        &mut c,
+        &[
+            (&["debug", "reload"], ok()),
+            (&["debug", "digest"], simple(DATASET_DIGEST)),
+            (
+                &["debug", "reload", "bogus"],
+                err("ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options."),
+            ),
+            // Loaded over the dataset, a key in both is an error unless
+            // MERGE lets the file's value win.
+            (&["set", "k", "2"], ok()),
+            (&["set", "extra", "e"], ok()),
+            (
+                &["debug", "reload", "nosave", "noflush"],
+                err("ERR Error trying to load the RDB dump, check server logs."),
+            ),
+            (&["debug", "reload", "NOSAVE", "NOFLUSH", "MERGE"], ok()),
+            (&["get", "k"], bulk("1")),
+            (&["get", "extra"], bulk("e")),
+            // Without NOFLUSH, the dataset is the file's alone.
+            (&["debug", "reload", "nosave"], ok()),
+            (&["exists", "extra"], int(0)),
+            (&["debug", "digest"], simple(DATASET_DIGEST)),
+        ],
+    )
+    .await;
+    assert!(dir.path().join("dump.rdb").exists());
+    // With no file to load, the dataset is emptied all the same.
+    std::fs::remove_file(dir.path().join("dump.rdb")).unwrap();
+    check(
+        &mut c,
+        &[
+            (
+                &["debug", "reload", "nosave"],
+                err("ERR Error trying to load the RDB dump, check server logs."),
+            ),
+            (&["dbsize"], int(0)),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn loadaof_reloads_the_aof_files() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let port = common::start_server_with(move |config| {
+        let (aof, _) =
+            AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof = Some(Rc::new(aof));
+        config.appendonly = true;
+        config.dir = path;
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut c = Client::connect(port).await;
+    load_dataset(&mut c).await;
+    check(
+        &mut c,
+        &[
+            (&["debug", "loadaof"], ok()),
+            (&["debug", "digest"], simple(DATASET_DIGEST)),
+            // The AOF goes on from there.
+            (&["set", "after", "1"], ok()),
+            (&["debug", "loadaof"], ok()),
+            (&["get", "after"], bulk("1")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn loadaof_without_aof_files_empties_the_dataset() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    check(
+        &mut c,
+        &[
+            (&["set", "k", "v"], ok()),
+            (
+                &["debug", "loadaof"],
+                err("ERR Error trying to load the AOF files, check server logs."),
+            ),
+            (&["dbsize"], int(0)),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn populate_adds_the_keys_redis_does() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    check(
+        &mut c,
+        &[
+            (&["set", "key:1", "mine"], ok()),
+            (&["debug", "populate", "3"], ok()),
+            (&["dbsize"], int(3)),
+            (&["get", "key:0"], bulk("value:0")),
+            // A key that exists is left alone.
+            (&["get", "key:1"], bulk("mine")),
+            (&["debug", "populate", "2", "p", "10"], ok()),
+            (&["get", "p:1"], bulk("value:1\0\0\0")),
+            (&["debug", "populate", "1", "q", "3"], ok()),
+            (&["get", "q:0"], bulk("val")),
+            (&["debug", "populate", "0"], ok()),
+            (
+                &["debug", "populate", "-1"],
+                err("ERR value is out of range, must be positive"),
+            ),
+            (
+                &["debug", "populate", "x"],
+                err("ERR value is out of range, must be positive"),
+            ),
+            (
+                &["debug", "populate", "1", "p", "-1"],
+                err("ERR value is out of range, must be positive"),
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn small_subcommands_reply_as_redis() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    let unknown = |name: &str| {
+        err(&format!(
+            "ERR unknown subcommand or wrong number of arguments for '{name}'. Try DEBUG HELP."
+        ))
+    };
+    check(
+        &mut c,
+        &[
+            (&["debug", "protocol", "string"], bulk("Hello World")),
+            (&["debug", "protocol", "integer"], int(12345)),
+            (&["debug", "protocol", "double"], bulk("3.141")),
+            (&["debug", "protocol", "bignum"], bulk("1234567999999999999999999999999999999")),
+            (&["debug", "protocol", "null"], Value::Null),
+            (&["debug", "protocol", "array"], array(vec![int(0), int(1), int(2)])),
+            (&["debug", "protocol", "SET"], array(vec![int(0), int(1), int(2)])),
+            (
+                &["debug", "protocol", "map"],
+                array(vec![int(0), int(0), int(1), int(1), int(2), int(0)]),
+            ),
+            (&["debug", "protocol", "attrib"], bulk("Some real reply following the attribute")),
+            (&["debug", "protocol", "push"], err("ERR RESP2 is not supported by this command")),
+            (&["debug", "protocol", "true"], int(1)),
+            (&["debug", "protocol", "false"], int(0)),
+            (&["debug", "protocol", "verbatim"], bulk("This is a verbatim\nstring")),
+            (
+                &["debug", "protocol", "bogus"],
+                err("ERR Wrong protocol type name. Please use one of the following: string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false"),
+            ),
+            (&["debug", "error", "MYERR some\r\nthing"], err("MYERR some  thing")),
+            (&["debug", "log", "hello"], ok()),
+            (&["debug", "leak", "x"], ok()),
+            (&["debug", "set-active-expire", "0"], ok()),
+            (&["debug", "sleep", "0"], ok()),
+            (&["debug", "sleep", "x"], ok()),
+            (&["debug", "sleep", "-1"], ok()),
+            (&["debug", "quicklist-packed-threshold", "5gb"], err("ERR argument must be a memory value bigger than 1 and smaller than 4gb")),
+            (&["debug", "quicklist-packed-threshold", "x"], err("ERR argument must be a memory value bigger than 1 and smaller than 4gb")),
+            (&["debug", "nope"], unknown("nope")),
+            (&["debug", "object"], unknown("object")),
+            (&["debug", "digest", "k"], unknown("digest")),
+            (&["debug", "help", "x"], unknown("help")),
+            // Left out: it crashes Redis.
+            (&["debug", "segfault"], unknown("segfault")),
+        ],
+    )
+    .await;
+    let Value::Array(help) = c.call(&["debug", "help"]).await else {
+        panic!("DEBUG HELP replies with an array");
+    };
+    assert_eq!(
+        help.first(),
+        Some(&simple(
+            "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"
+        ))
+    );
+    assert_eq!(help.last(), Some(&simple("    Print this help.")));
+}
+
+#[tokio::test]
+async fn sleep_stops_the_whole_server() {
+    let dir = tempdir().unwrap();
+    let port = start_debug_server(dir.path().to_owned());
+    let mut sleeper = Client::connect(port).await;
+    let mut other = Client::connect(port).await;
+    other.call(&["ping"]).await;
+    let start = Instant::now();
+    sleeper.send(&["debug", "sleep", "0.3"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(other.call(&["ping"]).await, simple("PONG"));
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    assert_eq!(sleeper.reply().await, ok());
+}
+
+#[tokio::test]
+async fn change_repl_id_starts_a_new_replication_id() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
+    let replid = |info: Value| {
+        let Value::Bulk(info) = info else {
+            panic!("INFO replies with a bulk string");
+        };
+        info.lines()
+            .find_map(|line| line.strip_prefix("master_replid:"))
+            .unwrap()
+            .to_owned()
+    };
+    let before = replid(c.call(&["info", "replication"]).await);
+    assert_eq!(c.call(&["debug", "change-repl-id"]).await, ok());
+    let after = replid(c.call(&["info", "replication"]).await);
+    assert_ne!(before, after);
+    assert_eq!(after.len(), 40);
+}

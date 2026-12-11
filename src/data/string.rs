@@ -101,6 +101,28 @@ impl Store {
         self.store_string(key, value, ttl);
     }
 
+    /// `DEBUG POPULATE`: add `count` keys named `prefix:<n>` holding
+    /// `value:<n>`, each cut or zero-padded to `size` bytes if `size` is
+    /// not 0, as Redis does. A key that exists is left as it is, and a name
+    /// is cut to 127 bytes, as Redis' buffer cuts it.
+    pub fn populate(&self, count: u64, prefix: &[u8], size: usize) {
+        for n in 0..count {
+            let mut name = prefix.to_vec();
+            name.extend_from_slice(format!(":{n}").as_bytes());
+            name.truncate(127);
+            let key = String::from_utf8_lossy(&name);
+            self.expire_if_needed(&key);
+            if self.object_exists(&key) {
+                continue;
+            }
+            let mut value = format!("value:{n}").into_bytes();
+            if size != 0 {
+                value.resize(size, 0);
+            }
+            self.store_string(&key, value.into(), Ttl::Clear);
+        }
+    }
+
     /// [`Store::set_string`] for a write that has already looked the key
     /// up with [`Store::current`]. With `Ttl::Keep`, the key keeps the
     /// expiry it had then, even one that has passed since.

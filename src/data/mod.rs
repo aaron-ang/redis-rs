@@ -1,4 +1,5 @@
 mod databases;
+pub mod dataset_digest;
 mod db;
 mod dump;
 pub(crate) mod idmp;
@@ -19,6 +20,7 @@ pub use db::{
     BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady, Value, XAdded,
 };
 pub use dump::{check_dump, load_dump};
+pub use list::set_packed_threshold;
 pub use sort::SortSource;
 pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
 pub use stream::{

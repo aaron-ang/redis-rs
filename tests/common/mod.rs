@@ -137,6 +137,11 @@ pub fn start_server_from_aof(dir: PathBuf) -> u16 {
     })
 }
 
+/// Start a leader whose configuration `setup` changes first.
+pub fn start_server_with(setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
+    start(None, setup)
+}
+
 /// Start a leader whose backlog keeps at least `size` bytes.
 pub fn start_server_with_backlog(size: usize) -> u16 {
     start_server_with_hub(None, move || {

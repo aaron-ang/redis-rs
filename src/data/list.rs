@@ -3,7 +3,13 @@
 //! chunk written, not the whole list, much as Redis's quicklist and fork's
 //! per-page copy-on-write do.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 /// The most elements a chunk holds. A first write after a snapshot copies
 /// a pointer per chunk and the elements of one chunk, so this balances the
@@ -16,6 +22,36 @@ type Chunk = VecDeque<String>;
 /// allows: a list larger than this is a quicklist, and so is each node of
 /// one.
 const LISTPACK_MAX: usize = 8192;
+
+/// The size from which an element pushed to a quicklist gets a plain node
+/// of its own, or 0 for the default: larger than [`LISTPACK_MAX`]. Set by
+/// `DEBUG QUICKLIST-PACKED-THRESHOLD`, for tests; process-wide, as in Redis.
+static PACKED_THRESHOLD: AtomicUsize = AtomicUsize::new(0);
+
+/// The largest packed threshold Redis takes: slightly below 4 GiB.
+const PACKED_THRESHOLD_MAX: u64 = (1 << 32) - (1 << 20);
+
+/// Set the packed threshold (see [`PACKED_THRESHOLD`]), as Redis'
+/// `quicklistSetPackedThreshold`. Returns false, changing nothing, for a
+/// size Redis refuses.
+pub fn set_packed_threshold(size: u64) -> bool {
+    match usize::try_from(size) {
+        Ok(threshold) if size <= PACKED_THRESHOLD_MAX => {
+            PACKED_THRESHOLD.store(threshold, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether an element of `len` bytes goes in a plain node of its own, as
+/// Redis' `isLargeElement` decides for the default fill of -2.
+fn is_large(len: usize) -> bool {
+    match PACKED_THRESHOLD.load(Ordering::Relaxed) {
+        0 => len > LISTPACK_MAX,
+        threshold => len >= threshold,
+    }
+}
 
 /// A listpack's header and end marker.
 pub(super) const LISTPACK_OVERHEAD: usize = 7;
@@ -128,7 +164,9 @@ impl Node {
 
     /// Whether Redis' `_quicklistNodeAllowInsert` lets `element` join it.
     fn takes(&self, element: &str) -> bool {
-        !self.plain && self.bytes + element.len() + SIZE_ESTIMATE_OVERHEAD <= LISTPACK_MAX
+        !self.plain
+            && !is_large(element.len())
+            && self.bytes + element.len() + SIZE_ESTIMATE_OVERHEAD <= LISTPACK_MAX
     }
 }
 
@@ -139,7 +177,7 @@ impl Encoding {
         match self {
             Encoding::Listpack(bytes) => *bytes += listpack_entry_size(element),
             Encoding::Quicklist(nodes) => {
-                if element.len() > LISTPACK_MAX {
+                if is_large(element.len()) {
                     let node = Node {
                         bytes: element.len(),
                         count: 1,
@@ -199,6 +237,16 @@ impl Encoding {
             }
         }
     }
+}
+
+/// A quicklist's nodes, as Redis' `DEBUG OBJECT` reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuicklistStats {
+    pub nodes: usize,
+    pub elements: usize,
+    /// The bytes of every node's listpack, or of its element if plain:
+    /// what the nodes take uncompressed.
+    pub bytes: usize,
 }
 
 /// A list of strings, in chunks that clones share until one is written.
@@ -324,6 +372,19 @@ impl ListRecord {
                 nodes.iter().map(|node| (node.count, node.plain)).collect()
             }
         }
+    }
+
+    /// The nodes of a quicklist, as `DEBUG OBJECT` reports them, or `None`
+    /// for a listpack.
+    pub fn quicklist_stats(&self) -> Option<QuicklistStats> {
+        let Encoding::Quicklist(nodes) = &self.encoding else {
+            return None;
+        };
+        Some(QuicklistStats {
+            nodes: nodes.len(),
+            elements: self.len,
+            bytes: nodes.iter().map(|node| node.bytes).sum(),
+        })
     }
 
     pub fn len(&self) -> usize {

@@ -183,6 +183,10 @@ impl FileSync {
     }
 }
 
+/// What AOF files hold: the bytes of the RDB base, if there is one, and
+/// the commands of the incr file (see [`AofWriter::read_files`]).
+pub type AofContents = (Option<Vec<u8>>, Vec<Request>);
+
 /// The files of a multi-part AOF, as Redis keeps them: an optional RDB
 /// base, the incr files of commands that follow it, and the manifest that
 /// names them.
@@ -388,6 +392,45 @@ impl AofWriter {
             manifest: RefCell::new(manifest),
         });
         Ok((writer, existing))
+    }
+
+    /// What the AOF files under `dir/appenddirname` hold now, as `DEBUG
+    /// LOADAOF` reads them back: the bytes of the RDB base, if the manifest
+    /// names one, and the commands of the incr file. `None` if there is no
+    /// manifest. A torn last command is left out, as on startup.
+    ///
+    /// # Errors
+    /// Returns an error if a file cannot be read, the manifest is
+    /// malformed, the base is not an RDB file, or the incr file a base
+    /// needs is missing.
+    pub fn read_files(
+        dir: &Path,
+        appenddirname: &str,
+        appendfilename: &str,
+    ) -> Result<Option<AofContents>> {
+        let aof_dir = dir.join(appenddirname);
+        let manifest_path = aof_dir.join(format!("{appendfilename}.manifest"));
+        if !manifest_path.exists() {
+            return Ok(None);
+        }
+        let manifest = read_manifest(&manifest_path)?;
+        let incr_path = aof_dir.join(&manifest.incr);
+        let base = match &manifest.base {
+            Some(base) => {
+                if Path::new(base).extension() != Some("rdb".as_ref()) {
+                    bail!(
+                        "the AOF base {base} is not an RDB file, which is the only kind supported"
+                    );
+                }
+                if !incr_path.exists() {
+                    bail!("the AOF file {} is missing", incr_path.display());
+                }
+                Some(fs::read(aof_dir.join(base))?)
+            }
+            None => None,
+        };
+        let (commands, _) = read_resp_commands(&incr_path)?;
+        Ok(Some((base, commands)))
     }
 
     /// The RDB file the incr file follows, if the manifest names one: the
@@ -1363,7 +1406,7 @@ fn start_fsync_thread(
 /// Make `name` in `dir` hold `contents`, or after a crash what it held
 /// before: through a temporary file that is fsynced, then renamed over
 /// it. The rename itself is durable once [`sync_dir`] runs.
-fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
+pub(super) fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
     let temp = dir.join(format!("temp-{name}"));
     let result = File::create(&temp).and_then(|mut file| {
         file.write_all(contents)?;

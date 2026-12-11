@@ -1,0 +1,480 @@
+//! `DEBUG` and `MODULE`, as Redis' `debug.c` and `module.c` run them, and
+//! the `enable-debug-command` and `enable-module-command` options that
+//! guard them.
+//!
+//! `DEBUG` has the subcommands that clients and test suites use. Those
+//! that crash the server, tune jemalloc, or report on Redis' own C
+//! structures, cluster or scripting are left out, and reply as unknown.
+//! `MODULE` lists no modules, since this server cannot load C modules.
+
+use std::{fmt::Write as _, sync::atomic::AtomicBool, time::Duration};
+
+use anyhow::{anyhow, bail, Result};
+use bytes::Bytes;
+use resp::Value;
+
+use crate::data::{dataset_digest, set_packed_threshold, Store};
+use crate::network::{aof::write_durably, AofReplayer, AofWriter};
+use crate::types::{quotable, Command};
+
+use super::super::args::arg_str;
+use super::StoreCommands;
+use super::{Response, Server};
+
+/// What `DEBUG RELOAD` replies when the RDB file could not be loaded.
+const RELOAD_FAILED: &str = "ERR Error trying to load the RDB dump, check server logs.";
+
+/// What `DEBUG LOADAOF` replies when the AOF could not be loaded.
+const LOADAOF_FAILED: &str = "ERR Error trying to load the AOF files, check server logs.";
+
+/// Redis' `DEBUG HELP`, keeping only the subcommands this server has, in
+/// Redis' order and words.
+const DEBUG_HELP: &[&str] = &[
+    "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "CHANGE-REPL-ID",
+    "    Change the replication IDs of the instance.",
+    "    Dangerous: should be used only for testing the replication subsystem.",
+    "DIGEST",
+    "    Output a hex signature representing the current DB content.",
+    "DIGEST-VALUE <key> [<key> ...]",
+    "    Output a hex signature of the values of all the specified keys.",
+    "ERROR <string>",
+    "    Return a Redis protocol error with <string> as message. Useful for clients",
+    "    unit tests to simulate Redis errors.",
+    "LEAK <string>",
+    "    Create a memory leak of the input string.",
+    "LOG <message>",
+    "    Write <message> to the server log.",
+    "LOADAOF",
+    "    Flush the AOF buffers on disk and reload the AOF in memory.",
+    "OBJECT <key>",
+    "    Show low level info about `key` and associated value.",
+    "POPULATE <count> [<prefix>] [<size>]",
+    "    Create <count> string keys named key:<num>. If <prefix> is specified then",
+    "    it is used instead of the 'key' prefix. These are not propagated to",
+    "    replicas. Cluster slots are not respected so keys not belonging to the",
+    "    current node can be created in cluster mode.",
+    "PROTOCOL <type>",
+    "    Reply with a test value of the specified type. <type> can be: string,",
+    "    integer, double, bignum, null, array, set, map, attrib, push, verbatim,",
+    "    true, false.",
+    "RELOAD [option ...]",
+    "    Save the RDB on disk and reload it back to memory. Valid <option> values:",
+    "    * MERGE: conflicting keys will be loaded from RDB.",
+    "    * NOFLUSH: the existing database will not be removed before load, but",
+    "      conflicting keys will generate an exception and kill the server.",
+    "    * NOSAVE: the database will be loaded from an existing RDB file.",
+    "    Examples:",
+    "    * DEBUG RELOAD: verify that the server is able to persist, flush and reload",
+    "      the database.",
+    "    * DEBUG RELOAD NOSAVE: replace the current database with the contents of an",
+    "      existing RDB file.",
+    "    * DEBUG RELOAD NOSAVE NOFLUSH MERGE: add the contents of an existing RDB",
+    "      file to the database.",
+    "SET-ACTIVE-EXPIRE <0|1>",
+    "    Setting it to 0 disables expiring keys (and hash-fields) in background ",
+    "    when they are not accessed (otherwise the Redis behavior). Setting it",
+    "    to 1 reenables back the default.",
+    "QUICKLIST-PACKED-THRESHOLD <size>",
+    "    Sets the threshold for elements to be inserted as plain vs packed nodes",
+    "    Default value is 1GB, allows values up to 4GB. Setting to 0 restores to default.",
+    "SLEEP <seconds>",
+    "    Stop the server for <seconds>. Decimals allowed.",
+    "LISTPACK <key>",
+    "    Show low level info about the listpack encoding of <key>.",
+    "QUICKLIST <key> [<0|1>]",
+    "    Show low level info about the quicklist encoding of <key>.",
+    "    The optional argument (0 by default) sets the level of detail",
+    "HELP",
+    "    Print this help.",
+];
+
+/// Redis' `MODULE HELP`.
+const MODULE_HELP: &[&str] = &[
+    "MODULE <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "LIST",
+    "    Return a list of loaded modules.",
+    "LOAD <path> [<arg> ...]",
+    "    Load a module library from <path>, passing to it any optional arguments.",
+    "LOADEX <path> [[CONFIG NAME VALUE] [CONFIG NAME VALUE]] [ARGS ...]",
+    "    Load a module library from <path>, while passing it module configurations and optional arguments.",
+    "UNLOAD <name>",
+    "    Unload a module.",
+    "HELP",
+    "    Print this help.",
+];
+
+/// The `DEBUG PROTOCOL` types, as its error lists them.
+const PROTOCOL_TYPES: &str =
+    "string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false";
+
+fn help(lines: &[&str]) -> Value {
+    Value::Array(
+        lines
+            .iter()
+            .map(|line| Value::String((*line).to_owned()))
+            .collect(),
+    )
+}
+
+impl Server {
+    /// Refuse `DEBUG`, or `MODULE LOAD`, `LOADEX` or `UNLOAD`, unless the
+    /// option that guards it lets this client run it, as Redis'
+    /// `processCommand` does for its protected commands. As there, it
+    /// comes after the arity check and before authentication.
+    pub(super) fn check_protected(&self, command: Command, args: &[Bytes]) -> Result<()> {
+        let (option, name, setting) = match command {
+            Command::Debug => (
+                self.config.enable_debug_command,
+                "DEBUG",
+                "enable-debug-command",
+            ),
+            Command::Module
+                if args.first().is_some_and(|sub| {
+                    [&b"load"[..], b"loadex", b"unload"]
+                        .iter()
+                        .any(|name| sub.eq_ignore_ascii_case(name))
+                }) =>
+            {
+                (
+                    self.config.enable_module_command,
+                    "MODULE",
+                    "enable-module-command",
+                )
+            }
+            _ => return Ok(()),
+        };
+        if option.allows(self.client.peer().is_local()) {
+            return Ok(());
+        }
+        bail!(
+            "ERR {name} command not allowed. If the {setting} option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."
+        )
+    }
+
+    /// `MODULE LIST | LOAD | LOADEX | UNLOAD | HELP`. No module is ever
+    /// loaded: this server cannot load Redis' C modules.
+    pub(super) fn handle_module(args: &[Bytes]) -> Result<Value> {
+        let sub = &args[0];
+        Ok(if sub.eq_ignore_ascii_case(b"list") {
+            Value::Array(Vec::new())
+        } else if sub.eq_ignore_ascii_case(b"load") || sub.eq_ignore_ascii_case(b"loadex") {
+            eprintln!(
+                "Module {} failed to load: modules are not supported",
+                String::from_utf8_lossy(&args[1])
+            );
+            bail!("ERR Error loading the extension. Please check the server logs.")
+        } else if sub.eq_ignore_ascii_case(b"unload") {
+            bail!("ERR Error unloading module: no such module with that name")
+        } else {
+            help(MODULE_HELP)
+        })
+    }
+
+    /// `DEBUG <subcommand> [<arg> ...]`.
+    // One arm per subcommand.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn handle_debug(&self, args: &[Bytes]) -> Result<Response> {
+        let sub = &args[0];
+        let is = |name: &str| sub.eq_ignore_ascii_case(name.as_bytes());
+        // Counted with `DEBUG` itself, as Redis' `argc`.
+        let words = args.len() + 1;
+        let store = self.store();
+        let reply = if is("help") && words == 2 {
+            help(DEBUG_HELP)
+        } else if is("reload") {
+            self.debug_reload(&args[1..])?
+        } else if is("loadaof") {
+            self.debug_loadaof()?
+        } else if is("object") && words == 3 {
+            debug_object(store, arg_str(&args[1])?)?
+        } else if is("listpack") && words == 3 {
+            let key = arg_str(&args[1])?;
+            match store.object_encoding(key) {
+                None => bail!("ERR no such key"),
+                Some("listpack") => {
+                    println!("{key}: listpack");
+                    Value::String("Listpack structure printed on stdout".into())
+                }
+                Some(_) => bail!("ERR Not a listpack encoded object."),
+            }
+        } else if is("quicklist") && (words == 3 || words == 4) {
+            let key = arg_str(&args[1])?;
+            match store.object_encoding(key) {
+                None => bail!("ERR no such key"),
+                Some("quicklist") => {
+                    let layout = store.list_layout(key).unwrap_or_default();
+                    println!("{key}: quicklist of nodes (elements, plain) {layout:?}");
+                    Value::String("Quicklist structure printed on stdout".into())
+                }
+                Some(_) => bail!("ERR Not a quicklist encoded object."),
+            }
+        } else if is("populate") && (3..=5).contains(&words) {
+            let count = positive(&args[1])?;
+            let size = match args.get(3) {
+                Some(size) => usize::try_from(positive(size)?)?,
+                None => 0,
+            };
+            let prefix = args.get(2).map_or(&b"key"[..], |prefix| &prefix[..]);
+            store.populate(count, prefix, size);
+            Value::String("OK".into())
+        } else if is("digest") && words == 2 {
+            let mut digest = dataset_digest::Sha::default();
+            for db in self.config.dbs.iter() {
+                db.add_to_digest(&mut digest);
+            }
+            Value::String(dataset_digest::hex(&digest))
+        } else if is("digest-value") {
+            Value::Array(
+                args[1..]
+                    .iter()
+                    .map(|key| {
+                        let digest = store.value_digest(&String::from_utf8_lossy(key));
+                        Value::String(dataset_digest::hex(&digest))
+                    })
+                    .collect(),
+            )
+        } else if is("protocol") && words == 3 {
+            debug_protocol(&args[1])?
+        } else if is("sleep") && words == 3 {
+            let seconds = strtod_prefix(&args[1]);
+            if seconds.is_finite() && seconds > 0.0 {
+                // As in Redis, the whole server stops.
+                std::thread::sleep(Duration::from_secs_f64(seconds));
+            }
+            Value::String("OK".into())
+        } else if (is("set-active-expire") || is("leak")) && words == 3 {
+            // No cycle expires keys in the background here, and nothing
+            // needs leaking.
+            Value::String("OK".into())
+        } else if is("log") && words == 3 {
+            eprintln!("DEBUG LOG: {}", String::from_utf8_lossy(&args[1]));
+            Value::String("OK".into())
+        } else if is("quicklist-packed-threshold") && words == 3 {
+            if !memtoull(&args[1]).is_some_and(set_packed_threshold) {
+                bail!("ERR argument must be a memory value bigger than 1 and smaller than 4gb");
+            }
+            Value::String("OK".into())
+        } else if is("error") && words == 3 {
+            Value::Error(String::from_utf8_lossy(&args[1]).replace(['\r', '\n'], " "))
+        } else if is("change-repl-id") && words == 2 {
+            eprintln!("Changing replication IDs after receiving DEBUG change-repl-id");
+            self.config.replication.reset_replid();
+            Value::String("OK".into())
+        } else {
+            bail!(
+                "ERR unknown subcommand or wrong number of arguments for '{}'. Try DEBUG HELP.",
+                quotable(sub)
+            )
+        };
+        Ok(reply.into())
+    }
+
+    /// `DEBUG RELOAD [MERGE | NOFLUSH | NOSAVE ...]`: save the dataset to
+    /// the RDB file, empty it, and load the file back, as Redis does.
+    fn debug_reload(&self, options: &[Bytes]) -> Result<Value> {
+        let (mut merge, mut flush, mut save) = (false, true, true);
+        for option in options {
+            if option.eq_ignore_ascii_case(b"merge") {
+                merge = true;
+            } else if option.eq_ignore_ascii_case(b"noflush") {
+                flush = false;
+            } else if option.eq_ignore_ascii_case(b"nosave") {
+                save = false;
+            } else {
+                bail!("ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.");
+            }
+        }
+        let dbs = &self.config.dbs;
+        let path = self.config.dir.join(&self.config.dbfilename);
+        if save {
+            let saved = dbs
+                .snapshot()
+                .into_rdb(&AtomicBool::new(false))
+                .and_then(|rdb| {
+                    Ok(write_durably(
+                        &self.config.dir,
+                        &self.config.dbfilename,
+                        &rdb,
+                    )?)
+                });
+            if let Err(e) = saved {
+                eprintln!("Failed saving the DB to {}: {e:#}", path.display());
+                bail!("ERR");
+            }
+        }
+        let rdb = match std::fs::read(&path) {
+            Ok(rdb) => rdb,
+            Err(e) => {
+                if flush {
+                    dbs.flush(false);
+                }
+                eprintln!("Cannot read {}: {e}", path.display());
+                bail!(RELOAD_FAILED);
+            }
+        };
+        if let Err(e) = dbs.reload(&rdb, flush, merge, self.config.role.is_leader()) {
+            eprintln!("Error loading {}: {e:#}", path.display());
+            bail!(RELOAD_FAILED);
+        }
+        eprintln!("DB reloaded by DEBUG RELOAD");
+        Ok(Value::String("OK".into()))
+    }
+
+    /// `DEBUG LOADAOF`: write the AOF's buffered commands, empty the
+    /// dataset, and load the AOF files back from disk, as Redis does.
+    fn debug_loadaof(&self) -> Result<Value> {
+        let config = &self.config;
+        if let Some(aof) = &config.aof {
+            // An error here is the AOF failing, which the reload shows.
+            let _ = aof.flush();
+        }
+        config.dbs.flush(false);
+        let loaded =
+            AofWriter::read_files(&config.dir, &config.appenddirname, &config.appendfilename)
+                .and_then(|files| {
+                    let (base, commands) =
+                        files.ok_or_else(|| anyhow!("there is no AOF manifest"))?;
+                    if let Some(base) = base {
+                        config.dbs.load_rdb(&base)?;
+                    }
+                    AofReplayer::new(std::rc::Rc::clone(&config.dbs)).replay(&commands)
+                });
+        if let Err(e) = loaded {
+            eprintln!("Error loading the AOF: {e:#}");
+            bail!(LOADAOF_FAILED);
+        }
+        eprintln!("Append Only File loaded by DEBUG LOADAOF");
+        Ok(Value::String("OK".into()))
+    }
+}
+
+/// `DEBUG OBJECT key`, as Redis formats it. The address is made up, and
+/// a quicklist is never compressed here, as by default in Redis.
+fn debug_object(store: &Store, key: &str) -> Result<Value> {
+    let Some(object) = store.debug_object(key)? else {
+        bail!("ERR no such key");
+    };
+    let mut reply = format!(
+        "Value at:0x7f0000000000 refcount:1 encoding:{} serializedlength:{} lru:{} lru_seconds_idle:{}",
+        object.encoding, object.serialized_len, object.lru, object.idle_seconds
+    );
+    if let Some(ql) = object.quicklist {
+        // Exact for any list a client can build.
+        #[allow(clippy::cast_precision_loss)]
+        let average = ql.elements as f64 / ql.nodes as f64;
+        // Redis' default `list-max-listpack-size`.
+        let fill = -2;
+        let _ = write!(
+            reply,
+            " ql_nodes:{} ql_avg_node:{average:.2} ql_listpack_max:{fill} ql_compressed:0 ql_uncompressed_size:{}",
+            ql.nodes, ql.bytes
+        );
+    }
+    Ok(Value::String(reply))
+}
+
+/// `DEBUG PROTOCOL type`, as Redis replies to a RESP2 client.
+fn debug_protocol(name: &[u8]) -> Result<Value> {
+    let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
+    let numbers = || (0..3).map(Value::Integer).collect();
+    Ok(if is("string") {
+        Value::Bulk("Hello World".into())
+    } else if is("integer") {
+        Value::Integer(12345)
+    } else if is("double") {
+        Value::Bulk("3.141".into())
+    } else if is("bignum") {
+        Value::Bulk("1234567999999999999999999999999999999".into())
+    } else if is("null") {
+        Value::Null
+    } else if is("array") || is("set") {
+        Value::Array(numbers())
+    } else if is("map") {
+        Value::Array(
+            (0..3)
+                .flat_map(|j| [Value::Integer(j), Value::Integer(i64::from(j == 1))])
+                .collect(),
+        )
+    } else if is("attrib") {
+        Value::Bulk("Some real reply following the attribute".into())
+    } else if is("push") {
+        Value::Error("ERR RESP2 is not supported by this command".into())
+    } else if is("true") {
+        Value::Integer(1)
+    } else if is("false") {
+        Value::Integer(0)
+    } else if is("verbatim") {
+        Value::Bulk("This is a verbatim\nstring".into())
+    } else {
+        bail!("ERR Wrong protocol type name. Please use one of the following: {PROTOCOL_TYPES}")
+    })
+}
+
+/// A count of at least 0, as Redis' `getPositiveLongFromObjectOrReply`.
+fn positive(arg: &[u8]) -> Result<u64> {
+    std::str::from_utf8(arg)
+        .ok()
+        .and_then(crate::data::string2ll)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| anyhow!("ERR value is out of range, must be positive"))
+}
+
+/// The number at the start of `arg`, or 0 if none, as C's `strtod` reads
+/// it.
+fn strtod_prefix(arg: &[u8]) -> f64 {
+    let text = String::from_utf8_lossy(arg);
+    let text = text.trim_start();
+    (1..=text.len())
+        .rev()
+        .filter(|&end| text.is_char_boundary(end))
+        .find_map(|end| text[..end].parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+/// An amount of memory such as `100`, `1kb` or `2m`, as Redis'
+/// `memtoull` reads it: `k`, `m` and `g` are powers of 1000, `kb`, `mb`
+/// and `gb` of 1024.
+fn memtoull(arg: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(arg).ok()?;
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let unit: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" => 1000,
+        "kb" => 1024,
+        "m" => 1000 * 1000,
+        "mb" => 1024 * 1024,
+        "g" => 1000 * 1000 * 1000,
+        "gb" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{memtoull, strtod_prefix};
+
+    #[test]
+    fn sleep_reads_the_number_its_argument_starts_with() {
+        assert!((strtod_prefix(b"0.5") - 0.5).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b"1.5s") - 1.5).abs() < f64::EPSILON);
+        assert!((strtod_prefix(b" 2") - 2.0).abs() < f64::EPSILON);
+        assert!(strtod_prefix(b"x").abs() < f64::EPSILON);
+        assert!(strtod_prefix(b"").abs() < f64::EPSILON);
+        assert!(strtod_prefix(b"-1") < 0.0);
+    }
+
+    #[test]
+    fn memory_amounts_read_as_redis_memtoull() {
+        assert_eq!(memtoull(b"0"), Some(0));
+        assert_eq!(memtoull(b"100"), Some(100));
+        assert_eq!(memtoull(b"1k"), Some(1000));
+        assert_eq!(memtoull(b"1KB"), Some(1024));
+        assert_eq!(memtoull(b"4gb"), Some(4 << 30));
+        assert_eq!(memtoull(b"-1"), None);
+        assert_eq!(memtoull(b"1tb"), None);
+        assert_eq!(memtoull(b"x"), None);
+    }
+}

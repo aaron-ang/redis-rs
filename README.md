@@ -49,6 +49,8 @@ One GET at a time per connection.
 - `FLUSHALL`: Removes all keys from all databases.
 - `CONFIG GET`: Retrieves configuration parameters.
 - `COMMAND`: Returns details about all Redis commands.
+- `DEBUG`: The subcommands that clients and test suites use, such as `DIGEST`, `RELOAD`, `LOADAOF`, `OBJECT`, `POPULATE` and `SLEEP`. As in Redis, it is refused unless the server starts with `--enable-debug-command yes`, or `local` for clients on the loopback address.
+- `MODULE`: `LIST` replies with no modules, as redis-rs cannot load Redis modules, and `LOAD`, `LOADEX` and `UNLOAD` fail as in Redis. They are guarded by `--enable-module-command`, as `DEBUG` is.
 
 ## Serialization, Migration and Sorting
 
