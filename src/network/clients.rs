@@ -148,6 +148,9 @@ pub struct Client {
     abort_output: RefCell<Option<Box<dyn Fn()>>>,
     unblock: Cell<Option<Unblock>>,
     unblock_notify: Notify,
+    /// Whether the wait the client is in already has its result (see
+    /// [`set_ready_check`](Client::set_ready_check)).
+    ready_check: RefCell<Option<Box<dyn Fn() -> bool>>>,
 }
 
 impl Client {
@@ -284,15 +287,35 @@ impl Client {
         self.blocked.set(blocked);
         if blocked.is_none() {
             self.unblock.set(None);
+            self.ready_check.borrow_mut().take();
         }
+    }
+
+    /// How [`unblock`](Self::unblock) tells that the wait the client is
+    /// in already has its result, though the client has not run yet to
+    /// take it. Dropped when the wait ends.
+    pub fn set_ready_check(&self, ready: Box<dyn Fn() -> bool>) {
+        *self.ready_check.borrow_mut() = Some(ready);
     }
 
     /// End the client's wait in a command, as `CLIENT UNBLOCK` does, and
     /// return whether it was waiting in one. As in Redis, the client is
     /// unblocked at once, so a second `CLIENT UNBLOCK` finds it not
-    /// blocked and keeps the first reason.
+    /// blocked and keeps the first reason. A wait that already has its
+    /// result, such as an `XREAD` woken by an earlier `XADD`, counts as
+    /// served, since Redis serves a client right after the command that
+    /// readies it, so the client keeps its result.
     pub fn unblock(&self, reason: Unblock) -> bool {
         if self.blocked.get() != Some(Blocked::Command) {
+            return false;
+        }
+        if self
+            .ready_check
+            .borrow()
+            .as_ref()
+            .is_some_and(|ready| ready())
+        {
+            self.served();
             return false;
         }
         self.blocked.set(None);
@@ -608,6 +631,7 @@ impl Clients {
             abort_output: RefCell::new(None),
             unblock: Cell::new(None),
             unblock_notify: Notify::new(),
+            ready_check: RefCell::new(None),
         });
         self.by_id.borrow_mut().insert(id, Rc::clone(&client));
         client
@@ -868,6 +892,25 @@ mod tests {
         // The reason is dropped with the wait.
         client.set_blocked(Some(Blocked::Command));
         assert!(client.unblock.get().is_none());
+    }
+
+    #[test]
+    fn unblock_finds_a_wait_with_its_result_served() {
+        let clients = clients();
+        let client = clients.register(peer(), 0, Box::new(|| 0));
+        let ready = Rc::new(Cell::new(false));
+        client.set_blocked(Some(Blocked::Command));
+        let check = Rc::clone(&ready);
+        client.set_ready_check(Box::new(move || check.get()));
+        ready.set(true);
+        assert!(!client.unblock(Unblock::Error));
+        assert_eq!(client.blocked(), None);
+        assert!(client.may_serve());
+        // The check ends with the wait, so a later wait without one is
+        // unblocked.
+        client.set_blocked(None);
+        client.set_blocked(Some(Blocked::Command));
+        assert!(client.unblock(Unblock::Error));
     }
 
     #[test]

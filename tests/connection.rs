@@ -616,6 +616,47 @@ async fn unblock_after_a_push_served_the_client_finds_it_not_blocked() {
     );
 }
 
+/// As in Redis, which serves a blocked `XREAD` right after the `XADD`
+/// that wakes it, the order of the two in one batch decides the outcome.
+#[tokio::test]
+async fn unblock_and_an_xadd_in_one_batch_keep_their_order() {
+    let port = common::start_server(None);
+    let mut blocked = Client::connect(port).await;
+    let blocked_id = id_of(&mut blocked).await;
+    let mut c = Client::connect(port).await;
+    blocked
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
+        .await;
+    until_blocked(&mut c, &blocked_id).await;
+    c.send_many(&[
+        &["XADD", "s", "1-1", "f", "v"],
+        &["CLIENT", "UNBLOCK", &blocked_id],
+    ])
+    .await;
+    assert_eq!(c.replies(2).await, [bulk("1-1"), int(0)]);
+    let entry = array(vec![bulk("1-1"), array(vec![bulk("f"), bulk("v")])]);
+    assert_eq!(
+        blocked.reply().await,
+        array(vec![array(vec![bulk("s"), array(vec![entry])])])
+    );
+
+    // Unblocked first, the read ends with the error and takes nothing.
+    blocked
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
+        .await;
+    until_blocked(&mut c, &blocked_id).await;
+    c.send_many(&[
+        &["CLIENT", "UNBLOCK", &blocked_id, "ERROR"],
+        &["XADD", "s", "2-1", "f", "v"],
+    ])
+    .await;
+    assert_eq!(c.replies(2).await, [int(1), bulk("2-1")]);
+    assert_eq!(
+        blocked.reply().await,
+        err("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+    );
+}
+
 #[tokio::test]
 async fn pause_and_unblock_refuse_extra_arguments() {
     let port = common::start_server(None);

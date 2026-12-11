@@ -441,6 +441,26 @@ impl<'a> StreamWait<'a> {
         Self { store, keys, id }
     }
 
+    /// Whether a key was signalled since [`woken_by_stream`] last ran:
+    /// by a client, or by a leader's command that ended with the key
+    /// holding a stream. Unlike `woken_by_stream`, it neither looks the
+    /// key up again nor clears the signals.
+    ///
+    /// [`woken_by_stream`]: Self::woken_by_stream
+    fn signalled(&self) -> Box<dyn Fn() -> bool> {
+        let signals: Vec<_> = self
+            .keys
+            .iter()
+            .map(|(_, ready)| Rc::clone(ready))
+            .collect();
+        Box::new(move || {
+            signals.iter().any(|ready| {
+                let signal = ready.get();
+                signal.client || signal.leader_woke
+            })
+        })
+    }
+
     /// Whether a key signalled since the last call still holds a stream,
     /// so the read is to run again. As in Redis'
     /// `handleClientsBlockedOnKey`, a key that holds another type, or is
@@ -2004,7 +2024,28 @@ impl Store {
         streams: &[(&'k str, &str)],
         block_option: XReadBlockType,
         limits: XReadLimits,
+        before_wait: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<(&'k str, StreamValue)>> {
+        self.read_streams_blocking(streams, block_option, limits, before_wait, |_| {})
+            .await
+    }
+
+    /// [`get_bulk_stream_entries`](Self::get_bulk_stream_entries), which
+    /// gives `on_block`, once the read blocks, a check of whether a key it
+    /// waits on was signalled since, so its read is to run again. As Redis
+    /// serves a blocked `XREAD` right after the `XADD` that wakes it,
+    /// `CLIENT UNBLOCK` uses the check to find a reader that already has
+    /// its entry.
+    ///
+    /// # Errors
+    /// As for [`get_bulk_stream_entries`](Self::get_bulk_stream_entries).
+    pub async fn read_streams_blocking<'k>(
+        &self,
+        streams: &[(&'k str, &str)],
+        block_option: XReadBlockType,
+        limits: XReadLimits,
         mut before_wait: impl FnMut() -> Result<()>,
+        on_block: impl FnOnce(Box<dyn Fn() -> bool>),
     ) -> Result<Vec<(&'k str, StreamValue)>> {
         // `$` resolves once, at the call, so a woken read starts from the IDs
         // the call saw. As in Redis, every key's type and ID are checked
@@ -2040,6 +2081,7 @@ impl Store {
         // Removed again however the read ends: served, timed out, failed,
         // or dropped.
         let waiting = StreamWait::register(self, &keys, &tx);
+        on_block(waiting.signalled());
 
         // As in Redis, a woken reader runs its read again rather than take
         // the entry that woke it: by the time it runs, the stream may have

@@ -1749,6 +1749,10 @@ impl Server {
             }
         };
         let client = Rc::clone(&self.client);
+        // Acknowledged before a `CLIENT UNBLOCK` runs, the wait counts as
+        // served, as Redis unblocks a client once its replicas acknowledge.
+        let acked = Rc::clone(hub);
+        client.set_ready_check(Box::new(move || acked.num_acked(target) >= num_replicas));
         // Unblocked, it replies as when its timeout passes.
         unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), waited)
             .await?
@@ -1879,13 +1883,14 @@ impl Server {
         let dbs = Rc::clone(&self.config.dbs);
         let store = dbs.db(self.db.get());
         // Send the `DEL`s for streams found expired before each wait.
-        let read = store.get_bulk_stream_entries(
+        let client = Rc::clone(&self.client);
+        let read = store.read_streams_blocking(
             &streams,
             block_option,
             limits,
             self.log.before_wait(&self.config),
+            |ready| client.set_ready_check(ready),
         );
-        let client = Rc::clone(&self.client);
         let entries = unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), read).await?;
         // Also for a read that fails once woken, such as with `WRONGTYPE`.
         self.log.settle_wait(&self.config);
@@ -3214,6 +3219,10 @@ async fn unless_closed<T>(
     // closed its side. Its reply may then be lost, as in Redis, which also
     // runs a request before it finds that the socket is gone.
     if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
+        // Drops a ready check the wait set.
+        if let Some(client) = client {
+            client.set_blocked(None);
+        }
         return Ok(Waited::Done(done));
     }
     if let Some(client) = client {
@@ -3227,17 +3236,18 @@ async fn unless_closed<T>(
     };
     let waited = tokio::select! {
         // A close seen first wins over a wake-up, so a client that closes
-        // while blocked takes nothing. A wait that has its result wins over
-        // `CLIENT UNBLOCK`, as Redis serves a client as soon as its entry
-        // or acknowledgement arrives; a `BLPOP` unblocked first is never
-        // served.
+        // while blocked takes nothing. A pending `CLIENT UNBLOCK` wins over
+        // a result: one run once the wait had its result found the client
+        // served and set no reason (see `Client::unblock`), so a reason
+        // means the result came after it. A `BLPOP` unblocked first is
+        // never served.
         biased;
         () = conn.closed() => {
             *hung_up = true;
             Err(anyhow::anyhow!("Client closed the connection"))
         }
-        done = &mut wait => Ok(Waited::Done(done)),
         reason = unblocked => Ok(Waited::Unblocked(reason)),
+        done = &mut wait => Ok(Waited::Done(done)),
     };
     if let Some(client) = client {
         client.set_blocked(None);
