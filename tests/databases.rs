@@ -285,8 +285,58 @@ async fn swapdb_flushdb_and_move_touch_watched_keys() {
     assert_eq!(a.call(&["WATCH", "k"]).await, ok());
     assert_eq!(b.call(&["MOVE", "k", "1"]).await, int(1));
     assert_eq!(exec(&mut a).await, Value::NullArray);
+    assert_eq!(b.call(&["SET", "k", "2"]).await, ok());
+    assert_eq!(a.call(&["SELECT", "0"]).await, ok());
+    assert_eq!(a.call(&["WATCH", "k"]).await, ok());
+    assert_eq!(b.call(&["MOVE", "k", "2"]).await, int(1));
+    assert_eq!(exec(&mut a).await, Value::NullArray);
+
+    // SWAPDB touches a key watched in the second database too.
+    assert_eq!(b.call(&["SET", "s", "1"]).await, ok());
+    assert_eq!(a.call(&["SELECT", "3"]).await, ok());
+    assert_eq!(a.call(&["WATCH", "s"]).await, ok());
+    assert_eq!(b.call(&["SWAPDB", "0", "3"]).await, ok());
+    assert_eq!(exec(&mut a).await, Value::NullArray);
     a.finish().await;
     b.finish().await;
+}
+
+#[tokio::test]
+async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
+    let port = common::start_server(None);
+    let mut blocked = Client::connect(port).await;
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(blocked.call(&["SELECT", "1"]).await, ok());
+    blocked
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "0-0"])
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        client.call(&["XADD", "s", "1-1", "f", "v"]).await,
+        bulk("1-1")
+    );
+    sleep(Duration::from_millis(50)).await;
+    assert!(blocked.try_read().is_err());
+    assert_eq!(client.call(&["SWAPDB", "0", "1"]).await, ok());
+    let entry = |id: &str| array(vec![bulk(id), array(vec![bulk("f"), bulk("v")])]);
+    let served = |key: &str, id: &str| array(vec![array(vec![bulk(key), array(vec![entry(id)])])]);
+    assert_eq!(blocked.reply().await, served("s", "1-1"));
+
+    blocked
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "t", "0-0"])
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        client.call(&["XADD", "t", "2-1", "f", "v"]).await,
+        bulk("2-1")
+    );
+    sleep(Duration::from_millis(50)).await;
+    assert!(blocked.try_read().is_err());
+    assert_eq!(client.call(&["MOVE", "t", "1"]).await, int(1));
+    assert_eq!(blocked.reply().await, served("t", "2-1"));
+    blocked.finish().await;
+    client.finish().await;
 }
 
 #[tokio::test]
