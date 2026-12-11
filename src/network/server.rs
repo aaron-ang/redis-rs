@@ -1679,8 +1679,11 @@ impl Server {
         let host = String::from_utf8_lossy(host);
         // Elements put back by a cancelled `BLPOP` whose client has not
         // sent them yet (see `propagate_returns`) go out now, while their
-        // replicas still take this server's stream.
+        // replicas still take this server's stream. The reply stays `+OK`
+        // if their AOF flush fails, as the role changes regardless.
+        let logged = self.log.logged;
         self.log.propagate(&self.config, None);
+        self.log.logged = logged;
         if !role::replicaof(&self.config, &host, port) {
             println!(
                 "REPLICAOF would result into synchronization with the master we are already \
