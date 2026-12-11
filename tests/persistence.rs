@@ -774,6 +774,42 @@ async fn shutdown_stays_up_if_its_save_fails() {
     shut_down(port, &["SAVE", "FORCE"]).await;
 }
 
+/// A SHUTDOWN that fails after fsyncing the AOF, as when its save fails,
+/// counts the writes it fsynced, even with `appendfsync no`, so WAITAOF
+/// sees them once the server goes on.
+#[tokio::test]
+async fn a_failed_shutdown_counts_the_aof_it_fsynced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let port = common::start_server_with(None, move |config| {
+        let (aof, _) = redis_rs::AofWriter::setup(
+            &path,
+            "appendonlydir",
+            "appendonly.aof",
+            redis_rs::AppendFsync::No,
+        )
+        .unwrap();
+        config.appendonly = true;
+        config.aof = Some(std::rc::Rc::new(aof));
+        config.dir = path.join("missing");
+    });
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(
+        client.call(&["WAITAOF", "1", "0", "100"]).await,
+        array(vec![int(0), int(0)])
+    );
+    assert_eq!(
+        client.call(&["SHUTDOWN", "SAVE", "NOW"]).await,
+        err(SHUTDOWN_FAILED)
+    );
+    assert_eq!(
+        client.call(&["WAITAOF", "1", "0", "100"]).await,
+        array(vec![int(1), int(0)])
+    );
+    client.finish().await;
+}
+
 /// SHUTDOWN waits for a replica that lags, with writes paused, until the
 /// shutdown timeout passes. SHUTDOWN ABORT ends the wait.
 #[tokio::test]

@@ -20,6 +20,8 @@ use tokio::{sync::Notify, time::Instant};
 use crate::config::Config;
 use crate::data::Databases;
 
+use super::server;
+
 /// How long a `BGSAVE SCHEDULE` waits after a failed `BGSAVE` before it
 /// tries again, as Redis' `CONFIG_BGSAVE_RETRY_DELAY`.
 const BGSAVE_RETRY_DELAY: i64 = 5;
@@ -384,6 +386,9 @@ impl Shutdown {
                 if this.ended.get() != wait {
                     return;
                 }
+                // Elements put back meanwhile by clients that hung up go to
+                // the replicas before their acknowledgements count.
+                server::propagate_pending(&config);
                 if hub.replicas_caught_up() || deadline.is_some_and(|d| Instant::now() >= d) {
                     break;
                 }
@@ -453,6 +458,9 @@ impl Shutdown {
 /// What Redis' `finishShutdown` does before it exits: stop a `BGSAVE`,
 /// write and fsync the AOF, and save if told to.
 fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
+    // Elements put back by clients that hung up, which other clients
+    // already saw, go to the AOF before its final flush.
+    server::propagate_pending(config);
     config.persistence.kill_bgsave();
     if let Some(aof) = &config.aof {
         // The AOF does not hold the dataset until its restart after a full
@@ -471,6 +479,8 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
         if let Err(e) = aof.flush_and_sync() {
             eprintln!("Failed to fsync the AOF file: {e}");
         }
+    } else if config.aof_rewrites.cancel() {
+        eprintln!("There is a child rewriting the AOF. Killing it!");
     }
     if flags.save {
         if let Err(e) = config.persistence.save(config) {

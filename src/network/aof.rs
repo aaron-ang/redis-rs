@@ -909,7 +909,15 @@ impl AofWriter {
             .borrow_mut()
             .sync_data()
             .map_err(|e| RedisError::AofWrite(e.to_string()));
-        written.and(synced)
+        written.and(synced)?;
+        // Every byte appended is on disk, so a `WAITAOF` waiting sees it,
+        // as when a failed `SHUTDOWN` goes on serving.
+        self.sync
+            .borrow()
+            .fsynced
+            .fetch_max(self.offset(), Ordering::AcqRel);
+        self.fsynced.notify_waiters();
+        Ok(())
     }
 
     /// Make the first `mark` frames written, and fsynced when configured,
@@ -1181,6 +1189,7 @@ pub(crate) fn rewrite_without_aof(
     appenddirname: &str,
     appendfilename: &str,
     snapshot: Snapshot,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<RestartedAof> {
     let aof_dir = dir.join(appenddirname);
     if !aof_dir.exists() {
@@ -1203,7 +1212,7 @@ pub(crate) fn rewrite_without_aof(
         manifest,
         old,
         hold: None,
-        cancelled: Arc::default(),
+        cancelled,
     }
     .run()?;
     // No writer retries the directory's fsync later, so the rewrite has
@@ -1907,7 +1916,14 @@ mod tests {
         )
         .unwrap();
         let snapshot = Databases::default().snapshot();
-        assert!(rewrite_without_aof(dir.path(), "appendonlydir", "a.aof", snapshot).is_err());
+        assert!(rewrite_without_aof(
+            dir.path(),
+            "appendonlydir",
+            "a.aof",
+            snapshot,
+            Arc::default()
+        )
+        .is_err());
     }
 
     /// A name with a drive prefix would join onto another directory.
