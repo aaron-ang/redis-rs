@@ -16,7 +16,6 @@ use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
 
 use super::super::args::{arg_str, is_option, Args};
-use super::super::replication::ReplicaType;
 use super::super::request::Request;
 use super::super::resp::{encode_bulk_bytes, encode_header};
 use super::StoreCommands;
@@ -1331,14 +1330,14 @@ impl Server {
                 Ok((bulk_or_null(value), propagate))
             }),
             Command::GetEx => {
-                let leader = self.config.role == ReplicaType::Leader;
+                let leader = self.config.role.is_leader();
                 getex(store, args, leader)
                     .map(|(value, propagate)| (bulk_or_null(value), propagate))
             }
             Command::IncrByFloat => incr_by_float(store, args)
                 .map(|(value, propagate)| (Response::Bulk(value), propagate)),
             Command::IncrEx => {
-                let leader = self.config.role == ReplicaType::Leader;
+                let leader = self.config.role.is_leader();
                 IncrEx::parse(args, store.now_ms())
                     .and_then(|increx| increx.run(store, leader))
                     .map(|(reply, propagate)| (reply.into(), propagate))
@@ -1380,7 +1379,7 @@ impl Server {
     /// `SET`, `SETNX`, `SETEX`, `PSETEX` or `GETSET`.
     fn handle_set(&self, command: Command, request: &Request) -> Result<(Response, Propagate)> {
         let set = SetCommand::parse(command, request.args(), false)?;
-        let leader = self.config.role == ReplicaType::Leader;
+        let leader = self.config.role.is_leader();
         let (old, outcome) = set.run(self.store(), leader, false)?;
         let propagate = set.propagate(request, &outcome);
         // With `GET`, the old value is the only reply, whatever was done.

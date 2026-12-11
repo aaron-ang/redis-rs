@@ -62,6 +62,9 @@ pub enum Unblock {
     Timeout,
     /// The command fails with `UNBLOCKED`.
     Error,
+    /// The server became a replica: the command fails with `UNBLOCKED`, as
+    /// Redis' `disconnectAllBlockedClients` has it.
+    RoleChange,
 }
 
 /// What a client is waiting for, as Redis' `CLIENT_BLOCKED` flag shows.
@@ -740,6 +743,21 @@ impl Clients {
         Some(pause)
     }
 
+    /// Set the expiry mode for a role the server takes: a replica hides
+    /// expired keys until its leader deletes them, and a leader deletes
+    /// them, once a pause in effect ends. A pause that ends on a replica
+    /// leaves its keys alone.
+    pub fn set_role_expiry(&self, leader: bool, dbs: &Rc<Databases>) {
+        let held = leader && self.current_pause(Instant::now()).is_some();
+        *self.held_expiry.borrow_mut() = held.then(|| Rc::clone(dbs));
+        let mode = if leader && !held {
+            ExpiryMode::Drop
+        } else {
+            ExpiryMode::Hide
+        };
+        dbs.set_expiry_mode(mode);
+    }
+
     fn end_pause(&self) {
         self.stop_timer();
         if let Some(dbs) = self.held_expiry.borrow_mut().take() {
@@ -996,6 +1014,35 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 assert_eq!(dbs.expiry_mode(), ExpiryMode::Drop);
                 assert!(clients.timer.borrow().is_none());
+            })
+            .await;
+    }
+
+    /// A pause that ends after the server became a replica leaves expired
+    /// keys hidden, and one that ends after it was promoted lets them go.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_ends_with_the_expiry_of_the_role_taken_meanwhile() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let clients = clients();
+                let dbs = Rc::new(Databases::new(2));
+                clients.pause(None, false, &dbs);
+                clients.set_role_expiry(false, &dbs);
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Hide);
+                clients.unpause();
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Hide);
+
+                clients.pause(None, false, &dbs);
+                clients.set_role_expiry(true, &dbs);
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Hide);
+                clients.unpause();
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Drop);
+
+                clients.set_role_expiry(false, &dbs);
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Hide);
+                clients.set_role_expiry(true, &dbs);
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Drop);
             })
             .await;
     }

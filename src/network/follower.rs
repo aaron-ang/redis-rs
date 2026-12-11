@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -10,7 +10,7 @@ use resp::Value;
 use tokio::{net::TcpStream, time};
 
 use crate::config::Config;
-use crate::data::{Databases, ExpiryMode};
+use crate::data::{Databases, ExpiryMode, Snapshot};
 use crate::types::Command;
 
 use super::aof::{AofWriter, AppendFsync};
@@ -20,6 +20,7 @@ use super::connection::Connection;
 use super::io_threads::clock;
 use super::replication::{silence, ReplicationHub};
 use super::request::Request;
+use super::role::{LeaderLink, Role};
 use super::server::{self, StoreCommands};
 
 /// How often to report the offset unprompted. Redis replicas do it every
@@ -39,18 +40,16 @@ pub struct Follower {
     /// Leader host and port, from `replicaof`.
     leader_addr: (String, u16),
     dbs: Rc<Databases>,
-    /// Whether the link to the leader is synced and open, for
-    /// `master_link_status` in `INFO`.
-    link_up: Rc<Cell<bool>>,
-    /// The [`clock`] time bytes last arrived from the leader, for the
-    /// replication timeout and for `INFO`.
-    heard: Arc<AtomicU64>,
+    /// The link to the leader, as `INFO` reports it. The time bytes last
+    /// arrived over it also times out the link.
+    link: Rc<LeaderLink>,
     /// How long the link may go without hearing from the leader, while
     /// connecting, syncing or synced: the server's replication timeout.
     timeout: time::Duration,
-    /// Replication ID the leader last sent, once a sync has given one that
-    /// a later sync may continue under.
-    replid: Option<String>,
+    /// The server's role, which holds the replication ID the leader last
+    /// sent, once a sync has given one that a later sync may continue
+    /// under, so a follower of the next leader may continue under it too.
+    role: Rc<Role>,
     /// This server's own replication hub. It holds the replication ID and
     /// offset of the leader's stream applied so far, and passes the stream
     /// on to this server's own replicas, as received (see `process_request`).
@@ -99,37 +98,30 @@ async fn restarted(restart: &mut Option<(String, PendingRestart)>) -> Result<()>
 }
 
 impl Follower {
-    /// A replica of the leader in `config.replicaof`.
-    ///
-    /// # Errors
-    /// Returns an error if `replicaof` is missing or not `<host> <port>`.
-    pub fn new(config: &Config) -> Result<Self> {
-        let replicaof = config.replicaof.as_deref().context("No replicaof set")?;
-        let leader_addr = parse_replicaof(replicaof)?;
-        // Expired keys stay until the leader's `DEL`, as in Redis. Set here,
-        // before any client runs, rather than once the task starts.
-        config.dbs.set_expiry_mode(ExpiryMode::Hide);
-        Ok(Self {
+    /// A replica of the leader at `leader_addr`, reporting the state of
+    /// its link in `link`.
+    pub(super) fn new(config: &Config, leader_addr: (String, u16), link: Rc<LeaderLink>) -> Self {
+        Self {
             port: config.port,
             leader_addr,
             dbs: Rc::clone(&config.dbs),
-            link_up: Rc::clone(&config.leader_link_up),
-            heard: Arc::clone(&config.leader_heard),
+            link,
             timeout: config.replication.timeout(),
-            replid: None,
+            role: Rc::clone(&config.role),
             hub: Rc::clone(&config.replication),
             aof: config.aof.clone(),
             transaction: None,
             exec_log: None,
             unwritten_from: Cell::new(None),
-        })
+        }
     }
 
-    /// Replicate the leader for as long as the server runs. Whenever the
-    /// link fails or closes, connect again a second later and resync, as a
-    /// Redis replica does. Clients keep reading the store meanwhile.
-    pub async fn run(mut self) {
-        let _link_down = LinkDownOnDrop(Rc::clone(&self.link_up));
+    /// Replicate the leader until the task is cancelled, as `REPLICAOF`
+    /// does. Whenever the link fails or closes, connect again a second
+    /// later and resync, as a Redis replica does. Clients keep reading the
+    /// store meanwhile.
+    pub(super) async fn run(mut self) {
+        let _link_down = LinkDownOnDrop(Rc::clone(&self.link));
         loop {
             match self.replicate().await {
                 Ok(()) => {}
@@ -138,7 +130,7 @@ impl Follower {
                     None => eprintln!("Lost the link to the leader: {e:?}"),
                 },
             }
-            self.link_up.set(false);
+            self.link.up.set(false);
             time::sleep(RECONNECT_DELAY).await;
         }
     }
@@ -171,7 +163,7 @@ impl Follower {
         let mut leader = Connection::new(stream);
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
-        let heard = Arc::clone(&self.heard);
+        let heard = Arc::clone(&self.link.heard);
         heard.store(clock(), Ordering::Relaxed);
         leader.split().0.track_reads(Arc::clone(&heard));
         let resynced = tokio::select! {
@@ -184,17 +176,17 @@ impl Follower {
         if let Some(replid) = resynced {
             match self.begin_aof_restart()? {
                 Some(files) => restart = Some((replid, files)),
-                None => self.replid = Some(replid),
+                None => self.role.set_psync_replid(Some(replid)),
             }
         }
         // The dataset is synced, so the link is up even while the AOF
         // restarts, as Redis' is while its rewrite runs: this server's own
         // replicas may sync from it meanwhile.
-        self.link_up.set(true);
+        self.link.up.set(true);
         let result = self.stream(&mut leader, &mut restart).await;
         if let Some((replid, files)) = restart {
             // The link is gone, though the restart may take a while yet.
-            self.link_up.set(false);
+            self.link.up.set(false);
             // The new AOF holds the snapshot and every command applied
             // since, as the dataset does, so the restart still ends, and the
             // next sync may continue from here.
@@ -218,7 +210,7 @@ impl Follower {
         let limit = self.timeout;
         // Loading the snapshot read nothing, so the timeout starts over
         // here. The AOF restart reads on.
-        self.heard.store(clock(), Ordering::Relaxed);
+        self.link.heard.store(clock(), Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
         loop {
@@ -255,7 +247,7 @@ impl Follower {
                     self.pass_on_skipped(start + consumed);
                 }
                 // Timed from the last bytes received, as Redis' `lastinteraction`.
-                () = silence(&self.heard, limit) => {
+                () = silence(&self.link.heard, limit) => {
                     bail!("Leader timed out: nothing received for {limit:?}");
                 }
             }
@@ -400,7 +392,7 @@ impl Follower {
         let limit = self.timeout;
         tokio::select! {
             sent = send_ack(leader, offset) => sent,
-            () = silence(&self.heard, limit) => {
+            () = silence(&self.link.heard, limit) => {
                 bail!("Leader timed out: nothing received for {limit:?}");
             }
         }
@@ -488,8 +480,8 @@ impl Follower {
     /// reply stay buffered.
     async fn psync(&mut self, leader: &mut Connection) -> Result<Option<String>> {
         // Like Redis, which asks for the first byte it does not have.
-        let (replid, offset) = match &self.replid {
-            Some(replid) => (replid.clone(), (self.hub.offset() + 1).to_string()),
+        let (replid, offset) = match self.role.psync_replid() {
+            Some(replid) => (replid, (self.hub.offset() + 1).to_string()),
             None => ("?".to_owned(), "-1".to_owned()),
         };
         send(leader, &["PSYNC", &replid, &offset]).await?;
@@ -499,11 +491,14 @@ impl Follower {
                 let offset = offset.parse().context("Invalid PSYNC offset")?;
                 // From here the data and the AOF no longer match the old
                 // stream, so a failure must lead to another full resync.
-                self.replid = None;
+                self.role.set_psync_replid(None);
                 let rdb = leader.read_rdb().await?;
                 // This server's own replicas could not continue onto the
                 // new dataset, so they must resync too.
                 self.hub.attach_to_new_leader();
+                // Until the AOF restarts from the snapshot, it holds the
+                // dataset the snapshot replaces, even if loading fails.
+                self.role.set_aof_stale(true);
                 let stream_db = self.dbs.load_rdb(&rdb)?;
                 self.hub.adopt(replid, offset);
                 // The stream starts in the database the snapshot names, as
@@ -520,10 +515,10 @@ impl Follower {
             // did not. This server's replicas learn the new ID by syncing
             // again, and may continue under either.
             ["+CONTINUE", replid] => {
-                if self.replid.as_deref() != Some(replid) {
+                if self.role.psync_replid().as_deref() != Some(replid) {
                     self.hub.change_replid(replid);
                 }
-                self.replid = Some(replid.to_owned());
+                self.role.set_psync_replid(Some(replid.to_owned()));
             }
             _ if reply.starts_with('-') => return Err(PsyncRefused(reply[1..].to_owned()).into()),
             _ => bail!("Unexpected reply to PSYNC: {reply}"),
@@ -552,21 +547,11 @@ impl Follower {
         let Some(aof) = self.aof.clone() else {
             return Ok(None);
         };
-        let restart = aof
-            .begin_restart(self.dbs.snapshot())
-            .context("Cannot start the AOF from the leader's snapshot")?;
+        let finished = spawn_aof_restart(aof, self.dbs.snapshot(), Rc::clone(&self.role))?;
         // The bytes owed are dropped, and the offset they began at belongs
         // to the stream the snapshot replaces.
         self.unwritten_from.set(None);
-        let finished = tokio::task::spawn_local(async move {
-            let written = match tokio::task::spawn_blocking(move || restart.run()).await {
-                Ok(written) => written,
-                Err(e) => Err(e.into()),
-            };
-            aof.finish_restart(&written);
-            written.map(drop)
-        });
-        Ok(Some(Box::pin(async move { finished.await? })))
+        Ok(Some(finished))
     }
 
     /// End the AOF restart with what it wrote. Only once it succeeds may a
@@ -575,7 +560,7 @@ impl Follower {
     /// extended by a partial one. A failure drops the link, as above.
     fn finish_aof_restart(&mut self, replid: String, written: Result<()>) -> Result<()> {
         written.context("Cannot start the AOF from the leader's snapshot")?;
-        self.replid = Some(replid);
+        self.role.set_psync_replid(Some(replid));
         Ok(())
     }
 
@@ -656,6 +641,35 @@ impl Follower {
     }
 }
 
+/// Start `aof` again from `snapshot` (see [`AofWriter::begin_restart`]),
+/// and end the restart on a task of its own once the snapshot is written
+/// off the command thread, so it ends even if the caller is dropped. Once
+/// it succeeds, `role` notes that the AOF holds the dataset again.
+///
+/// # Errors
+/// Returns an error if the restart cannot begin.
+pub(super) fn spawn_aof_restart(
+    aof: Rc<AofWriter>,
+    snapshot: Snapshot,
+    role: Rc<Role>,
+) -> Result<PendingRestart> {
+    let restart = aof
+        .begin_restart(snapshot)
+        .context("Cannot start the AOF from the leader's snapshot")?;
+    let finished = tokio::task::spawn_local(async move {
+        let written = match tokio::task::spawn_blocking(move || restart.run()).await {
+            Ok(written) => written,
+            Err(e) => Err(e.into()),
+        };
+        aof.finish_restart(&written);
+        if written.is_ok() {
+            role.set_aof_stale(false);
+        }
+        written.map(drop)
+    });
+    Ok(Box::pin(async move { finished.await? }))
+}
+
 /// PING the leader until it answers PONG. An error reply, such as
 /// `MISCONF` while its AOF cannot be written, is retried a second later,
 /// for as long as it lasts, as a Redis replica retries its handshake.
@@ -694,22 +708,6 @@ async fn send_ack(leader: &mut Connection, offset: usize) -> Result<()> {
     send(leader, &["REPLCONF", "ACK", &offset]).await
 }
 
-/// Parse `replicaof`: `<host> <port>`. An IPv6 host may be bracketed.
-fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
-    let mut parts = replicaof.split_whitespace();
-    match (parts.next(), parts.next()) {
-        (Some(host), Some(port)) => {
-            let port = port.parse().context("Invalid replicaof port")?;
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(host);
-            Ok((host.to_owned(), port))
-        }
-        _ => bail!("Invalid replicaof format"),
-    }
-}
-
 /// The leader answered `PSYNC` with an error, as one whose AOF is failing
 /// under `always` does until a retry writes it. Not a fault of the link:
 /// the follower connects again after the usual delay.
@@ -720,11 +718,11 @@ struct PsyncRefused(String);
 /// Marks the link down when dropped: the link ends with the follower task
 /// that runs it, even one cancelled mid-sync, so the server stops reporting
 /// it up and serving `PSYNC` from it.
-struct LinkDownOnDrop(Rc<Cell<bool>>);
+struct LinkDownOnDrop(Rc<LeaderLink>);
 
 impl Drop for LinkDownOnDrop {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.up.set(false);
     }
 }
 
@@ -747,7 +745,7 @@ impl StoreCommands for Follower {
 mod tests {
     use anyhow::Context;
 
-    use super::{parse_replicaof, PsyncRefused};
+    use super::PsyncRefused;
 
     /// `run` tells a refused `PSYNC` from a lost link by downcasting, which
     /// must still work should the error gain context on its way up.
@@ -757,20 +755,5 @@ mod tests {
             .context("syncing")
             .unwrap_err();
         assert_eq!(e.downcast_ref::<PsyncRefused>().unwrap().0, "MISCONF");
-    }
-
-    #[test]
-    fn replicaof_takes_a_host_and_a_port() {
-        for (replicaof, host) in [
-            ("localhost 6379", "localhost"),
-            ("127.0.0.1 6379", "127.0.0.1"),
-            ("::1 6379", "::1"),
-            ("[::1] 6379", "::1"),
-        ] {
-            let parsed = parse_replicaof(replicaof).unwrap();
-            assert_eq!(parsed, (host.to_owned(), 6379), "{replicaof}");
-        }
-        assert!(parse_replicaof("localhost").is_err());
-        assert!(parse_replicaof("localhost port").is_err());
     }
 }
