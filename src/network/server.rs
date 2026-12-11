@@ -494,16 +494,21 @@ impl Server {
         self.dirty.set(false);
     }
 
-    /// Serve the client until it closes, or is killed by `CLIENT KILL`.
+    /// Serve the client until it closes, is killed by `CLIENT KILL`, or the
+    /// server shuts down.
     ///
     /// # Errors
     /// Returns an error if the TCP connection fails.
     pub async fn handle_conn(&mut self) -> Result<()> {
         let client = Rc::clone(&self.client);
+        let shutdown = Rc::clone(&self.config.shutdown);
         let result = tokio::select! {
             // A kill seen first wins: the client runs nothing more.
             biased;
             () = client.killed() => Ok(()),
+            // Closed, as the process exit closes it, even for a caller that
+            // keeps running the tasks after `serve` returns.
+            () = shutdown.exited() => Ok(()),
             result = self.serve_requests() => result,
         };
         if client.is_killed() {

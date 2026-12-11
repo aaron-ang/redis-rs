@@ -131,6 +131,18 @@ async fn shut_down(port: u16, flags: &[&str]) {
     wait_until_gone(port).await;
 }
 
+/// A successful SHUTDOWN closes every connection, as the process exit
+/// does, even where the server's tasks keep running after `serve`.
+#[tokio::test]
+async fn shutdown_closes_connections_where_tasks_keep_running() {
+    let port = common::start_server_kept_running();
+    let mut other = Client::connect(port).await;
+    assert_eq!(other.call(&["PING"]).await, simple("PONG"));
+    shut_down(port, &["NOW"]).await;
+    let (read, _) = other.read_to_close().await;
+    assert_eq!(String::from_utf8_lossy(&read), "");
+}
+
 #[tokio::test]
 async fn time_replies_the_seconds_and_microseconds() {
     let port = common::start_server(None);

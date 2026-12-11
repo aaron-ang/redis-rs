@@ -183,8 +183,24 @@ pub fn start_server_with(
     start(leader_port, setup)
 }
 
+/// Start a leader whose thread keeps running its tasks after `serve`
+/// returns, as a caller embedding the server might.
+pub fn start_server_kept_running() -> u16 {
+    start_thread(None, |_| {}, true)
+}
+
 /// Start a server, letting `setup` change its config on the server's thread.
 fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
+    start_thread(leader_port, setup, false)
+}
+
+/// [`start`], which keeps running the server's tasks after `serve`
+/// returns if `kept`.
+fn start_thread(
+    leader_port: Option<u16>,
+    setup: impl FnOnce(&mut Config) + Send + 'static,
+    kept: bool,
+) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -205,6 +221,9 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
             setup(&mut config);
             start_following(&config).unwrap();
             let _ = serve(listener, config, io_threads()).await;
+            if kept {
+                std::future::pending::<()>().await;
+            }
         });
     });
     port
