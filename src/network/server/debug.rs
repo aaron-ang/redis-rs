@@ -14,7 +14,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::data::{dataset_digest, set_packed_threshold, Store};
-use crate::network::{aof::write_durably, AofReplayer, AofWriter};
+use crate::network::{aof::write_durably, rewrite, AofReplayer, AofWriter};
 use crate::types::{quotable, Command};
 
 use super::super::args::arg_str;
@@ -332,13 +332,20 @@ impl Server {
     /// dataset, and load the AOF files back from disk, as Redis does.
     fn debug_loadaof(&self) -> Result<Value> {
         let config = &self.config;
+        // Unlike Redis, which renames a rewrite's files on its main thread,
+        // a rewrite here names and removes files on another thread, so the
+        // files read could vanish midway, after the dataset was emptied.
+        if rewrite::in_progress(config) {
+            eprintln!("DEBUG LOADAOF refused: an AOF rewrite is in progress");
+            bail!(LOADAOF_FAILED);
+        }
         if let Some(aof) = &config.aof {
             // Unlike Redis, the dataset stays while the files on disk lack
-            // writes it holds: they are buffered, as the AOF is failing, or
-            // the new files of a restart are not yet named by the manifest.
-            // Loading the files then would lose those writes.
+            // writes it holds, buffered as the AOF is failing. A restart,
+            // whose new files the manifest does not yet name, counts as a
+            // rewrite above. Loading the files then would lose those writes.
             let _ = aof.flush();
-            if aof.restarting() || !aof.is_written(aof.appended()) {
+            if !aof.is_written(aof.appended()) {
                 eprintln!("DEBUG LOADAOF refused: the AOF files on disk lack buffered writes");
                 bail!(LOADAOF_FAILED);
             }

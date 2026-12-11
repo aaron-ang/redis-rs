@@ -6,6 +6,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{array, bulk, err, int, ok, simple, Client, Value};
@@ -333,6 +334,88 @@ async fn loadaof_reloads_the_aof_files() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn loadaof_reloads_a_rewritten_aof() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let port = common::start_server_with(move |config| {
+        let (aof, _) =
+            AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof = Some(Rc::new(aof));
+        config.appendonly = true;
+        config.dir = path;
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut c = Client::connect(port).await;
+    load_dataset(&mut c).await;
+    assert_eq!(
+        c.call(&["bgrewriteaof"]).await,
+        simple("Background append only file rewriting started")
+    );
+    let mut tries = 0;
+    loop {
+        let Value::Bulk(info) = c.call(&["info", "persistence"]).await else {
+            panic!("INFO replies with a bulk string");
+        };
+        if info.contains("aof_rewrites:1") && info.contains("aof_rewrite_in_progress:0") {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 250, "the rewrite never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The base the rewrite wrote, then its incr file.
+    check(
+        &mut c,
+        &[
+            (&["set", "after", "1"], ok()),
+            (&["debug", "loadaof"], ok()),
+            (&["get", "after"], bulk("1")),
+            (&["del", "after"], int(1)),
+            (&["debug", "digest"], simple(DATASET_DIGEST)),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+// The lock is what holds up the rewrite, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn loadaof_is_refused_while_a_rewrite_runs() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let hold = Arc::new(Mutex::new(()));
+    let rewrite_held = hold.lock().unwrap();
+    let gate = Arc::clone(&hold);
+    let port = common::start_server_with(move |config| {
+        let (aof, _) =
+            AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof = Some(Rc::new(aof.with_restart_held(gate)));
+        config.appendonly = true;
+        config.dir = path;
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut c = Client::connect(port).await;
+    load_dataset(&mut c).await;
+    assert_eq!(
+        c.call(&["bgrewriteaof"]).await,
+        simple("Background append only file rewriting started")
+    );
+    // The dataset stays.
+    check(
+        &mut c,
+        &[
+            (
+                &["debug", "loadaof"],
+                err("ERR Error trying to load the AOF files, check server logs."),
+            ),
+            (&["debug", "digest"], simple(DATASET_DIGEST)),
+        ],
+    )
+    .await;
+    drop(rewrite_held);
 }
 
 #[tokio::test]
