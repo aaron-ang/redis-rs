@@ -18,6 +18,7 @@ pub use db::{
     BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady, Value, XAdded,
 };
 pub use dump::{check_dump, load_dump};
+pub use sort::SortSource;
 pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
 pub use stream::{
     parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XReadLimits,
