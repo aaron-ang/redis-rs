@@ -765,6 +765,13 @@ impl Server {
             return Err(self.refuse(command, request, error));
         }
 
+        // As Redis refuses a write for the disk or on a read-only replica
+        // before it checks the client's mode, and an `EXEC` so for the
+        // commands it queued.
+        if let Err(error) = self.writable(command) {
+            return Err(self.refuse(command, request, error));
+        }
+
         if matches!(self.mode, ClientMode::Subscribed { .. }) && !allowed_when_subscribed(command) {
             let name = full_name(Some(command), args).unwrap_or(command.spec().name);
             let error = RedisError::CommandWithoutSubscribe(name).into();
@@ -772,12 +779,7 @@ impl Server {
         }
 
         if self.refused_to_monitor(command, args) {
-            // As Redis refuses a write for the disk or a read-only replica
-            // first.
-            let error = self
-                .check_writable(command)
-                .err()
-                .unwrap_or_else(|| anyhow::anyhow!("ERR Replica can't interact with the keyspace"));
+            let error = anyhow::anyhow!("ERR Replica can't interact with the keyspace");
             return Err(self.refuse(command, request, error));
         }
 
@@ -797,7 +799,6 @@ impl Server {
             return response;
         }
 
-        self.writable(command)?;
         // With `appendfsync always`, a read is refused while the AOF is
         // failing with frames it holds back, without retrying it: reads do
         // no AOF I/O while it fails.
@@ -1219,9 +1220,9 @@ impl Server {
                 self.conn.set_queued(0);
                 self.clear_watches();
 
-                // Refused before `EXEC` runs, as Redis does, so before it
-                // checks for errors while queueing or a changed key.
-                self.check_exec_writable(&commands)?;
+                // Its queued writes were checked before, as Redis refuses
+                // them before `EXEC` runs, so before it checks for errors
+                // while queueing or a changed key.
                 self.ran += 1;
                 if aborted {
                     bail!(RedisError::ExecAbort);
@@ -1281,17 +1282,16 @@ impl Server {
             Command::PSync | Command::Subscribe | Command::Sync | Command::Unsubscribe => {
                 bail!("ERR Command not allowed inside a transaction")
             }
+            // A write refused for the disk or on a replica was refused
+            // before, which marked the transaction to fail.
             _ => {
-                let writable = self.writable(command);
                 if let ClientMode::Transaction {
                     queued_commands,
                     queued_bytes,
                     aborted,
                 } = &mut self.mode
                 {
-                    if writable.is_err() {
-                        *aborted = true;
-                    } else if !*aborted && !self.dirty.get() {
+                    if !*aborted && !self.dirty.get() {
                         // As in Redis, a transaction that cannot run keeps nothing.
                         queued_commands.push(request.detach());
                         *queued_bytes += request.name().len()
@@ -1310,7 +1310,6 @@ impl Server {
                         }
                     }
                 }
-                writable?;
                 Ok(Value::String("QUEUED".into()).into())
             }
         }
@@ -1713,28 +1712,17 @@ impl Server {
         ))
     }
 
-    /// Refuse an `EXEC` whose queued commands write while the AOF cannot
-    /// be written, or on a server that became a replica after they were
-    /// queued, as Redis does.
-    fn check_exec_writable(&self, commands: &[Request]) -> Result<()> {
-        let writes = commands
-            .iter()
-            .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write));
-        if !writes {
-            return Ok(());
+    /// Whether the commands an `EXEC` would run write, as Redis judges an
+    /// `EXEC` by the flags of the commands it queued.
+    fn queued_writes(&self) -> bool {
+        match &self.mode {
+            ClientMode::Transaction {
+                queued_commands, ..
+            } => queued_commands
+                .iter()
+                .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write)),
+            _ => false,
         }
-        if let Some(aof) = &self.config.aof {
-            if let Err(e) = aof.check() {
-                bail!("EXECABORT Transaction discarded because of: {e}");
-            }
-        }
-        if !self.config.role.is_leader() {
-            bail!(
-                "EXECABORT Transaction discarded because of: {}",
-                RedisError::ReadOnlyReplica
-            );
-        }
-        Ok(())
     }
 
     // PSYNC replid offset
@@ -2191,12 +2179,15 @@ impl Server {
     }
 
     fn check_writable(&self, command: Command) -> Result<()> {
+        // A transaction that writes is discarded so even if it was queued
+        // before the AOF failed or the server became a replica.
+        let writes = command.is_write() || (command == Command::Exec && self.queued_writes());
         if let Some(aof) = &self.config.aof {
-            if (command.is_write() || command == Command::Ping) && !self.in_exec {
+            if (writes || command == Command::Ping) && !self.in_exec {
                 aof.check()?;
             }
         }
-        if command.is_write() && !self.config.role.is_leader() {
+        if writes && !self.config.role.is_leader() {
             bail!(RedisError::ReadOnlyReplica)
         }
         Ok(())
