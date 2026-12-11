@@ -525,6 +525,9 @@ async fn populate_adds_the_keys_redis_does() {
                 err("ERR string exceeds maximum allowed size (proto-max-bulk-len)"),
             ),
             (&["exists", "big:0"], int(0)),
+            // As Redis formats the prefix as a C string, it ends at a NUL.
+            (&["debug", "populate", "1", "nul\0cut"], ok()),
+            (&["exists", "nul:0"], int(1)),
         ],
     )
     .await;
@@ -599,12 +602,29 @@ async fn sleep_stops_the_whole_server() {
     let mut sleeper = Client::connect(port).await;
     let mut other = Client::connect(port).await;
     other.call(&["ping"]).await;
-    let start = Instant::now();
-    sleeper.send(&["debug", "sleep", "0.3"]).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(other.call(&["ping"]).await, simple("PONG"));
-    assert!(start.elapsed() >= Duration::from_millis(300));
-    assert_eq!(sleeper.reply().await, ok());
+    // The sleep runs between two `INCR`s. The other client's `INCR`, sent
+    // meanwhile, reads 3 if it waited for the sleep. It reads 1 if it
+    // reached the server before the sleeper's commands, and 2 if it ran
+    // between them, as when they arrive in two reads, or as on a server
+    // that sleeps without stopping. Those attempts are made again.
+    for _ in 0..5 {
+        other.call(&["del", "n"]).await;
+        let start = Instant::now();
+        sleeper
+            .send_many(&[&["incr", "n"], &["debug", "sleep", "0.3"], &["incr", "n"]])
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = other.call(&["incr", "n"]).await;
+        let waited = start.elapsed();
+        let replies = sleeper.replies(3).await;
+        if read != int(3) {
+            continue;
+        }
+        assert!(waited >= Duration::from_millis(300));
+        assert_eq!(replies, vec![int(1), ok(), int(2)]);
+        return;
+    }
+    panic!("the other client's command never waited for the sleep");
 }
 
 #[tokio::test]
@@ -766,12 +786,15 @@ async fn a_merge_keeps_the_idle_time_of_the_keys_it_does_not_load() {
     tokio::time::sleep(Duration::from_millis(2100)).await;
     check(
         &mut c,
-        &[
-            (&["debug", "reload", "nosave", "noflush", "merge"], ok()),
-            (&["object", "idletime", "loaded"], int(0)),
-        ],
+        &[(&["debug", "reload", "nosave", "noflush", "merge"], ok())],
     )
     .await;
+    // The LRU clock can tick to the next second between the reload and
+    // this read.
+    let Value::Integer(loaded) = c.call(&["object", "idletime", "loaded"]).await else {
+        panic!("OBJECT IDLETIME replies with an integer");
+    };
+    assert!(loaded <= 1, "{loaded}");
     let Value::Integer(idle) = c.call(&["object", "idletime", "untouched"]).await else {
         panic!("OBJECT IDLETIME replies with an integer");
     };

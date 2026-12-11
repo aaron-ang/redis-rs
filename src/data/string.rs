@@ -104,8 +104,12 @@ impl Store {
     /// `DEBUG POPULATE`: add `count` keys named `prefix:<n>` holding
     /// `value:<n>`, each cut or zero-padded to `size` bytes if `size` is
     /// not 0, as Redis does. A key that exists is left as it is, and a name
-    /// is cut to 127 bytes, as Redis' buffer cuts it.
+    /// is cut to 127 bytes, as Redis' buffer cuts it. The prefix ends at
+    /// its first NUL, as Redis formats it as a C string.
     pub fn populate(&self, count: u64, prefix: &[u8], size: usize) {
+        let prefix = prefix.split(|&b| b == 0).next().unwrap_or_default();
+        // Only these bytes can reach a name.
+        let prefix = &prefix[..prefix.len().min(127)];
         for n in 0..count {
             let mut name = prefix.to_vec();
             name.extend_from_slice(format!(":{n}").as_bytes());
