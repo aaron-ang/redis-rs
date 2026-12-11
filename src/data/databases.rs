@@ -210,11 +210,12 @@ impl Databases {
         taken
     }
 
-    /// Whether the lists of every database have settled (see
-    /// [`Store::lists_settled`]).
+    /// Whether the list changes and expired keys' `DEL`s of every database
+    /// have been taken (see
+    /// [`Store::list_effects_taken`]).
     #[must_use]
-    pub fn lists_settled(&self) -> bool {
-        self.iter().all(Store::lists_settled)
+    pub fn list_effects_taken(&self) -> bool {
+        self.iter().all(Store::list_effects_taken)
     }
 
     /// Whether the list changes not yet taken, in every database, put

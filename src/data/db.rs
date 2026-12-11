@@ -1238,14 +1238,14 @@ impl Store {
             .then_some(head.len())
     }
 
-    /// Whether every element popped for a blocked `BLPOP` has been taken,
-    /// put back, or made final, and every list change and expired key's
-    /// `DEL` taken for propagation: nothing the replicas could still miss,
-    /// or that could still change the data, as a `FAILOVER` must find
-    /// before it hands over.
+    /// Whether every list change and expired key's `DEL` has been taken
+    /// for propagation: nothing the replicas could still miss, as a
+    /// `FAILOVER` must find before it hands over. An element popped for a
+    /// waiter that has not taken it yet does not count: the hand-over
+    /// makes it final (see [`Store::end_returns`]).
     #[must_use]
-    pub fn lists_settled(&self) -> bool {
-        self.list_effects.borrow().is_empty() && self.in_flight.borrow().is_empty()
+    pub fn list_effects_taken(&self) -> bool {
+        self.list_effects.borrow().is_empty()
     }
 
     /// Whether the list changes not yet taken put elements back and served
@@ -3667,15 +3667,14 @@ mod tests {
                 // Not yet taken, the pop served a waiter.
                 assert!(!store.only_returns_pending());
                 store.take_list_effects();
-                // Its element may still come back.
-                assert!(!store.lists_settled());
+                assert!(store.list_effects_taken());
                 waiter.abort();
                 assert!(waiter.await.unwrap_err().is_cancelled());
                 assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
                 assert!(store.only_returns_pending());
-                assert!(!store.lists_settled());
+                assert!(!store.list_effects_taken());
                 assert_eq!(store.take_list_effects().effects, [returned(0, &["a"])]);
-                assert!(store.lists_settled());
+                assert!(store.list_effects_taken());
                 assert!(store.list_waiters.borrow().is_empty());
             })
             .await;

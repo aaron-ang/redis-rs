@@ -100,12 +100,13 @@ enum Response {
     Replicate(Psync),
 }
 
-/// Redis' reply to PSYNC on a replica whose link to its leader is down.
 /// The longest `REPLCONF ip-address` taken: Redis' `NET_HOST_STR_LEN`.
 const REPLICA_IP_MAX: usize = 256;
 
+/// Redis' reply to PSYNC on a replica whose link to its leader is down.
 const NOMASTERLINK: &str = "NOMASTERLINK Can't SYNC while not connected with my master";
 
+/// Redis' reply to PSYNC while a `FAILOVER` runs.
 const FAILING_OVER: &str = "NOMASTERLINK Can't SYNC while failing over";
 
 /// What a replica asked for with `PSYNC <replid> <offset>`.

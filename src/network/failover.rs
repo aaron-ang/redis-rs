@@ -182,18 +182,21 @@ async fn watch(config: &Config) {
 
 /// Redis' `updateFailoverStatus`: give up at the timeout, or force the
 /// handover then, or hand over to a replica that has the whole stream,
-/// either once the lists have settled. Return whether the wait is over.
+/// either once every list change has been propagated. Return whether the
+/// wait is over.
 fn update(config: &Config) -> bool {
     let failover = &config.role.failover;
     if failover.state() != FailoverState::WaitForSync {
         return true;
     }
-    // An element popped for a `BLPOP` whose client has not taken it yet
-    // may still go back to its list, and list changes or expired keys'
-    // `DEL`s may not be propagated yet: once this server is a replica,
-    // its data would differ from the new leader's. So it hands over only once they have settled, which takes
-    // no longer than those clients take to run, as writes are paused.
-    let settled = config.dbs.lists_settled();
+    // An element a `BLPOP` client that hung up put back, or an expired
+    // key's `DEL`, may not be propagated yet: unlike `REPLICAOF`, the
+    // hand-over runs in no client to send it, and once this server is a
+    // replica its data would differ from the new leader's. So it hands
+    // over only once some client has sent them, as the one that hung up
+    // does as it settles. Elements popped for clients that have not taken
+    // them yet stay popped once it hands over (see `role::replicaof`).
+    let settled = config.dbs.list_effects_taken();
     if failover.end.get().is_some_and(|end| end <= Instant::now()) {
         if !failover.force.get() {
             abort(config, "Replica never caught up before timeout");
