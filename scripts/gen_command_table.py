@@ -265,6 +265,12 @@ def key_spec(spec):
         )
     elif find["type"] == "unknown":
         fk = Atom("FindKeys::Unknown")
+    elif find["type"] == "keynum":
+        s = find["spec"]
+        fk = struct(
+            "FindKeys::Keynum",
+            [(k, num(s[k])) for k in ("keynumidx", "firstkey", "keystep")],
+        )
     else:
         raise RuntimeError(f"find_keys {find['type']} needs a FindKeys variant")
     return struct(

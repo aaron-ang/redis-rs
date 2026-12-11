@@ -7,6 +7,7 @@ use resp::Value;
 use strum::VariantArray;
 
 use crate::commands::{lookup, parse_command, Arg, BeginSearch, CommandSpec, FindKeys, KeySpec};
+use crate::data::string2ll;
 use crate::pattern::string_match;
 use crate::types::{quotable, Command, RedisError};
 
@@ -135,6 +136,18 @@ fn key_spec(spec: &KeySpec) -> Value {
                 ("lastkey", Value::Integer(lastkey.into())),
                 ("keystep", Value::Integer(keystep.into())),
                 ("limit", Value::Integer(limit.into())),
+            ],
+        ),
+        FindKeys::Keynum {
+            keynumidx,
+            firstkey,
+            keystep,
+        } => (
+            "keynum",
+            vec![
+                ("keynumidx", Value::Integer(keynumidx.into())),
+                ("firstkey", Value::Integer(firstkey.into())),
+                ("keystep", Value::Integer(keystep.into())),
             ],
         ),
     };
@@ -300,6 +313,9 @@ const RW_UPDATE: &[&str] = &["RW", "update"];
 const RW_ACCESS_UPDATE: &[&str] = &["RW", "access", "update"];
 const RO_ACCESS: &[&str] = &["RO", "access"];
 const RW_ACCESS_DELETE: &[&str] = &["RW", "access", "delete"];
+const RW_DELETE: &[&str] = &["RW", "delete"];
+const RM_DELETE: &[&str] = &["RM", "delete"];
+const NO_FLAGS: &[&str] = &[];
 
 /// A key's position among the command's words, and its flags.
 type Key = (usize, &'static [&'static str]);
@@ -396,23 +412,45 @@ fn keys_from_specs(spec: &CommandSpec, argv: &[Bytes]) -> Option<Vec<Key>> {
                 }
             }
         };
-        let FindKeys::Range {
-            lastkey,
-            keystep,
-            limit,
-        } = key_spec.find_keys
-        else {
-            return None;
-        };
-        let lastkey = i64::from(lastkey);
-        let last = if lastkey >= 0 {
-            first + lastkey
-        } else if limit == 0 {
-            words + lastkey
-        } else {
-            // Redis only has a limit with a last key of -1: the keys in
-            // the first 1/limit of the words left.
-            first + ((words - first) / i64::from(limit) + lastkey)
+        let (first, last, keystep) = match key_spec.find_keys {
+            FindKeys::Range {
+                lastkey,
+                keystep,
+                limit,
+            } => {
+                let lastkey = i64::from(lastkey);
+                let last = if lastkey >= 0 {
+                    first + lastkey
+                } else if limit == 0 {
+                    words + lastkey
+                } else {
+                    // Redis only has a limit with a last key of -1: the keys
+                    // in the first 1/limit of the words left.
+                    first + ((words - first) / i64::from(limit) + lastkey)
+                };
+                (first, last, keystep)
+            }
+            FindKeys::Unknown => return None,
+            FindKeys::Keynum {
+                keynumidx,
+                firstkey,
+                keystep,
+            } => {
+                // As Redis: a count that is not a canonical integer, or is
+                // negative or too large for the words, fails the spec.
+                let numkeys = usize::try_from(first + i64::from(keynumidx))
+                    .ok()
+                    .and_then(|i| argv.get(i))
+                    .and_then(|word| std::str::from_utf8(word).ok())
+                    .and_then(string2ll)
+                    .filter(|&n| n >= 0)?;
+                let step = i64::from(keystep);
+                let first = first + i64::from(firstkey);
+                if step <= 0 || first < 0 || numkeys - 1 > (words - 1 - first) / step {
+                    return None;
+                }
+                (first, first + (numkeys - 1) * step, keystep)
+            }
         };
         // A key out of bounds is a syntax error.
         if last >= words || last < first || first >= words {
@@ -445,7 +483,9 @@ fn word_is(argv: &[Bytes], i: i64, keyword: &str) -> bool {
 /// give the keys or their flags.
 fn getkeys_proc(spec: &CommandSpec) -> Option<GetKeys> {
     match spec.name {
+        "delex" => Some(delex_keys),
         "migrate" => Some(migrate_keys),
+        "msetex" => Some(msetex_keys),
         "set" => Some(set_keys),
         "sort" => Some(sort_keys),
         "sort_ro" => Some(sort_ro_keys),
@@ -507,6 +547,59 @@ fn sort_keys(argv: &[Bytes]) -> Vec<Key> {
 /// As Redis' `sortROGetKeys`: only the key.
 fn sort_ro_keys(_argv: &[Bytes]) -> Vec<Key> {
     vec![(1, RO_ACCESS)]
+}
+
+/// As Redis' `delexGetKeys`: a condition reads the value before the key
+/// is deleted.
+fn delex_keys(argv: &[Bytes]) -> Vec<Key> {
+    let condition = argv.iter().skip(2).any(|word| {
+        [&b"ifeq"[..], b"ifne", b"ifdeq", b"ifdne"]
+            .iter()
+            .any(|name| is_option(word, name))
+    });
+    vec![(1, if condition { RW_DELETE } else { RM_DELETE })]
+}
+
+/// As Redis' `msetexGetKeys`, for a count its key spec cannot read: the
+/// count as C's `atoi` reads it, and the keys without flags.
+fn msetex_keys(argv: &[Bytes]) -> Vec<Key> {
+    let Some(count) = argv.get(1) else {
+        return Vec::new();
+    };
+    let num = atoi(count);
+    let pairs = (argv.len() - 2) / 2;
+    match usize::try_from(num) {
+        Ok(num) if num >= 1 && num <= pairs => (0..num).map(|i| (2 + 2 * i, NO_FLAGS)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `word` as glibc's `atoi`: `strtol` in base 10, which skips leading
+/// white space, takes a sign and stops at the first other byte, then cut
+/// to an `int`.
+fn atoi(word: &[u8]) -> i32 {
+    let word = word
+        .iter()
+        .position(|b| !b" \t\n\x0b\x0c\r".contains(b))
+        .map_or(&[][..], |start| &word[start..]);
+    let (negative, digits) = match word.first() {
+        Some(b'-') => (true, &word[1..]),
+        Some(b'+') => (false, &word[1..]),
+        _ => (false, word),
+    };
+    let mut n: i64 = 0;
+    for &b in digits.iter().take_while(|b| b.is_ascii_digit()) {
+        let digit = i64::from(b - b'0');
+        n = if negative {
+            n.saturating_mul(10).saturating_sub(digit)
+        } else {
+            n.saturating_mul(10).saturating_add(digit)
+        };
+    }
+    // `strtol` saturates, and the cast to `int` keeps the low 32 bits.
+    #[allow(clippy::cast_possible_truncation)]
+    let n = n as i32;
+    n
 }
 
 /// As Redis' `setGetKeys`: `GET` reads the old value, and a condition

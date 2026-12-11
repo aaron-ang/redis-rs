@@ -43,9 +43,6 @@ One GET at a time per connection.
 
 - `PING`: Checks server responsiveness.
 - `ECHO`: Returns the provided string.
-- `SET`: Stores a key-value pair with optional expiry.
-- `GET`: Retrieves the value associated with a key.
-- `INCR`: Increments the integer value of a key by one.
 - `KEYS`: Returns all keys matching a pattern.
 - `TYPE`: Returns the type of the value stored at a key.
 - `DBSIZE`: Returns the number of keys in the database.
@@ -60,6 +57,19 @@ One GET at a time per connection.
 - `MIGRATE`: Moves or copies keys to another instance. It sends `AUTH` and `AUTH2` passwords in cleartext, as redis-rs has no TLS, so use it only over a trusted network or an encrypted tunnel.
 - `SORT`: Sorts a list or sorted set, optionally storing the result.
 - `SORT_RO`: Read-only variant of `SORT`.
+
+## Strings
+
+- `SET`: Stores a string, with an expiry (`EX`, `PX`, `EXAT`, `PXAT` or `KEEPTTL`), a condition (`NX`, `XX`, `IFEQ`, `IFNE`, `IFDEQ` or `IFDNE`) and `GET` to return the old value.
+- `GET`, `MGET`: Return the values of one or more keys.
+- `MSET`, `MSETNX`, `MSETEX`: Set several keys at once, if none exist, or with a condition and an expiry.
+- `GETDEL`: Returns a value and deletes its key.
+- `DELEX`: Deletes a key, optionally only if its value or digest matches.
+- `DIGEST`: Returns the XXH3 digest of a value, in hexadecimal.
+- `APPEND`, `SETRANGE`: Append to or overwrite part of a value.
+- `STRLEN`, `GETRANGE`: Return the length or a substring of a value.
+- `INCR`, `INCRBY`, `DECR`, `DECRBY`: Add to or subtract from an integer value.
+- `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `SUBSTR`: Deprecated forms of the commands above.
 
 ## Transactions
 

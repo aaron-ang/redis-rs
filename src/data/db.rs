@@ -174,17 +174,6 @@ impl Entry {
     }
 }
 
-/// Add 1 to the decimal integer in `value`.
-fn incr(value: &mut Arc<[u8]>) -> Result<i64> {
-    let n = std::str::from_utf8(value)
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .and_then(|n| n.checked_add(1))
-        .ok_or(RedisError::InvalidInteger)?;
-    *value = Arc::from(itoa::Buffer::new().format(n).as_bytes());
-    Ok(n)
-}
-
 /// A number picked at random below `n`, or `None` if `n` is 0. Each
 /// `std` hasher state has new random keys, so the hash of a constant is
 /// as good as random.
@@ -197,7 +186,7 @@ fn random_below(n: usize) -> Option<usize> {
 
 /// `time` in Unix milliseconds. Times before 1970 become 1 ms, which has
 /// already passed.
-fn unix_millis(time: SystemTime) -> NonZeroU64 {
+pub(super) fn unix_millis(time: SystemTime) -> NonZeroU64 {
     let millis = time
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -1296,7 +1285,7 @@ impl Store {
     /// Whether `key` holds an entry that has expired. Only a leader
     /// (`ExpiryMode::Drop`) removes it; a replica hides it until the
     /// leader's `DEL`.
-    fn expire_if_needed(&self, key: &str) -> bool {
+    pub(super) fn expire_if_needed(&self, key: &str) -> bool {
         let expired = self
             .entries
             .borrow()
@@ -1630,12 +1619,6 @@ impl Store {
         if let Some(old) = old {
             self.free_value(old.value);
         }
-    }
-
-    /// # Errors
-    /// Returns `WrongType` if the key holds a non-string value.
-    pub fn incr(&self, key: &str) -> Result<i64> {
-        self.with_value_mut(key, |value: &mut Arc<[u8]>| Ok((incr(value)?, true)))
     }
 
     /// # Errors
@@ -4667,7 +4650,7 @@ mod tests {
 
         // The leader's next write finds it, as the leader did.
         store.set_expiry_mode(ExpiryMode::Ignore);
-        assert_eq!(store.incr("k").unwrap(), 11);
+        assert_eq!(store.incr_by("k", 1).unwrap(), 11);
 
         // A leader drops it and records the drop.
         store.set_expiry_mode(ExpiryMode::Drop);
@@ -4904,7 +4887,7 @@ mod tests {
         );
 
         let snapshot = store.snapshot();
-        store.incr("s").unwrap();
+        store.incr_by("s", 1).unwrap();
         store.rpush("l", &["c"]).unwrap();
         store.lpop("l", 1).unwrap();
         store.zadd("z", &[(3.0, "m")]).unwrap();
