@@ -22,8 +22,8 @@ use tokio::{
 };
 
 use redis_rs::{
-    serve, AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config, Databases, Follower,
-    InputLimits, ReplicaType, ReplicationHub,
+    serve, start_following, AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config,
+    Databases, InputLimits, ReplicationHub,
 };
 
 /// Start a server on its own thread and return its port: a replica of the
@@ -150,23 +150,16 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
         LocalSet::new().block_on(&runtime, async move {
             let listener = TcpListener::from_std(listener).unwrap();
             let dbs = Rc::new(Databases::default());
-            let role = match leader_port {
-                Some(_) => ReplicaType::Follower,
-                None => ReplicaType::Leader,
-            };
             let mut config = Config::new(
                 port,
                 None,
                 None,
                 AofOptions::default(),
                 dbs,
-                role,
                 leader_port.map(|p| format!("127.0.0.1 {p}")),
             );
             setup(&mut config);
-            if leader_port.is_some() {
-                tokio::task::spawn_local(Follower::new(&config).unwrap().run());
-            }
+            start_following(&config).unwrap();
             let _ = serve(listener, config, io_threads()).await;
         });
     });

@@ -82,6 +82,7 @@ pub enum Command {
     Rename,
     RenameNx,
     ReplConf,
+    ReplicaOf,
     Reset,
     Restore,
     RPush,
@@ -91,6 +92,7 @@ pub enum Command {
     SetEx,
     SetNx,
     SetRange,
+    SlaveOf,
     Sort,
     #[strum(serialize = "SORT_RO")]
     SortRo,
@@ -98,6 +100,7 @@ pub enum Command {
     Subscribe,
     SubStr,
     SwapDb,
+    Sync,
     Touch,
     Ttl,
     Type,

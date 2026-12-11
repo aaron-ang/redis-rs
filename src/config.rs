@@ -1,15 +1,9 @@
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    path::PathBuf,
-    rc::Rc,
-    sync::{atomic::AtomicU64, Arc},
-};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use ahash::RandomState;
 
 use crate::data::Databases;
-use crate::network::{AofWriter, Clients, InputLimits, PubSub, ReplicaType, ReplicationHub};
+use crate::network::{AofWriter, Clients, InputLimits, PubSub, ReplicationHub, Role};
 
 const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
@@ -78,13 +72,11 @@ pub struct Config {
     pub appenddirname: String,
     pub appendfilename: String,
     pub appendfsync: String,
-    pub role: ReplicaType,
+    /// The leader to follow from startup, as `<host> <port>`.
     pub replicaof: Option<String>,
-    /// On a replica, whether its link to the leader is up.
-    pub leader_link_up: Rc<Cell<bool>>,
-    /// On a replica, the clock time bytes last arrived from its leader,
-    /// for `master_last_io_seconds_ago` in `INFO`.
-    pub leader_heard: Arc<AtomicU64>,
+    /// Whether the server is a leader or a replica now, which `REPLICAOF`
+    /// changes.
+    pub role: Rc<Role>,
     /// The numbered databases; a client reaches the one it selected
     /// through `StoreCommands::store`.
     pub dbs: Rc<Databases>,
@@ -105,7 +97,6 @@ impl Config {
         dbfilename: Option<String>,
         aof: AofOptions,
         dbs: Rc<Databases>,
-        role: ReplicaType,
         replicaof: Option<String>,
     ) -> Self {
         let mut acl_users = HashMap::default();
@@ -132,10 +123,8 @@ impl Config {
                 .appendfsync
                 .unwrap_or_else(|| DEFAULT_APPENDFSYNC.to_string()),
             dbs,
-            role,
             replicaof,
-            leader_link_up: Rc::default(),
-            leader_heard: Arc::default(),
+            role: Rc::default(),
             replication: Rc::default(),
             pubsub: Rc::default(),
             clients: Rc::default(),

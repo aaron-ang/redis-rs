@@ -40,10 +40,11 @@ use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use super::io_threads::{clock, ClientConn, IoThreads};
 use super::migrate::handle_migrate;
 use super::pubsub::{Event, Subscriber};
-use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
+use super::replication::{ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
+use super::role;
 use super::sort::handle_sort;
 
 mod connection_commands;
@@ -101,6 +102,9 @@ struct Psync {
     replid: String,
     /// The first byte of the stream it does not have, or -1.
     offset: i64,
+    /// Asked with `SYNC`, the protocol before `PSYNC`: a full resync,
+    /// without the `FULLRESYNC` line, to a replica that never acknowledges.
+    legacy: bool,
 }
 
 impl From<Value> for Response {
@@ -199,13 +203,16 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     // As Redis' serverCron: buffered AOF bytes land once the file can be
     // written again, even if no command comes to retry them. Stopped when
     // this returns or is dropped, so it writes nothing for a server gone.
+    // So does a promoted replica's AOF restart that failed.
     let _aof_retry = config.aof.clone().map(|aof| {
+        let config = config.clone();
         AbortOnDrop(
             tokio::task::spawn_local(async move {
                 let mut ticks = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     ticks.tick().await;
                     let _ = aof.check();
+                    role::restart_stale_aof(&config);
                 }
             })
             .abort_handle(),
@@ -238,13 +245,12 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         .abort_handle(),
     );
     // A replica passes on its leader's pings rather than sending its own,
-    // so its replicas count the same offsets.
-    let _ping_replicas = (config.role == ReplicaType::Leader).then(|| {
-        let hub = Rc::clone(&config.replication);
-        AbortOnDrop(
-            tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
-        )
-    });
+    // so its replicas count the same offsets: the task pings only while
+    // the server is a leader.
+    let hub = Rc::clone(&config.replication);
+    let _ping_replicas = AbortOnDrop(
+        tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
+    );
     loop {
         let (stream, addr) = listener.accept().await?;
         println!("Accepted new connection from {addr}");
@@ -777,7 +783,7 @@ impl Server {
                 Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {
                     // As Redis' `checkAlreadyExpired`, only a leader
                     // deletes a key whose time has passed.
-                    let delete_past = self.config.role == ReplicaType::Leader;
+                    let delete_past = self.config.role.is_leader();
                     match expire(self.store(), command, args, delete_past)? {
                         ExpireOutcome::Unchanged => {
                             propagate = None;
@@ -885,6 +891,8 @@ impl Server {
                     reply.into()
                 }
                 Command::ReplConf => Value::String("OK".into()).into(),
+                Command::ReplicaOf | Command::SlaveOf => self.handle_replicaof(args)?,
+                Command::Sync => self.handle_sync()?,
                 Command::Reset => self.handle_reset(),
                 Command::Restore => {
                     match handle_restore(self.store(), args, false)? {
@@ -1056,7 +1064,7 @@ impl Server {
     /// is sent. A replica refuses `BLPOP` as a write, so it never has
     /// elements to put back and has no reason to wait.
     async fn propagate_returns(&mut self) {
-        if self.config.role == ReplicaType::Leader && self.config.dbs.only_returns_pending() {
+        if self.config.role.is_leader() && self.config.dbs.only_returns_pending() {
             tokio::task::yield_now().await;
         }
         self.log.propagate(&self.config, None);
@@ -1120,6 +1128,9 @@ impl Server {
                         }
                     }
                 }
+                // So is one that writes, queued before the server became a
+                // replica.
+                self.check_exec_writable(&commands)?;
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
                 // What `begin_exec` sends for others, before the block,
@@ -1155,7 +1166,7 @@ impl Server {
             Command::Watch => bail!(RedisError::WatchInsideMulti),
             Command::Multi => bail!("ERR MULTI calls can not be nested"),
             // These reply more than once, or not at all, so they cannot fit EXEC's reply array.
-            Command::PSync | Command::Subscribe | Command::Unsubscribe => {
+            Command::PSync | Command::Subscribe | Command::Sync | Command::Unsubscribe => {
                 bail!("ERR Command not allowed inside a transaction")
             }
             _ => {
@@ -1365,19 +1376,24 @@ impl Server {
     fn handle_info(&mut self, args: &[Bytes]) -> Result<Value> {
         // Like Redis, a replica reports right after its role whether its
         // link to the leader is up.
-        let link = match self.config.role {
+        let role = &self.config.role;
+        let link = match (role.leader(), role.link()) {
             // As in Redis, how long ago bytes last came from the leader,
             // which its pings keep from growing much past its
             // `repl-ping-replica-period` on an idle link.
-            ReplicaType::Follower if self.config.leader_link_up.get() => {
-                let heard = self.config.leader_heard.load(Ordering::Relaxed);
-                let ago = clock().saturating_sub(heard) / 1_000_000_000;
-                format!("\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:{ago}")
+            (Some((host, port)), Some(link)) => {
+                let status = if link.up.get() {
+                    let heard = link.heard.load(Ordering::Relaxed);
+                    let ago = clock().saturating_sub(heard) / 1_000_000_000;
+                    format!("up\r\nmaster_last_io_seconds_ago:{ago}")
+                } else {
+                    "down\r\nmaster_last_io_seconds_ago:-1".to_owned()
+                };
+                format!(
+                    "\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{status}"
+                )
             }
-            ReplicaType::Follower => {
-                "\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1".to_owned()
-            }
-            ReplicaType::Leader => String::new(),
+            _ => String::new(),
         };
         // A replica's AOF restart after a full resync, the only AOF rewrite
         // here.
@@ -1386,12 +1402,20 @@ impl Server {
         // applied, which its own replicas share.
         let hub = &self.config.replication;
         let backlog = hub.backlog_status();
+        // As Redis' `master_replid2` and `second_repl_offset` before the
+        // ID ever changed.
+        let (replid2, second_offset) = match hub.previous_replid() {
+            Some((id, end)) => (id, end.to_string()),
+            None => ("0".repeat(40), "-1".to_owned()),
+        };
         let value = format!(
-            "role:{}{link}\r\nmaster_replid:{}\r\nmaster_repl_offset:{}\r\n\
+            "role:{}{link}\r\nmaster_failover_state:no-failover\r\nmaster_replid:{}\r\n\
+             master_replid2:{replid2}\r\nmaster_repl_offset:{}\r\n\
+             second_repl_offset:{second_offset}\r\n\
              repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\n\
              repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n\
              connected_slaves:{}\r\nrdb_saves:{}\r\naof_rewrite_in_progress:{}",
-            self.config.role,
+            role.kind(),
             hub.replid(),
             hub.offset(),
             u8::from(backlog.active),
@@ -1576,13 +1600,53 @@ impl Server {
         ))
     }
 
+    /// Refuse an `EXEC` whose queued commands write, on a server that
+    /// became a replica after they were queued, as Redis does.
+    fn check_exec_writable(&self, commands: &[Request]) -> Result<()> {
+        if !self.config.role.is_leader()
+            && commands
+                .iter()
+                .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write))
+        {
+            bail!(
+                "EXECABORT Transaction discarded because of: {}",
+                RedisError::ReadOnlyReplica
+            );
+        }
+        Ok(())
+    }
+
     // PSYNC replid offset
     /// Whether this is a replica without a synced link to its leader.
     fn leader_link_down(&self) -> bool {
-        self.config.role == ReplicaType::Follower && !self.config.leader_link_up.get()
+        self.config.role.link_down()
     }
 
     fn handle_psync(&self, args: &[Bytes]) -> Result<Response> {
+        self.check_syncable()?;
+        Ok(Response::Replicate(Psync {
+            replid: args.bulk(0)?.to_owned(),
+            offset: args
+                .bulk(1)?
+                .parse()
+                .map_err(|_| RedisError::InvalidInteger)?,
+            legacy: false,
+        }))
+    }
+
+    // SYNC
+    fn handle_sync(&self) -> Result<Response> {
+        self.check_syncable()?;
+        Ok(Response::Replicate(Psync {
+            replid: "?".to_owned(),
+            offset: -1,
+            legacy: true,
+        }))
+    }
+
+    /// Whether a replica may sync from this server now, with `PSYNC` or
+    /// `SYNC`.
+    fn check_syncable(&self) -> Result<()> {
         // As in Redis: a replica serves no replica of its own while it has
         // no synced link to its leader, as what it would send could not
         // follow from its leader's stream.
@@ -1598,13 +1662,49 @@ impl Server {
         if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
             bail!(e);
         }
-        Ok(Response::Replicate(Psync {
-            replid: args.bulk(0)?.to_owned(),
-            offset: args
-                .bulk(1)?
-                .parse()
-                .map_err(|_| RedisError::InvalidInteger)?,
-        }))
+        Ok(())
+    }
+
+    // REPLICAOF host port | REPLICAOF NO ONE
+    fn handle_replicaof(&mut self, args: &[Bytes]) -> Result<Response> {
+        let (host, port) = (&args[0], &args[1]);
+        if host.eq_ignore_ascii_case(b"no") && port.eq_ignore_ascii_case(b"one") {
+            if !self.config.role.is_leader() {
+                role::replicaof_no_one(&self.config);
+                println!(
+                    "MASTER MODE enabled (user request from client {})",
+                    self.client.id
+                );
+            }
+            return Ok(Response::Static(b"+OK\r\n"));
+        }
+        let port = std::str::from_utf8(port)
+            .ok()
+            .and_then(string2ll)
+            .and_then(|port| u16::try_from(port).ok())
+            .context("ERR Invalid master port")?;
+        let host = String::from_utf8_lossy(host);
+        // Elements put back by a cancelled `BLPOP` whose client has not
+        // sent them yet (see `propagate_returns`) go out now, while their
+        // replicas still take this server's stream. The reply stays `+OK`
+        // if their AOF flush fails, as the role changes regardless.
+        let logged = self.log.logged;
+        self.log.propagate(&self.config, None);
+        self.log.logged = logged;
+        if !role::replicaof(&self.config, &host, port) {
+            println!(
+                "REPLICAOF would result into synchronization with the master we are already \
+                 connected with. No operation performed."
+            );
+            return Ok(Response::Static(
+                b"+OK Already connected to specified master\r\n",
+            ));
+        }
+        println!(
+            "REPLICAOF {host}:{port} enabled (user request from client {})",
+            self.client.id
+        );
+        Ok(Response::Static(b"+OK\r\n"))
     }
 
     /// Note that this connection is replica `id` of the hub. As Redis
@@ -1619,10 +1719,15 @@ impl Server {
 
     /// PSYNC: continue the stream from the backlog if the replica may, or
     /// send a full resync, then stream the writes to this connection, which
-    /// is now a replica, until it closes.
+    /// is now a replica, until it closes. `SYNC` always resyncs in full.
     async fn start_replication(&mut self, psync: &Psync) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        if let Some((id, feed)) = hub.partial_sync(&psync.replid, psync.offset) {
+        let partial = if psync.legacy {
+            None
+        } else {
+            hub.partial_sync(&psync.replid, psync.offset)
+        };
+        if let Some((id, feed)) = partial {
             self.became_replica(id);
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
@@ -1637,7 +1742,7 @@ impl Server {
                 return Err(e);
             }
             let result = hub
-                .run_replica(&mut self.conn, id, feed, self.config.aof.as_deref())
+                .run_replica(&mut self.conn, id, feed, self.config.aof.as_deref(), true)
                 .await;
             self.conn.abort();
             return result;
@@ -1650,8 +1755,9 @@ impl Server {
         // Stop if the hub drops the replica meanwhile, so the writes queued
         // behind the snapshot are freed, and encoding stops unless another
         // replica waits for it.
+        let fullresync = (!psync.legacy).then_some(replid.as_str());
         let sent = tokio::select! {
-            sent = self.send_snapshot(&replid, &snapshot) => sent,
+            sent = self.send_snapshot(fullresync, &snapshot) => sent,
             e = feed.dropped() => Err(e),
         };
         // Sent, so the encoded snapshot is freed once no replica needs it.
@@ -1664,7 +1770,13 @@ impl Server {
             return Err(e);
         }
         let result = hub
-            .run_replica(&mut self.conn, id, feed, self.config.aof.as_deref())
+            .run_replica(
+                &mut self.conn,
+                id,
+                feed,
+                self.config.aof.as_deref(),
+                !psync.legacy,
+            )
             .await;
         // It returns once the replica closes, fails, or is dropped by the
         // hub, which ends its feed without an error: none needs the rest.
@@ -1672,19 +1784,26 @@ impl Server {
         result
     }
 
-    /// Reply FULLRESYNC at once, as Redis does, then wait for `snapshot` to
-    /// be encoded, off the command thread, and send it.
-    async fn send_snapshot(&mut self, replid: &str, snapshot: &SharedSnapshot) -> Result<()> {
+    /// Reply FULLRESYNC with replication ID `fullresync` at once, as Redis
+    /// does, unless the replica asked with `SYNC`, then wait for `snapshot`
+    /// to be encoded, off the command thread, and send it.
+    async fn send_snapshot(
+        &mut self,
+        fullresync: Option<&str>,
+        snapshot: &SharedSnapshot,
+    ) -> Result<()> {
         let hub = Rc::clone(&self.config.replication);
-        let mut msg = Vec::new();
-        encode_into(
-            &Value::String(format!("FULLRESYNC {replid} {}", snapshot.offset())),
-            &mut msg,
-        );
         // A replica that stops reading is dropped, so its snapshot does not
         // stay buffered here.
         let (_, mut writer) = self.conn.split();
-        hub.write_to_replica(&mut writer, &msg).await?;
+        if let Some(replid) = fullresync {
+            let mut msg = Vec::new();
+            encode_into(
+                &Value::String(format!("FULLRESYNC {replid} {}", snapshot.offset())),
+                &mut msg,
+            );
+            hub.write_to_replica(&mut writer, &msg).await?;
+        }
         let rdb = {
             // Newlines while the snapshot encodes, as Redis sends, tell the
             // replica the link is alive, so it does not time out and retry.
@@ -1836,7 +1955,7 @@ impl Server {
                 aof.check()?;
             }
         }
-        if command.is_write() && self.config.role != ReplicaType::Leader {
+        if command.is_write() && !self.config.role.is_leader() {
             bail!(RedisError::ReadOnlyReplica)
         }
         Ok(())
@@ -1927,7 +2046,7 @@ impl Server {
         // As in Redis. A replica writes nothing of its own to wait for, and
         // the `GETACK` below would break its stream, which must stay its
         // leader's byte for byte.
-        if self.config.role != ReplicaType::Leader {
+        if !self.config.role.is_leader() {
             bail!(
                 "ERR WAIT cannot be used with replica instances. Please also note that since \
                  Redis 4.0 if a replica is configured to be writable (which is not the default) \
@@ -3222,7 +3341,7 @@ impl Log {
     /// next flush, before any reply goes out. A replica's own drops are
     /// not recorded: its leader sends the `DEL`s that count.
     fn propagate(&mut self, config: &Config, write: Option<(usize, &[u8])>) {
-        let leader = config.role == ReplicaType::Leader;
+        let leader = config.role.is_leader();
         // Pops for blocked clients, and elements put back by those that
         // ended before taking theirs: made before the command's own write.
         for (db, mut lists) in config.dbs.take_list_effects() {
@@ -3314,7 +3433,7 @@ impl Log {
         if block.ops() == 0 {
             return;
         }
-        if config.role == ReplicaType::Leader {
+        if config.role.is_leader() {
             config.replication.publish_block(&block);
             self.write_offset = config.replication.offset();
         }
@@ -3328,7 +3447,7 @@ impl Log {
     /// the AOF. Returns the replication offset `frame` starts at, after
     /// the `SELECT` it may need.
     fn send(&mut self, config: &Config, db: usize, frame: &[u8]) -> usize {
-        let start = if config.role == ReplicaType::Leader {
+        let start = if config.role.is_leader() {
             config.replication.publish_in(db, frame)
         } else {
             config.replication.offset()
@@ -3411,7 +3530,8 @@ impl<T> Waited<T> {
     /// its timeout passed.
     ///
     /// # Errors
-    /// `UNBLOCKED`, if `CLIENT UNBLOCK` ended it with an error.
+    /// `UNBLOCKED`, if `CLIENT UNBLOCK` ended it with an error, or the
+    /// server became a replica.
     fn done(self) -> Result<Option<T>> {
         match self {
             Waited::Done(done) => Ok(Some(done)),
@@ -3419,6 +3539,10 @@ impl<T> Waited<T> {
             Waited::Unblocked(Unblock::Error) => {
                 bail!("UNBLOCKED client unblocked via CLIENT UNBLOCK")
             }
+            Waited::Unblocked(Unblock::RoleChange) => bail!(
+                "UNBLOCKED force unblock from blocking operation, instance state changed \
+                 (master -> replica?)"
+            ),
         }
     }
 }

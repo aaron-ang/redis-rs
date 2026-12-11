@@ -238,6 +238,9 @@ impl AofWriter {
     /// after it, and until the manifest names it, a crash leaves the old
     /// AOF. That loses nothing a replica needs: it keeps its replication
     /// ID only in memory, so after a restart it resyncs in full anyway.
+    /// A replica promoted meanwhile takes writes that such a crash loses,
+    /// as Redis does with the temporary incr file it appends to while its
+    /// AOF waits for the rewrite after a sync (`AOF_WAIT_REWRITE`).
     ///
     /// # Errors
     /// Returns an error if the new incr file cannot be created; the

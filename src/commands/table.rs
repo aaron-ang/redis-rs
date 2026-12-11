@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 103] = [
+pub(super) static COMMANDS: [CommandSpec; 106] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -5263,6 +5263,77 @@ pub(super) static COMMANDS: [CommandSpec; 103] = [
         },
     },
     CommandSpec {
+        name: "replicaof",
+        arity: 3,
+        flags: &["admin", "noscript", "stale", "no_async_loading"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["admin", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Configures a server as replica of another, or promotes it to a master."),
+            since: Some("5.0.0"),
+            group: "server",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "args",
+                    kind: "oneof",
+                    arguments: Some(&[
+                        Arg {
+                            name: "host-port",
+                            kind: "block",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "host",
+                                    kind: "string",
+                                    display_text: Some("host"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "port",
+                                    kind: "integer",
+                                    display_text: Some("port"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "no-one",
+                            kind: "block",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "no",
+                                    kind: "pure-token",
+                                    display_text: Some("no"),
+                                    token: Some("NO"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "one",
+                                    kind: "pure-token",
+                                    display_text: Some("one"),
+                                    token: Some("ONE"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "reset",
         arity: 1,
         flags: &["noscript", "loading", "stale", "fast", "no_auth", "allow_busy"],
@@ -5772,6 +5843,77 @@ pub(super) static COMMANDS: [CommandSpec; 103] = [
         },
     },
     CommandSpec {
+        name: "slaveof",
+        arity: 3,
+        flags: &["admin", "noscript", "stale", "no_async_loading"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["admin", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets a Redis server as a replica of another, or promotes it to being a master."),
+            since: Some("1.0.0"),
+            group: "server",
+            complexity: Some("O(1)"),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("5.0.0"),
+            replaced_by: Some("`REPLICAOF`"),
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "args",
+                    kind: "oneof",
+                    arguments: Some(&[
+                        Arg {
+                            name: "host-port",
+                            kind: "block",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "host",
+                                    kind: "string",
+                                    display_text: Some("host"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "port",
+                                    kind: "integer",
+                                    display_text: Some("port"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "no-one",
+                            kind: "block",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "no",
+                                    kind: "pure-token",
+                                    display_text: Some("no"),
+                                    token: Some("NO"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "one",
+                                    kind: "pure-token",
+                                    display_text: Some("one"),
+                                    token: Some("ONE"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "sort",
         arity: -2,
         flags: &["write", "denyoom", "movablekeys"],
@@ -6145,6 +6287,29 @@ pub(super) static COMMANDS: [CommandSpec; 103] = [
                 Arg { name: "index1", kind: "integer", display_text: Some("index1"), ..Arg::NONE },
                 Arg { name: "index2", kind: "integer", display_text: Some("index2"), ..Arg::NONE },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "sync",
+        arity: 1,
+        flags: &["admin", "noscript", "no_async_loading", "no_multi"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["admin", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("An internal command used in replication."),
+            since: Some("1.0.0"),
+            group: "server",
+            complexity: None,
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {

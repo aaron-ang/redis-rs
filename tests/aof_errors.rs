@@ -924,6 +924,69 @@ async fn an_always_replica_neither_acks_nor_serves_what_its_aof_lacks() {
     reader.finish().await;
 }
 
+/// A follower replaced by `REPLICAOF`, which continues the stream, still
+/// holds back what the previous one could not write.
+#[tokio::test]
+async fn an_always_replica_acks_no_unwritten_bytes_after_following_anew() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::Always,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+
+    // Its AOF restart after the first sync is done, so a new follower may
+    // continue the stream.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Value::Bulk(info) = reader.call(&["INFO", "replication"]).await else {
+            panic!("INFO failed");
+        };
+        if info.contains("aof_rewrite_in_progress:0") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the AOF restart never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", "b"]).await == Value::Null {
+        assert!(Instant::now() < deadline, "the replica never applied SET b");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The same leader under another name: a new follower, which continues.
+    let port = leader_port.to_string();
+    assert_eq!(reader.call(&["REPLICAOF", "localhost", &port]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let Value::Bulk(info) = reader.call(&["INFO", "replication"]).await else {
+            panic!("INFO failed");
+        };
+        if info.contains("master_link_status:up") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the new link never came up: {info}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(leader.call(&["WAIT", "1", "1000"]).await, int(0));
+
+    sink.allow(usize::MAX);
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(reader.call(&["GET", "b"]).await, bulk("2"));
+    leader.finish().await;
+    reader.finish().await;
+}
+
 #[tokio::test]
 async fn an_always_replica_gives_a_woken_xread_the_error() {
     let sink = FlakySink::new();

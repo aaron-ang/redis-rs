@@ -14,8 +14,8 @@ use clap::Parser;
 use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{
-    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Databases, Follower,
-    InputLimits, ReplicaType, ReplicationHub, DEFAULT_DATABASES,
+    serve, start_following, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Databases,
+    InputLimits, ReplicationHub, DEFAULT_DATABASES,
 };
 
 const PORT: u16 = 6379;
@@ -173,11 +173,9 @@ async fn run() -> Result<()> {
 
     println!("Server listening on {addr}");
 
-    if config.role == ReplicaType::Follower {
-        // It connects in the background and keeps reconnecting, so the
-        // server starts even while the leader is down, as Redis does.
-        tokio::task::spawn_local(Follower::new(&config)?.run());
-    }
+    // It connects in the background and keeps reconnecting, so the
+    // server starts even while the leader is down, as Redis does.
+    start_following(&config)?;
 
     serve(listener, config, io_threads).await
 }
@@ -195,8 +193,6 @@ fn setup_config(args: Args) -> Result<Config> {
             args.replicaof.is_none(),
         )?
     };
-    let role = determine_role(&args);
-
     let defaults = InputLimits::default();
     let input_limits = InputLimits {
         max_bulk_len: args.proto_max_bulk_len.unwrap_or(defaults.max_bulk_len),
@@ -218,7 +214,6 @@ fn setup_config(args: Args) -> Result<Config> {
         args.dbfilename,
         aof,
         dbs,
-        role,
         args.replicaof,
     );
     config.input_limits = input_limits;
@@ -236,14 +231,6 @@ fn setup_config(args: Args) -> Result<Config> {
     }
     config.replication = Rc::new(hub);
     Ok(config)
-}
-
-fn determine_role(args: &Args) -> ReplicaType {
-    if args.replicaof.is_some() {
-        ReplicaType::Follower
-    } else {
-        ReplicaType::Leader
-    }
 }
 
 #[cfg(test)]

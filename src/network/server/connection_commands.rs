@@ -401,7 +401,7 @@ impl Server {
         if let Some(name) = name {
             self.client.set_name(name);
         }
-        let role = match self.config.role {
+        let role = match self.config.role.kind() {
             ReplicaType::Leader => "master",
             ReplicaType::Follower => "replica",
         };
