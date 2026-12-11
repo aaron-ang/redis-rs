@@ -1409,37 +1409,38 @@ impl Store {
     }
 
     /// `RANDOMKEY`: a key picked at random, or `None` if there are none.
-    /// As in Redis, a leader drops each expired key it picks and picks
-    /// again, while a replica, which keeps expired keys until the leader's
-    /// `DEL`, picks among live keys and returns an expired one only if no
-    /// key is live.
+    /// It starts at a random key and walks on, wrapping around, to the
+    /// first live one, so one call visits each key at most once. As in
+    /// Redis, a leader drops the expired keys it passes, while a replica,
+    /// which keeps expired keys until the leader's `DEL`, returns an
+    /// expired key only if no key is live.
     #[must_use]
     pub fn random_key(&self) -> Option<String> {
-        loop {
-            let picked = {
-                let entries = self.entries.borrow();
-                if self.expiry_mode.get() == ExpiryMode::Drop {
-                    let n = random_below(entries.len())?;
-                    let (key, entry) = entries.iter().nth(n)?;
-                    (key.to_string(), self.expired(entry))
-                } else {
-                    // Counting first costs a pass, but drawing a number
-                    // for each key, as a one-pass sample does, costs more.
-                    let live = entries.iter().filter(|(_, entry)| !self.expired(entry));
-                    let key = match random_below(live.clone().count()) {
-                        Some(n) => live.map(|(key, _)| key).nth(n),
-                        None => random_below(entries.len()).and_then(|n| entries.keys().nth(n)),
-                    };
-                    return key.map(ToString::to_string);
+        let drop_expired = self.expiry_mode.get() == ExpiryMode::Drop;
+        let mut expired = Vec::new();
+        let picked = {
+            let entries = self.entries.borrow();
+            let start = random_below(entries.len())?;
+            let mut walk = entries.iter().skip(start).chain(entries.iter().take(start));
+            let live = walk.find_map(|(key, entry)| {
+                if !self.expired(entry) {
+                    return Some(key.to_string());
                 }
-            };
-            match picked {
-                (key, false) => return Some(key),
-                (key, true) => {
-                    self.expire_if_needed(&key);
+                if drop_expired {
+                    expired.push(key.clone());
                 }
-            }
+                None
+            });
+            live.or_else(|| {
+                (!drop_expired)
+                    .then(|| entries.keys().nth(start).map(ToString::to_string))
+                    .flatten()
+            })
+        };
+        for key in &expired {
+            self.expire_if_needed(key);
         }
+        picked
     }
 
     /// `XADD` with its options: unless the stream exists, `None` if

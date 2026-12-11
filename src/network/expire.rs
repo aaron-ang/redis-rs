@@ -11,7 +11,7 @@ use bytes::Bytes;
 use crate::data::{string2ll, until_nul, Store};
 use crate::types::{Command, RedisError};
 
-use super::args::arg_str;
+use super::args::{arg_str, Args};
 use super::resp::{encode_bulk_bytes, encode_header};
 
 /// What an `EXPIRE` or one of its kin did.
@@ -52,7 +52,11 @@ impl Conditions {
                 "xx" => &mut xx,
                 "gt" => &mut gt,
                 "lt" => &mut lt,
-                _ => bail!("ERR Unsupported option {option}"),
+                // As Redis' `addReplyErrorFormat`, line breaks become spaces.
+                _ => bail!(
+                    "ERR Unsupported option {}",
+                    option.replace(['\r', '\n'], " ")
+                ),
             };
             *flag = true;
         }
@@ -112,6 +116,8 @@ pub(super) fn expire(
     args: &[Bytes],
     delete_past: bool,
 ) -> Result<ExpireOutcome> {
+    // Checked here too: a leader's stream or the AOF skip the arity check.
+    args.min_len(2)?;
     let key = arg_str(&args[0])?;
     let conditions = Conditions::parse(&args[2..])?;
     let when = std::str::from_utf8(&args[1])
@@ -242,6 +248,16 @@ mod tests {
             error(&store, Command::Expire, &["k", "+1"]),
             "ERR value is not an integer or out of range"
         );
+        // Line breaks in the option cannot end the error reply early.
+        assert_eq!(
+            error(&store, Command::Expire, &["k", "1", "a\r\n+PONG"]),
+            "ERR Unsupported option a  +PONG"
+        );
+        // Replayed writes skip the arity check, so it is checked again.
+        assert_eq!(
+            error(&store, Command::Expire, &["k"]),
+            "ERR wrong number of arguments"
+        );
     }
 
     #[test]
@@ -284,6 +300,39 @@ mod tests {
         assert!(nx.allow(None, 5) && !nx.allow(Some(10), 5));
         let xx_gt = Conditions::parse(&args(&["XX", "gt", "gt"])).unwrap();
         assert!(!xx_gt.allow(None, 5) && xx_gt.allow(Some(10), 11));
+    }
+
+    #[test]
+    fn randomkey_skips_expired_keys() {
+        use crate::data::ExpiryMode;
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        let fill = |store: &Store| {
+            for i in 0..50 {
+                store.set(&format!("e{i}"), Arc::from(&b"v"[..]), past);
+            }
+        };
+
+        // A replica keeps the expired keys, and returns one only when no
+        // key is live.
+        let replica = Store::default();
+        fill(&replica);
+        replica.set_expiry_mode(ExpiryMode::Hide);
+        assert!(replica.random_key().is_some_and(|key| key.starts_with('e')));
+        replica.set("live", Arc::from(&b"v"[..]), None);
+        for _ in 0..20 {
+            assert_eq!(replica.random_key().as_deref(), Some("live"));
+        }
+        assert_eq!(replica.db_size(), 51);
+
+        // A leader drops the expired keys it passes.
+        let leader = Store::default();
+        fill(&leader);
+        assert_eq!(leader.random_key(), None);
+        assert_eq!(leader.db_size(), 0);
+        fill(&leader);
+        leader.set("live", Arc::from(&b"v"[..]), None);
+        assert_eq!(leader.random_key().as_deref(), Some("live"));
+        assert!(leader.db_size() <= 51);
     }
 
     #[test]
