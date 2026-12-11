@@ -35,13 +35,16 @@ use super::block::Block;
 use super::clients::{flag, Blocked, Client, Peer, Unblock};
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
+use super::dump::{handle_dump, handle_restore, Propagate};
 use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use super::io_threads::{clock, ClientConn, IoThreads};
+use super::migrate::handle_migrate;
 use super::pubsub::{Event, Subscriber};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
+use super::sort::handle_sort;
 
 mod connection_commands;
 
@@ -762,6 +765,7 @@ impl Server {
                     reply.into()
                 }
                 Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
+                Command::Dump => handle_dump(self.store(), args)?.into(),
                 Command::Echo => handle_echo(args)?.into(),
                 Command::Exists | Command::Touch => {
                     self.handle_exists(args, command == Command::Touch)?.into()
@@ -826,6 +830,13 @@ impl Server {
                 }
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
+                Command::Migrate => {
+                    let migrated = handle_migrate(self.store(), args)?;
+                    // As Redis, the keys moved are propagated as deleted.
+                    propagate = (!migrated.deleted.is_empty())
+                        .then(|| Cow::Owned(del_frame(&migrated.deleted)));
+                    migrated.reply.into()
+                }
                 Command::Move => {
                     let moved = self.handle_move(args)?;
                     // As in Redis, a key not moved is not propagated.
@@ -872,6 +883,14 @@ impl Server {
                 }
                 Command::ReplConf => Value::String("OK".into()).into(),
                 Command::Reset => self.handle_reset(),
+                Command::Restore => {
+                    match handle_restore(self.store(), args, false)? {
+                        Propagate::AsSent => {}
+                        Propagate::As(frame) => propagate = Some(Cow::Owned(frame)),
+                        Propagate::Nothing => propagate = None,
+                    }
+                    Response::Static(b"+OK\r\n")
+                }
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Scan => self.handle_scan(args)?.into(),
                 Command::Select => {
@@ -900,6 +919,14 @@ impl Server {
                         None => self.store().set(key, value.into(), None),
                     }
                     Response::Static(b"+OK\r\n")
+                }
+                Command::Sort | Command::SortRo => {
+                    let sorted = handle_sort(self.store(), args, command == Command::SortRo)?;
+                    // Only a `STORE` that changed something is replayed.
+                    if !sorted.dirty {
+                        propagate = None;
+                    }
+                    sorted.reply.into()
                 }
                 Command::Subscribe => self.handle_subscribe(args)?,
                 Command::SwapDb => {
@@ -3104,6 +3131,12 @@ pub(crate) trait StoreCommands {
             }
             Command::Del | Command::Unlink => {
                 self.handle_del(args)?;
+            }
+            Command::Restore => {
+                handle_restore(self.store(), args, true)?;
+            }
+            Command::Sort => {
+                handle_sort(self.store(), args, false)?;
             }
             // A time that has passed is stored, for the leader's `DEL`.
             Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {

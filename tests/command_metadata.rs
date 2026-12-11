@@ -215,6 +215,15 @@ async fn command_getkeys_finds_keys_as_redis_does() {
             &["geosearch", "k", "FROMMEMBER", "m", "BYRADIUS", "1", "m"],
             bulks(&["k"]),
         ),
+        // The STORE destination is not read as an option, even if named STORE.
+        (
+            &["sort", "src", "STORE", "store", "dst"],
+            bulks(&["src", "store"]),
+        ),
+        (
+            &["sort", "src", "STORE", "a", "STORE", "b"],
+            bulks(&["src", "b"]),
+        ),
         (
             &["get"],
             err("ERR Invalid number of arguments specified for command"),

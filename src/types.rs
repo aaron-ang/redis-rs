@@ -25,6 +25,7 @@ pub enum Command {
     DbSize,
     Del,
     Discard,
+    Dump,
     Echo,
     Exec,
     Exists,
@@ -46,6 +47,7 @@ pub enum Command {
     LPop,
     LPush,
     LRange,
+    Migrate,
     Move,
     Multi,
     Object,
@@ -63,10 +65,14 @@ pub enum Command {
     RenameNx,
     ReplConf,
     Reset,
+    Restore,
     RPush,
     Scan,
     Select,
     Set,
+    Sort,
+    #[strum(serialize = "SORT_RO")]
+    SortRo,
     Subscribe,
     SwapDb,
     Touch,
@@ -246,6 +252,12 @@ pub enum RedisError {
     IdmpAutoEmptyProducer,
     #[error("ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs")]
     IdmpExplicitId,
+    #[error("ERR DUMP payload version or checksum are wrong")]
+    DumpPayload,
+    #[error("ERR Bad data format")]
+    BadDataFormat,
+    #[error("BUSYKEY Target key name already exists.")]
+    BusyKey,
     #[error("ERR no such key")]
     NoSuchKey,
     #[error("ERR At least one parameter must be specified")]

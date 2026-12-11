@@ -658,7 +658,7 @@ pub struct Store {
     /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
     /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
     /// emptied of IIDs leaves at the next visit.
-    idmp_keys: RefCell<HashSet<Key, RandomState>>,
+    pub(super) idmp_keys: RefCell<HashSet<Key, RandomState>>,
     /// This database's index among the server's databases.
     index: usize,
     /// Whether this database is listed in [`Shared::pending`].
@@ -833,7 +833,7 @@ impl Store {
 
     /// Mark `key` as ready for the `BLPOP`s waiting on it, if any, to be
     /// served by [`Store::serve_blocked_lists`].
-    fn mark_list_ready(&self, key: &str) {
+    pub(super) fn mark_list_ready(&self, key: &str) {
         if !self.list_waiters.borrow().contains_key(key) {
             return;
         }
@@ -1314,7 +1314,7 @@ impl Store {
 
     /// The entry at `key`, or `None` if it is absent or has expired. As
     /// Redis' `lookupKey`, it counts as an access for `OBJECT IDLETIME`.
-    fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
+    pub(super) fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
         let entry = self.live_untouched(key)?;
         entry.touch(self.lru_clock());
         Some(entry)
@@ -1330,7 +1330,7 @@ impl Store {
     }
 
     /// See [`Store::lru_clock`]: `LRU_CLOCK_MAX` in Redis.
-    const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
+    pub(super) const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
 
     /// Refresh the LRU clock from the system clock. The server does it
     /// every 100 ms, as Redis' `serverCron` does at its default `hz`.
@@ -2219,7 +2219,7 @@ impl Store {
     /// past it runs again too, and so fails if another of its keys now
     /// holds another type. Each stays registered until its read ends,
     /// since what it reads when it runs may still be nothing.
-    fn notify_stream_waiters(&self, key: &str) {
+    pub(super) fn notify_stream_waiters(&self, key: &str) {
         let waiters = self.stream_waiters.borrow();
         let Some(list) = waiters.get(key) else {
             return;
