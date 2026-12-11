@@ -907,6 +907,89 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     }
 }
 
+/// The element of a served client that has gone goes back into a list
+/// with an expiry that the pop emptied, with that expiry, on the leader
+/// and on its replica, even after a write to another key. The leader is
+/// stalled in an AOF write, as above, while the push arrives and the
+/// client closes.
+#[tokio::test]
+// The lock is what holds up the leader, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn the_element_of_a_gone_client_goes_back_with_its_lists_expiry() {
+    let sink = GatedSink::default();
+    let leader_port = common::start_server_with_aof({
+        let sink = sink.clone();
+        move || AofWriter::with_sink(sink, AppendFsync::No)
+    });
+    let replica_port = common::start_server(Some(leader_port));
+    let mut writer = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(writer.call(&["SET", "warmup", "1"]).await, ok());
+    wait_for_key(&mut replica, "warmup").await;
+
+    let mut waiter = Client::connect(leader_port).await;
+    assert_eq!(waiter.call(&["PING"]).await, simple("PONG"));
+    waiter.send(&["BLPOP", "k", "0"]).await;
+    sleep(Duration::from_millis(50)).await;
+
+    let mut pusher = Client::connect(leader_port).await;
+    let mut other = Client::connect(leader_port).await;
+    assert_eq!(pusher.call(&["PING"]).await, simple("PONG"));
+    assert_eq!(other.call(&["PING"]).await, simple("PONG"));
+    let held = sink.gate.lock().unwrap();
+    let started = sink.writes.load(Ordering::SeqCst);
+    writer.send(&["SET", "g", "1"]).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink.writes.load(Ordering::SeqCst) == started {
+        assert!(Instant::now() < deadline, "the SET never reached the AOF");
+        sleep(Duration::from_millis(5)).await;
+    }
+    pusher
+        .send_many(&[
+            &["MULTI"],
+            &["RPUSH", "k", "a"],
+            &["PEXPIRE", "k", "100000"],
+            &["EXEC"],
+        ])
+        .await;
+    other.send(&["SET", "other", "1"]).await;
+    sleep(Duration::from_millis(50)).await;
+    drop(waiter);
+    sleep(Duration::from_millis(50)).await;
+    drop(held);
+    assert_eq!(writer.reply().await, ok());
+    assert_eq!(
+        pusher.replies(4).await,
+        [
+            ok(),
+            simple("QUEUED"),
+            simple("QUEUED"),
+            Value::Array(vec![int(1), int(1)])
+        ]
+    );
+    assert_eq!(other.reply().await, ok());
+
+    assert_eq!(writer.call(&["SET", "after", "1"]).await, ok());
+    wait_for_key(&mut replica, "after").await;
+    let list = writer.call(&["LRANGE", "k", "0", "-1"]).await;
+    assert_eq!(replica.call(&["LRANGE", "k", "0", "-1"]).await, list);
+    let io_threads = std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().unwrap());
+    // News of a close crosses from an I/O thread, so the client may take
+    // its element first, as above.
+    if io_threads <= 1 || list != Value::Array(vec![]) {
+        assert_eq!(list, Value::Array(vec![bulk("a")]));
+        for client in [&mut writer, &mut replica] {
+            let Value::Integer(ttl) = client.call(&["PTTL", "k"]).await else {
+                panic!("PTTL is not an integer");
+            };
+            assert!((1..=100_000).contains(&ttl), "{ttl}");
+        }
+    }
+    for client in [writer, pusher, other, replica] {
+        client.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn del_removes_keys_and_reaches_the_replica() {
     let (mut leader, mut replica) = leader_and_replica().await;
