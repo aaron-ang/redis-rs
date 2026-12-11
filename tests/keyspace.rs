@@ -207,6 +207,8 @@ async fn a_stream_moved_or_copied_serves_a_blocked_xread() {
 }
 
 /// A stream renamed or copied keeps its IDMP IIDs, which still expire.
+/// The expiry seen here is the one an `XADD` applies; the store's tests
+/// show the moved and copied streams are visited by the IDMP cron too.
 #[tokio::test]
 async fn a_stream_moved_or_copied_keeps_and_expires_its_iids() {
     let mut c = Client::connect(common::start_server(None)).await;
@@ -224,7 +226,6 @@ async fn a_stream_moved_or_copied_keeps_and_expires_its_iids() {
     for key in ["cp", "mv"] {
         assert_eq!(c.call(&add(key)).await, bulk(&id), "{key}");
     }
-    // Expired by the server's ticker, not by a write to the stream.
     sleep(Duration::from_millis(2500)).await;
     for key in ["cp", "mv"] {
         assert_ne!(c.call(&add(key)).await, bulk(&id), "{key}");
@@ -300,6 +301,21 @@ async fn check_written(c: &mut Client) {
     }
 }
 
+/// Poll a replica until it reports its link to the leader up, which it
+/// does once it has synced.
+async fn wait_for_link_up(replica: &mut Client) {
+    for _ in 0..250 {
+        let Value::Bulk(info) = replica.call(&["INFO", "replication"]).await else {
+            panic!("INFO is not a bulk string");
+        };
+        if info.lines().any(|line| line == "master_link_status:up") {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the replica never synced");
+}
+
 #[tokio::test]
 async fn rename_and_copy_reach_replicas_only_when_they_change_a_key() {
     let leader_port = common::start_server(None);
@@ -313,6 +329,8 @@ async fn rename_and_copy_reach_replicas_only_when_they_change_a_key() {
     .await;
     fake.read_until(b"FULLRESYNC").await;
     let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    // Synced first, so the writes reach it in the stream, not a snapshot.
+    wait_for_link_up(&mut replica).await;
     let mut c = Client::connect(leader_port).await;
     // The first write marks the end of the snapshot in the stream.
     assert_eq!(c.call(&["SET", "sync", "1"]).await, ok());
@@ -425,21 +443,24 @@ async fn scan_replies_and_errors() {
 #[tokio::test]
 async fn scan_returns_every_key_kept_while_others_come_and_go() {
     let mut c = Client::connect(common::start_server(None)).await;
-    let kept: Vec<String> = (0..2000).map(|i| format!("kept:{i}")).collect();
+    // Deleting every `gone` key takes the keyspace well below the size at
+    // which its shards merge, and the new keys then grow it past where it
+    // started, so shards split again.
+    let kept: Vec<String> = (0..500).map(|i| format!("kept:{i}")).collect();
     for key in &kept {
         c.send(&["SET", key, "v"]).await;
     }
     c.replies(kept.len()).await;
-    for i in 0..3000 {
+    for i in 0..4400 {
         c.send(&["SET", &format!("gone:{i}"), "v"]).await;
     }
-    c.replies(3000).await;
+    c.replies(4400).await;
 
     let mut seen = Vec::new();
     let mut cursor = "0".to_owned();
     let mut round = 0;
     loop {
-        let Value::Array(reply) = c.call(&["SCAN", &cursor, "COUNT", "37"]).await else {
+        let Value::Array(reply) = c.call(&["SCAN", &cursor, "COUNT", "20"]).await else {
             panic!("SCAN gave no array");
         };
         let [Value::Bulk(next), Value::Array(found)] = &reply[..] else {
@@ -451,11 +472,13 @@ async fn scan_returns_every_key_kept_while_others_come_and_go() {
         }));
         // Shrink the keyspace, then grow it past where it started.
         let batch = if round < 40 {
-            (0..75)
-                .map(|i| format!("gone:{}", round * 75 + i))
+            (0..110)
+                .map(|i| format!("gone:{}", round * 110 + i))
                 .collect::<Vec<_>>()
-        } else {
+        } else if round < 80 {
             (0..150).map(|i| format!("new:{round}:{i}")).collect()
+        } else {
+            Vec::new()
         };
         for key in &batch {
             if round < 40 {
@@ -471,6 +494,7 @@ async fn scan_returns_every_key_kept_while_others_come_and_go() {
             break;
         }
     }
+    assert!(round > 40, "the scan ended before the keyspace shrank");
     let unique: HashSet<&String> = seen.iter().collect();
     for key in &kept {
         assert!(unique.contains(key), "{key} was never returned");
@@ -511,7 +535,11 @@ async fn object_replies_as_redis() {
     assert_eq!(c.call(&["OBJECT", "encoding", "nokey"]).await, Value::Null);
     assert_eq!(c.call(&["OBJECT", "REFCOUNT", "i"]).await, int(1));
     assert_eq!(c.call(&["OBJECT", "REFCOUNT", "nokey"]).await, Value::Null);
-    assert_eq!(c.call(&["OBJECT", "IDLETIME", "s"]).await, int(0));
+    // The LRU clock may tick a second between the two.
+    assert!(matches!(
+        c.call(&["OBJECT", "IDLETIME", "s"]).await,
+        Value::Integer(0 | 1)
+    ));
     assert_eq!(c.call(&["OBJECT", "IDLETIME", "nokey"]).await, Value::Null);
     assert_eq!(c.call(&["OBJECT", "FREQ", "nokey"]).await, Value::Null);
     assert!(matches!(

@@ -4882,6 +4882,46 @@ mod tests {
         assert!(!c.get());
     }
 
+    /// A reader already blocked on the destination is served by a list or
+    /// stream renamed or copied there, as Redis signals the key ready.
+    #[tokio::test]
+    async fn a_list_or_stream_moved_or_copied_serves_a_blocked_reader() {
+        for rename in [true, false] {
+            let store = Rc::new(Store::default());
+            let move_to_dst = |store: &Store| {
+                if rename {
+                    assert!(store.rename("src", "dst", false).unwrap());
+                } else {
+                    assert!(store.copy("src", store, "dst", false));
+                }
+            };
+            let pop = pending_pop(&store, &["dst"]).await;
+            store.rpush("src", &["a", "b"]).unwrap();
+            move_to_dst(&store);
+            store.serve_blocked_lists();
+            let mut pop = pop;
+            let std::task::Poll::Ready(popped) = futures::poll!(pop.as_mut()) else {
+                panic!("the blocked BLPOP was not served ({rename})");
+            };
+            let popped = popped.unwrap().unwrap();
+            assert_eq!((popped.key.as_str(), popped.value.as_str()), ("dst", "a"));
+            assert!(popped.served, "{rename}");
+            store.del(&["src", "dst"]);
+
+            let fields = vec![("f".to_owned(), "v".to_owned())];
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let read = read_after(&store, "dst", "$", || {
+                        store.add_stream_entry("src", "1-1", fields).unwrap();
+                        move_to_dst(&store);
+                    })
+                    .await;
+                    assert_eq!(read, Some(vec!["1-1".to_owned()]), "{rename}");
+                })
+                .await;
+        }
+    }
+
     #[test]
     fn a_stream_moved_or_copied_is_visited_by_the_idmp_cron() {
         let store = Store::default();
@@ -4904,6 +4944,8 @@ mod tests {
     #[test]
     fn idletime_counts_from_the_last_lookup_and_allows_for_the_clock_wrapping() {
         let store = Store::default();
+        // A clock well clear of wrapping, which is checked on its own.
+        store.lru_clock.set(100);
         store.set("k", Arc::from(&b"v"[..]), None);
         let now = store.lru_clock();
         store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
