@@ -815,6 +815,9 @@ impl Store {
                 .collect(),
         );
         self.free_entries(old);
+        for watch in self.watchers.borrow().values().flatten() {
+            watch.dirty.set(true);
+        }
         self.after_load();
     }
 
@@ -825,6 +828,9 @@ impl Store {
     /// # Errors
     /// Returns an error, changing nothing, if a key is in both and
     /// `replace` is not set: Redis' loader stops on a duplicate key.
+    ///
+    /// Only the watched keys loaded count as modified: the others did not
+    /// change.
     pub(super) fn merge_entries(
         &self,
         loaded: HashMap<String, Entry>,
@@ -837,8 +843,16 @@ impl Store {
                     bail!("duplicate key '{key}' in database {}", self.index);
                 }
             }
+            let mut replaced = Vec::new();
             for (key, entry) in loaded {
-                entries.insert(Key::from(key), entry);
+                self.touch_watchers(&key, false);
+                if let Some(old) = entries.insert(Key::from(key), entry) {
+                    replaced.push(old.value);
+                }
+            }
+            drop(entries);
+            for value in replaced {
+                self.free_value(value);
             }
         }
         self.after_load();
@@ -846,14 +860,11 @@ impl Store {
     }
 
     /// What a database needs once keys were loaded into it: they count as
-    /// changed for propagation, watchers and blocked readers.
+    /// changed for propagation and blocked readers.
     fn after_load(&self) {
         self.loaded();
         self.changed();
         self.all_lists_changed();
-        for watch in self.watchers.borrow().values().flatten() {
-            watch.dirty.set(true);
-        }
         self.wake_loaded_waiters();
     }
 
@@ -887,11 +898,6 @@ impl Store {
         self.serve_blocked_streams();
     }
 
-    /// This database's keys as they are now, as a leader sends on a full
-    /// resync. It copies a key and a pointer per entry, not the values, so
-    /// it is cheap enough to take on the command thread; writes after it
-    /// leave it unchanged. Expired keys are kept with their expiry, for the
-    /// replica to drop when the leader's `DEL` arrives.
     /// Add this database to a `DEBUG DIGEST` of every database, as Redis'
     /// `computeDatasetDigest` does: an empty one adds nothing; otherwise
     /// its index is mixed in, so the same keys in another database differ,
@@ -924,6 +930,11 @@ impl Store {
         digest
     }
 
+    /// This database's keys as they are now, as a leader sends on a full
+    /// resync. It copies a key and a pointer per entry, not the values, so
+    /// it is cheap enough to take on the command thread; writes after it
+    /// leave it unchanged. Expired keys are kept with their expiry, for the
+    /// replica to drop when the leader's `DEL` arrives.
     pub(super) fn snapshot_entries(&self) -> Vec<(Key, Entry)> {
         self.entries
             .borrow()

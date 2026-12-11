@@ -484,3 +484,29 @@ async fn change_repl_id_starts_a_new_replication_id() {
     assert_ne!(before, after);
     assert_eq!(after.len(), 40);
 }
+
+#[tokio::test]
+async fn a_merge_modifies_only_the_watched_keys_it_loads() {
+    let dir = tempdir().unwrap();
+    let port = start_debug_server(dir.path().to_owned());
+    let mut c = Client::connect(port).await;
+    check(
+        &mut c,
+        &[
+            (&["set", "loaded", "1"], ok()),
+            (&["debug", "reload"], ok()),
+            (&["set", "untouched", "u"], ok()),
+            (&["watch", "untouched"], ok()),
+            (&["debug", "reload", "nosave", "noflush", "merge"], ok()),
+            (&["multi"], ok()),
+            (&["ping"], simple("QUEUED")),
+            (&["exec"], array(vec![simple("PONG")])),
+            (&["watch", "loaded"], ok()),
+            (&["debug", "reload", "nosave", "noflush", "merge"], ok()),
+            (&["multi"], ok()),
+            (&["ping"], simple("QUEUED")),
+            (&["exec"], Value::NullArray),
+        ],
+    )
+    .await;
+}
