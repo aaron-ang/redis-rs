@@ -1107,6 +1107,56 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
     writer.finish().await;
 }
 
+/// As in Redis, which serves blocked clients right after each command, a
+/// blocked `XREAD` gets the entry of the `XADD` that woke it, even when a
+/// later command in the same pipelined batch trims it away before the
+/// reader runs.
+#[tokio::test]
+async fn xread_woken_is_served_right_after_the_xadd_that_woke_it() {
+    let port = common::start_server(None);
+    let mut writer = Client::connect(port).await;
+    let mut reader = Client::connect(port).await;
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["XADD", "s", "1-1", "f", "v"],
+            &["XTRIM", "s", "MAXLEN", "0"],
+        ])
+        .await;
+    assert_eq!(writer.replies(2).await, [bulk("1-1"), int(1)]);
+    assert_eq!(
+        reader.reply().await,
+        array(vec![array(vec![bulk("s"), entries(&["1-1"])])])
+    );
+
+    // `CLIENT UNBLOCK` in the same batch finds it served, not blocked.
+    let Value::Integer(id) = reader.call(&["CLIENT", "ID"]).await else {
+        panic!("CLIENT ID is not an integer");
+    };
+    let id = id.to_string();
+    reader
+        .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer
+        .send_many(&[
+            &["XADD", "s", "2-1", "f", "v"],
+            &["XTRIM", "s", "MAXLEN", "0"],
+            &["CLIENT", "UNBLOCK", &id, "ERROR"],
+        ])
+        .await;
+    assert_eq!(writer.replies(3).await, [bulk("2-1"), int(1), int(0)]);
+    assert_eq!(
+        reader.reply().await,
+        array(vec![array(vec![bulk("s"), entries(&["2-1"])])])
+    );
+    reader.finish().await;
+    writer.finish().await;
+}
+
 /// As in Redis, where `streamNextID` reads `commandTimeSnapshot`, every
 /// `XADD *` in a transaction dates its entry at the transaction's time, so
 /// the later ones take the next sequence numbers in that millisecond.
