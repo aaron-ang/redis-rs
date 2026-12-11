@@ -39,12 +39,13 @@ fn check_length(offset: usize, added: usize, max_len: Option<usize>) -> Result<u
 
 /// An empty buffer for a string of `len` bytes, or an error if it cannot
 /// be allocated, so a write from the AOF or the leader fails instead of
-/// stopping the server.
+/// stopping the server. The error names the allocation, which Redis would
+/// abort on, so a skipped replayed write is not read as a length limit.
 fn buffer(len: usize) -> Result<Vec<u8>> {
     let mut value = Vec::new();
     value
         .try_reserve_exact(len)
-        .map_err(|_| anyhow!(TOO_LONG))?;
+        .map_err(|_| anyhow!("ERR out of memory allocating {len} bytes for a string"))?;
     Ok(value)
 }
 

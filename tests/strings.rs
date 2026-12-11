@@ -908,10 +908,12 @@ async fn a_replica_applies_every_string_write() {
         sleep(Duration::from_millis(20)).await;
     }
     assert!(ended, "the writes never reached the replica");
-    assert_eq!(values(&mut leader).await, expected_values());
+    // The replica first: the leader's reads expire `dup` and `dup2`, and
+    // the `DEL`s they send would hide a replica that skipped the `MSETEX`.
     assert_eq!(values(&mut replica).await, expected_values());
-    check_expiries(&mut leader).await;
+    assert_eq!(values(&mut leader).await, expected_values());
     check_expiries(&mut replica).await;
+    check_expiries(&mut leader).await;
 }
 
 #[tokio::test]
@@ -932,8 +934,21 @@ async fn the_aof_replays_every_string_write() {
             "{command:?}"
         );
     }
-    assert_eq!(values(&mut c).await, expected_values());
     c.finish().await;
+    // No `DEL dup` may come before the `MSETEX`: its `XX` would fail on
+    // replay. Checked on the log, as a later `DEL dup2` would hide it.
+    let log = fs::read(dir.path().join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap();
+    let msetex = WRITES
+        .iter()
+        .find(|command| command[0] == "MSETEX" && command.contains(&"dup"))
+        .map(|command| encode(command))
+        .unwrap();
+    let at = log
+        .windows(msetex.len())
+        .position(|w| w == msetex.as_slice())
+        .expect("the MSETEX is logged");
+    let del = encode(&["DEL", "dup"]);
+    assert!(!log[..at].windows(del.len()).any(|w| w == del.as_slice()));
     let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
     assert_eq!(values(&mut restored).await, expected_values());
     check_expiries(&mut restored).await;
@@ -1097,10 +1112,11 @@ fn replay_reads_every_set_option() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     let get = |key| store.with_string(key, |v| v.map(|v| v.to_vec())).unwrap();
     assert_eq!(get("a").as_deref(), Some(&b"w"[..]));
     assert_eq!(get("b"), None);

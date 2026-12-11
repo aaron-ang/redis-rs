@@ -1033,6 +1033,23 @@ mod tests {
         );
     }
 
+    /// Relative expiries count from the command time, not the clock.
+    #[test]
+    fn relative_expiries_count_from_the_command_time() {
+        let store = Store::default();
+        let at = 1_000_000;
+        store.set_command_time(std::num::NonZeroU64::new(at));
+        let args = words(&["k", "v", "EX", "100"]);
+        let set = SetCommand::parse(Command::Set, &args, false).unwrap();
+        set.run(&store, true, false).unwrap();
+        assert_eq!(store.expiry("k"), Some(Some(at + 100_000)));
+        let args = words(&["1", "m", "v", "PX", "500"]);
+        let msetex = MSetEx::parse(&args, false).unwrap();
+        msetex.run(&store, false).unwrap();
+        assert_eq!(store.expiry("m"), Some(Some(at + 500)));
+        store.set_command_time(None);
+    }
+
     /// Replay skips the arity check, so a short write is an error, not a
     /// panic.
     #[test]

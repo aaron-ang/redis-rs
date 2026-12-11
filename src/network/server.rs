@@ -920,6 +920,12 @@ impl Server {
                 | Command::SubStr => {
                     let (reply, sent) = self.handle_string_command(command, request)?;
                     propagate = sent.resolve(propagate.take());
+                    // A write that changed nothing still replies with what
+                    // it read, such as `SET ... NX GET`, so with
+                    // `appendfsync always` it waits for the AOF as a read.
+                    if propagate.is_none() && self.aof_always().is_some() {
+                        self.await_logged_writes();
+                    }
                     reply
                 }
                 Command::Sort | Command::SortRo => {

@@ -522,6 +522,30 @@ async fn always_replies_misconf_to_a_duplicate_of_a_failed_xadd() {
     client.finish().await;
 }
 
+/// With `always`, a `SET ... GET` that writes nothing still replies with
+/// the value it read, so when the write before it cannot be written, it
+/// gets the error too, as a `GET` would.
+#[tokio::test]
+async fn always_replies_misconf_to_a_set_get_that_wrote_nothing() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(client.call(&["PING"]).await, simple("PONG"));
+    sink.allow(0);
+    client
+        .send_many(&[
+            &["SET", "a", "1"],
+            &["SET", "a", "ignored", "NX", "GET"],
+            &["PING"],
+        ])
+        .await;
+    client
+        .expect_raw(format!("-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"))
+        .await;
+    client.finish().await;
+}
+
 /// With `always`, a blocked `BLPOP` whose pop cannot be written gets the
 /// error, as it would popping at once, and the push that served it too.
 #[tokio::test]
