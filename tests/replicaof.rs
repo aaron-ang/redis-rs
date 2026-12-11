@@ -692,6 +692,46 @@ async fn a_demoted_servers_readonly_refusal_comes_before_exec_runs() {
     server.finish().await;
 }
 
+/// As Redis refuses a write on a read-only replica before it checks the
+/// client's mode or a pause: a subscribed client's write gets `READONLY`,
+/// and so does an `EXEC` whose queued commands write, at once, during a
+/// write pause.
+#[tokio::test]
+async fn a_replicas_readonly_refusal_comes_before_subscribed_mode_and_pauses() {
+    let leader_port = common::start_server(None);
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    let mut queued = Client::connect(port).await;
+    assert_eq!(queued.call(&["MULTI"]).await, ok());
+    assert_eq!(queued.call(&["SET", "q", "1"]).await, simple("QUEUED"));
+    let mut subscriber = Client::connect(port).await;
+    let reply = subscriber.call(&["SUBSCRIBE", "ch"]).await;
+    assert_eq!(reply, array(vec![bulk("subscribe"), bulk("ch"), int(1)]));
+
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    assert_eq!(subscriber.call(&["SET", "k", "v"]).await, err(READONLY));
+    assert_eq!(
+        server.call(&["CLIENT", "PAUSE", "100000", "WRITE"]).await,
+        ok()
+    );
+    // Within the reply timeout, far shorter than the pause.
+    assert_eq!(
+        queued.call(&["EXEC"]).await,
+        err(&format!(
+            "EXECABORT Transaction discarded because of: {READONLY}"
+        ))
+    );
+    assert_eq!(server.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    subscriber.call(&["UNSUBSCRIBE"]).await;
+    subscriber.finish().await;
+    queued.finish().await;
+    server.finish().await;
+}
+
 /// Expired keys stay, hidden, on a replica until its leader deletes them,
 /// and a promoted replica deletes them itself, once any pause in effect
 /// ends: a pause that ends on a replica must not start deleting them.
