@@ -837,3 +837,76 @@ async fn sync_is_refused_inside_multi_and_without_a_link() {
     client.finish().await;
     drop(listener);
 }
+
+/// A replica that follows a second leader while its AOF still restarts
+/// from the first leader's snapshot does not load the second snapshot
+/// until that restart ends, so the AOF never holds one dataset while the
+/// replica serves another, and once restarted again it loads the second.
+#[tokio::test]
+// The lock is what holds up the restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_second_full_resync_waits_for_the_first_aof_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_port = common::start_server(None);
+    let mut first = Client::connect(first_port).await;
+    assert_eq!(first.call(&["SET", "first", "1"]).await, ok());
+    let hold = Arc::new(Mutex::new(()));
+    let restart_held = hold.lock().unwrap();
+    let port = common::start_replica_with_aof_restart_held(
+        first_port,
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let mut server = Client::connect(port).await;
+    wait_for_field(&mut server, "master_link_status", "up").await;
+    assert_eq!(
+        info_field(&mut server, "aof_rewrite_in_progress").await,
+        "1"
+    );
+
+    let second_port = common::start_server(None);
+    let mut second = Client::connect(second_port).await;
+    assert_eq!(second.call(&["SET", "second", "2"]).await, ok());
+    assert_eq!(
+        server
+            .call(&["REPLICAOF", "127.0.0.1", &second_port.to_string()])
+            .await,
+        ok()
+    );
+    // Throughout the follower's retries, a second apart, it neither
+    // syncs nor loads the second leader's data.
+    for _ in 0..25 {
+        assert_eq!(server.call(&["GET", "second"]).await, Value::Null);
+        assert_eq!(info_field(&mut server, "master_link_status").await, "down");
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(server.call(&["GET", "first"]).await, bulk("1"));
+
+    drop(restart_held);
+    // The link is up once the restart from the second snapshot has begun.
+    wait_for_field(&mut server, "master_link_status", "up").await;
+    wait_for_field(&mut server, "aof_rewrite_in_progress", "0").await;
+    assert_eq!(server.call(&["GET", "second"]).await, bulk("2"));
+    assert_eq!(server.call(&["GET", "first"]).await, Value::Null);
+
+    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let mut restarted = Client::connect(restarted).await;
+    assert_eq!(restarted.call(&["GET", "second"]).await, bulk("2"));
+    assert_eq!(restarted.call(&["GET", "first"]).await, Value::Null);
+    restarted.finish().await;
+    server.finish().await;
+}
+
+/// As in Redis with `replica-read-only yes`, a replica refuses `BLPOP`, a
+/// write, rather than block a client until the leader pushes.
+#[tokio::test]
+async fn a_replica_refuses_blpop_rather_than_block() {
+    let leader_port = common::start_server(None);
+    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    wait_for_field(&mut replica, "master_link_status", "up").await;
+    assert_eq!(
+        replica.call(&["BLPOP", "l", "0"]).await,
+        err("READONLY You can't write against a read only replica.")
+    );
+    replica.finish().await;
+}
