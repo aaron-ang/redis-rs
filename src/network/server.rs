@@ -178,6 +178,11 @@ pub struct Server {
     log: Log,
     /// `EXEC` is running the queued commands, so none may block.
     in_exec: bool,
+    /// The commands the current request ran, for `tot-cmds`: as Redis
+    /// counts in `call`, not one refused before it runs, nor one queued
+    /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
+    /// each command in it is added to the client as it ends.
+    ran: usize,
     /// The connection is to close without another reply: the client closed
     /// it while a command waited, or it queued more than the query buffer
     /// limit in `MULTI`.
@@ -354,6 +359,7 @@ impl Server {
             held: Vec::new(),
             log: Log::default(),
             in_exec: false,
+            ran: 0,
             hung_up: false,
             client,
             reply_mode: ReplyMode::default(),
@@ -800,6 +806,10 @@ impl Server {
             .first()
             .and_then(|name| spec.subcommand(name))
             .unwrap_or(spec);
+        // Past every check Redis makes before a command runs, so counted:
+        // the read refusal below is this server's own, and Redis counts
+        // each command an `EXEC` runs.
+        self.ran += 1;
         let aof_read = self.aof_always().is_some() && spec.has_flag("readonly");
         if aof_read {
             if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
@@ -1207,27 +1217,20 @@ impl Server {
                 self.conn.set_queued(0);
                 self.clear_watches();
 
+                // Refused before `EXEC` runs, as Redis does, so before it
+                // checks for errors while queueing or a changed key.
+                self.check_exec_writable(&commands)?;
+                self.ran += 1;
                 if aborted {
                     bail!(RedisError::ExecAbort);
                 }
                 if watch_violated {
                     return Ok(Value::NullArray.into());
                 }
-                // As in Redis, a transaction that writes is discarded while
-                // the AOF cannot be written, even if it was queued before.
-                if let Some(aof) = &self.config.aof {
-                    if commands
-                        .iter()
-                        .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write))
-                    {
-                        if let Err(e) = aof.check() {
-                            bail!("EXECABORT Transaction discarded because of: {e}");
-                        }
-                    }
-                }
-                // So is one that writes, queued before the server became a
-                // replica.
-                self.check_exec_writable(&commands)?;
+                // The `EXEC` counts once it is done, but each command in it
+                // as it ends, as Redis' `call` counts them, so a later one
+                // sees the earlier ones.
+                let exec_ran = std::mem::take(&mut self.ran);
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
                 // What `begin_exec` sends for others, before the block,
@@ -1237,6 +1240,7 @@ impl Server {
                 for cmd in &commands {
                     self.log.logged = false;
                     let reply = Box::pin(self.execute(extract_command(cmd), cmd)).await;
+                    self.client.count_commands(std::mem::take(&mut self.ran));
                     // Marked per command, so a failed AOF flush errors only
                     // the replies of the commands that appended to it.
                     replies.push(if self.log.logged {
@@ -1252,16 +1256,25 @@ impl Server {
                 self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
+                self.ran = exec_ran;
                 Ok(Response::Array(replies))
             }
             Command::Discard => {
+                self.ran += 1;
                 self.mode = ClientMode::Normal;
                 self.conn.set_queued(0);
                 self.clear_watches();
                 Ok(Value::String("OK".into()).into())
             }
-            Command::Watch => bail!(RedisError::WatchInsideMulti),
-            Command::Multi => bail!("ERR MULTI calls can not be nested"),
+            // Refused as they run, so counted.
+            Command::Watch => {
+                self.ran += 1;
+                bail!(RedisError::WatchInsideMulti)
+            }
+            Command::Multi => {
+                self.ran += 1;
+                bail!("ERR MULTI calls can not be nested")
+            }
             // These reply more than once, or not at all, so they cannot fit EXEC's reply array.
             Command::PSync | Command::Subscribe | Command::Sync | Command::Unsubscribe => {
                 bail!("ERR Command not allowed inside a transaction")
@@ -1698,14 +1711,22 @@ impl Server {
         ))
     }
 
-    /// Refuse an `EXEC` whose queued commands write, on a server that
-    /// became a replica after they were queued, as Redis does.
+    /// Refuse an `EXEC` whose queued commands write while the AOF cannot
+    /// be written, or on a server that became a replica after they were
+    /// queued, as Redis does.
     fn check_exec_writable(&self, commands: &[Request]) -> Result<()> {
-        if !self.config.role.is_leader()
-            && commands
-                .iter()
-                .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write))
-        {
+        let writes = commands
+            .iter()
+            .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write));
+        if !writes {
+            return Ok(());
+        }
+        if let Some(aof) = &self.config.aof {
+            if let Err(e) = aof.check() {
+                bail!("EXECABORT Transaction discarded because of: {e}");
+            }
+        }
+        if !self.config.role.is_leader() {
             bail!(
                 "EXECABORT Transaction discarded because of: {}",
                 RedisError::ReadOnlyReplica
