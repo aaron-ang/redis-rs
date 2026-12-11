@@ -1398,9 +1398,11 @@ impl Store {
 
     /// Record that `key` was dropped because it had expired. Its watches
     /// see it gone even if a write put a new value in its place, as Redis
-    /// deletes the key before the write recreates it.
+    /// deletes the key before the write recreates it. An element popped
+    /// from it for a waiter stays popped.
     pub(super) fn expired_dropped(&self, key: &str) {
         self.changed();
+        self.list_changed(key);
         self.touch_watchers(key, true);
         self.list_pending();
         let mut lists = self.list_effects.borrow_mut();
@@ -4012,6 +4014,24 @@ mod tests {
             assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected, "{what}");
             assert_eq!(expiry_of(&replica, "k"), Some(far), "{what}");
         }
+    }
+
+    /// A list dropped on access because it expired has changed, so the
+    /// element popped from it before stays popped: a clock read earlier
+    /// when the waiter drops, as after a step back, does not revive it.
+    #[tokio::test]
+    async fn an_expiry_drop_makes_a_pending_return_final() {
+        let at = NonZeroU64::new(u64::MAX >> 1).unwrap();
+        let store = Store::default();
+        let waiter = pending_pop(&store, &["k"]).await;
+        store.rpush("k", &["a", "b"]).unwrap();
+        store.entries.borrow_mut().get_mut("k").unwrap().expiry = Some(at);
+        store.serve_blocked_lists();
+        store.set_command_time(at.checked_add(1));
+        assert_eq!(store.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
+        store.set_command_time(None);
+        drop(waiter);
+        assert!(!store.entries.borrow().contains_key("k"));
     }
 
     /// Two waiters empty a list with an expiry. The first drops, and its
