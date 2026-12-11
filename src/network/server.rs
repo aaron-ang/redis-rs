@@ -903,10 +903,14 @@ impl Server {
                 | Command::DelEx
                 | Command::Digest
                 | Command::GetDel
+                | Command::GetEx
                 | Command::GetRange
                 | Command::GetSet
                 | Command::Incr
                 | Command::IncrBy
+                | Command::IncrByFloat
+                | Command::IncrEx
+                | Command::Lcs
                 | Command::MGet
                 | Command::MSet
                 | Command::MSetEx

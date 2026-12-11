@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 99] = [
+pub(super) static COMMANDS: [CommandSpec; 103] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -3205,6 +3205,87 @@ pub(super) static COMMANDS: [CommandSpec; 99] = [
         },
     },
     CommandSpec {
+        name: "getex",
+        arity: -2,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: Some("RW and UPDATE because it changes the TTL"),
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the string value of a key after setting its expiration time."),
+            since: Some("6.2.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "expiration",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "seconds",
+                            kind: "integer",
+                            display_text: Some("seconds"),
+                            token: Some("EX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "milliseconds",
+                            kind: "integer",
+                            display_text: Some("milliseconds"),
+                            token: Some("PX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unix-time-seconds",
+                            kind: "unix-time",
+                            display_text: Some("unix-time-seconds"),
+                            token: Some("EXAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unix-time-milliseconds",
+                            kind: "unix-time",
+                            display_text: Some("unix-time-milliseconds"),
+                            token: Some("PXAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "persist",
+                            kind: "pure-token",
+                            display_text: Some("persist"),
+                            token: Some("PERSIST"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "getrange",
         arity: 4,
         flags: &["readonly"],
@@ -3438,6 +3519,189 @@ pub(super) static COMMANDS: [CommandSpec; 99] = [
         },
     },
     CommandSpec {
+        name: "incrbyfloat",
+        arity: 3,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Increment the floating point value of a key by a number. Uses 0 as initial value if the key doesn't exist."),
+            since: Some("2.6.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "increment",
+                    kind: "double",
+                    display_text: Some("increment"),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "increx",
+        arity: -2,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Increments the numeric value of a key by a number and sets its expiration time. Uses 0 as initial value if the key doesn't exist."),
+            since: Some("8.8.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "increment",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "float",
+                            kind: "double",
+                            display_text: Some("float"),
+                            token: Some("BYFLOAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "integer",
+                            kind: "integer",
+                            display_text: Some("integer"),
+                            token: Some("BYINT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "saturate",
+                    kind: "pure-token",
+                    display_text: Some("saturate"),
+                    token: Some("SATURATE"),
+                    summary: Some("Saturate the result to LBOUND/UBOUND (or the type limits when no explicit bound is given) when out of bounds. Without this option, out-of-bounds operations are rejected and reply [current_value, 0]."),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "lowerbound",
+                    kind: "string",
+                    display_text: Some("lowerbound"),
+                    token: Some("LBOUND"),
+                    summary: Some("Integer when used with BYINT, floating-point when used with BYFLOAT."),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "upperbound",
+                    kind: "string",
+                    display_text: Some("upperbound"),
+                    token: Some("UBOUND"),
+                    summary: Some("Integer when used with BYINT, floating-point when used with BYFLOAT."),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "expiration",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "seconds",
+                            kind: "integer",
+                            display_text: Some("seconds"),
+                            token: Some("EX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "milliseconds",
+                            kind: "integer",
+                            display_text: Some("milliseconds"),
+                            token: Some("PX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unix-time-seconds",
+                            kind: "unix-time",
+                            display_text: Some("unix-time-seconds"),
+                            token: Some("EXAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unix-time-milliseconds",
+                            kind: "unix-time",
+                            display_text: Some("unix-time-milliseconds"),
+                            token: Some("PXAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "persist",
+                            kind: "pure-token",
+                            display_text: Some("persist"),
+                            token: Some("PERSIST"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "enx",
+                    kind: "pure-token",
+                    display_text: Some("enx"),
+                    token: Some("ENX"),
+                    summary: Some("Only set the expiration if the key currently has no TTL. Requires one of EX/PX/EXAT/PXAT; cannot be combined with PERSIST."),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "info",
         arity: -1,
         flags: &["loading", "stale"],
@@ -3493,6 +3757,83 @@ pub(super) static COMMANDS: [CommandSpec; 99] = [
                     name: "pattern",
                     kind: "pattern",
                     display_text: Some("pattern"),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "lcs",
+        arity: -3,
+        flags: &["readonly"],
+        first_key: 1,
+        last_key: 2,
+        key_step: 1,
+        acl_categories: &["read", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 1, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Finds the longest common substring."),
+            since: Some("7.0.0"),
+            group: "string",
+            complexity: Some("O(N*M) where N and M are the lengths of s1 and s2, respectively"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key1",
+                    kind: "key",
+                    display_text: Some("key1"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "key2",
+                    kind: "key",
+                    display_text: Some("key2"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "len",
+                    kind: "pure-token",
+                    display_text: Some("len"),
+                    token: Some("LEN"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "idx",
+                    kind: "pure-token",
+                    display_text: Some("idx"),
+                    token: Some("IDX"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "min-match-len",
+                    kind: "integer",
+                    display_text: Some("min-match-len"),
+                    token: Some("MINMATCHLEN"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "withmatchlen",
+                    kind: "pure-token",
+                    display_text: Some("withmatchlen"),
+                    token: Some("WITHMATCHLEN"),
+                    flags: &["optional"],
                     ..Arg::NONE
                 },
             ]),
