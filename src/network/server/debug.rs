@@ -345,6 +345,21 @@ impl Server {
             eprintln!("DEBUG LOADAOF refused: an AOF rewrite is in progress");
             bail!(LOADAOF_FAILED);
         }
+        // Also unlike Redis: the files lack writes that an `EXEC` running
+        // this sends only once it ends, changes to lists not yet sent, such
+        // as an element a cancelled `BLPOP` put back, and, on a replica,
+        // the dataset of the last full resync, until the AOF restarts from
+        // it.
+        if self.log.exec.as_ref().is_some_and(|block| block.ops() > 0)
+            || !config.dbs.list_effects_taken()
+        {
+            eprintln!("DEBUG LOADAOF refused: writes made are not in the AOF yet");
+            bail!(LOADAOF_FAILED);
+        }
+        if config.role.aof_stale() {
+            eprintln!("DEBUG LOADAOF refused: the AOF holds a dataset a full resync replaced");
+            bail!(LOADAOF_FAILED);
+        }
         if let Some(aof) = &config.aof {
             // Unlike Redis, the dataset stays while the files on disk lack
             // writes it holds, buffered as the AOF is failing. A restart,

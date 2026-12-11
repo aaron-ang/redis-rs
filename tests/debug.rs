@@ -427,6 +427,45 @@ async fn loadaof_is_refused_while_a_rewrite_runs() {
     drop(rewrite_held);
 }
 
+/// In a transaction, `LOADAOF` after a write is refused: the write's
+/// frame waits for `EXEC` to end, so the files lack it.
+#[tokio::test]
+async fn loadaof_after_a_write_in_a_transaction_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let port = common::start_server_with(move |config| {
+        let (aof, _) =
+            AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof = Some(Rc::new(aof));
+        config.appendonly = true;
+        config.dir = path;
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut c = Client::connect(port).await;
+    check(
+        &mut c,
+        &[
+            (&["multi"], ok()),
+            (&["set", "x", "1"], simple("QUEUED")),
+            (&["debug", "loadaof"], simple("QUEUED")),
+            (
+                &["exec"],
+                array(vec![
+                    ok(),
+                    err("ERR Error trying to load the AOF files, check server logs."),
+                ]),
+            ),
+            (&["get", "x"], bulk("1")),
+            // With no write before it, it runs.
+            (&["multi"], ok()),
+            (&["debug", "loadaof"], simple("QUEUED")),
+            (&["get", "x"], simple("QUEUED")),
+            (&["exec"], array(vec![ok(), bulk("1")])),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn loadaof_without_aof_files_empties_the_dataset() {
     let dir = tempdir().unwrap();
