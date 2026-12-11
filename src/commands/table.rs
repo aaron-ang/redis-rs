@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 80] = [
+pub(super) static COMMANDS: [CommandSpec; 99] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -425,6 +425,45 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
             replaced_by: None,
             history: None,
             arguments: None,
+        },
+    },
+    CommandSpec {
+        name: "append",
+        arity: 3,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "insert"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Appends a string to the value of a key. Creates the key if it doesn't exist."),
+            since: Some("2.0.0"),
+            group: "string",
+            complexity: Some("O(1). The amortized time complexity is O(1) assuming the appended value is small and the already present value is of any size, since the dynamic string library used by Redis will double the free space available on every reallocation."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "value", kind: "string", display_text: Some("value"), ..Arg::NONE },
+            ]),
         },
     },
     CommandSpec {
@@ -1938,6 +1977,88 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
         },
     },
     CommandSpec {
+        name: "decr",
+        arity: 2,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Decrements the integer value of a key by one. Uses 0 as initial value if the key doesn't exist."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "decrby",
+        arity: 3,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Decrements a number from the integer value of a key. Uses 0 as initial value if the key doesn't exist."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "decrement",
+                    kind: "integer",
+                    display_text: Some("decrement"),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "del",
         arity: -2,
         flags: &["write"],
@@ -1971,6 +2092,118 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
                     display_text: Some("key"),
                     key_spec_index: Some(0),
                     flags: &["multiple"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "delex",
+        arity: -2,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "delete", "variable_flags"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Conditionally removes the specified key based on value or digest comparison."),
+            since: Some("8.4.0"),
+            group: "string",
+            complexity: Some("O(1) for IFEQ/IFNE, O(N) for IFDEQ/IFDNE where N is the length of the string value."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "condition",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "ifeq-value",
+                            kind: "string",
+                            display_text: Some("ifeq-value"),
+                            token: Some("IFEQ"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "ifne-value",
+                            kind: "string",
+                            display_text: Some("ifne-value"),
+                            token: Some("IFNE"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "ifdeq-digest",
+                            kind: "string",
+                            display_text: Some("ifdeq-digest"),
+                            token: Some("IFDEQ"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "ifdne-digest",
+                            kind: "string",
+                            display_text: Some("ifdne-digest"),
+                            token: Some("IFDNE"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "digest",
+        arity: 2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["read", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the XXH3 hash of a string value."),
+            since: Some("8.4.0"),
+            group: "string",
+            complexity: Some("O(N) where N is the length of the string value."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
                     ..Arg::NONE
                 },
             ]),
@@ -2934,6 +3167,123 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
         },
     },
     CommandSpec {
+        name: "getdel",
+        arity: 2,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "delete"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the string value of a key after deleting the key."),
+            since: Some("6.2.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "getrange",
+        arity: 4,
+        flags: &["readonly"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["read", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns a substring of the string stored at a key."),
+            since: Some("2.4.0"),
+            group: "string",
+            complexity: Some("O(N) where N is the length of the returned string. The complexity is ultimately determined by the returned length, but because creating a substring from an existing string is very cheap, it can be considered O(1) for small strings."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "start", kind: "integer", display_text: Some("start"), ..Arg::NONE },
+                Arg { name: "end", kind: "integer", display_text: Some("end"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "getset",
+        arity: 3,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the previous string value of a key after setting it to a new value."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("6.2.0"),
+            replaced_by: Some("`SET` with the `!GET` argument"),
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "value", kind: "string", display_text: Some("value"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "hello",
         arity: -1,
         flags: &["noscript", "loading", "stale", "fast", "no_auth", "allow_busy"],
@@ -3038,6 +3388,50 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
                     kind: "key",
                     display_text: Some("key"),
                     key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "incrby",
+        arity: 3,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Increments the integer value of a key by a number. Uses 0 as initial value if the key doesn't exist."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "increment",
+                    kind: "integer",
+                    display_text: Some("increment"),
                     ..Arg::NONE
                 },
             ]),
@@ -3274,6 +3668,45 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
         },
     },
     CommandSpec {
+        name: "mget",
+        arity: -2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: -1,
+        key_step: 1,
+        acl_categories: &["read", "string", "fast"],
+        tips: &["request_policy:multi_shard"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: -1, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Atomically returns the string values of one or more keys."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(N) where N is the number of keys to retrieve."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    flags: &["multiple"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "migrate",
         arity: -6,
         flags: &["write", "movablekeys"],
@@ -3451,6 +3884,233 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
                     ..Arg::NONE
                 },
                 Arg { name: "db", kind: "integer", display_text: Some("db"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "mset",
+        arity: -3,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: -1,
+        key_step: 2,
+        acl_categories: &["write", "string", "slow"],
+        tips: &["request_policy:multi_shard", "response_policy:all_succeeded"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: -1, keystep: 2, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Atomically creates or modifies the string values of one or more keys."),
+            since: Some("1.0.1"),
+            group: "string",
+            complexity: Some("O(N) where N is the number of keys to set."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "data",
+                    kind: "block",
+                    flags: &["multiple"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "value",
+                            kind: "string",
+                            display_text: Some("value"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "msetex",
+        arity: -4,
+        flags: &["write", "denyoom", "movablekeys"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["write", "string", "slow"],
+        tips: &["request_policy:multi_shard", "response_policy:all_succeeded"],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Keynum { keynumidx: 0, firstkey: 1, keystep: 2 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Atomically sets multiple string keys with a shared expiration in a single operation. Supports flexible argument parsing where condition and expiration flags can appear in any order."),
+            since: Some("8.4.0"),
+            group: "string",
+            complexity: Some("O(N) where N is the number of keys to set."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "numkeys",
+                    kind: "integer",
+                    display_text: Some("numkeys"),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "data",
+                    kind: "block",
+                    flags: &["multiple"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "value",
+                            kind: "string",
+                            display_text: Some("value"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "condition",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "nx",
+                            kind: "pure-token",
+                            display_text: Some("nx"),
+                            token: Some("NX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "xx",
+                            kind: "pure-token",
+                            display_text: Some("xx"),
+                            token: Some("XX"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "expiration",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "seconds",
+                            kind: "integer",
+                            display_text: Some("seconds"),
+                            token: Some("EX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "milliseconds",
+                            kind: "integer",
+                            display_text: Some("milliseconds"),
+                            token: Some("PX"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unix-time-seconds",
+                            kind: "unix-time",
+                            display_text: Some("unix-time-seconds"),
+                            token: Some("EXAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unix-time-milliseconds",
+                            kind: "unix-time",
+                            display_text: Some("unix-time-milliseconds"),
+                            token: Some("PXAT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "keepttl",
+                            kind: "pure-token",
+                            display_text: Some("keepttl"),
+                            token: Some("KEEPTTL"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "msetnx",
+        arity: -3,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: -1,
+        key_step: 2,
+        acl_categories: &["write", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "insert"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: -1, keystep: 2, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Atomically modifies the string values of one or more keys only when all keys don't exist."),
+            since: Some("1.0.1"),
+            group: "string",
+            complexity: Some("O(N) where N is the number of keys to set."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "data",
+                    kind: "block",
+                    flags: &["multiple"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "value",
+                            kind: "string",
+                            display_text: Some("value"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
             ]),
         },
     },
@@ -3942,6 +4602,51 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
                     flags: &["optional"],
                     ..Arg::NONE
                 },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "psetex",
+        arity: 4,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets both string value and expiration time in milliseconds of a key. The key is created if it doesn't exist."),
+            since: Some("2.6.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("2.6.12"),
+            replaced_by: Some("`SET` with the `PX` argument"),
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "milliseconds",
+                    kind: "integer",
+                    display_text: Some("milliseconds"),
+                    ..Arg::NONE
+                },
+                Arg { name: "value", kind: "string", display_text: Some("value"), ..Arg::NONE },
             ]),
         },
     },
@@ -4602,6 +5307,130 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
         },
     },
     CommandSpec {
+        name: "setex",
+        arity: 4,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Sets the string value and expiration time of a key. Creates the key if it doesn't exist."),
+            since: Some("2.0.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("2.6.12"),
+            replaced_by: Some("`SET` with the `EX` argument"),
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "seconds",
+                    kind: "integer",
+                    display_text: Some("seconds"),
+                    ..Arg::NONE
+                },
+                Arg { name: "value", kind: "string", display_text: Some("value"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "setnx",
+        arity: 3,
+        flags: &["write", "denyoom", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "insert"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Set the string value of a key only when the key doesn't exist."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("2.6.12"),
+            replaced_by: Some("`SET` with the `NX` argument"),
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "value", kind: "string", display_text: Some("value"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "setrange",
+        arity: 4,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["write", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Overwrites a part of a string value with another by an offset. Creates the key if it doesn't exist."),
+            since: Some("2.2.0"),
+            group: "string",
+            complexity: Some("O(1), not counting the time taken to copy the new string in place. Usually, this string is very small so the amortized complexity is O(1). Otherwise, complexity is O(M) with M being the length of the value argument."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "offset", kind: "integer", display_text: Some("offset"), ..Arg::NONE },
+                Arg { name: "value", kind: "string", display_text: Some("value"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "sort",
         arity: -2,
         flags: &["write", "denyoom", "movablekeys"],
@@ -4843,6 +5672,44 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
         },
     },
     CommandSpec {
+        name: "strlen",
+        arity: 2,
+        flags: &["readonly", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["read", "string", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns the length of a string value."),
+            since: Some("2.2.0"),
+            group: "string",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "subscribe",
         arity: -2,
         flags: &["denyoom", "pubsub", "noscript", "loading", "stale"],
@@ -4870,6 +5737,46 @@ pub(super) static COMMANDS: [CommandSpec; 80] = [
                     flags: &["multiple"],
                     ..Arg::NONE
                 },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "substr",
+        arity: 4,
+        flags: &["readonly"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["read", "string", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Returns a substring from a string value."),
+            since: Some("1.0.0"),
+            group: "string",
+            complexity: Some("O(N) where N is the length of the returned string. The complexity is ultimately determined by the returned length, but because creating a substring from an existing string is very cheap, it can be considered O(1) for small strings."),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("2.0.0"),
+            replaced_by: Some("`GETRANGE`"),
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "start", kind: "integer", display_text: Some("start"), ..Arg::NONE },
+                Arg { name: "end", kind: "integer", display_text: Some("end"), ..Arg::NONE },
             ]),
         },
     },

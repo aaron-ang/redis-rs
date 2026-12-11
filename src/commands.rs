@@ -55,8 +55,7 @@ pub(crate) enum BeginSearch {
     Unknown,
 }
 
-/// How a key spec finds the keys from where its search starts. Redis has
-/// a `keynum` kind too, which no command here uses.
+/// How a key spec finds the keys from where its search starts.
 #[derive(Debug)]
 pub(crate) enum FindKeys {
     Range {
@@ -66,6 +65,13 @@ pub(crate) enum FindKeys {
     },
     /// See [`BeginSearch::Unknown`].
     Unknown,
+    /// The number of keys is a word, `keynumidx` words past the start, and
+    /// the first key is `firstkey` words past the start.
+    Keynum {
+        keynumidx: i32,
+        firstkey: i32,
+        keystep: i32,
+    },
 }
 
 /// What `COMMAND DOCS` reports, besides the subcommands.
@@ -256,27 +262,41 @@ mod tests {
         assert_eq!(
             writes,
             [
+                Command::Append,
                 Command::BLPop,
                 Command::Copy,
+                Command::Decr,
+                Command::DecrBy,
                 Command::Del,
+                Command::DelEx,
                 Command::Expire,
                 Command::ExpireAt,
                 Command::FlushAll,
                 Command::FlushDb,
                 Command::GeoAdd,
+                Command::GetDel,
+                Command::GetSet,
                 Command::Incr,
+                Command::IncrBy,
                 Command::LPop,
                 Command::LPush,
                 Command::Migrate,
                 Command::Move,
+                Command::MSet,
+                Command::MSetEx,
+                Command::MSetNx,
                 Command::Persist,
                 Command::PExpire,
                 Command::PExpireAt,
+                Command::PSetEx,
                 Command::Rename,
                 Command::RenameNx,
                 Command::Restore,
                 Command::RPush,
                 Command::Set,
+                Command::SetEx,
+                Command::SetNx,
+                Command::SetRange,
                 Command::Sort,
                 Command::SwapDb,
                 Command::Unlink,
