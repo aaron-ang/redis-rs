@@ -51,7 +51,7 @@ fn expiring_rdb(at: SystemTime) -> Vec<u8> {
     let store = Store::default();
     for (key, ids) in [("s", &["1-1", "2-1"][..]), ("t", &["1-1", "2-1", "3-1"])] {
         for id in ids {
-            let fields = vec![("f".to_owned(), "v".to_owned())];
+            let fields = vec![("f".into(), "v".to_owned())];
             store
                 .xadd_with(key, id.parse().unwrap(), fields, false, None, None)
                 .unwrap();

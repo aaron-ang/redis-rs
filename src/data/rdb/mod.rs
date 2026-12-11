@@ -365,8 +365,11 @@ fn read_stream_node(
 
     let live = next()?.to_int()?;
     let deleted = next()?.to_int()?;
+    // Kept once and shared by every `SAMEFIELDS` entry, as Redis keeps
+    // them once in the listpack: copying them per entry would let a small
+    // node of long names and short entries load into a large allocation.
     let master_fields = (0..next()?.to_int()?)
-        .map(|_| next()?.into_utf8())
+        .map(|_| Ok(Arc::<str>::from(next()?.into_utf8()?)))
         .collect::<Result<Vec<_>>>()?;
     ensure!(
         next()?.to_int()? == 0,
@@ -387,13 +390,13 @@ fn read_stream_node(
         let fields = if flags & STREAM_ITEM_SAMEFIELDS == 0 {
             let mut fields = Vec::new();
             for _ in 0..next()?.to_int()? {
-                fields.push((next()?.into_utf8()?, next()?.into_utf8()?));
+                fields.push((next()?.into_utf8()?.into(), next()?.into_utf8()?));
             }
             fields
         } else {
             let mut fields = Vec::with_capacity(master_fields.len());
             for field in &master_fields {
-                fields.push((field.clone(), next()?.into_utf8()?));
+                fields.push((Arc::clone(field), next()?.into_utf8()?));
             }
             fields
         };
@@ -620,7 +623,7 @@ mod tests {
         let ids: Vec<_> = all.iter().map(|(id, _)| id.to_string()).collect();
         assert_eq!(ids.len(), 10);
         assert!(!ids.contains(&"1700000000003-0".to_string()));
-        let owned = |kv: &[(&str, &str)]| -> Vec<(String, String)> {
+        let owned = |kv: &[(&str, &str)]| -> StreamFields {
             kv.iter().map(|&(k, v)| (k.into(), v.into())).collect()
         };
         let (_, last) = all.iter().last().unwrap();

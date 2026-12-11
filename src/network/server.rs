@@ -2216,7 +2216,7 @@ fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
             let field_values = fields
                 .iter()
                 .flat_map(|(field, value)| {
-                    vec![Value::Bulk(field.clone()), Value::Bulk(value.clone())]
+                    vec![Value::Bulk(field.to_string()), Value::Bulk(value.clone())]
                 })
                 .collect();
             Value::Array(vec![
@@ -2793,7 +2793,7 @@ pub(crate) trait StoreCommands {
         }
         let values = fields
             .chunks(2)
-            .map(|pair| (pair[0].to_string(), pair[1].to_string()))
+            .map(|pair| (pair[0].into(), pair[1].to_string()))
             .collect();
         let auto_iid;
         let idmp = match &parsed.idmp {

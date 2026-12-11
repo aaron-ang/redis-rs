@@ -252,6 +252,36 @@ impl Client {
         self.stream.shutdown().await.unwrap();
     }
 
+    /// This connection's ID, as `CLIENT ID` gives it.
+    pub async fn id(&mut self) -> i64 {
+        match self.call(&["CLIENT", "ID"]).await {
+            Value::Integer(id) => id,
+            other => panic!("CLIENT ID replied {other:?}"),
+        }
+    }
+
+    /// Wait until the client with ID `id` is blocked in a command, as
+    /// `CLIENT LIST` shows with the `b` flag, so a test can act on it
+    /// once its wait is in place rather than after a guessed delay.
+    pub async fn wait_until_blocked(&mut self, id: i64) {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let Value::Bulk(line) = self.call(&["CLIENT", "LIST", "ID", &id.to_string()]).await
+            else {
+                panic!("CLIENT LIST did not reply with a bulk string");
+            };
+            let blocked = line
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("flags="))
+                .is_some_and(|flags| flags.contains('b'));
+            if blocked {
+                return;
+            }
+            assert!(Instant::now() < deadline, "client {id} never blocked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Send one command and return its reply.
     pub async fn call(&mut self, parts: &[&str]) -> Value {
         self.send(parts).await;
