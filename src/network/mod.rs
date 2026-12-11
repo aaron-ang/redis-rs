@@ -1,5 +1,6 @@
 mod aof;
 pub(crate) mod args;
+mod block;
 mod command;
 mod connection;
 mod expire;

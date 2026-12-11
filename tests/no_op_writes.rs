@@ -200,7 +200,9 @@ async fn writes_that_change_nothing_are_not_written_to_the_aof() {
     });
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["ZADD", "z", "1", "a"]).await, int(1));
-    let mut expected = encode(&["ZADD", "z", "1", "a"]);
+    // The first write selects the database, as Redis' first does.
+    let mut expected = encode(&["SELECT", "0"]);
+    expected.extend(encode(&["ZADD", "z", "1", "a"]));
     expected.extend(run_writes(&mut c).await);
 
     // Replies wait for the AOF write under `always`, but check until it

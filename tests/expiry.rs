@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, simple, Client, Value};
-use redis_rs::{AofReplayer, AofSink, AofWriter, AppendFsync, Store};
+use redis_rs::{AofReplayer, AofSink, AofWriter, AppendFsync, Databases};
 use tempfile::tempdir;
 use tokio::time::{sleep, Instant};
 
@@ -210,7 +210,9 @@ async fn expiry_writes_reach_the_aof_as_redis_writes_them() {
         move || AofWriter::with_sink(sink, AppendFsync::Always)
     });
     let mut c = Client::connect(port).await;
-    let expected = run_writes(&mut c).await;
+    // As in Redis, the AOF selects the database before its first write.
+    let mut expected = encode(&["SELECT", "0"]);
+    expected.extend(run_writes(&mut c).await);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -263,10 +265,11 @@ fn replay_applies_expiry_writes() {
         AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(Store::default());
-    AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(Databases::default());
+    AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     assert_eq!(store.expiry("kept"), Some(Some(4_102_444_800_000)));
     assert_eq!(store.expiry("persisted"), Some(None));
     assert_eq!(store.expiry("gone"), None);

@@ -22,8 +22,8 @@ use tokio::{
 };
 
 use redis_rs::{
-    serve, AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config, Follower, InputLimits,
-    ReplicaType, ReplicationHub, Store,
+    serve, AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config, Databases, Follower,
+    InputLimits, ReplicaType, ReplicationHub,
 };
 
 /// Start a server on its own thread and return its port: a replica of the
@@ -109,12 +109,9 @@ pub fn start_server_from_aof(dir: PathBuf) -> u16 {
         let (aof, existing) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         if let Some(base) = aof.base_path().unwrap() {
-            config
-                .store
-                .load_rdb(&std::fs::read(base).unwrap())
-                .unwrap();
+            config.dbs.load_rdb(&std::fs::read(base).unwrap()).unwrap();
         }
-        AofReplayer::new(Rc::clone(&config.store))
+        AofReplayer::new(Rc::clone(&config.dbs))
             .replay(&existing)
             .unwrap();
     })
@@ -152,7 +149,7 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
         let runtime = redis_rs::command_runtime().unwrap();
         LocalSet::new().block_on(&runtime, async move {
             let listener = TcpListener::from_std(listener).unwrap();
-            let store = Store::from_path(&None, &None).unwrap();
+            let dbs = Rc::new(Databases::default());
             let role = match leader_port {
                 Some(_) => ReplicaType::Follower,
                 None => ReplicaType::Leader,
@@ -162,7 +159,7 @@ fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'sta
                 None,
                 None,
                 AofOptions::default(),
-                store.clone(),
+                dbs,
                 role,
                 leader_port.map(|p| format!("127.0.0.1 {p}")),
             );

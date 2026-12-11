@@ -2,15 +2,17 @@
 //!
 //! The format is a header, then a sequence of opcodes and keys until an EOF
 //! opcode. See `rdb.h` and `rdb.c` in the Redis source for the reference.
-//! Only database 0 is kept, as redis-rs has no `SELECT`. Data the store
-//! cannot hold, such as hashes or consumer groups, fails the load even in
-//! other databases, rather than being dropped without notice.
+//! Every database is kept. Data the store cannot hold, such as hashes or
+//! consumer groups, fails the load, rather than being dropped without
+//! notice.
 
 mod encoding;
 mod packed;
 mod save;
 
+#[cfg(test)]
 pub(super) use save::save;
+pub(super) use save::save_dbs;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -75,16 +77,18 @@ const STREAM_ITEM_SAMEFIELDS: i64 = 1 << 1;
 /// the snapshot was taken, as Redis writes it.
 const REPL_STREAM_DB: &[u8] = b"repl-stream-db";
 
+/// The keys of each database that holds any, by index.
+pub(super) type Databases = BTreeMap<usize, HashMap<String, Entry>>;
+
 /// Read an RDB snapshot and return the keys of database 0.
+#[cfg(test)]
 pub(super) fn load<R: Read>(r: R) -> Result<HashMap<String, Entry>> {
-    Ok(load_with_stream_db(r)?.0)
+    Ok(load_dbs(r)?.0.remove(&0).unwrap_or_default())
 }
 
-/// Read an RDB snapshot and return the keys of database 0, and the
+/// Read an RDB snapshot and return the keys of every database, and the
 /// database its `repl-stream-db` aux field names, if it has one.
-pub(super) fn load_with_stream_db<R: Read>(
-    mut r: R,
-) -> Result<(HashMap<String, Entry>, Option<u64>)> {
+pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> {
     let mut header = [0; 9];
     r.read_exact(&mut header)?;
     ensure!(
@@ -93,14 +97,14 @@ pub(super) fn load_with_stream_db<R: Read>(
         String::from_utf8_lossy(&header)
     );
 
-    let mut entries = HashMap::new();
+    let mut dbs = Databases::new();
     let mut db = 0;
     let mut stream_db = None;
     let mut expiry = None;
     loop {
         match r.read_u8()? {
             // The checksum that follows is not verified.
-            EOF => return Ok((entries, stream_db)),
+            EOF => return Ok((dbs, stream_db)),
             SELECTDB => db = read_len(&mut r)?,
             RESIZEDB => {
                 read_len(&mut r)?;
@@ -150,8 +154,10 @@ pub(super) fn load_with_stream_db<R: Read>(
                     Value::SortedSet(set) => set.len() == 0,
                     _ => false,
                 };
-                if db == 0 && !empty {
-                    entries.insert(key, Entry::new(value, expiry));
+                if !empty {
+                    dbs.entry(db)
+                        .or_default()
+                        .insert(key, Entry::new(value, expiry));
                 }
             }
         }

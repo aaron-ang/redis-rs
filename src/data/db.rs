@@ -2,9 +2,7 @@ use std::{
     borrow::ToOwned,
     cell::{Cell, Ref, RefCell, RefMut},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    fs, io,
     num::NonZeroU64,
-    path::PathBuf,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -165,23 +163,24 @@ struct StreamSignal {
     leader_woke: bool,
 }
 
-/// The keyspace at one moment (see [`Store::snapshot`]). It shares its
+/// The keyspace at one moment (see [`Databases::snapshot`]). It shares its
 /// values with the store, and is `Send`, so it can be encoded on another
 /// thread while the command thread goes on serving clients, as Redis'
 /// forked child writes its snapshot. Values freed by dropping it are freed
 /// on the thread that drops it.
 pub struct Snapshot {
-    entries: Vec<(Key, Entry)>,
+    /// The keys of each database, by index.
+    pub(super) dbs: Vec<(usize, Vec<(Key, Entry)>)>,
     /// The database the replication stream is in at the snapshot, if it is
     /// for a replica.
-    stream_db: Option<u64>,
+    pub(super) stream_db: Option<usize>,
 }
 
 impl Snapshot {
     /// This snapshot, for a replica that is to apply the stream after it
     /// starting in database `db`.
     #[must_use]
-    pub fn in_stream_db(self, db: u64) -> Self {
+    pub fn in_stream_db(self, db: usize) -> Self {
         Self {
             stream_db: Some(db),
             ..self
@@ -198,11 +197,13 @@ impl Snapshot {
     /// it was cancelled.
     pub fn into_rdb(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
         let mut rdb = Vec::new();
-        let entries = self
-            .entries
-            .into_iter()
-            .take_while(|_| !cancelled.load(Ordering::Relaxed));
-        rdb::save(&mut rdb, entries, self.stream_db)?;
+        let dbs = self.dbs.into_iter().map(|(db, entries)| {
+            let entries = entries
+                .into_iter()
+                .take_while(|_| !cancelled.load(Ordering::Relaxed));
+            (db, entries)
+        });
+        rdb::save_dbs(&mut rdb, dbs, self.stream_db)?;
         if cancelled.load(Ordering::Relaxed) {
             bail!("Snapshot cancelled");
         }
@@ -265,6 +266,11 @@ pub struct ListEffects {
 }
 
 impl ListEffects {
+    /// Whether there is nothing to propagate.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.effects.is_empty() && self.expired.is_empty()
+    }
     /// Tell each waiter served by these changes the replication offset at
     /// the end of its pop, given the end of each effect by its index, for
     /// its client's `WAIT`.
@@ -506,45 +512,48 @@ pub struct Store {
     /// command began (see [`Store::end_leader_command`]).
     leader_signalled: RefCell<Vec<String>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
-    expiry_mode: Cell<ExpiryMode>,
-    /// See [`Store::set_command_time`].
-    command_time: Cell<Option<NonZeroU64>>,
     /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
     /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
     /// emptied of IIDs leaves at the next visit.
     idmp_keys: RefCell<HashSet<Key, RandomState>>,
-    /// Drops large removed values off the command thread. Declared last, so
-    /// it drops after the maps and its thread has nothing left to wait for.
-    lazy_free: LazyFree,
+    /// This database's index among the server's databases.
+    index: usize,
+    /// Whether this database is listed in [`Shared::pending`].
+    listed: Cell<bool>,
+    /// What every database of the server shares. Declared last, so the
+    /// lazy-free thread drops after the maps and has nothing left to wait
+    /// for.
+    shared: Rc<Shared>,
+}
+
+/// What the databases of one server share (see [`Databases`]).
+#[derive(Default)]
+pub(super) struct Shared {
+    pub(super) expiry_mode: Cell<ExpiryMode>,
+    /// See [`Store::set_command_time`].
+    pub(super) command_time: Cell<Option<NonZeroU64>>,
+    /// The databases that may have lists ready for blocked `BLPOP`s or
+    /// list changes and expiry `DEL`s not yet taken, in the order they
+    /// were first listed, so each command visits only those.
+    pub(super) pending: RefCell<Vec<usize>>,
+    /// Drops large removed values off the command thread.
+    pub(super) lazy_free: LazyFree,
 }
 
 impl Store {
-    /// # Errors
-    /// Returns an error if the RDB file exists but cannot be read or parsed.
-    pub fn from_path(dir: &Option<PathBuf>, dbfilename: &Option<String>) -> Result<Rc<Self>> {
-        if let (Some(dir), Some(filename)) = (dir, dbfilename) {
-            let path = dir.join(filename);
-            if path.exists() {
-                let file = io::BufReader::new(fs::File::open(&path)?);
-                return Ok(Self::new_with_entries(rdb::load(file)?).to_shared());
-            }
+    /// Database `index` of a server whose databases share `shared`.
+    pub(super) fn in_server(index: usize, shared: &Rc<Shared>) -> Self {
+        Store {
+            index,
+            shared: Rc::clone(shared),
+            ..Self::default()
         }
-        Ok(Self::default().to_shared())
     }
 
+    /// This database's index among the server's databases.
     #[must_use]
-    pub fn new_with_entries(entries: HashMap<String, Entry>) -> Self {
-        let store = Store {
-            entries: RefCell::new(
-                entries
-                    .into_iter()
-                    .map(|(key, data)| (Key::from(key), data))
-                    .collect(),
-            ),
-            ..Self::default()
-        };
-        store.track_loaded_idmp_keys();
-        store
+    pub fn index(&self) -> usize {
+        self.index
     }
 
     /// Tracks every stream that holds IIDs, after a snapshot was loaded,
@@ -586,15 +595,10 @@ impl Store {
         });
     }
 
-    /// Replace the whole dataset with the contents of an RDB file, as a
-    /// replica does on a full resync. Every watched key counts as modified.
-    /// Return the database its `repl-stream-db` aux field names, if any: the
-    /// one the replication stream after it starts in.
-    ///
-    /// # Errors
-    /// Returns an error if the RDB cannot be parsed; the store is unchanged.
-    pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<u64>> {
-        let (entries, stream_db) = rdb::load_with_stream_db(rdb)?;
+    /// Replace this database's keys with `entries`, loaded from a snapshot,
+    /// as a replica does on a full resync. Every watched key counts as
+    /// modified.
+    pub(super) fn replace_entries(&self, entries: HashMap<String, Entry>) {
         let old = std::mem::replace(
             &mut *self.entries.borrow_mut(),
             entries
@@ -609,6 +613,17 @@ impl Store {
             flag.set(true);
         }
         self.wake_loaded_waiters();
+    }
+
+    /// Replace this database's keys with those of database 0 in an RDB
+    /// file (see [`Databases::load_rdb`]).
+    ///
+    /// # Errors
+    /// Returns an error if the RDB cannot be parsed; the store is unchanged.
+    #[cfg(test)]
+    pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
+        let (mut dbs, stream_db) = rdb::load_dbs(rdb)?;
+        self.replace_entries(dbs.remove(&0).unwrap_or_default());
         Ok(stream_db)
     }
 
@@ -629,20 +644,24 @@ impl Store {
         }
     }
 
-    /// The whole dataset as it is now, as a leader sends on a full resync.
-    /// It copies a key and a pointer per entry, not the values, so it is
-    /// cheap enough to take on the command thread; writes after it leave it
-    /// unchanged. Expired keys are kept with their expiry, for the replica
-    /// to drop when the leader's `DEL` arrives.
+    /// This database's keys as they are now, as a leader sends on a full
+    /// resync. It copies a key and a pointer per entry, not the values, so
+    /// it is cheap enough to take on the command thread; writes after it
+    /// leave it unchanged. Expired keys are kept with their expiry, for the
+    /// replica to drop when the leader's `DEL` arrives.
+    pub(super) fn snapshot_entries(&self) -> Vec<(Key, Entry)> {
+        self.entries
+            .borrow()
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.clone()))
+            .collect()
+    }
+
+    /// This database alone as a snapshot (see [`Databases::snapshot`]).
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
-            entries: self
-                .entries
-                .borrow()
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.clone()))
-                .collect(),
+            dbs: vec![(self.index, self.snapshot_entries())],
             stream_db: None,
         }
     }
@@ -660,6 +679,7 @@ impl Store {
         }
         if self.ready_set.borrow_mut().insert(key.to_owned()) {
             self.ready_lists.borrow_mut().push(key.to_owned());
+            self.list_pending();
         }
     }
 
@@ -806,6 +826,7 @@ impl Store {
     /// that is gone. A key that had an expiry and is gone, as when the pop
     /// emptied it, is not created again: it would lack that expiry.
     fn return_list_element(&self, key: &str, value: String, served: Served) {
+        self.list_pending();
         self.while_serving(|| {
             let at = self
                 .returned_runs()
@@ -942,6 +963,30 @@ impl Store {
         std::mem::take(&mut *self.list_effects.borrow_mut())
     }
 
+    /// Take this database's list changes, as [`Store::take_list_effects`],
+    /// and take it off [`Shared::pending`] unless it still has lists ready
+    /// for blocked `BLPOP`s, or keys the leader signalled for blocked
+    /// `XREAD`s, that are yet to be handled. Returns the changes, and
+    /// whether it stays pending.
+    pub(super) fn take_pending(&self) -> (ListEffects, bool) {
+        let effects = self.take_list_effects();
+        let pending =
+            !self.ready_lists.borrow().is_empty() || !self.leader_signalled.borrow().is_empty();
+        self.listed.set(pending);
+        (effects, pending)
+    }
+
+    /// Whether the list changes not yet taken served a blocked `BLPOP`, and
+    /// whether they put elements back (see [`Store::only_returns_pending`]).
+    pub(super) fn pending_serves_and_returns(&self) -> (bool, bool) {
+        let lists = self.list_effects.borrow();
+        let returned = lists
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, ListEffect::Returned { .. }));
+        (!lists.served.is_empty(), returned)
+    }
+
     pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
         // A key that had already expired cannot change under the watch by
         // being dropped, so drop it first, as Redis does.
@@ -964,18 +1009,26 @@ impl Store {
         }
     }
 
-    /// Set how expired keys are treated, and return the previous mode.
+    /// Set how expired keys are treated, in every database of the server,
+    /// and return the previous mode.
     pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
-        self.expiry_mode.replace(mode)
+        self.shared.expiry_mode.replace(mode)
     }
 
     pub(super) fn expiry_mode(&self) -> ExpiryMode {
-        self.expiry_mode.get()
+        self.shared.expiry_mode.get()
     }
 
     /// Whether `entry` counts as expired in the current mode.
     pub(super) fn expired(&self, entry: &Entry) -> bool {
-        self.expiry_mode.get() != ExpiryMode::Ignore && entry.is_expired(self.now_ms())
+        self.expiry_mode() != ExpiryMode::Ignore && entry.is_expired(self.now_ms())
+    }
+
+    /// List this database in [`Shared::pending`], once.
+    fn list_pending(&self) {
+        if !self.listed.replace(true) {
+            self.shared.pending.borrow_mut().push(self.index);
+        }
     }
 
     /// The time, in Unix milliseconds, that expiry is judged at and
@@ -983,7 +1036,8 @@ impl Store {
     /// (see [`Store::set_command_time`]), and the clock's otherwise.
     #[must_use]
     pub fn now_ms(&self) -> u64 {
-        self.command_time
+        self.shared
+            .command_time
             .get()
             .unwrap_or_else(|| unix_millis(SystemTime::now()))
             .get()
@@ -992,10 +1046,11 @@ impl Store {
     /// Set the time the running command runs at, as Redis'
     /// `commandTimeSnapshot`, or clear it with `None`, and return the
     /// previous one. While it is set, every expiry check and relative
-    /// time uses it, so a key live when the command began stays live to
-    /// its end, and propagating the command stays consistent.
+    /// time uses it, in every database of the server, so a key live when
+    /// the command began stays live to its end, and propagating the
+    /// command stays consistent.
     pub fn set_command_time(&self, time: Option<NonZeroU64>) -> Option<NonZeroU64> {
-        self.command_time.replace(time)
+        self.shared.command_time.replace(time)
     }
 
     /// The clock's time in Unix milliseconds, for
@@ -1008,6 +1063,7 @@ impl Store {
     /// Record that `key` was dropped because it had expired.
     pub(super) fn expired_dropped(&self, key: &str) {
         self.notify_watchers(key);
+        self.list_pending();
         let mut lists = self.list_effects.borrow_mut();
         let at = lists.effects.len();
         lists.expired.push((at, key.to_owned()));
@@ -1022,7 +1078,7 @@ impl Store {
             .borrow()
             .get(key)
             .is_some_and(|entry| self.expired(entry));
-        if expired && self.expiry_mode.get() == ExpiryMode::Drop {
+        if expired && self.expiry_mode() == ExpiryMode::Drop {
             let entry = self.entries.borrow_mut().remove(key);
             if let Some(entry) = entry {
                 self.free_value(entry.value);
@@ -1060,7 +1116,7 @@ impl Store {
                 self.notify_watchers(key);
                 if !self.expired(&entry) {
                     removed += 1;
-                } else if self.expiry_mode.get() == ExpiryMode::Drop {
+                } else if self.expiry_mode() == ExpiryMode::Drop {
                     // As Redis expires the key first: its `DEL` reaches
                     // replicas and the AOF even when this `DEL` removed
                     // nothing live, and so is not propagated itself.
@@ -1086,18 +1142,136 @@ impl Store {
         self.entries.borrow().len()
     }
 
-    /// Remove every key, freeing them before returning, as `FLUSHALL SYNC`
+    /// How many keys this database holds, and how many of them have an
+    /// expiry, expired ones included, for `INFO keyspace`.
+    #[must_use]
+    pub fn keyspace_counts(&self) -> (usize, usize) {
+        let entries = self.entries.borrow();
+        let expires = entries
+            .values()
+            .filter(|entry| entry.expiry.is_some())
+            .count();
+        (entries.len(), expires)
+    }
+
+    /// Remove every key, freeing them before returning, as `FLUSHDB SYNC`
     /// does. It does not wait for values already queued for the background
     /// thread. As in Redis, watchers of keys that existed count as modified.
-    pub fn flushall(&self) {
+    pub fn flush(&self) {
         drop(self.empty());
     }
 
-    /// Remove every key and free them in the background, as `FLUSHALL
+    /// Remove every key and free them in the background, as `FLUSHDB
     /// ASYNC` does. The keyspace is empty as soon as this returns.
-    pub fn flushall_async(&self) {
+    pub fn flush_async(&self) {
         let emptied = self.empty();
         self.free_entries(emptied);
+    }
+
+    /// `SWAPDB`: swap this database's keys with those of `other`, as Redis'
+    /// `dbSwapDatabases` does. Watchers, blocked clients and the changes
+    /// not yet propagated stay with each database, as clients stay in the
+    /// database they selected. A watched key counts as modified if it is
+    /// in its database before the swap, or is live in the other one, as in
+    /// Redis' `touchAllWatchedKeysInDb`. Then each key a blocked `BLPOP` or
+    /// `XREAD` waits on that now exists is signalled, as Redis'
+    /// `scanDatabaseForReadyKeys` does.
+    pub fn swap_with(&self, other: &Store) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        self.touch_watchers_replaced_by(other);
+        other.touch_watchers_replaced_by(self);
+        std::mem::swap(
+            &mut *self.entries.borrow_mut(),
+            &mut *other.entries.borrow_mut(),
+        );
+        std::mem::swap(
+            &mut *self.idmp_keys.borrow_mut(),
+            &mut *other.idmp_keys.borrow_mut(),
+        );
+        for store in [self, other] {
+            // The lists hold other elements now, so no element popped for a
+            // waiter goes back, and the runs put back end.
+            store.changed();
+            store.returned.borrow_mut().clear();
+            store.signal_waited_keys_present();
+        }
+    }
+
+    /// Mark the watchers of each key watched here that is in this database
+    /// or live in `other`, which is about to replace its keys.
+    fn touch_watchers_replaced_by(&self, other: &Store) {
+        let entries = self.entries.borrow();
+        let replacing = other.entries.borrow();
+        for (key, flags) in self.watchers.borrow().iter() {
+            let replaced = replacing
+                .get(key.as_str())
+                .is_some_and(|entry| !other.expired(entry));
+            if replaced || entries.contains_key(key.as_str()) {
+                for flag in flags {
+                    flag.set(true);
+                }
+            }
+        }
+    }
+
+    /// Signal each key a blocked `BLPOP` or `XREAD` waits on that holds a
+    /// value, of whatever type: a waiter checks the type when it runs.
+    fn signal_waited_keys_present(&self) {
+        let present = |waited: Vec<String>| -> Vec<String> {
+            let entries = self.entries.borrow();
+            waited
+                .into_iter()
+                .filter(|key| entries.contains_key(key.as_str()))
+                .collect()
+        };
+        let lists = present(self.list_waiters.borrow().keys().cloned().collect());
+        for key in lists {
+            self.mark_list_ready(&key);
+        }
+        let streams = present(self.stream_waiters.borrow().keys().cloned().collect());
+        for key in streams {
+            self.notify_stream_waiters(&key);
+        }
+    }
+
+    /// `MOVE`: move `key`, with its expiry, to `dst`, unless it is missing
+    /// here or already in `dst`, where an expired key is dropped first, as
+    /// Redis' `moveCommand` looks both up for a write. Returns whether it
+    /// moved. Watchers of the key in both databases count it as modified,
+    /// and a client blocked on it in `dst` is signalled, as Redis' `dbAdd`
+    /// does.
+    pub fn move_to(&self, key: &str, dst: &Store) -> bool {
+        if std::ptr::eq(self, dst) || self.live(key).is_none() || dst.live(key).is_some() {
+            return false;
+        }
+        let Some(entry) = self.entries.borrow_mut().remove(key) else {
+            return false;
+        };
+        self.notify_watchers(key);
+        let (is_list, is_stream) = match &entry.value {
+            Value::List(_) => (true, false),
+            Value::Stream(_) => (false, true),
+            _ => (false, false),
+        };
+        // As Redis' `streamKeyLoaded`, the stream's IIDs expire in `dst`.
+        if self.idmp_keys.borrow_mut().remove(key) {
+            dst.idmp_keys.borrow_mut().insert(Key::from(key));
+        }
+        let old = dst.entries.borrow_mut().insert(Key::from(key), entry);
+        if let Some(old) = old {
+            // An expired key a replica or the AOF still held.
+            dst.free_value(old.value);
+        }
+        dst.notify_watchers(key);
+        if is_list {
+            dst.mark_list_ready(key);
+        }
+        if is_stream {
+            dst.notify_stream_waiters(key);
+        }
+        true
     }
 
     /// Swap in an empty keyspace, mark watchers of keys that existed as
@@ -1122,7 +1296,7 @@ impl Store {
     /// is large. Redis does the same for deleted, overwritten and expired
     /// keys when lazy freeing is on.
     pub(super) fn free_value(&self, value: Value) {
-        self.lazy_free.free_value(value);
+        self.shared.lazy_free.free_value(value);
     }
 
     /// Drop a whole keyspace that has been swapped out. A large one goes to
@@ -1130,7 +1304,7 @@ impl Store {
     /// is freed entry by entry, so only its large values leave the thread.
     fn free_entries(&self, entries: Map<Key, Entry>) {
         if entries.len() > LAZYFREE_THRESHOLD {
-            self.lazy_free.free(entries);
+            self.shared.lazy_free.free(entries);
         } else {
             for (_, entry) in entries {
                 self.free_value(entry.value);
@@ -1349,7 +1523,7 @@ impl Store {
         let mut matched = Vec::new();
 
         let mut entries = self.entries.borrow_mut();
-        let drop_expired = self.expiry_mode.get() == ExpiryMode::Drop;
+        let drop_expired = self.expiry_mode() == ExpiryMode::Drop;
         for (key, data) in entries.iter() {
             if self.expired(data) {
                 if drop_expired {
@@ -1442,7 +1616,7 @@ impl Store {
     /// expired key only if no key is live.
     #[must_use]
     pub fn random_key(&self) -> Option<String> {
-        let drop_expired = self.expiry_mode.get() == ExpiryMode::Drop;
+        let drop_expired = self.expiry_mode() == ExpiryMode::Drop;
         let mut expired = Vec::new();
         let picked = {
             let entries = self.entries.borrow();
@@ -1621,7 +1795,7 @@ impl Store {
         let Some(list) = waiters.get(key) else {
             return;
         };
-        let by_leader = self.expiry_mode.get() == ExpiryMode::Ignore;
+        let by_leader = self.expiry_mode() == ExpiryMode::Ignore;
         // Each of the key's waiters is signalled at once, so the first
         // tells whether the key is already listed for this command.
         let listed = list
@@ -1630,6 +1804,7 @@ impl Store {
             .is_some_and(|(ready, _)| ready.get().leader_pending);
         if by_leader && !listed {
             self.leader_signalled.borrow_mut().push(key.to_owned());
+            self.list_pending();
         }
         for (ready, tx) in list.values() {
             let mut signal = ready.get();
@@ -2802,7 +2977,7 @@ mod tests {
                         match change {
                             "push" => drop(store.rpush("k", &["c"]).unwrap()),
                             "del" => drop(store.del(&["k"])),
-                            _ => store.flushall(),
+                            _ => store.flush(),
                         }
                         store.take_list_effects();
                         waiter.abort();
@@ -3983,12 +4158,12 @@ mod tests {
         let store = Store::default();
         insert(&store, "k", big_list(), None);
         store.set("k", Arc::from(&b"v"[..]), None);
-        assert!(store.lazy_free.is_started());
+        assert!(store.shared.lazy_free.is_started());
 
         let store = Store::default();
         insert(&store, "k", big_list(), None);
         assert_eq!(store.del(&["k"]), 1);
-        assert!(store.lazy_free.is_started());
+        assert!(store.shared.lazy_free.is_started());
     }
 
     #[test]
@@ -4001,7 +4176,7 @@ mod tests {
         store.set("k", Arc::from(&b"v"[..]), None);
         store.set("k", Arc::from(&b"w"[..]), None);
         assert_eq!(store.del(&["k"]), 1);
-        assert!(!store.lazy_free.is_started());
+        assert!(!store.shared.lazy_free.is_started());
     }
 
     #[test]
@@ -4022,7 +4197,7 @@ mod tests {
             let store = Store::default();
             insert(&store, "k", big_list(), expired);
             path(&store);
-            assert!(store.lazy_free.is_started());
+            assert!(store.shared.lazy_free.is_started());
             assert_eq!(expired_keys(&store), ["k"]);
         }
     }
@@ -4034,7 +4209,7 @@ mod tests {
         insert(&store, "k", big_list(), Some(NonZeroU64::MIN));
         assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
         assert_eq!(store.db_size(), 1);
-        assert!(!store.lazy_free.is_started());
+        assert!(!store.shared.lazy_free.is_started());
     }
 
     #[test]
@@ -4045,28 +4220,28 @@ mod tests {
         }
         let flag = Rc::new(Cell::new(false));
         store.add_watcher("0", flag.clone());
-        store.flushall_async();
+        store.flush_async();
         assert_eq!(store.db_size(), 0);
         assert!(flag.get());
-        assert!(store.lazy_free.is_started());
+        assert!(store.shared.lazy_free.is_started());
     }
 
     #[test]
     fn flushall_async_frees_a_small_keyspace_inline() {
         let store = Store::default();
         store.set("k", Arc::from(&b"v"[..]), None);
-        store.flushall_async();
+        store.flush_async();
         assert_eq!(store.db_size(), 0);
-        assert!(!store.lazy_free.is_started());
+        assert!(!store.shared.lazy_free.is_started());
     }
 
     #[test]
     fn flushall_sync_frees_inline() {
         let store = Store::default();
         insert(&store, "k", big_list(), None);
-        store.flushall();
+        store.flush();
         assert_eq!(store.db_size(), 0);
-        assert!(!store.lazy_free.is_started());
+        assert!(!store.shared.lazy_free.is_started());
     }
 
     /// Every value as a comparable string, by key.
@@ -4165,7 +4340,7 @@ mod tests {
         let snapshot = store.snapshot();
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
-            (&entries["l"].value, &snapshot.entries[0].1.value)
+            (&entries["l"].value, &snapshot.dbs[0].1[0].1.value)
         else {
             panic!("l is not a list")
         };
@@ -4184,7 +4359,7 @@ mod tests {
         assert_eq!(store.lpop("l", 2).unwrap(), ["front", "0"]);
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
-            (&entries["l"].value, &snapshot.entries[0].1.value)
+            (&entries["l"].value, &snapshot.dbs[0].1[0].1.value)
         else {
             panic!("l is not a list")
         };
@@ -4209,7 +4384,7 @@ mod tests {
         store.zrem("z", &["m0"]).unwrap();
         assert_eq!(store.zrange("z", 0, 2).unwrap(), ["m5000", "new", "m1"]);
         let entries = store.entries.borrow();
-        let Value::SortedSet(taken) = &snapshot.entries[0].1.value else {
+        let Value::SortedSet(taken) = &snapshot.dbs[0].1[0].1.value else {
             panic!("z is not a sorted set")
         };
         assert_eq!(taken.len(), 10_000);
@@ -4230,7 +4405,7 @@ mod tests {
         assert_eq!(store.zrem("z", &["absent"]).unwrap(), 0);
         let entries = store.entries.borrow();
         let (Value::SortedSet(stored), Value::SortedSet(taken)) =
-            (&entries["z"].value, &snapshot.entries[0].1.value)
+            (&entries["z"].value, &snapshot.dbs[0].1[0].1.value)
         else {
             panic!("z is not a sorted set")
         };

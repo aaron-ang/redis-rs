@@ -1,0 +1,313 @@
+//! The numbered databases of one server, as Redis' `server.db` array. Each
+//! is a [`Store`]; a client works in the one it selected. What spans them
+//! (`FLUSHALL`, `SWAPDB`, snapshots, and the blocked clients and list
+//! changes each command leaves) is handled here.
+
+use std::{fs, io, path::Path, rc::Rc};
+
+use anyhow::{ensure, Result};
+
+use super::db::{ExpiryMode, ListEffects, Shared, Snapshot, Store};
+use super::rdb;
+
+/// The number of databases Redis has by default (its `databases` config).
+pub const DEFAULT_DATABASES: usize = 16;
+
+/// The databases of one server.
+pub struct Databases {
+    dbs: Box<[Store]>,
+    shared: Rc<Shared>,
+}
+
+impl Default for Databases {
+    fn default() -> Self {
+        Self::new(DEFAULT_DATABASES)
+    }
+}
+
+impl Databases {
+    /// `count` empty databases.
+    ///
+    /// # Panics
+    /// Panics if `count` is zero.
+    #[must_use]
+    pub fn new(count: usize) -> Self {
+        assert!(count > 0, "a server has at least one database");
+        let shared = Rc::new(Shared::default());
+        let dbs = (0..count)
+            .map(|index| Store::in_server(index, &shared))
+            .collect();
+        Self { dbs, shared }
+    }
+
+    /// `count` databases holding the RDB file at `dir/dbfilename`, if
+    /// there is one.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or parsed, or holds a
+    /// database past the last one.
+    pub fn from_path(
+        dir: Option<&Path>,
+        dbfilename: Option<&str>,
+        count: usize,
+    ) -> Result<Rc<Self>> {
+        let dbs = Self::new(count);
+        if let (Some(dir), Some(filename)) = (dir, dbfilename) {
+            let path = dir.join(filename);
+            if path.exists() {
+                let file = io::BufReader::new(fs::File::open(&path)?);
+                dbs.replace(rdb::load_dbs(file)?.0)?;
+            }
+        }
+        Ok(Rc::new(dbs))
+    }
+
+    /// The number of databases.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.dbs.len()
+    }
+
+    /// Always false: a server has at least one database.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dbs.is_empty()
+    }
+
+    /// Database `index`.
+    ///
+    /// # Panics
+    /// Panics if there is no such database; callers check indexes from
+    /// clients with [`Databases::get`].
+    #[must_use]
+    pub fn db(&self, index: usize) -> &Store {
+        &self.dbs[index]
+    }
+
+    /// Database `index`, if there is one.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&Store> {
+        self.dbs.get(index)
+    }
+
+    /// Every database, by index.
+    pub fn iter(&self) -> impl Iterator<Item = &Store> {
+        self.dbs.iter()
+    }
+
+    /// Replace every database with those of an RDB file, as a replica does
+    /// on a full resync; a database the file lacks is emptied. Returns the
+    /// database the leader's stream is in after it, if the file says.
+    ///
+    /// # Errors
+    /// Returns an error if the RDB cannot be parsed, or holds a database
+    /// past the last one, as Redis refuses to load it; the databases are
+    /// then unchanged.
+    pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
+        let (dbs, stream_db) = rdb::load_dbs(rdb)?;
+        self.replace(dbs)?;
+        Ok(stream_db)
+    }
+
+    fn replace(&self, mut loaded: rdb::Databases) -> Result<()> {
+        if let Some((&last, _)) = loaded.last_key_value() {
+            ensure!(
+                last < self.len(),
+                "RDB holds database {last}, but there are only {}",
+                self.len()
+            );
+        }
+        for db in self.iter() {
+            db.replace_entries(loaded.remove(&db.index()).unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// Every database as it is now, as a leader sends on a full resync
+    /// (see [`Store::snapshot`]).
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            dbs: self
+                .iter()
+                .map(|db| (db.index(), db.snapshot_entries()))
+                .collect(),
+            stream_db: None,
+        }
+    }
+
+    /// Set how every database treats expired keys, returning the old mode.
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
+        self.shared.expiry_mode.replace(mode)
+    }
+
+    /// Drop expired IDMP IIDs in every database (see
+    /// [`Store::expire_idmp`]).
+    pub fn expire_idmp(&self, now_ms: u64) {
+        for db in self.iter() {
+            db.expire_idmp(now_ms);
+        }
+    }
+
+    /// The databases that may have something pending, in the order they
+    /// were first listed.
+    fn pending(&self) -> Vec<usize> {
+        self.shared.pending.borrow().clone()
+    }
+
+    /// Serve the `BLPOP`s blocked on lists made ready in any database (see
+    /// [`Store::serve_blocked_lists`]).
+    pub fn serve_blocked_lists(&self) {
+        for index in self.pending() {
+            self.db(index).serve_blocked_lists();
+        }
+    }
+
+    /// The list changes and expiry `DEL`s of every database since the last
+    /// call, by database, in the order each first had any (see
+    /// [`Store::take_list_effects`]).
+    #[must_use]
+    pub fn take_list_effects(&self) -> Vec<(usize, ListEffects)> {
+        let pending = std::mem::take(&mut *self.shared.pending.borrow_mut());
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for index in pending {
+            let (effects, still) = self.db(index).take_pending();
+            if !effects.is_empty() {
+                taken.push((index, effects));
+            }
+            if still {
+                kept.push(index);
+            }
+        }
+        // Databases listed while taking stay behind those kept.
+        let mut shared = self.shared.pending.borrow_mut();
+        kept.append(&mut shared);
+        *shared = kept;
+        taken
+    }
+
+    /// Whether the list changes not yet taken, in every database, put
+    /// elements back and served no waiter (see
+    /// [`Store::only_returns_pending`]).
+    #[must_use]
+    pub fn only_returns_pending(&self) -> bool {
+        let mut returned = false;
+        for index in self.pending() {
+            let (served, db_returned) = self.db(index).pending_serves_and_returns();
+            if served {
+                return false;
+            }
+            returned |= db_returned;
+        }
+        returned
+    }
+
+    /// End a command of the leader in every database it signalled (see
+    /// [`Store::end_leader_command`]).
+    #[must_use]
+    pub fn end_leader_command(&self) -> bool {
+        let mut woke = false;
+        for index in self.pending() {
+            woke |= self.db(index).end_leader_command();
+        }
+        woke
+    }
+
+    /// `FLUSHALL`: empty every database, freeing the keys in the
+    /// background if `lazy`.
+    pub fn flush(&self, lazy: bool) {
+        for db in self.iter() {
+            if lazy {
+                db.flush_async();
+            } else {
+                db.flush();
+            }
+        }
+    }
+
+    /// `SWAPDB`: swap the keys of databases `a` and `b` (see
+    /// [`Store::swap_with`]).
+    pub fn swap(&self, a: usize, b: usize) {
+        self.db(a).swap_with(self.db(b));
+    }
+
+    /// For each database holding keys, its index, its number of keys, and
+    /// the number of those with an expiry, as `INFO keyspace` reports.
+    #[must_use]
+    pub fn keyspace(&self) -> Vec<(usize, usize, usize)> {
+        self.iter()
+            .filter_map(|db| {
+                let (keys, expires) = db.keyspace_counts();
+                (keys > 0).then_some((db.index(), keys, expires))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn rdb_round_trip_keeps_every_database() {
+        let dbs = Databases::new(4);
+        dbs.db(0).set("a", b"0".as_slice().into(), None);
+        dbs.db(3).set("b", b"3".as_slice().into(), None);
+        let rdb = dbs
+            .snapshot()
+            .in_stream_db(3)
+            .into_rdb(&AtomicBool::new(false))
+            .unwrap();
+
+        let loaded = Databases::new(4);
+        loaded.db(1).set("gone", b"x".as_slice().into(), None);
+        assert_eq!(loaded.load_rdb(&rdb).unwrap(), Some(3));
+        assert_eq!(loaded.db(0).keys(b"*"), ["a"]);
+        assert_eq!(loaded.db(1).db_size(), 0);
+        assert_eq!(loaded.db(3).keys(b"*"), ["b"]);
+        assert_eq!(loaded.keyspace(), [(0, 1, 0), (3, 1, 0)]);
+    }
+
+    #[test]
+    fn rdb_with_a_database_past_the_last_is_refused() {
+        let dbs = Databases::new(4);
+        dbs.db(3).set("b", b"3".as_slice().into(), None);
+        let rdb = dbs.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
+
+        let fewer = Databases::new(2);
+        fewer.db(0).set("kept", b"x".as_slice().into(), None);
+        assert!(fewer.load_rdb(&rdb).is_err());
+        assert_eq!(fewer.db(0).keys(b"*"), ["kept"]);
+    }
+
+    #[test]
+    fn swap_and_flush() {
+        let dbs = Databases::new(3);
+        dbs.db(0).set("a", b"0".as_slice().into(), None);
+        dbs.swap(0, 2);
+        assert_eq!(dbs.db(0).db_size(), 0);
+        assert_eq!(dbs.db(2).keys(b"*"), ["a"]);
+        dbs.db(1).set("b", b"1".as_slice().into(), None);
+        dbs.flush(false);
+        assert_eq!(dbs.keyspace(), []);
+    }
+
+    #[test]
+    fn list_effects_come_by_database() {
+        let dbs = Databases::new(3);
+        dbs.set_expiry_mode(ExpiryMode::Drop);
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        dbs.db(2).set("x", b"1".as_slice().into(), Some(past));
+        dbs.db(1).set("y", b"1".as_slice().into(), Some(past));
+        assert_eq!(dbs.db(2).exists(&["x"]), 0);
+        assert_eq!(dbs.db(1).exists(&["y"]), 0);
+        let taken = dbs.take_list_effects();
+        let order: Vec<usize> = taken.iter().map(|(db, _)| *db).collect();
+        assert_eq!(order, [2, 1]);
+        assert!(dbs.take_list_effects().is_empty());
+    }
+}
