@@ -180,23 +180,34 @@ async fn watch(config: &Config) {
     }
 }
 
-/// Redis' `updateFailoverStatus`: give up, or force the handover, at the
-/// timeout, or hand over to a replica that has the whole stream. Return
-/// whether the wait for one is over.
+/// Redis' `updateFailoverStatus`: give up at the timeout, or force the
+/// handover then, or hand over to a replica that has the whole stream,
+/// either once the lists have settled. Return whether the wait is over.
 fn update(config: &Config) -> bool {
     let failover = &config.role.failover;
     if failover.state() != FailoverState::WaitForSync {
         return true;
     }
+    // An element popped for a `BLPOP` whose client has not taken it yet
+    // may still go back to its list, and list changes or expired keys'
+    // `DEL`s may not be propagated yet: once this server is a replica,
+    // its data would differ from the new leader's. So it hands over only once they have settled, which takes
+    // no longer than those clients take to run, as writes are paused.
+    let settled = config.dbs.lists_settled();
     if failover.end.get().is_some_and(|end| end <= Instant::now()) {
-        if failover.force.get() {
+        if !failover.force.get() {
+            abort(config, "Replica never caught up before timeout");
+        } else if settled {
             let (host, port) = failover.target.borrow().clone().unwrap_or_default();
             println!("FAILOVER to {host}:{port} time out exceeded, failing over.");
             hand_over(config, &host, port);
         } else {
-            abort(config, "Replica never caught up before timeout");
+            return false;
         }
         return true;
+    }
+    if !settled {
+        return false;
     }
     let target = failover.target.borrow().clone();
     let target = target.as_ref().map(|(host, port)| (host.as_str(), *port));

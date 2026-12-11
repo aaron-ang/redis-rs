@@ -210,6 +210,13 @@ impl Databases {
         taken
     }
 
+    /// Whether the lists of every database have settled (see
+    /// [`Store::lists_settled`]).
+    #[must_use]
+    pub fn lists_settled(&self) -> bool {
+        self.iter().all(Store::lists_settled)
+    }
+
     /// Whether the list changes not yet taken, in every database, put
     /// elements back and served no waiter (see
     /// [`Store::only_returns_pending`]).
