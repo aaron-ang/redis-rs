@@ -59,8 +59,17 @@ fn write_rdb(
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let written = (|| -> Result<()> {
+        // Created under the lock, so a kill either finds the file to
+        // remove or stops it being created.
+        let creating = RENAME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled.load(Ordering::Relaxed) {
+            bail!("Save cancelled");
+        }
         let mut file = File::create(temp)
             .with_context(|| format!("Opening {} to save the RDB", temp.display()))?;
+        drop(creating);
         file.write_all(rdb).context("Writing the RDB")?;
         file.sync_all().context("Fsyncing the RDB")?;
         let renaming = RENAME
@@ -234,16 +243,17 @@ impl Persistence {
     pub fn kill_bgsave(&self) {
         if let Some(bgsave) = self.running.borrow_mut().take() {
             // Under the lock, so a save is either renamed already, as a
-            // Redis child killed after its rename, or never is.
+            // Redis child killed after its rename, or never is, and its
+            // temporary file either exists to be removed or never will.
             let renaming = RENAME
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             bgsave.cancelled.store(true, Ordering::Relaxed);
-            drop(renaming);
-            self.last_bgsave_secs.set(unix_secs() - bgsave.started);
             // As Redis' `rdbRemoveTempFile`, so none is left if the server
             // exits before the save stops.
             let _ = fs::remove_file(&bgsave.temp);
+            drop(renaming);
+            self.last_bgsave_secs.set(unix_secs() - bgsave.started);
         }
     }
 

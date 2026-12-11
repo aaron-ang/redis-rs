@@ -886,8 +886,6 @@ async fn shutdown_refuses_while_the_aof_is_being_started() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn shutdown_refuses_after_the_aof_failed_to_start() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
     let leader_port = common::start_server(None);
@@ -899,12 +897,12 @@ async fn shutdown_refuses_after_the_aof_failed_to_start() {
     );
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "1").await;
-    // So the restart cannot write its base file.
+    // A file in the directory's place, so the restart cannot write its base
+    // file there, whatever the test's privileges.
     let aof_dir = dir.path().join("appendonlydir");
-    let set_mode = |mode| {
-        std::fs::set_permissions(&aof_dir, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    set_mode(0o500);
+    let moved = dir.path().join("moved");
+    std::fs::rename(&aof_dir, &moved).unwrap();
+    std::fs::write(&aof_dir, b"").unwrap();
     drop(guard);
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
     assert_eq!(
@@ -912,6 +910,7 @@ async fn shutdown_refuses_after_the_aof_failed_to_start() {
         err(SHUTDOWN_FAILED)
     );
     assert_eq!(replica.call(&["PING"]).await, simple("PONG"));
-    set_mode(0o700);
+    std::fs::remove_file(&aof_dir).unwrap();
+    std::fs::rename(&moved, &aof_dir).unwrap();
     shut_down(replica_port, &["NOW", "FORCE"]).await;
 }
