@@ -334,6 +334,63 @@ async fn client_reply_off_keeps_what_a_subscribe_in_exec_pushes() {
 }
 
 #[tokio::test]
+async fn client_reply_off_keeps_an_unsubscribe_in_exec_from_no_channel() {
+    // As Redis 8.12, which pushes the nil-channel reply.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["CLIENT", "REPLY", "OFF"],
+            &["MULTI"],
+            &["UNSUBSCRIBE"],
+            &["EXEC"],
+            &["CLIENT", "REPLY", "ON"],
+        ])
+        .await;
+    client
+        .expect_raw("*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n+OK\r\n")
+        .await;
+}
+
+#[tokio::test]
+async fn commands_in_exec_see_the_subscriptions_made_before_them() {
+    // As Redis 8.12, where `CLIENT INFO` shows the subscription made
+    // earlier in the same `EXEC`, and its end.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["CLIENT", "INFO"],
+            &["UNSUBSCRIBE", "a"],
+            &["CLIENT", "INFO"],
+        ])
+        .await;
+    assert_eq!(
+        client.replies(5).await,
+        vec![
+            ok(),
+            simple("QUEUED"),
+            simple("QUEUED"),
+            simple("QUEUED"),
+            simple("QUEUED")
+        ]
+    );
+    let Value::Array(replies) = client.call(&["EXEC"]).await else {
+        panic!("EXEC did not reply with an array");
+    };
+    let info = |reply: &Value| match reply {
+        Value::Bulk(info) => info.clone(),
+        other => panic!("CLIENT INFO replied {other:?}"),
+    };
+    let subscribed = info(&replies[1]);
+    assert!(subscribed.contains(" sub=1 "), "{subscribed}");
+    assert!(subscribed.contains(" flags=P"), "{subscribed}");
+    let unsubscribed = info(&replies[3]);
+    assert!(unsubscribed.contains(" sub=0 "), "{unsubscribed}");
+    assert!(!unsubscribed.contains(" flags=P"), "{unsubscribed}");
+}
+
+#[tokio::test]
 async fn replies_before_a_blocking_command_are_not_held_back() {
     let mut client = Client::connect(common::start_server(None)).await;
     client

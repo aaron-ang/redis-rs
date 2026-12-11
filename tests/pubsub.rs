@@ -129,6 +129,30 @@ async fn a_subscriber_that_does_not_read_is_closed_at_the_hard_limit() {
 }
 
 #[tokio::test]
+async fn messages_held_in_exec_count_toward_the_limit_of_a_new_subscription() {
+    // As Redis 8.12: the first message stays in the output across the
+    // subscriptions, so the second takes it past the 32 MiB hard limit,
+    // and the client is closed without the `EXEC` reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let payload = "x".repeat(20 * MIB);
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", &payload],
+            &["UNSUBSCRIBE", "a"],
+            &["SUBSCRIBE", "a"],
+            &["PUBLISH", "a", &payload],
+            &["EXEC"],
+        ])
+        .await;
+    // The `QUEUED` replies read with `EXEC` may go with it.
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 20 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
 async fn a_subscriber_that_reads_is_not_closed() {
     // More than the hard limit in all, read as it arrives.
     const COUNT: usize = 48;

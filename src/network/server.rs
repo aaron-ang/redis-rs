@@ -166,6 +166,7 @@ impl Response {
                     .into_iter()
                     .flat_map(|reply| match reply.pushed_only() {
                         Response::Many(values) => values,
+                        Response::Value(value) => vec![value],
                         _ => Vec::new(),
                     })
                     .collect(),
@@ -1332,6 +1333,11 @@ impl Server {
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let reply = Box::pin(self.execute(command, cmd)).await;
         self.client.count_commands(std::mem::take(&mut self.ran));
+        // So the commands after it in `EXEC` see the subscriptions it
+        // changed, as Redis' do.
+        if pubsub {
+            self.client.set_subscriptions(self.subscriptions());
+        }
         let reply = match reply {
             Response::Value(Value::Error(_)) => reply,
             reply if pubsub => Response::Pushed(Box::new(reply)),
@@ -2175,6 +2181,12 @@ impl Server {
                 Some(self.conn.unwritten_check()),
                 self.monitor.as_deref(),
             );
+            // The messages an earlier subscription in this `EXEC` let in
+            // still wait to go out, so they count toward this one's limit.
+            // A monitor's output, shared, counts them already.
+            if self.monitor.is_none() {
+                subscriber.hold(self.exec_messages.len());
+            }
             self.mode = ClientMode::Subscribed { subscriber };
         }
         let ClientMode::Subscribed { subscriber } = &mut self.mode else {

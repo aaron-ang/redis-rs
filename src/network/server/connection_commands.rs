@@ -517,16 +517,20 @@ impl Server {
         self.refused.is_none().then_some(may_replicate)
     }
 
+    /// The channels the client is subscribed to.
+    pub(super) fn subscriptions(&self) -> usize {
+        match &self.mode {
+            ClientMode::Subscribed { subscriber } => subscriber.channels().len(),
+            _ => 0,
+        }
+    }
+
     /// Bring what the registry shows of this client up to date after a
     /// command.
     pub(super) fn after_command(&mut self, command: Option<Command>) {
         let client = &self.client;
         client.end_command(std::mem::take(&mut self.ran));
-        let subscriptions = match &self.mode {
-            ClientMode::Subscribed { subscriber } => subscriber.channels().len(),
-            _ => 0,
-        };
-        client.set_subscriptions(subscriptions);
+        client.set_subscriptions(self.subscriptions());
         let multi = match &self.mode {
             ClientMode::Transaction {
                 queued_commands,

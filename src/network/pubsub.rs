@@ -295,6 +295,14 @@ impl Output {
         bytes
     }
 
+    /// Count `bytes` that an earlier output of the same client took into
+    /// the replies of the batch being run toward the limit, as if this one
+    /// had taken them, until [`Output::replies_written`].
+    pub fn hold(&self, bytes: usize) {
+        let held = &self.0.held;
+        held.set(held.get() + bytes);
+    }
+
     /// The replies of the batch, and the messages taken into them, have
     /// been handed to the connection.
     pub fn replies_written(&self) {
@@ -601,5 +609,27 @@ mod tests {
         pubsub.feed_monitors(&line);
         assert!(monitor.is_closed());
         assert!(subscriber.is_closed());
+    }
+
+    #[test]
+    fn bytes_held_from_an_earlier_subscription_count_toward_the_limit() {
+        let pubsub = Rc::new(PubSub::default());
+        let unwritten = Rc::new(Cell::new(0));
+        let first = subscriber(&pubsub, &unwritten);
+        let half = "x".repeat(HARD_LIMIT / 2 + 1);
+        assert_eq!(pubsub.publish("ch", &half), 1);
+        let held = first.take_all().len();
+        drop(first);
+        let second = subscriber(&pubsub, &unwritten);
+        second.hold(held);
+        assert_eq!(pubsub.publish("ch", &half), 1);
+        assert!(second.is_closed());
+        drop(second);
+        // Once the batch is written, they no longer count.
+        let third = subscriber(&pubsub, &unwritten);
+        third.hold(held);
+        third.replies_written();
+        assert_eq!(pubsub.publish("ch", &half), 1);
+        assert!(!third.is_closed());
     }
 }
