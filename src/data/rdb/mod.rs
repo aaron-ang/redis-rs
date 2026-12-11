@@ -17,7 +17,7 @@ pub(super) use save::save_dbs;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -125,12 +125,15 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
                     read_len(&mut r)?;
                 }
             }
+            // As in Redis, which reads both as signed, a time before 1970
+            // has passed, and a millisecond time of -1 is no expiry.
             EXPIRETIME_MS => {
-                expiry = Some(UNIX_EPOCH + Duration::from_millis(r.read_u64::<LittleEndian>()?));
+                let ms = r.read_i64::<LittleEndian>()?;
+                expiry = (ms != -1).then(|| unix_time(Duration::from_millis, ms));
             }
             EXPIRETIME => {
-                let secs = r.read_u32::<LittleEndian>()?;
-                expiry = Some(UNIX_EPOCH + Duration::from_secs(secs.into()));
+                let secs = r.read_i32::<LittleEndian>()?;
+                expiry = Some(unix_time(Duration::from_secs, secs.into()));
             }
             // Eviction hints, which apply to the next key.
             IDLE => drop(read_len(&mut r)?),
@@ -162,6 +165,13 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
             }
         }
     }
+}
+
+/// The time `n` units after 1970, where `unit` makes a `Duration` of them.
+/// A negative `n` gives 1970 itself, which an `Entry` holds as a time that
+/// has passed.
+fn unix_time(unit: fn(u64) -> Duration, n: i64) -> SystemTime {
+    u64::try_from(n).map_or(UNIX_EPOCH, |n| UNIX_EPOCH + unit(n))
 }
 
 fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
@@ -403,6 +413,45 @@ mod tests {
         .concat();
         let entries = load(&rdb[..]).unwrap();
         assert_eq!(entries.keys().collect::<Vec<_>>(), ["s"]);
+    }
+
+    /// As Redis' `rdbLoadMillisecondTime` and `rdbLoadTime`, expiry times
+    /// are signed. A negative one has passed, so the key counts as expired,
+    /// except a millisecond time of -1, which Redis holds as no expiry.
+    #[test]
+    fn expiry_times_are_signed() {
+        let key = |name: u8| [TYPE_STRING, 1, name, 1, b'v'];
+        let rdb = [
+            &b"REDIS0011"[..],
+            &[SELECTDB, 0],
+            &[EXPIRETIME_MS],
+            &(1u64 << 63).to_le_bytes(),
+            &key(b'a'),
+            &[EXPIRETIME_MS],
+            &u64::MAX.to_le_bytes(),
+            &key(b'b'),
+            &[EXPIRETIME],
+            &u32::MAX.to_le_bytes(),
+            &key(b'c'),
+            &[EXPIRETIME_MS],
+            &i64::MAX.to_le_bytes(),
+            &key(b'd'),
+            &[EOF],
+            &[0; 8],
+        ]
+        .concat();
+        let entries = load(&rdb[..]).unwrap();
+        let expiry = |key: &str| entries[key].expiry.map(std::num::NonZeroU64::get);
+        assert_eq!(expiry("a"), Some(1));
+        assert_eq!(expiry("b"), None);
+        assert_eq!(expiry("c"), Some(1));
+        assert_eq!(expiry("d"), Some(i64::MAX.unsigned_abs()));
+        // `a` and `c` count as expired, so reads skip them.
+        let store = crate::Store::default();
+        store.load_rdb(&rdb).unwrap();
+        let mut keys = store.keys(b"*");
+        keys.sort();
+        assert_eq!(keys, ["b", "d"]);
     }
 
     /// Written by redis-server 8.12; see `tests/fixtures/make-all-types-rdb.sh`.
