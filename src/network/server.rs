@@ -27,7 +27,7 @@ use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
-use super::aof::AppendFsync;
+use super::aof::{AofWriter, AppendFsync};
 use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
@@ -539,6 +539,15 @@ impl Server {
         }
 
         self.check_writable(command)?;
+        // With `appendfsync always`, a read is refused while the AOF is
+        // failing with frames it holds back, without retrying it: reads do
+        // no AOF I/O while it fails.
+        let aof_read = self.aof_always().is_some() && command.spec().has_flag("readonly");
+        if aof_read {
+            if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+                bail!(e);
+            }
+        }
 
         // What to send to replicas and the AOF: the request as received, by default.
         let mut propagate = command
@@ -739,30 +748,31 @@ impl Server {
         .await;
 
         self.propagate(propagate.as_deref().filter(|_| response.is_ok()));
-        // On a replica with `appendfsync always`, what the leader's
-        // commands appended must be written before a read sees it, as
-        // Redis writes `aof_buf` before any reply, and exits if it cannot.
-        // Here the reply is `MISCONF` instead, while the bytes stay
-        // buffered and retried. Leaders' reads do not wait: a write's own
-        // reply is the error there (see `release_replies`).
-        if self.config.role != ReplicaType::Leader
-            && command.spec().has_flag("readonly")
-            && self
-                .config
-                .aof
-                .as_ref()
-                .is_some_and(|aof| aof.fsync() == AppendFsync::Always)
-        {
+        // With `appendfsync always`, what writes appended, this client's
+        // or another's, or on a replica the leader's, must be written before
+        // a read's reply shows it, as Redis writes `aof_buf` before any
+        // reply, and exits if it cannot. Here the reply is `MISCONF`
+        // instead, while the bytes stay buffered and retried.
+        if aof_read {
             self.await_logged_writes();
         }
         response
+    }
+
+    /// The AOF, if it is fsynced always: the only policy under which reads
+    /// and the replicas' streams wait for it.
+    fn aof_always(&self) -> Option<&AofWriter> {
+        self.config
+            .aof
+            .as_deref()
+            .filter(|aof| aof.fsync() == AppendFsync::Always)
     }
 
     /// Make the reply wait for every write appended to the AOF so far, and
     /// be the error if writing them fails, as if this command wrote. For
     /// the reply of a duplicate `XADD`, which appends nothing but names an
     /// entry an earlier write appended, perhaps in this same batch, and
-    /// for reads on a replica with `appendfsync always` (see `process`).
+    /// for reads with `appendfsync always` (see `process`).
     fn await_logged_writes(&mut self) {
         if let Some(aof) = &self.config.aof {
             self.log.aof_owed = self.log.aof_owed.max(aof.appended());
@@ -1215,7 +1225,9 @@ impl Server {
                 self.conn.abort();
                 return Err(e);
             }
-            let result = hub.run_replica(&mut self.conn, id, feed).await;
+            let result = hub
+                .run_replica(&mut self.conn, id, feed, self.config.aof.as_deref())
+                .await;
             self.conn.abort();
             return result;
         }
@@ -1239,7 +1251,9 @@ impl Server {
             self.conn.abort();
             return Err(e);
         }
-        let result = hub.run_replica(&mut self.conn, id, feed).await;
+        let result = hub
+            .run_replica(&mut self.conn, id, feed, self.config.aof.as_deref())
+            .await;
         // It returns once the replica closes, fails, or is dropped by the
         // hub, which ends its feed without an error: none needs the rest.
         self.conn.abort();
@@ -1269,12 +1283,27 @@ impl Server {
             let period = SNAPSHOT_KEEPALIVE.min(hub.timeout() / 4);
             let mut keepalive =
                 tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            loop {
+            let rdb = loop {
                 tokio::select! {
                     rdb = &mut rdb => break rdb?,
                     _ = keepalive.tick() => hub.write_to_replica(&mut writer, b"\n").await?,
                 }
+            };
+            // With `appendfsync always`, the snapshot must not carry a
+            // write the AOF lacks, as the stream after it must not (see
+            // `ReplicationHub::run_replica`). Every write it holds was
+            // appended before it was taken.
+            if let Some(aof) = self.config.aof.as_deref() {
+                let written = aof.until_written();
+                tokio::pin!(written);
+                loop {
+                    tokio::select! {
+                        () = &mut written => break,
+                        _ = keepalive.tick() => hub.write_to_replica(&mut writer, b"\n").await?,
+                    }
+                }
             }
+            rdb
         };
         let header = format!("${}\r\n", rdb.len());
         hub.write_to_replica(&mut writer, header.as_bytes()).await?;
@@ -2632,7 +2661,8 @@ struct Log {
     /// must be flushed before the replies that follow it go out. Zero once
     /// a flush has tried, so a failure is reported once, not retried by
     /// each later batch, unless that batch owes the bytes again, as a
-    /// read on a replica with `appendfsync always` does.
+    /// read with `appendfsync always` does once the AOF is no longer
+    /// failing (while it fails, reads are refused without a flush).
     aof_owed: u64,
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.

@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
+use tokio::sync::Notify;
 
 use crate::data::{ExpiryMode, Snapshot, Store};
 use crate::types::{Command, RedisError};
@@ -80,6 +81,9 @@ pub struct AofWriter {
     /// Why the last write failed, while it keeps failing. Writes are
     /// refused with `MISCONF` meanwhile, as Redis does.
     error: RefCell<Option<String>>,
+    /// Wakes [`until_written`](Self::until_written) callers whenever every
+    /// frame appended so far is written.
+    written: Notify,
     fsync: AppendFsync,
     /// Set by each write and cleared by the `everysec` thread before it
     /// fsyncs. The thread exits once the writer drops this, so replacing
@@ -258,6 +262,7 @@ impl AofWriter {
         };
         self.pending.borrow_mut().clear();
         self.done.set(self.appended.get());
+        self.written.notify_waiters();
         *self.file.borrow_mut() = sink;
         *self.dirty.borrow_mut() = dirty;
         *self.error.borrow_mut() = None;
@@ -359,6 +364,7 @@ impl AofWriter {
             appended: Cell::new(0),
             done: Cell::new(0),
             error: RefCell::default(),
+            written: Notify::default(),
             fsync,
             dirty: RefCell::new(dirty),
             files: None,
@@ -411,12 +417,13 @@ impl AofWriter {
     /// writing every buffered byte if they are not yet. Call it before
     /// sending the replies of the commands that appended them. With
     /// nothing owed, it does no I/O, even while the AOF is failing: then
-    /// only writes, the retry timer, and on a replica with `always` its
-    /// acknowledgements and reads, pay for retries. Bytes that cannot
-    /// be written stay buffered, and are retried by the next flush and by
-    /// [`check`](Self::check). After a failed fsync, which leaves nothing
-    /// buffered, a frame written but not fsynced is still owed, so the
-    /// fsync is retried.
+    /// only writes, the retry timer, and with `always` a replica's
+    /// acknowledgements and the streams to replicas (see
+    /// [`until_written`](Self::until_written)), pay for retries. Bytes
+    /// that cannot be written stay buffered, and are retried by the next
+    /// flush and by [`check`](Self::check). After a failed fsync, which
+    /// leaves nothing buffered, a frame written but not fsynced is still
+    /// owed, so the fsync is retried.
     ///
     /// # Errors
     /// Returns a `MISCONF` error only with `appendfsync always`, when the
@@ -463,8 +470,44 @@ impl AofWriter {
         let result = self.finish_write(&mut **file, written, result);
         if result.is_ok() {
             self.done.set(self.appended.get());
+            self.written.notify_waiters();
         }
         result
+    }
+
+    /// With `appendfsync always`, the `MISCONF` error while the AOF cannot
+    /// be written and holds back frames already appended: a read must not
+    /// show what they changed, as Redis exits rather than reply. It does
+    /// no I/O: writes, flushes and the retry timer pay for retries.
+    #[must_use]
+    pub fn unwritten_error(&self) -> Option<RedisError> {
+        if self.fsync != AppendFsync::Always || self.is_written(self.appended()) {
+            return None;
+        }
+        let message = self.error.borrow().clone()?;
+        Some(RedisError::AofWrite(message))
+    }
+
+    /// With `appendfsync always`, complete once every frame appended so
+    /// far is written and fsynced, writing them if they are not yet. While
+    /// that fails, wait for a retry, by a later flush or the retry timer,
+    /// to succeed. With the other policies, complete at once, as nothing
+    /// waits on the disk there.
+    pub async fn until_written(&self) {
+        if self.fsync != AppendFsync::Always {
+            return;
+        }
+        loop {
+            // Registered before the flush, so a retry that succeeds right
+            // after it still wakes this.
+            let notified = self.written.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.flush().is_ok() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Fsync after a write as configured, and record whether the AOF is
