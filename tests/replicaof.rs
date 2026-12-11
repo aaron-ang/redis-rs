@@ -1,0 +1,686 @@
+//! `REPLICAOF`, `SLAVEOF` and `SYNC` at runtime: a leader that becomes a
+//! replica, a replica promoted with `REPLICAOF NO ONE`, and the replicas
+//! of both.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
+use redis_rs::{AofWriter, AppendFsync};
+use tokio::time::sleep;
+
+const READONLY: &str = "READONLY You can't write against a read only replica.";
+const UNBLOCKED: &str =
+    "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
+
+/// The `INFO replication` of the server `client` is connected to.
+async fn info(client: &mut Client) -> String {
+    let Value::Bulk(info) = client.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    info
+}
+
+/// Read `field` from `INFO`.
+async fn info_field(client: &mut Client, field: &str) -> String {
+    let info = info(client).await;
+    let prefix = format!("{field}:");
+    let line = info.lines().find_map(|l| l.strip_prefix(&prefix));
+    line.unwrap_or_else(|| panic!("{field} in INFO: {info}"))
+        .to_owned()
+}
+
+/// Poll until `INFO` reports `field` as `value`.
+async fn wait_for_field(client: &mut Client, field: &str, value: &str) {
+    for _ in 0..250 {
+        if info_field(client, field).await == value {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{field} never became {value}: {}", info(client).await);
+}
+
+/// Poll until `key` has `value`, so tests do not race the stream.
+async fn wait_for_value(client: &mut Client, key: &str, value: &Value) {
+    for _ in 0..250 {
+        if client.call(&["GET", key]).await == *value {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{key} never became {value:?}");
+}
+
+/// Make the server `client` is connected to a replica of the one on `port`,
+/// and wait until its link is up.
+/// The IDs of the replica connections `client` serves.
+async fn replica_ids(client: &mut Client) -> Vec<String> {
+    let Value::Bulk(list) = client.call(&["CLIENT", "LIST", "TYPE", "replica"]).await else {
+        panic!("CLIENT LIST did not reply a bulk string");
+    };
+    list.lines()
+        .filter_map(|line| line.split(' ').next())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn replicate(client: &mut Client, port: u16) {
+    let port = port.to_string();
+    assert_eq!(client.call(&["REPLICAOF", "127.0.0.1", &port]).await, ok());
+    wait_for_field(client, "master_link_status", "up").await;
+}
+
+#[tokio::test]
+async fn replicaof_makes_a_leader_replicate_and_no_one_promotes_it() {
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "from_leader", "1"]).await, ok());
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    assert_eq!(server.call(&["SET", "own", "1"]).await, ok());
+    let own_replid = info_field(&mut server, "master_replid").await;
+    assert_eq!(
+        info_field(&mut server, "master_replid2").await,
+        "0".repeat(40)
+    );
+    assert_eq!(info_field(&mut server, "second_repl_offset").await, "-1");
+
+    let leader_port_text = leader_port.to_string();
+    assert_eq!(
+        server
+            .call(&["REPLICAOF", "127.0.0.1", &leader_port_text])
+            .await,
+        ok()
+    );
+    // At once a replica, with its own ID until it syncs.
+    assert_eq!(info_field(&mut server, "role").await, "slave");
+    assert_eq!(info_field(&mut server, "master_host").await, "127.0.0.1");
+    assert_eq!(
+        info_field(&mut server, "master_port").await,
+        leader_port_text
+    );
+    assert_eq!(server.call(&["SET", "k", "v"]).await, err(READONLY));
+    wait_for_field(&mut server, "master_link_status", "up").await;
+
+    // The leader's snapshot replaced its own data.
+    assert_eq!(server.call(&["GET", "own"]).await, Value::Null);
+    assert_eq!(server.call(&["GET", "from_leader"]).await, bulk("1"));
+    assert_eq!(leader.call(&["SET", "later", "2"]).await, ok());
+    wait_for_value(&mut server, "later", &bulk("2")).await;
+    let leader_replid = info_field(&mut leader, "master_replid").await;
+    assert_ne!(leader_replid, own_replid);
+    assert_eq!(
+        info_field(&mut server, "master_replid").await,
+        leader_replid
+    );
+
+    let offset: u64 = info_field(&mut server, "master_repl_offset")
+        .await
+        .parse()
+        .unwrap();
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(info_field(&mut server, "role").await, "master");
+    assert!(!info(&mut server).await.contains("master_host:"));
+    // The leader's ID stays valid up to the offset reached, so its other
+    // replicas may continue from this one.
+    let replid = info_field(&mut server, "master_replid").await;
+    assert_ne!(replid, leader_replid);
+    assert_eq!(
+        info_field(&mut server, "master_replid2").await,
+        leader_replid
+    );
+    assert_eq!(
+        info_field(&mut server, "second_repl_offset").await,
+        (offset + 1).to_string()
+    );
+    // It keeps the data it had and takes writes again.
+    assert_eq!(server.call(&["GET", "later"]).await, bulk("2"));
+    assert_eq!(server.call(&["SET", "k", "v"]).await, ok());
+    // Its link to the leader is closed, so nothing written there after
+    // can reach it.
+    wait_for_field(&mut leader, "connected_slaves", "0").await;
+    assert_eq!(leader.call(&["SET", "after", "3"]).await, ok());
+    assert_eq!(server.call(&["GET", "after"]).await, Value::Null);
+    // Promoting a leader does nothing.
+    assert_eq!(server.call(&["SLAVEOF", "no", "one"]).await, ok());
+    assert_eq!(info_field(&mut server, "master_replid").await, replid);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn replicaof_the_same_leader_again_changes_nothing() {
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    replicate(&mut server, leader_port).await;
+
+    let ids = replica_ids(&mut leader).await;
+    let port_text = leader_port.to_string();
+    assert_eq!(
+        server.call(&["SLAVEOF", "127.0.0.1", &port_text]).await,
+        simple("OK Already connected to specified master")
+    );
+    // The link was kept: a write still arrives, and the leader saw no new
+    // replica connection before sending it.
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
+    wait_for_value(&mut server, "after", &bulk("1")).await;
+    assert_eq!(replica_ids(&mut leader).await, ids);
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn replicaof_checks_its_arguments() {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    for command in ["REPLICAOF", "SLAVEOF"] {
+        let name = command.to_lowercase();
+        assert_eq!(
+            client.call(&[command, "host"]).await,
+            err(&format!(
+                "ERR wrong number of arguments for '{name}' command"
+            ))
+        );
+        for port in ["abc", "70000", "-1", "1.5"] {
+            assert_eq!(
+                client.call(&[command, "127.0.0.1", port]).await,
+                err("ERR Invalid master port")
+            );
+        }
+    }
+    assert_eq!(info_field(&mut client, "role").await, "master");
+    assert_eq!(
+        client.call(&["SYNC", "x"]).await,
+        err("ERR wrong number of arguments for 'sync' command")
+    );
+    client.finish().await;
+}
+
+/// A replica promoted with `REPLICAOF NO ONE` lets its old leader, made
+/// its replica, continue from where it was, as Redis' `replid2` does, and
+/// back again, so neither takes a snapshot after the first sync.
+#[tokio::test]
+async fn a_leader_and_its_replica_swap_roles_without_a_resync() {
+    let a_port = common::start_server(None);
+    let b_port = common::start_server(Some(a_port));
+    let mut a = Client::connect(a_port).await;
+    let mut b = Client::connect(b_port).await;
+    assert_eq!(a.call(&["SET", "k1", "a"]).await, ok());
+    wait_for_value(&mut b, "k1", &bulk("a")).await;
+    assert_eq!(a.call(&["WAIT", "1", "5000"]).await, int(1));
+
+    assert_eq!(b.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(b.call(&["SET", "k2", "b"]).await, ok());
+    replicate(&mut a, b_port).await;
+    wait_for_value(&mut a, "k2", &bulk("b")).await;
+    assert_eq!(a.call(&["GET", "k1"]).await, bulk("a"));
+    assert_eq!(a.call(&["SET", "k", "v"]).await, err(READONLY));
+    assert_eq!(info_field(&mut b, "rdb_saves").await, "0");
+    assert_eq!(info_field(&mut b, "connected_slaves").await, "1");
+    assert_eq!(b.call(&["WAIT", "1", "5000"]).await, int(1));
+
+    assert_eq!(a.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(a.call(&["SET", "k3", "a"]).await, ok());
+    replicate(&mut b, a_port).await;
+    wait_for_value(&mut b, "k3", &bulk("a")).await;
+    assert_eq!(b.call(&["GET", "k2"]).await, bulk("b"));
+    // Only B's first sync took a snapshot.
+    assert_eq!(info_field(&mut a, "rdb_saves").await, "1");
+    assert_eq!(info_field(&mut b, "rdb_saves").await, "0");
+    a.finish().await;
+    b.finish().await;
+}
+
+/// A replica of a replica follows it through its promotion, continuing
+/// rather than resyncing, and resyncs once it follows a leader again
+/// whose stream it does not share.
+#[tokio::test]
+async fn a_chained_replica_follows_its_leader_through_role_changes() {
+    let a_port = common::start_server(None);
+    let b_port = common::start_server(Some(a_port));
+    let c_port = common::start_server(Some(b_port));
+    let mut a = Client::connect(a_port).await;
+    let mut b = Client::connect(b_port).await;
+    let mut c = Client::connect(c_port).await;
+    assert_eq!(a.call(&["SET", "k1", "a"]).await, ok());
+    wait_for_value(&mut c, "k1", &bulk("a")).await;
+    let saves = info_field(&mut b, "rdb_saves").await;
+
+    assert_eq!(b.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(b.call(&["SET", "k2", "b"]).await, ok());
+    wait_for_value(&mut c, "k2", &bulk("b")).await;
+    // C continued under B's old ID rather than taking a snapshot.
+    assert_eq!(info_field(&mut b, "rdb_saves").await, saves);
+    let b_replid = info_field(&mut b, "master_replid").await;
+    wait_for_field(&mut c, "master_replid", &b_replid).await;
+
+    // A has written meanwhile, so B resyncs, and so does C, from B.
+    assert_eq!(a.call(&["SET", "k3", "a"]).await, ok());
+    replicate(&mut b, a_port).await;
+    wait_for_value(&mut c, "k3", &bulk("a")).await;
+    wait_for_value(&mut c, "k2", &Value::Null).await;
+    assert_eq!(c.call(&["GET", "k1"]).await, bulk("a"));
+    a.finish().await;
+    b.finish().await;
+    c.finish().await;
+}
+
+/// With the AOF on, a leader made a replica restarts its AOF from the
+/// snapshot it loads, and once promoted logs its own writes after its
+/// leader's, so the AOF loads to the dataset it has.
+#[tokio::test]
+async fn the_aof_follows_the_dataset_through_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "from_leader", "1"]).await, ok());
+    let aof_dir = dir.path().to_owned();
+    let port = common::start_server_with_aof(move || {
+        let (aof, _) = AofWriter::setup(
+            &aof_dir,
+            "appendonlydir",
+            "appendonly.aof",
+            AppendFsync::Always,
+        )
+        .unwrap();
+        aof
+    });
+    let mut server = Client::connect(port).await;
+    assert_eq!(server.call(&["SET", "own", "1"]).await, ok());
+
+    replicate(&mut server, leader_port).await;
+    assert_eq!(leader.call(&["RPUSH", "list", "a", "b"]).await, int(2));
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    wait_for_field(&mut server, "aof_rewrite_in_progress", "0").await;
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(server.call(&["SET", "promoted", "1"]).await, ok());
+    assert_eq!(server.call(&["DEL", "from_leader"]).await, int(1));
+
+    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let mut restarted = Client::connect(restarted).await;
+    assert_eq!(restarted.call(&["GET", "own"]).await, Value::Null);
+    assert_eq!(restarted.call(&["GET", "from_leader"]).await, Value::Null);
+    assert_eq!(restarted.call(&["GET", "promoted"]).await, bulk("1"));
+    assert_eq!(
+        restarted.call(&["LRANGE", "list", "0", "-1"]).await,
+        array(vec![bulk("a"), bulk("b")])
+    );
+    restarted.finish().await;
+    server.finish().await;
+}
+
+/// A replica promoted while its AOF restarts from its leader's snapshot
+/// logs its own writes after the snapshot, so the AOF, once restarted,
+/// loads to the dataset it has.
+#[tokio::test]
+// The lock is what holds up the restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_replica_promoted_during_its_aof_restart_keeps_its_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "from_leader", "1"]).await, ok());
+    let hold = Arc::new(Mutex::new(()));
+    let restart_held = hold.lock().unwrap();
+    let port = common::start_replica_with_aof_restart_held(
+        leader_port,
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let mut server = Client::connect(port).await;
+    wait_for_field(&mut server, "master_link_status", "up").await;
+    assert_eq!(
+        info_field(&mut server, "aof_rewrite_in_progress").await,
+        "1"
+    );
+    assert_eq!(leader.call(&["SET", "streamed", "1"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(server.call(&["SET", "promoted", "1"]).await, ok());
+    drop(restart_held);
+    wait_for_field(&mut server, "aof_rewrite_in_progress", "0").await;
+
+    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let mut restarted = Client::connect(restarted).await;
+    for key in ["from_leader", "streamed", "promoted"] {
+        assert_eq!(restarted.call(&["GET", key]).await, bulk("1"), "{key}");
+    }
+    restarted.finish().await;
+    server.finish().await;
+}
+
+/// A replica whose AOF could not restart from its leader's snapshot still
+/// holds the old dataset in its AOF. Once promoted, no resync will restart
+/// it, so the leader restarts it from its dataset as soon as it can, as
+/// Redis retries `restartAOFAfterSYNC`.
+#[tokio::test]
+async fn a_promoted_replica_restarts_an_aof_left_on_the_old_dataset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "from_leader", "1"]).await, ok());
+    let aof_dir = dir.path().to_owned();
+    let port = common::start_server_with_aof(move || {
+        let (aof, _) = AofWriter::setup(
+            &aof_dir,
+            "appendonlydir",
+            "appendonly.aof",
+            AppendFsync::Always,
+        )
+        .unwrap();
+        aof
+    });
+    let mut server = Client::connect(port).await;
+    assert_eq!(server.call(&["SET", "own", "1"]).await, ok());
+
+    // No new AOF file can be made, so the restart after the sync fails.
+    let files = dir.path().join("appendonlydir");
+    let set_mode = |mode| std::fs::set_permissions(&files, PermissionsExt::from_mode(mode));
+    set_mode(0o555).unwrap();
+    if std::fs::File::create(files.join("probe")).is_ok() {
+        // Permissions bind no one here, as for root.
+        set_mode(0o755).unwrap();
+        return;
+    }
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    wait_for_value(&mut server, "from_leader", &bulk("1")).await;
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(server.call(&["SET", "promoted", "1"]).await, ok());
+    set_mode(0o755).unwrap();
+
+    // The restart writes a base file, which the AOF had none of.
+    let has_base = || {
+        std::fs::read_dir(&files).unwrap().any(|f| {
+            f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".base.rdb")
+        })
+    };
+    for _ in 0..250 {
+        if has_base() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(has_base(), "the AOF never restarted");
+    wait_for_field(&mut server, "aof_rewrite_in_progress", "0").await;
+    assert_eq!(server.call(&["SET", "after", "1"]).await, ok());
+
+    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let mut restarted = Client::connect(restarted).await;
+    assert_eq!(restarted.call(&["GET", "own"]).await, Value::Null);
+    for key in ["from_leader", "promoted", "after"] {
+        assert_eq!(restarted.call(&["GET", key]).await, bulk("1"), "{key}");
+    }
+    restarted.finish().await;
+    server.finish().await;
+}
+
+/// A leader whose AOF still holds a dataset a full resync replaced does not
+/// offer to continue its stream when it becomes a replica: the full resync
+/// it takes instead restarts its AOF.
+#[tokio::test]
+async fn a_leader_with_a_stale_aof_resyncs_in_full_as_a_replica() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "from_leader", "1"]).await, ok());
+    let aof_dir = dir.path().to_owned();
+    let port = common::start_server_with_aof(move || {
+        let (aof, _) = AofWriter::setup(
+            &aof_dir,
+            "appendonlydir",
+            "appendonly.aof",
+            AppendFsync::Always,
+        )
+        .unwrap();
+        aof
+    });
+    let mut server = Client::connect(port).await;
+
+    assert_eq!(server.call(&["SET", "own", "1"]).await, ok());
+
+    // No new AOF file can be made, so the restart after the sync fails,
+    // and keeps failing once the server is promoted.
+    let files = dir.path().join("appendonlydir");
+    let set_mode = |mode| std::fs::set_permissions(&files, PermissionsExt::from_mode(mode));
+    set_mode(0o555).unwrap();
+    if std::fs::File::create(files.join("probe")).is_ok() {
+        // Permissions bind no one here, as for root.
+        set_mode(0o755).unwrap();
+        return;
+    }
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    wait_for_value(&mut server, "from_leader", &bulk("1")).await;
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(server.call(&["SET", "promoted", "1"]).await, ok());
+
+    // Its replica, promoted, could continue its stream.
+    let other_port = common::start_server(None);
+    let mut other = Client::connect(other_port).await;
+    replicate(&mut other, port).await;
+    wait_for_value(&mut other, "promoted", &bulk("1")).await;
+    assert_eq!(other.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    let other_port = other_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &other_port]).await,
+        ok()
+    );
+    set_mode(0o755).unwrap();
+
+    // The full resync restarts the AOF, which writes a base file.
+    let has_base = || {
+        std::fs::read_dir(&files).unwrap().any(|f| {
+            f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".base.rdb")
+        })
+    };
+    for _ in 0..250 {
+        if has_base() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(has_base(), "the AOF never restarted");
+    wait_for_field(&mut server, "aof_rewrite_in_progress", "0").await;
+
+    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let mut restarted = Client::connect(restarted).await;
+    for key in ["from_leader", "promoted"] {
+        assert_eq!(restarted.call(&["GET", key]).await, bulk("1"), "{key}");
+    }
+    restarted.finish().await;
+    server.finish().await;
+}
+
+/// Clients blocked on a leader that becomes a replica are unblocked with
+/// an error, as Redis' `disconnectAllBlockedClients` does.
+#[tokio::test]
+async fn blocked_clients_are_unblocked_when_a_leader_becomes_a_replica() {
+    let leader_port = common::start_server(None);
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    let mut blocked = Vec::new();
+    for command in [
+        &["BLPOP", "list", "0"][..],
+        &["WAIT", "1", "0"],
+        &["XREAD", "BLOCK", "0", "STREAMS", "s", "$"],
+    ] {
+        let mut client = Client::connect(port).await;
+        let id = client.id().await;
+        client.send(command).await;
+        server.wait_until_blocked(id).await;
+        blocked.push(client);
+    }
+
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    for mut client in blocked {
+        assert_eq!(client.reply().await, err(UNBLOCKED));
+        client.finish().await;
+    }
+    server.finish().await;
+}
+
+/// A transaction that writes, queued on a leader that has since become a
+/// replica, is discarded at `EXEC`, as is a write held by a pause.
+#[tokio::test]
+async fn writes_queued_before_demotion_are_refused() {
+    let leader_port = common::start_server(None);
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    let mut queued = Client::connect(port).await;
+    assert_eq!(queued.call(&["MULTI"]).await, ok());
+    assert_eq!(queued.call(&["SET", "q", "1"]).await, simple("QUEUED"));
+    assert_eq!(
+        server.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await,
+        ok()
+    );
+    let mut paused = Client::connect(port).await;
+    let id = paused.id().await;
+    paused.send(&["SET", "p", "1"]).await;
+    server.wait_until_blocked(id).await;
+
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    assert_eq!(server.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    assert_eq!(paused.reply().await, err(READONLY));
+    assert_eq!(
+        queued.call(&["EXEC"]).await,
+        err(&format!(
+            "EXECABORT Transaction discarded because of: {READONLY}"
+        ))
+    );
+    paused.finish().await;
+    queued.finish().await;
+    server.finish().await;
+}
+
+/// Expired keys stay, hidden, on a replica until its leader deletes them,
+/// and a promoted replica deletes them itself, once any pause in effect
+/// ends: a pause that ends on a replica must not start deleting them.
+#[tokio::test]
+async fn expiry_follows_the_role_through_pauses() {
+    let leader_port = common::start_server(None);
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    assert_eq!(
+        server.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await,
+        ok()
+    );
+    replicate(&mut server, leader_port).await;
+    assert_eq!(server.call(&["CLIENT", "UNPAUSE"]).await, ok());
+
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "k", "v", "PX", "100"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    // The leader holds the key too, so it sends no `DEL` meanwhile.
+    assert_eq!(
+        leader.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await,
+        ok()
+    );
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.call(&["GET", "k"]).await, Value::Null);
+    assert_eq!(server.call(&["DBSIZE"]).await, int(1));
+
+    // Promoted while paused, it holds expired keys until the pause ends.
+    assert_eq!(
+        server.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await,
+        ok()
+    );
+    assert_eq!(server.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(server.call(&["GET", "k"]).await, Value::Null);
+    assert_eq!(server.call(&["DBSIZE"]).await, int(1));
+    assert_eq!(server.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    assert_eq!(server.call(&["GET", "k"]).await, Value::Null);
+    assert_eq!(server.call(&["DBSIZE"]).await, int(0));
+    assert_eq!(leader.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    server.finish().await;
+}
+
+/// `SYNC`, the replication protocol before `PSYNC`: the snapshot comes
+/// without a `FULLRESYNC` line, then the stream. The replica never
+/// acknowledges, so it is not dropped for keeping silent.
+#[tokio::test]
+async fn sync_streams_a_snapshot_and_the_writes_after_it() {
+    let leader_port = common::start_server_with_repl_timeout(Duration::from_millis(300));
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+
+    let mut replica = Client::connect(leader_port).await;
+    replica.send(&["SYNC"]).await;
+    let header = replica.read_until(b"\r\n").await;
+    let header = String::from_utf8(header).unwrap();
+    let len: usize = header
+        .trim_start_matches('\n')
+        .strip_prefix('$')
+        .and_then(|h| h.strip_suffix("\r\n"))
+        .unwrap_or_else(|| panic!("a bulk header: {header:?}"))
+        .parse()
+        .unwrap();
+    let rdb = replica.read_exact(len).await;
+    assert!(rdb.starts_with(b"REDIS"));
+
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(info_field(&mut leader, "connected_slaves").await, "1");
+    assert_eq!(leader.call(&["SET", "k2", "v2"]).await, ok());
+    let mut expected = encode(&["SELECT", "0"]);
+    expected.extend(encode(&["SET", "k2", "v2"]));
+    replica.read_until(&expected).await;
+    // It never acknowledges, so `WAIT` does not count it.
+    assert_eq!(leader.call(&["WAIT", "1", "100"]).await, int(0));
+    leader.finish().await;
+}
+
+#[tokio::test]
+async fn sync_is_refused_inside_multi_and_without_a_link() {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(
+        client.call(&["SYNC"]).await,
+        err("ERR Command not allowed inside a transaction")
+    );
+    assert_eq!(client.call(&["DISCARD"]).await, ok());
+
+    // A replica whose leader never answers: the listener stays bound,
+    // so no other server can take its port, but accepts nobody.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = listener.local_addr().unwrap().port().to_string();
+    assert_eq!(
+        client.call(&["REPLICAOF", "127.0.0.1", &nowhere]).await,
+        ok()
+    );
+    assert_eq!(
+        client.call(&["SYNC"]).await,
+        err("NOMASTERLINK Can't SYNC while not connected with my master")
+    );
+    client.finish().await;
+    drop(listener);
+}

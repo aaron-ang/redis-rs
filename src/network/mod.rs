@@ -15,15 +15,16 @@ mod replication;
 pub(crate) mod reply;
 pub(crate) mod request;
 pub(crate) mod resp;
+mod role;
 mod server;
 mod sort;
 
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
 pub use clients::Clients;
 pub use connection::InputLimits;
-pub use follower::Follower;
 pub use io_threads::command_runtime;
 pub use pubsub::PubSub;
 pub use replication::{ReplicaType, ReplicationHub};
 pub use request::Request;
+pub use role::{start_following, Role};
 pub use server::{serve, Server};

@@ -20,7 +20,7 @@ use super::io_threads::{clock, ClientConn, ConnWriter};
 use super::output_limit::OutputLimit;
 use super::request::Request;
 
-#[derive(Clone, PartialEq, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 pub enum ReplicaType {
     #[strum(serialize = "master")]
     Leader,
@@ -487,7 +487,8 @@ impl ReplicationHub {
     /// replica can tell an idle leader from a dead link. The `PING` goes
     /// into the stream and counts in the offset. Checked once a second, as
     /// Redis' cron does, or once a period if that is shorter. A replica
-    /// sends none of its own: it passes on its leader's.
+    /// sends none of its own: it passes on its leader's. Runs on replicas
+    /// too, which may be promoted.
     pub async fn ping_replicas(&self) {
         const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
         // At least a millisecond, so a zero period cannot stop the task.
@@ -503,7 +504,10 @@ impl ReplicationHub {
             self.expire_backlog();
             if self.offset() != seen {
                 last_io = now;
-            } else if self.num_replicas() > 0 && now.duration_since(last_io) >= period {
+            } else if !self.follows_leader.get()
+                && self.num_replicas() > 0
+                && now.duration_since(last_io) >= period
+            {
                 self.publish(PING);
                 last_io = now;
             }
@@ -674,6 +678,15 @@ impl ReplicationHub {
         self.replid.borrow().clone()
     }
 
+    /// The ID the stream had before it last changed, and the offset of the
+    /// first byte a replica may not continue from under it: Redis'
+    /// `master_replid2` and `second_repl_offset`.
+    #[must_use]
+    pub fn previous_replid(&self) -> Option<(String, usize)> {
+        let previous = self.previous_id.borrow();
+        previous.as_ref().map(|p| (p.id.clone(), p.end + 1))
+    }
+
     /// The database the stream is in at the current offset.
     #[must_use]
     pub fn stream_db(&self) -> usize {
@@ -741,6 +754,34 @@ impl ReplicationHub {
             end: self.offset.get(),
         });
         self.disconnect_replicas("its leader changed its replication ID");
+    }
+
+    /// On a leader about to follow one: stop pinging its replicas, as it
+    /// will pass on its leader's pings, and keep its backlog for good, as
+    /// a replica does. Its replicas stay, to continue once it syncs, as in
+    /// Redis' `replicationSetMaster`.
+    pub fn become_replica(&self) {
+        self.follows_leader.set(true);
+    }
+
+    /// On a replica promoted to leader, as Redis' `replicationUnsetMaster`:
+    /// start a new ID, keeping the leader's valid up to the offset reached,
+    /// as `shiftReplicationId` does, so the leader's other replicas may
+    /// continue from here. Its own replicas are dropped, to reconnect and
+    /// learn the new ID. The next write sends a `SELECT` first, and the
+    /// backlog's TTL starts now.
+    pub fn become_leader(&self) {
+        self.follows_leader.set(false);
+        let old = self.replid.replace(new_replid());
+        *self.previous_id.borrow_mut() = Some(PreviousId {
+            id: old,
+            end: self.offset.get(),
+        });
+        self.disconnect_replicas("it was promoted to leader");
+        self.stream_db.set(None);
+        if self.backlog.borrow().is_some() {
+            self.no_replicas_since.set(Some(Instant::now()));
+        }
     }
 
     /// Drop every replica, as Redis' `disconnectSlaves`.
@@ -941,6 +982,10 @@ impl ReplicationHub {
     /// writes `aof_buf` before it writes to replicas, and exits if it
     /// cannot.
     ///
+    /// A replica that synced with `SYNC` never acknowledges, so unless it
+    /// `acknowledges`, it is not dropped for keeping silent, as Redis does
+    /// not time out a `CLIENT_PRE_PSYNC` replica.
+    ///
     /// # Errors
     /// Returns an error if writing to the replica fails, if it sends
     /// nothing for the replica timeout, or if the hub drops it.
@@ -950,6 +995,7 @@ impl ReplicationHub {
         id: usize,
         feed: ReplicaFeed,
         aof: Option<&AofWriter>,
+        acknowledges: bool,
     ) -> Result<()> {
         if let Some(replica) = self.replicas.borrow_mut().get_mut(&id) {
             // Like Redis, which counts only online replicas for `WAIT`.
@@ -957,7 +1003,7 @@ impl ReplicationHub {
         }
         // Its snapshot is encoded, so no replica may join it any more.
         self.drop_stale_sync();
-        let result = self.forward(conn, id, feed, aof).await;
+        let result = self.forward(conn, id, feed, aof, acknowledges).await;
         self.unregister(id);
         result
     }
@@ -968,6 +1014,7 @@ impl ReplicationHub {
         id: usize,
         feed: ReplicaFeed,
         aof: Option<&AofWriter>,
+        acknowledges: bool,
     ) -> Result<()> {
         let ReplicaFeed { mut rx, state } = feed;
         let (mut reader, mut writer) = conn.split();
@@ -988,7 +1035,13 @@ impl ReplicationHub {
                 self.record_acks(id, &acks);
             }
         };
-        let silence = silence(&heard, self.timeout);
+        let silence = async {
+            if acknowledges {
+                silence(&heard, self.timeout).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let writing = async {
             while let Some(msg) = rx.recv().await {
                 // Published once its AOF bytes were appended, so this
