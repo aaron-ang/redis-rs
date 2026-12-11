@@ -101,6 +101,12 @@ impl Follower {
     /// A replica of the leader at `leader_addr`, reporting the state of
     /// its link in `link`.
     pub(super) fn new(config: &Config, leader_addr: (String, u16), link: Rc<LeaderLink>) -> Self {
+        // Bytes a follower it replaces could not write begin before the
+        // stream this one may continue, where exactly is not known: none
+        // is acknowledged until they are written.
+        let owed = config.aof.as_deref().is_some_and(|aof| {
+            aof.fsync() == AppendFsync::Always && !aof.is_written(aof.appended())
+        });
         Self {
             port: config.port,
             leader_addr,
@@ -112,7 +118,7 @@ impl Follower {
             aof: config.aof.clone(),
             transaction: None,
             exec_log: None,
-            unwritten_from: Cell::new(None),
+            unwritten_from: Cell::new(owed.then_some(0)),
         }
     }
 

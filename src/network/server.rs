@@ -1659,7 +1659,7 @@ impl Server {
     }
 
     // REPLICAOF host port | REPLICAOF NO ONE
-    fn handle_replicaof(&self, args: &[Bytes]) -> Result<Response> {
+    fn handle_replicaof(&mut self, args: &[Bytes]) -> Result<Response> {
         let (host, port) = (&args[0], &args[1]);
         if host.eq_ignore_ascii_case(b"no") && port.eq_ignore_ascii_case(b"one") {
             if !self.config.role.is_leader() {
@@ -1677,6 +1677,10 @@ impl Server {
             .and_then(|port| u16::try_from(port).ok())
             .context("ERR Invalid master port")?;
         let host = String::from_utf8_lossy(host);
+        // Elements put back by a cancelled `BLPOP` whose client has not
+        // sent them yet (see `propagate_returns`) go out now, while their
+        // replicas still take this server's stream.
+        self.log.propagate(&self.config, None);
         if !role::replicaof(&self.config, &host, port) {
             println!(
                 "REPLICAOF would result into synchronization with the master we are already \
