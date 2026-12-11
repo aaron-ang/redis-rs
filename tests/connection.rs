@@ -127,9 +127,16 @@ async fn ids_names_and_info_lines() {
     );
 
     drop(b);
-    sleep(Duration::from_millis(100)).await;
-    let list = text(a.call(&["CLIENT", "LIST"]).await);
-    assert_eq!(list.lines().count(), 1, "a closed client leaves the list");
+    // The close reaches the server asynchronously, through an I/O thread
+    // if there are any.
+    for attempt in 0.. {
+        assert!(attempt < 200, "a closed client leaves the list");
+        let list = text(a.call(&["CLIENT", "LIST"]).await);
+        if list.lines().count() == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
