@@ -230,7 +230,10 @@ pub fn replicaof_no_one(config: &Config) {
 /// it began: start the AOF again from the dataset, as Redis retries
 /// `restartAOFAfterSYNC` from its cron. A replica's follower restarts its
 /// own, after its next full resync. Checked once a second, and on
-/// promotion. A restart still in progress is left to finish.
+/// promotion. A restart still in progress is left to finish. None starts
+/// once a `SHUTDOWN` succeeded, though stopping the follower then makes
+/// the server look like a leader: the files are left as the shutdown
+/// found them.
 pub(super) fn restart_stale_aof(config: &Config) {
     let role = &config.role;
     let Some(aof) = &config.aof else {
@@ -238,7 +241,12 @@ pub(super) fn restart_stale_aof(config: &Config) {
     };
     // A rewrite running ends first: its worker would replace the
     // restart's manifest.
-    if !role.is_leader() || !role.aof_stale.get() || aof.restarting() || aof.rewriting() {
+    if config.shutdown.exiting()
+        || !role.is_leader()
+        || !role.aof_stale.get()
+        || aof.restarting()
+        || aof.rewriting()
+    {
         return;
     }
     let snapshot = config.dbs.snapshot();
