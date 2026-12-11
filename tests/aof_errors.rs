@@ -218,8 +218,10 @@ async fn reads_do_no_aof_io_while_it_fails() {
     sink.fail_sync(true);
     assert_eq!(client.call(&["SET", "b", "2"]).await, err(MISCONF));
     let syncs = sink.syncs();
+    // Refused while the AOF holds back `SET b`, as Redis would have
+    // exited rather than show it, but without retrying the fsync.
     for _ in 0..5 {
-        assert_eq!(client.call(&["GET", "a"]).await, bulk("1"));
+        assert_eq!(client.call(&["GET", "a"]).await, err(MISCONF));
     }
     // Only the once-a-second retry may have run meanwhile.
     assert!(sink.syncs() <= syncs + 1, "{} fsyncs", sink.syncs() - syncs);
@@ -439,9 +441,9 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
 
     assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
     sink.allow(0);
-    // The reads keep their replies; the writes, applied but not durable,
-    // get the error, also inside EXEC. The failure is found when the batch
-    // is flushed, so its PING still gets PONG.
+    // The writes, applied but not durable, get the error, and so do the
+    // reads that would show them, also inside EXEC. The failure is found
+    // when the batch is flushed, so its PING still gets PONG.
     client
         .send_many(&[
             &["SET", "a", "1"],
@@ -455,8 +457,8 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
         .await;
     client
         .expect_raw(format!(
-            "-{MISCONF}\r\n$1\r\n1\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n\
-             *2\r\n-{MISCONF}\r\n$1\r\n2\r\n+PONG\r\n"
+            "-{MISCONF}\r\n-{MISCONF}\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n\
+             *2\r\n-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"
         ))
         .await;
     // Later writes are refused until the AOF can be written.
@@ -617,16 +619,16 @@ async fn always_replies_misconf_to_a_command_that_only_dropped_expired_keys() {
     assert_eq!(client.call(&["GET", "a"]).await, err(MISCONF));
     // Refused before it runs, so it does not drop `b`.
     assert_eq!(client.call(&["DEL", "b"]).await, err(MISCONF));
-    // A read that drops nothing keeps its reply.
-    assert_eq!(client.call(&["GET", "a"]).await, Value::Null);
+    // Reads are refused too while the AOF holds back the `DEL`, before
+    // they run, so they drop nothing, inside `EXEC` as well.
+    assert_eq!(client.call(&["GET", "a"]).await, err(MISCONF));
     assert_eq!(client.call(&["GET", "c"]).await, err(MISCONF));
-    // Inside `EXEC`, only the reply of the command that dropped one.
     client
         .send_many(&[&["MULTI"], &["GET", "a"], &["GET", "e"], &["EXEC"]])
         .await;
     client
         .expect_raw(format!(
-            "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n$-1\r\n-{MISCONF}\r\n"
+            "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n-{MISCONF}\r\n-{MISCONF}\r\n"
         ))
         .await;
 
@@ -635,8 +637,6 @@ async fn always_replies_misconf_to_a_command_that_only_dropped_expired_keys() {
     assert_eq!(client.call(&["SET", "d", "1"]).await, ok());
     let tail = [
         frame(&["DEL", "a"]),
-        frame(&["DEL", "c"]),
-        frame(&["DEL", "e"]),
         frame(&["DEL", "b"]),
         frame(&["SET", "d", "1"]),
     ]
@@ -740,10 +740,12 @@ async fn a_timed_out_blpop_keeps_its_reply_when_its_del_lands_before_a_failed_wr
     client.finish().await;
 }
 
-/// With `always`, an `EXEC` whose block was written by the retry of a
-/// write pipelined after it keeps its replies when that write fails.
+/// With `always`, a read inside `EXEC` is refused while the AOF is failing
+/// with a write it holds back, before it runs, so it drops no expired key;
+/// a write pipelined after it retries the AOF, which lands the failed
+/// write, then fails for its own and gets `MISCONF`.
 #[tokio::test]
-async fn an_exec_keeps_its_replies_when_its_block_lands_before_a_failed_write() {
+async fn an_exec_read_is_refused_while_the_aof_fails() {
     let sink = FlakySink::new();
     let port = start(&sink, AppendFsync::Always);
     let mut client = Client::connect(port).await;
@@ -753,13 +755,15 @@ async fn an_exec_keeps_its_replies_when_its_block_lands_before_a_failed_write() 
     // A failed write leaves the AOF failing, so the next write retries.
     sink.fail_writes(1);
     assert_eq!(client.call(&["SET", "a", "1"]).await, err(MISCONF));
-    let written = [frame(&["SET", "a", "1"]), frame(&["DEL", "e"])].concat();
+    let written = frame(&["SET", "a", "1"]);
     sink.allow(written.len());
     client
         .send_many(&[&["MULTI"], &["GET", "e"], &["EXEC"], &["SET", "b", "2"]])
         .await;
     client
-        .expect_raw(format!("+OK\r\n+QUEUED\r\n*1\r\n$-1\r\n-{MISCONF}\r\n"))
+        .expect_raw(format!(
+            "+OK\r\n+QUEUED\r\n*1\r\n-{MISCONF}\r\n-{MISCONF}\r\n"
+        ))
         .await;
     assert_eq!(sink.contents(), [before, written].concat());
 
@@ -914,6 +918,67 @@ async fn an_everysec_replica_acks_and_serves_while_its_aof_fails() {
     assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
     assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
     assert_eq!(reader.call(&["GET", "b"]).await, bulk("2"));
+    leader.finish().await;
+    reader.finish().await;
+}
+
+/// With `always`, a write the AOF could not take is not shown to another
+/// client, as Redis would have exited rather than reply, until a retry
+/// writes it.
+#[tokio::test]
+async fn always_shows_no_client_a_write_the_aof_lacks() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut writer = Client::connect(port).await;
+    let mut reader = Client::connect(port).await;
+
+    sink.allow(0);
+    assert_eq!(writer.call(&["SET", "a", "1"]).await, err(MISCONF));
+    assert_eq!(reader.call(&["GET", "a"]).await, err(MISCONF));
+    assert_eq!(reader.call(&["EXISTS", "a"]).await, err(MISCONF));
+    // Commands that do not read the keyspace still answer.
+    assert_eq!(reader.call(&["ECHO", "x"]).await, bulk("x"));
+
+    sink.allow(usize::MAX);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reply = reader.call(&["GET", "a"]).await;
+    while reply != bulk("1") {
+        assert_eq!(reply, err(MISCONF));
+        assert!(Instant::now() < deadline, "the retry never wrote SET a");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reply = reader.call(&["GET", "a"]).await;
+    }
+    writer.finish().await;
+    reader.finish().await;
+}
+
+/// With `always`, a replica gets no write its leader's AOF could not take,
+/// as Redis writes the AOF before it writes to replicas, until a retry
+/// writes it.
+#[tokio::test]
+async fn always_streams_no_write_the_aof_lacks_to_a_replica() {
+    let sink = FlakySink::new();
+    let leader_port = start(&sink, AppendFsync::Always);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = Client::connect(common::start_server(Some(leader_port))).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", "a"]).await != bulk("1") {
+        assert!(Instant::now() < deadline, "the replica never synced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, err(MISCONF));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(reader.call(&["GET", "b"]).await, Value::Null);
+
+    sink.allow(usize::MAX);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", "b"]).await != bulk("2") {
+        assert!(Instant::now() < deadline, "the replica never got SET b");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     leader.finish().await;
     reader.finish().await;
 }
