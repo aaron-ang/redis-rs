@@ -8,7 +8,7 @@ use std::{
 
 use ahash::RandomState;
 
-use crate::data::Store;
+use crate::data::Databases;
 use crate::network::{AofWriter, InputLimits, PubSub, ReplicaType, ReplicationHub};
 
 const DEFAULT_DBFILE: &str = "dump.rdb";
@@ -85,7 +85,9 @@ pub struct Config {
     /// On a replica, the clock time bytes last arrived from its leader,
     /// for `master_last_io_seconds_ago` in `INFO`.
     pub leader_heard: Arc<AtomicU64>,
-    pub store: Rc<Store>,
+    /// The numbered databases; a client reaches the one it selected
+    /// through `StoreCommands::store`.
+    pub dbs: Rc<Databases>,
     pub replication: Rc<ReplicationHub>,
     pub pubsub: Rc<PubSub>,
     pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
@@ -100,7 +102,7 @@ impl Config {
         dir: Option<PathBuf>,
         dbfilename: Option<String>,
         aof: AofOptions,
-        store: Rc<Store>,
+        dbs: Rc<Databases>,
         role: ReplicaType,
         replicaof: Option<String>,
     ) -> Self {
@@ -127,7 +129,7 @@ impl Config {
             appendfsync: aof
                 .appendfsync
                 .unwrap_or_else(|| DEFAULT_APPENDFSYNC.to_string()),
-            store,
+            dbs,
             role,
             replicaof,
             leader_link_up: Rc::default(),

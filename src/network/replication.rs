@@ -15,6 +15,7 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use crate::data::Snapshot;
 
 use super::aof::AofWriter;
+use super::block::{select_frame, Block};
 use super::io_threads::{clock, ClientConn, ConnWriter};
 use super::output_limit::OutputLimit;
 use super::request::Request;
@@ -416,11 +417,13 @@ pub struct ReplicationHub {
     pending: RefCell<Option<PendingSync>>,
     /// Snapshots encoded so far: `rdb_saves`.
     rdb_saves: Cell<usize>,
-    /// The database the stream is in at its current offset. On a leader, 0,
-    /// as it sends no `SELECT`; on a replica, the one its leader selected
-    /// last. A snapshot records it, as Redis' `repl-stream-db`, since a
-    /// replica of this one starts the stream after it in that database.
-    stream_db: Cell<u64>,
+    /// The database the stream is in at its current offset: on a leader,
+    /// the one it last sent a `SELECT` for, or `None` before the next
+    /// write must send one, as Redis' `slaveseldb`; on a replica, the one
+    /// its leader selected last. A snapshot records it, as Redis'
+    /// `repl-stream-db`, since a replica of this one starts the stream
+    /// after it in that database.
+    stream_db: Cell<Option<usize>>,
     /// Held by a test to hold up every snapshot encoding until it lets go.
     encoding_hold: Option<Arc<Mutex<()>>>,
 }
@@ -673,13 +676,37 @@ impl ReplicationHub {
 
     /// The database the stream is in at the current offset.
     #[must_use]
-    pub fn stream_db(&self) -> u64 {
-        self.stream_db.get()
+    pub fn stream_db(&self) -> usize {
+        self.stream_db.get().unwrap_or(0)
     }
 
     /// On a replica, record the database its leader's stream is now in.
-    pub fn set_stream_db(&self, db: u64) {
-        self.stream_db.set(db);
+    pub fn set_stream_db(&self, db: usize) {
+        self.stream_db.set(Some(db));
+    }
+
+    /// On a leader, publish `frame`, a write made in database `db`, after a
+    /// `SELECT` if the stream is in another. Returns the offset `frame`
+    /// starts at.
+    pub fn publish_in(&self, db: usize, frame: &[u8]) -> usize {
+        if self.stream_db.get() != Some(db) {
+            self.publish(&select_frame(db));
+            self.stream_db.set(Some(db));
+        }
+        let start = self.offset.get();
+        self.publish(frame);
+        start
+    }
+
+    /// On a leader, publish the writes of a transaction as one piece (see
+    /// [`Block::encode`]).
+    pub(super) fn publish_block(&self, block: &Block) {
+        let mut selected = self.stream_db.get();
+        let bytes = block.encode(&mut selected);
+        self.stream_db.set(selected);
+        if !bytes.is_empty() {
+            self.publish(&bytes);
+        }
     }
 
     /// On a replica that is about to load a new leader's snapshot: drop its
@@ -799,7 +826,13 @@ impl ReplicationHub {
         snapshot: impl FnOnce() -> Snapshot,
     ) -> (usize, ReplicaFeed, Rc<SharedSnapshot>) {
         let hold = self.encoding_hold.clone();
-        let stream_db = self.stream_db.get();
+        let stream_db = self.stream_db();
+        // A leader starts the replica's feed with a `SELECT`, as Redis'
+        // `replicationSetupSlaveForFullResync` resets `slaveseldb`. A
+        // replica passes on its leader's stream as it is.
+        if !self.follows_leader.get() {
+            self.stream_db.set(None);
+        }
         self.full_sync_with(|| {
             let snapshot = snapshot().in_stream_db(stream_db);
             move |cancelled: &AtomicBool| {

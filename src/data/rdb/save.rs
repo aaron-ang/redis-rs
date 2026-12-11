@@ -30,53 +30,92 @@ const HEADER: &[u8] = b"REDIS0011";
 const STREAM_NODE_ENTRIES: usize = 100;
 const STREAM_NODE_BYTES: usize = 4096;
 
-/// Write every key in `entries`, with its expiry, as database 0. Owned
-/// entries drop as soon as they are written. With `stream_db`, record it
-/// in the `repl-stream-db` aux field, as Redis does: the database the
-/// replication stream is in at the snapshot, which a replica loading it
-/// starts the stream in.
+/// Write every key in `entries`, with its expiry, as database 0 (see
+/// [`save_dbs`]).
+#[cfg(test)]
 pub(in crate::data) fn save(
     w: &mut impl Write,
     entries: impl IntoIterator<Item = (impl AsRef<str>, impl Borrow<Entry>)>,
-    stream_db: Option<u64>,
+    stream_db: Option<usize>,
 ) -> Result<()> {
+    save_dbs(w, [(0, entries)], stream_db)
+}
+
+/// Write the keys of each database in `dbs`, with their expiries, a
+/// database that has none left out, as Redis does. Owned entries drop as
+/// soon as they are written. With `stream_db`, record it in the
+/// `repl-stream-db` aux field, as Redis does: the database the replication
+/// stream is in at the snapshot, which a replica loading it starts the
+/// stream in.
+pub(in crate::data) fn save_dbs<E>(
+    w: &mut impl Write,
+    dbs: impl IntoIterator<Item = (usize, E)>,
+    stream_db: Option<usize>,
+) -> Result<()>
+where
+    E: IntoIterator,
+    E::Item: KeyEntry,
+{
     w.write_all(HEADER)?;
     if let Some(db) = stream_db {
         w.write_all(&[AUX])?;
         write_string(w, REPL_STREAM_DB)?;
         write_string(w, db.to_string().as_bytes())?;
     }
-    w.write_all(&[SELECTDB])?;
-    write_len(w, 0)?;
-    for (key, entry) in entries {
-        let (key, entry) = (key.as_ref(), entry.borrow());
-        if let Some(expiry) = entry.expiry {
-            w.write_all(&[EXPIRETIME_MS])?;
-            w.write_all(&expiry.get().to_le_bytes())?;
+    for (db, entries) in dbs {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            continue;
         }
-        let value_type = match &entry.value {
-            Value::String(_) => TYPE_STRING,
-            Value::List(_) => TYPE_LIST,
-            Value::SortedSet(_) => TYPE_ZSET_2,
-            Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
-            Value::Stream(_) => TYPE_STREAM_LISTPACKS,
-        };
-        w.write_all(&[value_type])?;
-        write_string(w, key.as_bytes())?;
-        match &entry.value {
-            Value::String(s) => write_string(w, s)?,
-            Value::List(list) => {
-                write_len(w, list.len())?;
-                for item in list.iter() {
-                    write_string(w, item.as_bytes())?;
-                }
-            }
-            Value::SortedSet(set) => write_sorted_set(w, set)?,
-            Value::Stream(stream) => write_stream(w, stream)?,
+        w.write_all(&[SELECTDB])?;
+        write_len(w, db)?;
+        for item in entries {
+            let (key, entry) = item.parts();
+            write_entry(w, key, entry)?;
         }
     }
     w.write_all(&[EOF])?;
     w.write_all(&[0; 8])?;
+    Ok(())
+}
+
+/// A key and its entry, owned or borrowed, as [`save_dbs`] takes them.
+pub(in crate::data) trait KeyEntry {
+    fn parts(&self) -> (&str, &Entry);
+}
+
+impl<K: AsRef<str>, E: Borrow<Entry>> KeyEntry for (K, E) {
+    fn parts(&self) -> (&str, &Entry) {
+        (self.0.as_ref(), self.1.borrow())
+    }
+}
+
+/// One key, with its expiry.
+fn write_entry(w: &mut impl Write, key: &str, entry: &Entry) -> Result<()> {
+    if let Some(expiry) = entry.expiry {
+        w.write_all(&[EXPIRETIME_MS])?;
+        w.write_all(&expiry.get().to_le_bytes())?;
+    }
+    let value_type = match &entry.value {
+        Value::String(_) => TYPE_STRING,
+        Value::List(_) => TYPE_LIST,
+        Value::SortedSet(_) => TYPE_ZSET_2,
+        Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
+        Value::Stream(_) => TYPE_STREAM_LISTPACKS,
+    };
+    w.write_all(&[value_type])?;
+    write_string(w, key.as_bytes())?;
+    match &entry.value {
+        Value::String(s) => write_string(w, s)?,
+        Value::List(list) => {
+            write_len(w, list.len())?;
+            for item in list.iter() {
+                write_string(w, item.as_bytes())?;
+            }
+        }
+        Value::SortedSet(set) => write_sorted_set(w, set)?,
+        Value::Stream(stream) => write_stream(w, stream)?,
+    }
     Ok(())
 }
 
@@ -336,7 +375,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::super::{load, load_with_stream_db, packed};
+    use super::super::{load, load_dbs, packed};
     use super::*;
     use crate::data::list::ListRecord;
 
@@ -366,9 +405,9 @@ mod tests {
                 stream_db,
             )
             .unwrap();
-            let (loaded, loaded_db) = load_with_stream_db(&rdb[..]).unwrap();
+            let (loaded, loaded_db) = load_dbs(&rdb[..]).unwrap();
             assert_eq!(loaded_db, stream_db);
-            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[&0].len(), 1);
         }
     }
 

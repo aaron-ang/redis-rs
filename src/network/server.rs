@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    fmt::Write as _,
     future::{poll_fn, Future},
     rc::Rc,
     str::FromStr,
@@ -9,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use resp::Value;
 use sha2::{Digest, Sha256};
@@ -20,8 +21,9 @@ use tokio::{
 
 use crate::config::Config;
 use crate::data::{
-    idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, IdmpArg, ListEffect, Store,
-    StreamEntryId, StreamValue, Trimmed, XAdded, XReadLimits, ZAddCompare, ZAddOnly, ZAddRules,
+    idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, Databases, IdmpArg, ListEffect,
+    Store, StreamEntryId, StreamValue, Trimmed, XAdded, XReadLimits, ZAddCompare, ZAddOnly,
+    ZAddRules,
 };
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
@@ -29,6 +31,7 @@ use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::aof::{AofWriter, AppendFsync};
 use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
+use super::block::Block;
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
 use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
@@ -134,7 +137,10 @@ pub struct Server {
     conn: ClientConn,
     mode: ClientMode,
     authenticated: bool,
-    watched_keys: Vec<String>,
+    /// The database this client selected.
+    db: Cell<usize>,
+    /// The keys this client watches, each with its database.
+    watched_keys: Vec<(usize, String)>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
     /// Replies held until the AOF is flushed, each with the AOF mark its
@@ -190,13 +196,13 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     });
     // As Redis' serverCron, on leaders and replicas alike: expired IDMP
     // IIDs go even from streams no one writes.
-    let store = Rc::clone(&config.store);
+    let dbs = Rc::clone(&config.dbs);
     let _idmp_expiry = AbortOnDrop(
         tokio::task::spawn_local(async move {
             let mut ticks = tokio::time::interval(Duration::from_secs(1));
             loop {
                 ticks.tick().await;
-                store.expire_idmp(idmp::now_ms());
+                dbs.expire_idmp(idmp::now_ms());
             }
         })
         .abort_handle(),
@@ -257,6 +263,7 @@ impl Server {
             conn,
             mode: ClientMode::Normal,
             authenticated,
+            db: Cell::new(0),
             watched_keys: Vec::new(),
             dirty: Rc::default(),
             response_buf: Reply::default(),
@@ -286,8 +293,8 @@ impl Server {
     }
 
     fn clear_watches(&mut self) {
-        for key in self.watched_keys.drain(..) {
-            self.config.store.remove_watcher(&key, &self.dirty);
+        for (db, key) in self.watched_keys.drain(..) {
+            self.config.dbs.db(db).remove_watcher(&key, &self.dirty);
         }
         self.dirty.set(false);
     }
@@ -324,8 +331,7 @@ impl Server {
             }
 
             if requests.len() > 1 {
-                self.config
-                    .store
+                self.store()
                     .prefetch_strings(requests.iter().filter_map(get_key));
             }
             let mut out = std::mem::take(&mut self.response_buf);
@@ -478,10 +484,16 @@ impl Server {
                     .await
                     .map_err(|e| name_arity_error(e, command, args)),
                 Ok(()) => {
-                    let store = Rc::clone(&self.config.store);
-                    at_command_time(&store, command.may_block(), self.process(command, request))
-                        .await
-                        .map_err(|e| name_arity_error(e, command, args))
+                    // Every database shares the command's time, so any
+                    // one sets it, even for a command that selects another.
+                    let dbs = Rc::clone(&self.config.dbs);
+                    at_command_time(
+                        dbs.db(0),
+                        command.may_block(),
+                        self.process(command, request),
+                    )
+                    .await
+                    .map_err(|e| name_arity_error(e, command, args))
                 }
                 Err(e) => Err(self.reject(Some(command), e)),
             },
@@ -490,7 +502,7 @@ impl Server {
         // As in Redis, blocked clients are served once the command, or the
         // whole transaction, has run, with what their keys hold then.
         if !self.in_exec {
-            self.config.store.serve_blocked_lists();
+            self.config.dbs.serve_blocked_lists();
             let logged = self.log.logged;
             self.propagate(None);
             if is_exec {
@@ -634,6 +646,7 @@ impl Server {
                     Value::Integer(ttl(self.store(), args.bulk(0)?, false, true)).into()
                 }
                 Command::FlushAll => self.handle_flushall(args)?.into(),
+                Command::FlushDb => self.handle_flushdb(args)?.into(),
                 Command::GeoAdd => {
                     let (reply, frame) = self.handle_geoadd(args, false)?;
                     propagate = frame.map(Cow::Owned);
@@ -644,7 +657,7 @@ impl Server {
                 Command::GeoSearch => self.handle_geosearch(args)?.into(),
                 Command::Get => self.handle_get(args)?,
                 Command::Incr => self.handle_incr(args)?.into(),
-                Command::Info => self.handle_info().into(),
+                Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
                 Command::LLen => self.handle_llen(args)?.into(),
                 Command::LPop => {
@@ -665,6 +678,14 @@ impl Server {
                 }
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
+                Command::Move => {
+                    let moved = self.handle_move(args)?;
+                    // As in Redis, a key not moved is not propagated.
+                    if !moved {
+                        propagate = None;
+                    }
+                    Value::Integer(i64::from(moved)).into()
+                }
                 Command::Multi => self.handle_multi().into(),
                 Command::Persist => {
                     let removed = self.store().persist(args.bulk(0)?);
@@ -689,9 +710,12 @@ impl Server {
                     .into(),
                 Command::ReplConf => Value::String("OK".into()).into(),
                 Command::RPush => self.handle_rpush(args)?.into(),
-                Command::Select => handle_select(args)?.into(),
+                Command::Select => {
+                    self.handle_select(args)?;
+                    Response::Static(b"+OK\r\n")
+                }
                 Command::Set => {
-                    let now = self.config.store.now_ms();
+                    let now = self.store().now_ms();
                     let (key, value, expiry) = set_args(args, false, now)?;
                     match expiry {
                         // As in Redis, a leader deletes the key instead,
@@ -701,19 +725,23 @@ impl Server {
                             if expiry <= UNIX_EPOCH + Duration::from_millis(now)
                                 && self.config.role == ReplicaType::Leader =>
                         {
-                            let removed = self.config.store.del(&[key]) > 0;
+                            let removed = self.store().del(&[key]) > 0;
                             propagate = removed.then(|| Cow::Owned(del_frame([&key.to_owned()])));
                         }
                         Some(expiry) => {
-                            self.config.store.set(key, value.into(), Some(expiry));
+                            self.store().set(key, value.into(), Some(expiry));
                             // A relative TTL would restart when replayed.
                             propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
                         }
-                        None => self.config.store.set(key, value.into(), None),
+                        None => self.store().set(key, value.into(), None),
                     }
                     Response::Static(b"+OK\r\n")
                 }
                 Command::Subscribe => self.handle_subscribe(args)?,
+                Command::SwapDb => {
+                    self.handle_swapdb(args)?;
+                    Response::Static(b"+OK\r\n")
+                }
                 Command::Ttl => {
                     Value::Integer(ttl(self.store(), args.bulk(0)?, false, false)).into()
                 }
@@ -805,7 +833,9 @@ impl Server {
         if self.hung_up && frame.is_none() {
             return;
         }
-        self.log.propagate(&self.config, frame);
+        let db = self.db.get();
+        self.log
+            .propagate(&self.config, frame.map(|frame| (db, frame)));
     }
 
     /// Propagate what a client that has hung up left, such as the element
@@ -820,7 +850,7 @@ impl Server {
     /// is sent. A replica refuses `BLPOP` as a write, so it never has
     /// elements to put back and has no reason to wait.
     async fn propagate_returns(&mut self) {
-        if self.config.role == ReplicaType::Leader && self.config.store.only_returns_pending() {
+        if self.config.role == ReplicaType::Leader && self.config.dbs.only_returns_pending() {
             tokio::task::yield_now().await;
         }
         self.log.propagate(&self.config, None);
@@ -829,7 +859,7 @@ impl Server {
     // GET key
     fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
         let key = args.bulk(0)?;
-        self.config.store.with_string(key, |rec| match rec {
+        self.store().with_string(key, |rec| match rec {
             // Shares the stored value: the guard is held only for a refcount increment.
             Some(value) => Response::Bulk(Arc::clone(value)),
             None => Value::Null.into(),
@@ -1050,6 +1080,7 @@ impl Server {
                             .into_string()
                             .unwrap_or_default(),
                     )),
+                    "databases" => Some(Value::Bulk(self.config.dbs.len().to_string())),
                     "dbfilename" => Some(Value::Bulk(self.config.dbfilename.clone())),
                     "appendonly" => Some(Value::Bulk(
                         if self.config.appendonly { "yes" } else { "no" }.to_string(),
@@ -1093,18 +1124,18 @@ impl Server {
     }
 
     fn handle_db_size(&self) -> Value {
-        Value::Integer(i64::try_from(self.config.store.db_size()).unwrap_or(i64::MAX))
+        Value::Integer(i64::try_from(self.store().db_size()).unwrap_or(i64::MAX))
     }
 
     // EXISTS key [key ...]
     fn handle_exists(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(1)?;
         let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
-        let found = self.config.store.exists(&keys);
+        let found = self.store().exists(&keys);
         Ok(Value::Integer(i64::try_from(found).unwrap_or(i64::MAX)))
     }
 
-    fn handle_info(&self) -> Value {
+    fn handle_info(&mut self, args: &[Bytes]) -> Result<Value> {
         // Like Redis, a replica reports right after its role whether its
         // link to the leader is up.
         let link = match self.config.role {
@@ -1144,19 +1175,49 @@ impl Server {
             hub.rdb_saves(),
             u8::from(aof_rewrite)
         );
-        Value::Bulk(value)
+        // As Redis' keyspace section, after a blank line: a line for each
+        // database that holds keys. Neither average TTLs nor field expiries
+        // are tracked here. Counting expiries visits every key, so only an
+        // `INFO` that asks for the section gets it, as `INFO replication`
+        // does not in Redis; the other sections are always given.
+        let keyspace = args.is_empty()
+            || args.iter().any(|section| {
+                ["keyspace", "default", "all", "everything"]
+                    .iter()
+                    .any(|name| section.eq_ignore_ascii_case(name.as_bytes()))
+            });
+        if !keyspace {
+            return Ok(Value::Bulk(value));
+        }
+        // Key counts are a read: with `appendfsync always`, refused as
+        // reads are while the AOF holds back writes, which they would show,
+        // and held, as reads are, until the writes appended so far land.
+        if let Some(aof) = self.aof_always() {
+            if let Some(e) = aof.unwritten_error() {
+                bail!(e);
+            }
+            self.await_logged_writes();
+        }
+        let mut value = value + "\r\n\r\n# Keyspace";
+        for (db, keys, expires) in self.config.dbs.keyspace() {
+            let _ = write!(
+                value,
+                "\r\ndb{db}:keys={keys},expires={expires},avg_ttl=0,subexpiry=0"
+            );
+        }
+        Ok(Value::Bulk(value))
     }
 
     // KEYS pattern
     fn handle_keys(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        let keys = self.config.store.keys(&args[0]);
+        let keys = self.store().keys(&args[0]);
         Ok(Value::Array(keys.into_iter().map(Value::Bulk).collect()))
     }
 
     // LLEN key
     fn handle_llen(&self, args: &[Bytes]) -> Result<Value> {
-        Ok(Value::Integer(self.config.store.llen(args.bulk(0)?)?))
+        Ok(Value::Integer(self.store().llen(args.bulk(0)?)?))
     }
 
     // LRANGE key start stop
@@ -1166,7 +1227,7 @@ impl Server {
         let start = args.bulk(1)?.parse::<i64>()?;
         let end = args.bulk(2)?.parse::<i64>()?;
 
-        let values = self.config.store.lrange(key, start, end)?;
+        let values = self.store().lrange(key, start, end)?;
         Ok(Value::Array(values.into_iter().map(Value::Bulk).collect()))
     }
 
@@ -1251,7 +1312,7 @@ impl Server {
             self.conn.abort();
             return result;
         }
-        let (id, feed, snapshot) = hub.full_sync(|| self.config.store.snapshot());
+        let (id, feed, snapshot) = hub.full_sync(|| self.config.dbs.snapshot());
         // The ID the snapshot's offset counts in. Should it change, the hub
         // drops this replica.
         let replid = hub.replid();
@@ -1365,7 +1426,7 @@ impl Server {
     // TYPE key
     fn handle_type(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        Ok(Value::String(self.config.store.type_(args.bulk(0)?)))
+        Ok(Value::String(self.store().type_(args.bulk(0)?)))
     }
 
     // UNSUBSCRIBE [channel [channel ...]]
@@ -1457,8 +1518,8 @@ impl Server {
     // WATCH key [key ...]
     fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
         for key in args.bulks_from(0)? {
-            self.config.store.add_watcher(key, Rc::clone(&self.dirty));
-            self.watched_keys.push(key.to_string());
+            self.store().add_watcher(key, Rc::clone(&self.dirty));
+            self.watched_keys.push((self.db.get(), key.to_string()));
         }
         Ok(Value::String("OK".into()))
     }
@@ -1472,7 +1533,8 @@ impl Server {
             return Ok((self.blpop_now(args)?, false));
         }
         let (keys, timeout) = blpop_args(args)?;
-        let store = Rc::clone(&self.config.store);
+        let dbs = Rc::clone(&self.config.dbs);
+        let store = dbs.db(self.db.get());
         // Send the `DEL`s for keys found expired before each wait.
         // A client the I/O thread already knows is gone is not served.
         let gone = self.conn.gone_check();
@@ -1556,7 +1618,7 @@ impl Server {
     // XLEN key
     fn handle_xlen(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        Ok(Value::Integer(self.config.store.xlen(args.bulk(0)?)?))
+        Ok(Value::Integer(self.store().xlen(args.bulk(0)?)?))
     }
 
     // XRANGE key start end [COUNT count]
@@ -1573,10 +1635,7 @@ impl Server {
         let (start, end) = StreamEntryId::parse_range(start, end)?;
         let count = parse_range_count(&args.bulks_from(3)?)?;
 
-        let entries = self
-            .config
-            .store
-            .stream_range(key, start, end, rev, count)?;
+        let entries = self.store().stream_range(key, start, end, rev, count)?;
         Ok(match entries {
             // An empty range, or a missing key, is an empty array, as in
             // Redis, but `COUNT 0` on a stream is a null array.
@@ -1676,7 +1735,8 @@ impl Server {
             .map(|(key, id)| Ok((arg_str(key)?, arg_str(id)?)))
             .collect::<Result<_>>()?;
 
-        let store = Rc::clone(&self.config.store);
+        let dbs = Rc::clone(&self.config.dbs);
+        let store = dbs.db(self.db.get());
         // Send the `DEL`s for streams found expired before each wait.
         let read = store.get_bulk_stream_entries(
             &streams,
@@ -1708,7 +1768,7 @@ impl Server {
     // ZCARD key
     fn handle_zcard(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        Ok(Value::Integer(self.config.store.zcard(args.bulk(0)?)?))
+        Ok(Value::Integer(self.store().zcard(args.bulk(0)?)?))
     }
 
     // ZRANGE key start stop
@@ -1719,8 +1779,7 @@ impl Server {
         let stop = args.bulk(2)?.parse::<i64>()?;
 
         Ok(Value::Array(
-            self.config
-                .store
+            self.store()
                 .zrange(key, start, stop)?
                 .into_iter()
                 .map(Value::Bulk)
@@ -1731,7 +1790,7 @@ impl Server {
     // ZRANK key member
     fn handle_zrank(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        match self.config.store.zrank(args.bulk(0)?, args.bulk(1)?)? {
+        match self.store().zrank(args.bulk(0)?, args.bulk(1)?)? {
             Some(rank) => Ok(Value::Integer(rank)),
             None => Ok(Value::Null),
         }
@@ -1740,7 +1799,7 @@ impl Server {
     // ZSCORE key member
     fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        match self.config.store.zscore(args.bulk(0)?, args.bulk(1)?)? {
+        match self.store().zscore(args.bulk(0)?, args.bulk(1)?)? {
             Some(score) => Ok(Value::Bulk(d2string(score))),
             None => Ok(Value::Null),
         }
@@ -1756,8 +1815,7 @@ impl Server {
             _ => bail!(RedisError::SyntaxError),
         };
         let distance = self
-            .config
-            .store
+            .store()
             .geodist(args.bulk(0)?, args.bulk(1)?, args.bulk(2)?)?;
         match distance {
             Some(d) => Ok(Value::Bulk(fixed4(d / meters_per_unit))),
@@ -1769,7 +1827,7 @@ impl Server {
     fn handle_geopos(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
         let members = args.bulks_from(1)?;
-        let positions = self.config.store.geopos(key, &members)?;
+        let positions = self.store().geopos(key, &members)?;
 
         let result = positions
             .into_iter()
@@ -1793,10 +1851,7 @@ impl Server {
         let radius = args.bulk(5)?.parse::<f64>()?;
         let radius_m = radius * unit_in_meters(&args[6])?;
 
-        let results = self
-            .config
-            .store
-            .geosearch(key, from_lon, from_lat, radius_m)?;
+        let results = self.store().geosearch(key, from_lon, from_lat, radius_m)?;
 
         Ok(Value::Array(results.into_iter().map(Value::Bulk).collect()))
     }
@@ -2155,19 +2210,99 @@ fn handle_echo(args: &[Bytes]) -> Result<Value> {
     Ok(Value::BufBulk(args[0].to_vec()))
 }
 
-// SELECT index. Only database 0 exists.
-fn handle_select(args: &[Bytes]) -> Result<Value> {
-    args.exact_len(1)?;
-    match arg_str(&args[0])?.parse::<i64>() {
-        Ok(0) => Ok(Value::String("OK".into())),
-        Ok(_) => bail!("ERR DB index is out of range"),
-        Err(_) => bail!("ERR value is not an integer or out of range"),
-    }
+/// A database index argument, read as Redis' `getIntFromObjectOrReply`
+/// does: an `int`, or the error it replies, which is `message` if given.
+fn parse_db_index(arg: &[u8], message: Option<&str>) -> Result<i32> {
+    let error = |default: String| match message {
+        Some(message) => anyhow::anyhow!("ERR {message}"),
+        None => anyhow::anyhow!(default),
+    };
+    let value = std::str::from_utf8(arg)
+        .ok()
+        .and_then(string2ll)
+        .ok_or_else(|| error(RedisError::InvalidInteger.to_string()))?;
+    i32::try_from(value).map_err(|_| {
+        error(format!(
+            "ERR value is out of range, value must between {} and {}",
+            i32::MIN,
+            i32::MAX
+        ))
+    })
 }
 
-/// Command handlers shared between `Server` and `Follower`.
+/// Command handlers shared between `Server`, `Follower` and the AOF load.
 pub(crate) trait StoreCommands {
-    fn store(&self) -> &Store;
+    /// Every database of the server.
+    fn dbs(&self) -> &Databases;
+
+    /// The database commands run in.
+    fn db_index(&self) -> usize;
+
+    /// Make database `db` the one commands run in.
+    fn select(&self, db: usize);
+
+    /// The database commands run in.
+    fn store(&self) -> &Store {
+        self.dbs().db(self.db_index())
+    }
+
+    /// The database a client's index names, if the server has it, as
+    /// Redis' `selectDb` checks it.
+    fn db_at(&self, index: i32) -> Option<usize> {
+        usize::try_from(index)
+            .ok()
+            .filter(|&index| index < self.dbs().len())
+    }
+
+    // SELECT index
+    fn handle_select(&self, args: &[Bytes]) -> Result<()> {
+        args.exact_len(1)?;
+        let index = parse_db_index(&args[0], None)?;
+        let db = self.db_at(index).context("ERR DB index is out of range")?;
+        self.select(db);
+        Ok(())
+    }
+
+    // SWAPDB index1 index2
+    fn handle_swapdb(&self, args: &[Bytes]) -> Result<()> {
+        args.exact_len(2)?;
+        let first = parse_db_index(&args[0], Some("invalid first DB index"))?;
+        let second = parse_db_index(&args[1], Some("invalid second DB index"))?;
+        let (Some(first), Some(second)) = (self.db_at(first), self.db_at(second)) else {
+            bail!("ERR DB index is out of range");
+        };
+        self.dbs().swap(first, second);
+        Ok(())
+    }
+
+    // MOVE key db: whether it moved the key.
+    fn handle_move(&self, args: &[Bytes]) -> Result<bool> {
+        args.exact_len(2)?;
+        let key = args.bulk(0)?;
+        // Checked in Redis' order: the index, then whether it is this one.
+        let index = parse_db_index(&args[1], None)?;
+        let db = self.db_at(index).context("ERR DB index is out of range")?;
+        if db == self.db_index() {
+            bail!("ERR source and destination objects are the same");
+        }
+        Ok(self.store().move_to(key, self.dbs().db(db)))
+    }
+
+    // FLUSHALL [ASYNC | SYNC]
+    fn handle_flushall(&self, args: &[Bytes]) -> Result<Value> {
+        self.dbs().flush(flush_lazily(args)?);
+        Ok(Value::String("OK".into()))
+    }
+
+    // FLUSHDB [ASYNC | SYNC]
+    fn handle_flushdb(&self, args: &[Bytes]) -> Result<Value> {
+        if flush_lazily(args)? {
+            self.store().flush_async();
+        } else {
+            self.store().flush();
+        }
+        Ok(Value::String("OK".into()))
+    }
 
     /// `SET key value [PX milliseconds | PXAT unix-time-milliseconds]`,
     /// as a replica or the AOF load applies it: an expiry already past is
@@ -2184,22 +2319,6 @@ pub(crate) trait StoreCommands {
         let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
         let removed = self.store().del(&keys);
         Ok(Value::Integer(i64::try_from(removed).unwrap_or(i64::MAX)))
-    }
-
-    // FLUSHALL [ASYNC | SYNC]
-    fn handle_flushall(&self, args: &[Bytes]) -> Result<Value> {
-        // Without an argument the flush is synchronous, matching Redis'
-        // default of `lazyfree-lazy-user-flush no`: the keys it removes are
-        // freed before OK is sent. Values handed to the background thread
-        // earlier, by an overwrite, DEL or FLUSHALL ASYNC, may still be
-        // being freed.
-        match args {
-            [] => self.store().flushall(),
-            [mode] if mode.eq_ignore_ascii_case(b"sync") => self.store().flushall(),
-            [mode] if mode.eq_ignore_ascii_case(b"async") => self.store().flushall_async(),
-            _ => bail!(RedisError::SyntaxError),
-        }
-        Ok(Value::String("OK".into()))
     }
 
     // XADD or XTRIM: the reply, and what to propagate.
@@ -2591,6 +2710,15 @@ pub(crate) trait StoreCommands {
             Command::FlushAll => {
                 self.handle_flushall(args)?;
             }
+            Command::FlushDb => {
+                self.handle_flushdb(args)?;
+            }
+            Command::Move => {
+                self.handle_move(args)?;
+            }
+            // As Redis' AOF load and master client run it.
+            Command::Select => self.handle_select(args)?,
+            Command::SwapDb => self.handle_swapdb(args)?,
             _ => bail!("not a write command: {command}"),
         }
         Ok(())
@@ -2598,8 +2726,31 @@ pub(crate) trait StoreCommands {
 }
 
 impl StoreCommands for Server {
-    fn store(&self) -> &Store {
-        &self.config.store
+    fn dbs(&self) -> &Databases {
+        &self.config.dbs
+    }
+
+    fn db_index(&self) -> usize {
+        self.db.get()
+    }
+
+    fn select(&self, db: usize) {
+        self.db.set(db);
+    }
+}
+
+/// Whether `FLUSHALL` or `FLUSHDB` frees the keys in the background, as
+/// Redis' `getFlushCommandFlags` reads its argument. Without one the flush
+/// is synchronous, matching Redis' default of `lazyfree-lazy-user-flush
+/// no`: the keys it removes are freed before OK is sent. Values handed to
+/// the background thread earlier, by an overwrite, DEL or an `ASYNC`
+/// flush, may still be being freed.
+fn flush_lazily(args: &[Bytes]) -> Result<bool> {
+    match args {
+        [] => Ok(false),
+        [mode] if mode.eq_ignore_ascii_case(b"sync") => Ok(false),
+        [mode] if mode.eq_ignore_ascii_case(b"async") => Ok(true),
+        _ => bail!(RedisError::SyntaxError),
     }
 }
 
@@ -2687,95 +2838,99 @@ struct Log {
     /// Replication offset just after this client's last propagated write,
     /// which `WAIT` waits for, as Redis' `woff`.
     write_offset: usize,
-    /// While `EXEC` runs, what its commands propagate, and how many
-    /// commands that is, sent as one block when it ends.
-    exec: Option<(Vec<u8>, usize)>,
+    /// While `EXEC` runs, what its commands propagate, sent as one block
+    /// when it ends.
+    exec: Option<Block>,
 }
 
 impl Log {
-    /// Send `frame` to replicas and buffer it for the AOF, after a `DEL` for
-    /// each key dropped because it had expired and the list changes made
-    /// for `BLPOP`s, in the order they happened (see
-    /// [`Store::take_list_effects`]). The
-    /// AOF bytes are written by the next flush, before any reply goes out.
-    /// A replica's own drops are not recorded: its leader sends the `DEL`s
-    /// that count.
-    fn propagate(&mut self, config: &Config, frame: Option<&[u8]>) {
+    /// Send `write`, a frame and the database it was made in, to replicas
+    /// and buffer it for the AOF, after a `DEL` for each key dropped
+    /// because it had expired and the list changes made for `BLPOP`s, in
+    /// the order they happened in each database (see
+    /// [`Databases::take_list_effects`]). Each goes after a `SELECT` if
+    /// its sink is in another database. The AOF bytes are written by the
+    /// next flush, before any reply goes out. A replica's own drops are
+    /// not recorded: its leader sends the `DEL`s that count.
+    fn propagate(&mut self, config: &Config, write: Option<(usize, &[u8])>) {
+        let leader = config.role == ReplicaType::Leader;
         // Pops for blocked clients, and elements put back by those that
         // ended before taking theirs: made before the command's own write.
-        let mut lists = config.store.take_list_effects();
-        let mut expired = std::mem::take(&mut lists.expired);
-        if config.role != ReplicaType::Leader {
-            expired.clear();
-        }
-        let is_write = frame.is_some();
-        let Changes {
-            frame: prefix,
-            ends,
-            dels_end,
-        } = changes_frame(&lists.effects, &expired, self.exec.is_some());
-        if prefix.is_empty() && frame.is_none() {
-            return;
-        }
-        // The reply is the error if the flush fails for whatever this
-        // command propagated, as for its own write: a client that saw a key
-        // gone must not be told so while the AOF may never hold the `DEL`.
-        // Elements put back count too, whichever client sends them, except
-        // after an `EXEC` or for a subscribed client (see `Server::execute`).
-        // Redis exits instead, so it sends no reply at all. Pops for blocked
-        // clients are left to their own replies (see `Server::handle_blpop`).
-        let returned = lists
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, ListEffect::Returned { .. }));
-        self.logged |= (is_write || !expired.is_empty() || returned) && config.aof.is_some();
-        if let Some((block, ops)) = &mut self.exec {
-            // Blocked clients are served once `EXEC` ends, as in Redis, so
-            // their pops follow the block rather than join it. Nothing else
-            // runs during `EXEC`, so no cancelled `BLPOP` puts one back.
-            debug_assert!(lists.effects.is_empty(), "list effects inside EXEC");
-            block.extend_from_slice(&prefix);
-            block.extend_from_slice(frame.unwrap_or_default());
-            // A `DEL` frame per expired key, then the write's.
-            *ops += expired.len() + usize::from(is_write);
-            return;
-        }
-        // Sent apart from the command's own write, as each was made, so
-        // the replication hub never takes a pending change and an unrelated
-        // write as one larger publication.
-        let start = if prefix.is_empty() {
-            config.replication.offset()
-        } else {
-            self.send(config, &prefix)
-        };
-        let prefix_logged = self.aof_owed;
-        if let Some(frame) = frame {
-            self.send(config, frame);
-        }
-        if config.role == ReplicaType::Leader {
-            lists.sent_at(|index| start + ends[index]);
-            // This client's `WAIT` covers its own write and the `DEL`s it
-            // caused, not pops made for blocked clients after its write,
-            // which count for those clients.
-            if is_write {
-                self.write_offset = config.replication.offset();
-            } else if dels_end > 0 {
-                self.write_offset = start + dels_end;
+        for (db, mut lists) in config.dbs.take_list_effects() {
+            let mut expired = std::mem::take(&mut lists.expired);
+            if !leader {
+                expired.clear();
+            }
+            let Changes {
+                frame: prefix,
+                ends,
+                dels_end,
+            } = changes_frame(&lists.effects, &expired, self.exec.is_some());
+            if prefix.is_empty() {
+                continue;
+            }
+            // The reply is the error if the flush fails for whatever this
+            // command propagated, as for its own write: a client that saw
+            // a key gone must not be told so while the AOF may never hold
+            // the `DEL`. Elements put back count too, whichever client
+            // sends them, except after an `EXEC` or for a subscribed client
+            // (see `Server::execute`). Redis exits instead, so it sends no
+            // reply at all. Pops for blocked clients are left to their own
+            // replies (see `Server::handle_blpop`).
+            let returned = lists
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, ListEffect::Returned { .. }));
+            self.logged |= (!expired.is_empty() || returned) && config.aof.is_some();
+            if let Some(block) = &mut self.exec {
+                // Blocked clients are served once `EXEC` ends, as in Redis,
+                // so their pops follow the block rather than join it.
+                // Nothing else runs during `EXEC`, so no cancelled `BLPOP`
+                // puts one back.
+                debug_assert!(lists.effects.is_empty(), "list effects inside EXEC");
+                // A `DEL` frame per expired key.
+                block.push(db, &prefix, expired.len());
+                continue;
+            }
+            // Sent apart from the command's own write, as each was made, so
+            // the replication hub never takes a pending change and an
+            // unrelated write as one larger publication.
+            let start = self.send(config, db, &prefix);
+            if leader {
+                lists.sent_at(|index| start + ends[index]);
+                // This client's `WAIT` covers the `DEL`s it caused, not
+                // pops made for blocked clients after them, which count
+                // for those clients.
+                if dels_end > 0 {
+                    self.write_offset = start + dels_end;
+                }
+            }
+            if config.aof.is_some() {
+                lists.logged_at(self.aof_owed);
             }
         }
-        if config.aof.is_some() {
-            lists.logged_at(prefix_logged);
+        let Some((db, frame)) = write else {
+            return;
+        };
+        self.logged |= config.aof.is_some();
+        if let Some(block) = &mut self.exec {
+            block.push(db, frame, 1);
+            return;
+        }
+        self.send(config, db, frame);
+        // This client's `WAIT` covers its own write.
+        if leader {
+            self.write_offset = config.replication.offset();
         }
     }
 
     /// Collect what the commands of an `EXEC` propagate, until
-    /// [`end_exec`](Self::end_exec) sends it. The block starts with the
-    /// `MULTI` it may need, so wrapping it copies nothing. What earlier
-    /// work left to propagate, such as an element a cancelled `BLPOP` put
-    /// back, is sent first, outside the block.
+    /// [`end_exec`](Self::end_exec) sends it. What earlier work left to
+    /// propagate, such as an element a cancelled `BLPOP` put back, is sent
+    /// first, outside the block.
     fn begin_exec(&mut self, config: &Config) {
         self.propagate(config, None);
-        self.exec = Some((MULTI_FRAME.to_vec(), 0));
+        self.exec = Some(Block::default());
     }
 
     /// Send what the `EXEC` propagated. More than one command goes inside
@@ -2784,33 +2939,33 @@ impl Log {
     /// expired count and fall inside, one command goes alone, and a
     /// transaction that propagated nothing sends nothing.
     fn end_exec(&mut self, config: &Config) {
-        let Some((mut block, ops)) = self.exec.take() else {
+        let Some(block) = self.exec.take() else {
             return;
         };
-        match ops {
-            0 => {}
-            1 => {
-                self.send(config, &block[MULTI_FRAME.len()..]);
-            }
-            _ => {
-                block.extend_from_slice(EXEC_FRAME);
-                self.send(config, &block);
-            }
+        if block.ops() == 0 {
+            return;
         }
-        if ops > 0 && config.role == ReplicaType::Leader {
+        if config.role == ReplicaType::Leader {
+            config.replication.publish_block(&block);
             self.write_offset = config.replication.offset();
+        }
+        if let Some(aof) = &config.aof {
+            aof.append_block(&block);
+            self.aof_owed = aof.appended();
         }
     }
 
-    /// Send `frame` to replicas and buffer it for the AOF. Returns the
-    /// replication offset `frame` starts at.
-    fn send(&mut self, config: &Config, frame: &[u8]) -> usize {
-        let start = config.replication.offset();
-        if config.role == ReplicaType::Leader {
-            config.replication.publish(frame);
-        }
+    /// Send `frame`, made in database `db`, to replicas and buffer it for
+    /// the AOF. Returns the replication offset `frame` starts at, after
+    /// the `SELECT` it may need.
+    fn send(&mut self, config: &Config, db: usize, frame: &[u8]) -> usize {
+        let start = if config.role == ReplicaType::Leader {
+            config.replication.publish_in(db, frame)
+        } else {
+            config.replication.offset()
+        };
         if let Some(aof) = &config.aof {
-            aof.append(frame);
+            aof.append_in(db, frame);
             self.aof_owed = aof.appended();
         }
         start

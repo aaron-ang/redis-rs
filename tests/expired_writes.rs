@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{array, bulk, encode, int, simple, Client, Value};
-use redis_rs::{AofReplayer, AofWriter, AppendFsync, ExpiryMode, Store};
+use redis_rs::{AofReplayer, AofWriter, AppendFsync, Databases, ExpiryMode, Store};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::time::sleep;
@@ -305,17 +305,16 @@ async fn aof_replay_applies_writes_to_expired_keys() {
 
     // The keys of an RDB preamble, which the server loads first.
     let at = SystemTime::now() + TTL;
-    let store = Rc::new(Store::default());
-    store.load_rdb(&expiring_rdb(at)).unwrap();
+    let dbs = Rc::new(Databases::default());
+    dbs.load_rdb(&expiring_rdb(at)).unwrap();
     sleep_past(at).await;
 
-    let mode = store.set_expiry_mode(ExpiryMode::Drop);
-    AofReplayer::new(Rc::clone(&store))
-        .replay(&commands)
-        .unwrap();
+    let mode = dbs.set_expiry_mode(ExpiryMode::Drop);
+    AofReplayer::new(Rc::clone(&dbs)).replay(&commands).unwrap();
     // Replay puts back the mode it found.
-    assert_eq!(store.set_expiry_mode(mode), ExpiryMode::Drop);
-    let rdb = store.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
+    assert_eq!(dbs.set_expiry_mode(mode), ExpiryMode::Drop);
+    let rdb = dbs.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
+    let store = dbs.db(0);
     assert_writes_applied(rdb, at).await;
 
     // Once loaded, a key accessed after its expiry is dropped as usual.

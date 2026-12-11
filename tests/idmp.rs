@@ -454,9 +454,10 @@ fn the_aof_replays_iids() {
         redis_rs::AppendFsync::No,
     )
     .unwrap();
-    let store = std::rc::Rc::new(redis_rs::Store::default());
-    redis_rs::AofReplayer::new(std::rc::Rc::clone(&store))
+    let dbs = std::rc::Rc::new(redis_rs::Databases::default());
+    redis_rs::AofReplayer::new(std::rc::Rc::clone(&dbs))
         .replay(&commands)
         .unwrap();
+    let store = dbs.db(0);
     assert_eq!(store.xlen("s").unwrap(), 3);
 }

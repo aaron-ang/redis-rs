@@ -14,8 +14,8 @@ use clap::Parser;
 use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{
-    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Follower, InputLimits,
-    ReplicaType, ReplicationHub, Store,
+    serve, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Databases, Follower,
+    InputLimits, ReplicaType, ReplicationHub, DEFAULT_DATABASES,
 };
 
 const PORT: u16 = 6379;
@@ -46,6 +46,10 @@ struct Args {
 
     #[arg(long)]
     appendfsync: Option<String>,
+
+    /// Number of databases, as Redis' `databases`: from 1 to 2147483647.
+    #[arg(long, default_value_t = DEFAULT_DATABASES, value_parser = parse_databases)]
+    databases: usize,
 
     /// Longest argument a request may have, such as `512mb`.
     #[arg(long, value_parser = parse_limit)]
@@ -89,6 +93,15 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
         "no" => Ok(false),
         other => Err(format!("expected 'yes' or 'no', got '{other}'")),
     }
+}
+
+/// Parse a database count, from 1 up to `i32::MAX` as Redis accepts.
+fn parse_databases(s: &str) -> Result<usize, String> {
+    s.parse::<i32>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| format!("argument must be between 1 and 2147483647 inclusive: '{s}'"))
 }
 
 /// Parse an input limit, an amount of memory of at least 1 MiB, as Redis
@@ -147,10 +160,10 @@ async fn run() -> Result<()> {
         )?;
         // As in Redis, the AOF, not the RDB file, holds the dataset.
         if let Some(base) = writer.base_path()? {
-            config.store.load_rdb(&fs::read(base)?)?;
+            config.dbs.load_rdb(&fs::read(base)?)?;
         }
         if !existing.is_empty() {
-            AofReplayer::new(config.store.clone()).replay(&existing)?;
+            AofReplayer::new(Rc::clone(&config.dbs)).replay(&existing)?;
         }
         config.aof = Some(Rc::new(writer));
     }
@@ -170,7 +183,17 @@ async fn run() -> Result<()> {
 }
 
 fn setup_config(args: Args) -> Result<Config> {
-    let store = Store::from_path(&args.dir, &args.dbfilename)?;
+    // As in Redis, with the AOF on, it alone holds the dataset: `run`
+    // loads it, and the RDB file is not read.
+    let dbs = if args.appendonly == Some(true) {
+        Rc::new(Databases::new(args.databases))
+    } else {
+        Databases::from_path(
+            args.dir.as_deref(),
+            args.dbfilename.as_deref(),
+            args.databases,
+        )?
+    };
     let role = determine_role(&args);
 
     let defaults = InputLimits::default();
@@ -193,7 +216,7 @@ fn setup_config(args: Args) -> Result<Config> {
         args.dir,
         args.dbfilename,
         aof,
-        store,
+        dbs,
         role,
         args.replicaof,
     );
@@ -224,7 +247,18 @@ fn determine_role(args: &Args) -> ReplicaType {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_limit, parse_memory};
+    use super::{parse_databases, parse_limit, parse_memory};
+
+    #[test]
+    fn a_database_count_is_between_one_and_i32_max() {
+        assert_eq!(parse_databases("1"), Ok(1));
+        assert_eq!(parse_databases("16"), Ok(16));
+        assert_eq!(parse_databases("2147483647"), Ok(2_147_483_647));
+        assert!(parse_databases("0").is_err());
+        assert!(parse_databases("-1").is_err());
+        assert!(parse_databases("2147483648").is_err());
+        assert!(parse_databases("x").is_err());
+    }
 
     #[test]
     fn parses_memory_amounts_as_redis_does() {
