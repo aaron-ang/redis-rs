@@ -93,8 +93,11 @@ impl<K: AsRef<str>, E: Borrow<Entry>> KeyEntry for (K, E) {
 /// One key, with its expiry.
 fn write_entry(w: &mut impl Write, key: &str, entry: &Entry) -> Result<()> {
     if let Some(expiry) = entry.expiry {
+        // Redis reads the time as signed: a later one, which only the
+        // library can set, is saved as the latest it can hold.
+        let ms = i64::try_from(expiry.get()).unwrap_or(i64::MAX);
         w.write_all(&[EXPIRETIME_MS])?;
-        w.write_all(&expiry.get().to_le_bytes())?;
+        w.write_all(&ms.to_le_bytes())?;
     }
     let value_type = match &entry.value {
         Value::String(_) => TYPE_STRING,
@@ -387,6 +390,27 @@ mod tests {
         let mut rdb = Vec::new();
         save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e)), None).unwrap();
         load(&rdb[..]).unwrap()
+    }
+
+    /// An expiry past the largest signed millisecond, which Redis cannot
+    /// hold, is saved as that largest one, so it loads back as live rather
+    /// than as a negative, passed time.
+    #[test]
+    fn an_expiry_past_the_signed_range_saves_as_the_largest() {
+        let largest = i64::MAX.unsigned_abs();
+        let entries: HashMap<String, Entry> = [largest - 1, largest, largest + 1, u64::MAX]
+            .into_iter()
+            .map(|ms| {
+                let mut entry = Entry::new(Value::String(b"v"[..].into()), None);
+                entry.expiry = std::num::NonZeroU64::new(ms);
+                (ms.to_string(), entry)
+            })
+            .collect();
+        let loaded = round_trip(&entries);
+        for (key, entry) in &entries {
+            let saved = entry.expiry.map(|ms| ms.get().min(largest));
+            assert_eq!(loaded[key].expiry.map(std::num::NonZeroU64::get), saved);
+        }
     }
 
     /// The stream database a snapshot is saved with loads back, beside the

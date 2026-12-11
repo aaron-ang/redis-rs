@@ -192,6 +192,7 @@ fn setup_config(args: Args) -> Result<Config> {
             args.dir.as_deref(),
             args.dbfilename.as_deref(),
             args.databases,
+            args.replicaof.is_none(),
         )?
     };
     let role = determine_role(&args);
