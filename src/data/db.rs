@@ -93,11 +93,9 @@ impl Entry {
         }
     }
 
-    pub(super) fn is_expired(&self) -> bool {
-        let Some(expiry) = self.expiry else {
-            return false;
-        };
-        expiry.get() < unix_millis(SystemTime::now()).get()
+    /// Whether the entry has expired at `now`, in Unix milliseconds.
+    pub(super) fn is_expired(&self, now: u64) -> bool {
+        self.expiry.is_some_and(|expiry| expiry.get() < now)
     }
 }
 
@@ -510,6 +508,8 @@ pub struct Store {
     leader_signalled: RefCell<Vec<String>>,
     watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
     expiry_mode: Cell<ExpiryMode>,
+    /// See [`Store::set_command_time`].
+    command_time: Cell<Option<NonZeroU64>>,
     /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
     /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
     /// emptied of IIDs leaves at the next visit.
@@ -976,7 +976,34 @@ impl Store {
 
     /// Whether `entry` counts as expired in the current mode.
     pub(super) fn expired(&self, entry: &Entry) -> bool {
-        self.expiry_mode.get() != ExpiryMode::Ignore && entry.is_expired()
+        self.expiry_mode.get() != ExpiryMode::Ignore && entry.is_expired(self.now_ms())
+    }
+
+    /// The time, in Unix milliseconds, that expiry is judged at and
+    /// relative times count from: the command's time while one is set
+    /// (see [`Store::set_command_time`]), and the clock's otherwise.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.command_time
+            .get()
+            .unwrap_or_else(|| unix_millis(SystemTime::now()))
+            .get()
+    }
+
+    /// Set the time the running command runs at, as Redis'
+    /// `commandTimeSnapshot`, or clear it with `None`, and return the
+    /// previous one. While it is set, every expiry check and relative
+    /// time uses it, so a key live when the command began stays live to
+    /// its end, and propagating the command stays consistent.
+    pub fn set_command_time(&self, time: Option<NonZeroU64>) -> Option<NonZeroU64> {
+        self.command_time.replace(time)
+    }
+
+    /// The clock's time in Unix milliseconds, for
+    /// [`Store::set_command_time`].
+    #[must_use]
+    pub fn clock_ms() -> NonZeroU64 {
+        unix_millis(SystemTime::now())
     }
 
     /// Record that `key` was dropped because it had expired.
