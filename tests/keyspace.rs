@@ -76,6 +76,11 @@ async fn copy_duplicates_a_key() {
         c.call(&["COPY", "s", "n", "db", "16"]).await,
         err("ERR DB index is out of range")
     );
+    // Each index is checked as it is read, before the options after it.
+    assert_eq!(
+        c.call(&["COPY", "s", "n", "db", "16", "bogus"]).await,
+        err("ERR DB index is out of range")
+    );
     c.finish().await;
 }
 

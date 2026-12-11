@@ -2681,25 +2681,25 @@ pub(crate) trait StoreCommands {
             if is_option(&args[i], b"replace") {
                 replace = true;
             } else if is_option(&args[i], b"db") && i + 1 < args.len() {
-                // Read as Redis' `getIntFromObjectOrReply`.
-                db = Some(
-                    crate::data::string2ll(arg_str(&args[i + 1])?)
-                        .and_then(|db| i32::try_from(db).ok())
-                        .ok_or(RedisError::InvalidInteger)?,
-                );
+                // Read as Redis' `getIntFromObjectOrReply`, and checked at
+                // once, as Redis selects each one as it reads it. Only
+                // database 0 exists here, as `SELECT` allows.
+                let index = crate::data::string2ll(arg_str(&args[i + 1])?)
+                    .and_then(|db| i32::try_from(db).ok())
+                    .ok_or(RedisError::InvalidInteger)?;
+                if index != 0 {
+                    bail!("ERR DB index is out of range");
+                }
+                db = Some(index);
                 i += 1;
             } else {
                 bail!(RedisError::SyntaxError);
             }
             i += 1;
         }
-        // Only database 0 exists here, as `SELECT` allows, and it is the
-        // one selected.
+        // Database 0 is the one selected, and the only one there is.
         let selected = 0;
         let db = db.unwrap_or(selected);
-        if db != selected {
-            bail!("ERR DB index is out of range");
-        }
         let into = self.store();
         if from == to && db == selected {
             bail!("ERR source and destination objects are the same");
