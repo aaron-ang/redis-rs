@@ -564,7 +564,8 @@ impl Server {
 
     /// Waits until `request` may run: first sends what is owed, if it may
     /// wait, then waits out a pause. Returns `false` if the client hung up
-    /// meanwhile, once that is settled.
+    /// meanwhile, once that is settled, or once a `SHUTDOWN` succeeded, as
+    /// Redis exits and runs nothing more.
     async fn wait_to_run(
         &mut self,
         known: Option<Command>,
@@ -596,7 +597,7 @@ impl Server {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(!self.config.shutdown.exiting())
     }
 
     async fn serve_requests(&mut self) -> Result<()> {
@@ -646,11 +647,6 @@ impl Server {
                 self.start_request(known, request, unrun);
                 unrun -= request.raw().len();
                 if !self.wait_to_run(known, request, &mut out).await? {
-                    return Ok(());
-                }
-                // Once a `SHUTDOWN` has saved, nothing else runs, as Redis
-                // exits at once.
-                if self.config.shutdown.exiting() {
                     return Ok(());
                 }
                 self.log.logged = false;
@@ -940,7 +936,7 @@ impl Server {
             return Err(self.refuse(command, request, error));
         }
 
-        // `PSYNC` and `SYNC`, as Redis flags them: refused, which marks
+        // `PSYNC`, `SAVE`, `SHUTDOWN` and `SYNC`, as Redis flags them: refused, which marks
         // the transaction to fail.
         if matches!(self.mode, ClientMode::Transaction { .. })
             && command.spec().has_flag("no_multi")
