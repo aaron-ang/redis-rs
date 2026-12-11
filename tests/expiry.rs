@@ -367,3 +367,47 @@ async fn expiry_changes_break_a_watch() {
         assert_eq!(c.call(&["EXEC"]).await, expected, "{write:?}");
     }
 }
+
+/// As Redis' `commandTimeSnapshot`, a transaction runs at one time, the
+/// time its `EXEC` began: relative expiry times all count from it, and a
+/// key live when the transaction began stays live to its end.
+#[tokio::test]
+async fn a_transaction_runs_at_one_time() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    // Keys for the filler to list, so the transaction takes a few
+    // milliseconds.
+    let fill: Vec<String> = (0..2000).map(|i| format!("fill{i}")).collect();
+    let sets: Vec<Vec<&str>> = fill.iter().map(|key| vec!["SET", key, "v"]).collect();
+    let sets: Vec<&[&str]> = sets.iter().map(Vec::as_slice).collect();
+    c.send_many(&sets).await;
+    c.replies(sets.len()).await;
+
+    let filler = 100;
+    let mut commands: Vec<&[&str]> = vec![
+        &["MULTI"],
+        &["SET", "a", "v", "PX", "1"],
+        &["SET", "t", "v", "PX", "100000"],
+    ];
+    commands.extend(std::iter::repeat_n(&["KEYS", "*"][..], filler));
+    commands.extend([
+        &["GET", "a"][..],
+        &["PTTL", "t"],
+        &["PEXPIRE", "t", "50000"],
+        &["PTTL", "t"],
+        &["EXEC"],
+    ]);
+    c.send_many(&commands).await;
+    let replies = c.replies(commands.len()).await;
+    let Value::Array(results) = replies.last().unwrap() else {
+        panic!("EXEC did not reply an array: {:?}", replies.last());
+    };
+    assert_eq!(results.len(), filler + 6);
+    assert_eq!(
+        results[filler + 2..],
+        [bulk("v"), int(100_000), int(1), int(50_000)]
+    );
+
+    sleep(Duration::from_millis(5)).await;
+    assert_eq!(c.call(&["GET", "a"]).await, Value::Null);
+}

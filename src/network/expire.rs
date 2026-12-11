@@ -3,7 +3,6 @@
 //! `LT` options, and `TTL`, `PTTL`, `EXPIRETIME` and `PEXPIRETIME`.
 
 use std::cmp::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
@@ -92,13 +91,10 @@ impl Conditions {
     }
 }
 
-/// The current Unix time in milliseconds.
-pub(super) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
+/// The store's time in Unix milliseconds: the running command's (see
+/// [`Store::set_command_time`]).
+fn now_ms(store: &Store) -> i64 {
+    i64::try_from(store.now_ms()).unwrap_or(i64::MAX)
 }
 
 /// `EXPIRE`, `PEXPIRE`, `EXPIREAT` or `PEXPIREAT key time [NX | XX | GT |
@@ -141,7 +137,7 @@ pub(super) fn expire(
     } else {
         when
     };
-    let now = now_ms();
+    let now = now_ms(store);
     // As Redis, only an overflow past the largest time is an error: a
     // negative time is one that has passed.
     let when = if relative {
@@ -192,7 +188,12 @@ pub(super) fn ttl(store: &Store, key: &str, millis: bool, absolute: bool) -> i64
         return -1;
     };
     let expiry = i64::try_from(expiry).unwrap_or(i64::MAX);
-    let ttl = if absolute { expiry } else { expiry - now_ms() }.max(0);
+    let ttl = if absolute {
+        expiry
+    } else {
+        expiry - now_ms(store)
+    }
+    .max(0);
     if millis {
         ttl
     } else {
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn randomkey_skips_expired_keys() {
         use crate::data::ExpiryMode;
-        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        let past = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(1));
         let fill = |store: &Store| {
             for i in 0..50 {
                 store.set(&format!("e{i}"), Arc::from(&b"v"[..]), past);
@@ -339,7 +340,7 @@ mod tests {
     fn a_past_time_deletes_the_key_only_on_a_leader() {
         let store = with_key("k");
         let outcome = expire(&store, Command::Expire, &args(&["k", "-1"]), false).unwrap();
-        assert!(matches!(outcome, ExpireOutcome::Set(when) if when < now_ms()));
+        assert!(matches!(outcome, ExpireOutcome::Set(when) if when < now_ms(&store)));
         assert_eq!(store.db_size(), 1);
 
         let store = with_key("k");
@@ -349,11 +350,33 @@ mod tests {
     }
 
     #[test]
+    fn expiry_is_judged_at_the_command_time() {
+        use std::num::NonZeroU64;
+        let at = |ms| Some(NonZeroU64::new(ms).unwrap());
+        let store = with_key("k");
+        store.expire_at("k", 1_000);
+        // Live at the time it expires, and expired only after it.
+        store.set_command_time(at(1_000));
+        assert_eq!(store.expiry("k"), Some(Some(1_000)));
+        assert_eq!(ttl(&store, "k", true, false), 0);
+        assert_eq!(
+            expire(&store, Command::PExpire, &args(&["k", "500"]), true).unwrap(),
+            ExpireOutcome::Set(1_500)
+        );
+        store.set_command_time(at(1_501));
+        assert_eq!(store.expiry("k"), None);
+        // Without a command time, the clock's.
+        store.set_command_time(None);
+        let before = Store::clock_ms().get();
+        assert!(store.now_ms() >= before);
+    }
+
+    #[test]
     fn ttl_rounds_to_the_nearest_second() {
         let store = with_key("k");
         assert_eq!(ttl(&store, "missing", false, false), -2);
         assert_eq!(ttl(&store, "k", true, true), -1);
-        store.expire_at("k", now_ms() + 100_000);
+        store.expire_at("k", now_ms(&store) + 100_000);
         assert_eq!(ttl(&store, "k", false, false), 100);
         let left = ttl(&store, "k", true, false);
         assert!(left > 99_000 && left <= 100_000, "{left}");

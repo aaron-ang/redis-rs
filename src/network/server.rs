@@ -453,10 +453,17 @@ impl Server {
             || matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let response = match command {
             Ok(command) => match check_arity(command, args) {
-                Ok(()) => self
+                // The transaction's time holds for the commands in it.
+                Ok(()) if self.in_exec => self
                     .process(command, request)
                     .await
                     .map_err(|e| name_arity_error(e, command, args)),
+                Ok(()) => {
+                    let store = Rc::clone(&self.config.store);
+                    at_command_time(&store, command.may_block(), self.process(command, request))
+                        .await
+                        .map_err(|e| name_arity_error(e, command, args))
+                }
                 Err(e) => Err(self.reject(Some(command), e)),
             },
             Err(e) => Err(self.reject(None, e)),
@@ -656,13 +663,14 @@ impl Server {
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Select => handle_select(args)?.into(),
                 Command::Set => {
-                    let (key, value, expiry) = set_args(args, false)?;
+                    let now = self.config.store.now_ms();
+                    let (key, value, expiry) = set_args(args, false, now)?;
                     match expiry {
                         // As in Redis, a leader deletes the key instead,
                         // sending the `DEL` only if the key existed. A
                         // replica and the AOF load store it as given.
                         Some(expiry)
-                            if expiry <= SystemTime::now()
+                            if expiry <= UNIX_EPOCH + Duration::from_millis(now)
                                 && self.config.role == ReplicaType::Leader =>
                         {
                             let removed = self.config.store.del(&[key]) > 0;
@@ -1904,11 +1912,48 @@ fn parse_xcfgset(params: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
     Ok((duration, max_size))
 }
 
+/// Run `command`, a command's future, at one time, as Redis runs each
+/// command at its `commandTimeSnapshot`: the store's time is set while it
+/// is polled, and restored when it yields, so other clients run at their
+/// own. A command that blocks, if `rerun`, takes a new time each time it
+/// wakes, as Redis takes one each time it runs a blocked command again;
+/// any other keeps the time it began at, as an `EXEC` does for the
+/// commands in it.
+async fn at_command_time<F: Future>(store: &Store, rerun: bool, command: F) -> F::Output {
+    let mut command = std::pin::pin!(command);
+    let mut began = None;
+    poll_fn(|cx| {
+        let time = match began {
+            Some(time) if !rerun => time,
+            _ => Store::clock_ms(),
+        };
+        began = Some(time);
+        let _restore = RestoreTime(store, store.set_command_time(Some(time)));
+        command.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Puts the store's time back when dropped, so a command that panics does
+/// not leave its time set for whatever runs next.
+struct RestoreTime<'a>(&'a Store, Option<std::num::NonZeroU64>);
+
+impl Drop for RestoreTime<'_> {
+    fn drop(&mut self) {
+        self.0.set_command_time(self.1);
+    }
+}
+
 /// The key, value and expiry of `SET key value [PX milliseconds | PXAT
 /// unix-time-milliseconds]`. With `replay`, reading stops without an error
 /// at anything after the first option that does not continue it, as older
-/// versions read no further and so logged and relayed such a `SET`.
-fn set_args(args: &[Bytes], replay: bool) -> Result<(&str, &[u8], Option<SystemTime>)> {
+/// versions read no further and so logged and relayed such a `SET`. A
+/// relative time counts from `now_ms`, in Unix milliseconds.
+fn set_args(
+    args: &[Bytes],
+    replay: bool,
+    now_ms: u64,
+) -> Result<(&str, &[u8], Option<SystemTime>)> {
     args.min_len(2)?;
     let key = args.bulk(0)?;
     let value: &[u8] = &args[1];
@@ -1940,7 +1985,7 @@ fn set_args(args: &[Bytes], replay: bool) -> Result<(&str, &[u8], Option<SystemT
             let start = if absolute {
                 UNIX_EPOCH
             } else {
-                SystemTime::now()
+                UNIX_EPOCH + Duration::from_millis(now_ms)
             };
             let ms = arg_str(value)?
                 .parse::<i64>()
@@ -2079,7 +2124,7 @@ pub(crate) trait StoreCommands {
     /// as a replica or the AOF load applies it: an expiry already past is
     /// stored too, and the leader's `DEL` follows (see [`set_args`]).
     fn handle_set(&self, args: &[Bytes]) -> Result<()> {
-        let (key, value, expiry) = set_args(args, true)?;
+        let (key, value, expiry) = set_args(args, true, self.store().now_ms())?;
         self.store().set(key, value.into(), expiry);
         Ok(())
     }
