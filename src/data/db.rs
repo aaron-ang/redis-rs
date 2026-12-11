@@ -439,6 +439,29 @@ struct Served {
     pop: u64,
 }
 
+/// One client's `WATCH` of a key, as Redis' `watchedKey`.
+struct Watch {
+    /// The client's flag, set once a key it watches changes.
+    dirty: Rc<Cell<bool>>,
+    /// Whether the key had already expired, but was still held, when
+    /// watched, as on a replica or a paused leader. Dropping it then is no
+    /// change; once it is gone, the flag clears.
+    expired: Cell<bool>,
+}
+
+impl Watch {
+    /// Mark the client dirty, unless the key was watched expired and is
+    /// now `gone`, which only clears that flag, as Redis'
+    /// `touchWatchedKey` does.
+    fn touch(&self, gone: bool) {
+        if self.expired.get() && gone {
+            self.expired.set(false);
+        } else {
+            self.dirty.set(true);
+        }
+    }
+}
+
 /// The registration of one blocked `BLPOP`, removed when it ends.
 struct ListWait<'a> {
     store: &'a Store,
@@ -643,7 +666,8 @@ pub struct Store {
     /// Keys the leader's writes signalled for blocked `XREAD`s since its
     /// command began (see [`Store::end_leader_command`]).
     leader_signalled: RefCell<Vec<String>>,
-    watchers: RefCell<Map<String, Vec<Rc<Cell<bool>>>>>,
+    /// The `WATCH`es of each key.
+    watchers: RefCell<Map<String, Vec<Watch>>>,
     /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
     /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
     /// emptied of IIDs leaves at the next visit.
@@ -757,8 +781,8 @@ impl Store {
         self.free_entries(old);
         self.loaded();
         self.changed();
-        for flag in self.watchers.borrow().values().flatten() {
-            flag.set(true);
+        for watch in self.watchers.borrow().values().flatten() {
+            watch.dirty.set(true);
         }
         self.wake_loaded_waiters();
     }
@@ -1200,15 +1224,38 @@ impl Store {
         (!lists.served.is_empty(), returned)
     }
 
+    /// `WATCH key`: set `flag` once `key` changes. A key that had already
+    /// expired cannot change under the watch by being dropped: a leader
+    /// drops it now, and one still held, as on a replica or a paused
+    /// leader, is flagged so its drop is not counted, as Redis'
+    /// `watchForKey` does.
     pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
-        // A key that had already expired cannot change under the watch by
-        // being dropped, so drop it first, as Redis does.
-        self.expire_if_needed(key);
+        let expired = self.expire_if_needed(key) && self.entries.borrow().contains_key(key);
         self.watchers
             .borrow_mut()
             .entry(key.to_string())
             .or_default()
-            .push(flag);
+            .push(Watch {
+                dirty: flag,
+                expired: Cell::new(expired),
+            });
+    }
+
+    /// Whether `key`, watched with `flag`, has expired since it was
+    /// watched live, which aborts `EXEC` as Redis' `isWatchedKeyExpired`
+    /// does.
+    #[must_use]
+    pub fn watched_key_expired(&self, key: &str, flag: &Rc<Cell<bool>>) -> bool {
+        let watched_live = self.watchers.borrow().get(key).is_some_and(|list| {
+            list.iter()
+                .any(|watch| Rc::ptr_eq(&watch.dirty, flag) && !watch.expired.get())
+        });
+        watched_live
+            && self
+                .entries
+                .borrow()
+                .get(key)
+                .is_some_and(|entry| self.expired(entry))
     }
 
     pub fn remove_watcher(&self, key: &str, flag: &Rc<Cell<bool>>) {
@@ -1216,7 +1263,7 @@ impl Store {
         let Some(list) = watchers.get_mut(key) else {
             return;
         };
-        list.retain(|f| !Rc::ptr_eq(f, flag));
+        list.retain(|watch| !Rc::ptr_eq(&watch.dirty, flag));
         if list.is_empty() {
             watchers.remove(key);
         }
@@ -1273,9 +1320,12 @@ impl Store {
         unix_millis(SystemTime::now())
     }
 
-    /// Record that `key` was dropped because it had expired.
+    /// Record that `key` was dropped because it had expired. Its watches
+    /// see it gone even if a write put a new value in its place, as Redis
+    /// deletes the key before the write recreates it.
     pub(super) fn expired_dropped(&self, key: &str) {
-        self.notify_watchers(key);
+        self.changed();
+        self.touch_watchers(key, true);
         self.list_pending();
         let mut lists = self.list_effects.borrow_mut();
         let at = lists.effects.len();
@@ -1376,8 +1426,11 @@ impl Store {
         for key in keys {
             let entry = self.entries.borrow_mut().remove(key);
             if let Some(entry) = entry {
-                self.notify_watchers(key);
+                // An expired key's watches are touched once, by
+                // `expired_dropped`, so a watch taken after it expired sees
+                // only its drop.
                 if !self.expired(&entry) {
+                    self.notify_watchers(key);
                     removed += 1;
                 } else if self.expiry_mode() != ExpiryMode::Ignore {
                     // As Redis expires the key first: its `DEL` reaches
@@ -1394,11 +1447,17 @@ impl Store {
         removed
     }
 
+    /// Count a change to `key` and touch its watches (see [`Watch::touch`]).
     pub fn notify_watchers(&self, key: &str) {
         self.changed();
+        let gone = !self.entries.borrow().contains_key(key);
+        self.touch_watchers(key, gone);
+    }
+
+    fn touch_watchers(&self, key: &str, gone: bool) {
         if let Some(list) = self.watchers.borrow().get(key) {
-            for flag in list {
-                flag.set(true);
+            for watch in list {
+                watch.touch(gone);
             }
         }
     }
@@ -1465,19 +1524,34 @@ impl Store {
         }
     }
 
-    /// Mark the watchers of each key watched here that is in this database
-    /// or live in `other`, which is about to replace its keys.
+    /// Touch the watches of each key watched here that is in this database
+    /// or in `other`, which is about to replace its keys, as Redis'
+    /// `touchAllWatchedKeysInDb`: a key replaced by an expired one is no
+    /// change, and is then watched as expired.
     fn touch_watchers_replaced_by(&self, other: &Store) {
         let entries = self.entries.borrow();
         let replacing = other.entries.borrow();
-        for (key, flags) in self.watchers.borrow().iter() {
-            let replaced = replacing
-                .get(key.as_str())
-                .is_some_and(|entry| !other.expired(entry));
-            if replaced || entries.contains_key(key.as_str()) {
-                for flag in flags {
-                    flag.set(true);
+        for (key, list) in self.watchers.borrow().iter() {
+            let here = entries.contains_key(key.as_str());
+            let incoming = replacing.get(key.as_str());
+            let incoming_expired = incoming.is_some_and(|entry| other.expired(entry));
+            if !here && incoming.is_none() {
+                continue;
+            }
+            for watch in list {
+                if watch.expired.get() {
+                    if incoming.is_none() {
+                        watch.expired.set(false);
+                        continue;
+                    }
+                    if incoming_expired {
+                        continue;
+                    }
+                } else if !here && incoming_expired {
+                    watch.expired.set(true);
+                    continue;
                 }
+                watch.dirty.set(true);
             }
         }
     }
@@ -1540,18 +1614,19 @@ impl Store {
         true
     }
 
-    /// Swap in an empty keyspace, mark watchers of keys that existed as
-    /// modified, and return the old keyspace for the caller to free.
+    /// Swap in an empty keyspace, touch the watches of keys that existed
+    /// (see [`Watch::touch`]), and return the old keyspace for the caller
+    /// to free.
     fn empty(&self) -> Keyspace {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
         self.changed();
         // The flush ends the ranks' epoch, so free them now rather than at
         // the next blocked pop, which may never come.
         self.returned.borrow_mut().clear();
-        for (key, flags) in self.watchers.borrow().iter() {
+        for (key, list) in self.watchers.borrow().iter() {
             if emptied.contains_key(key.as_str()) {
-                for flag in flags {
-                    flag.set(true);
+                for watch in list {
+                    watch.touch(true);
                 }
             }
         }

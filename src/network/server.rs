@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    collections::HashSet,
     fmt::Write as _,
     future::{poll_fn, Future},
     rc::Rc,
@@ -146,8 +147,8 @@ pub struct Server {
     conn: ClientConn,
     mode: ClientMode,
     authenticated: bool,
-    /// The keys this client watches, each with its database.
-    watched_keys: Vec<(usize, String)>,
+    /// The keys this client watches, each with its database, once each.
+    watched_keys: HashSet<(usize, String)>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
     /// Replies held until the AOF is flushed, each with the AOF mark its
@@ -305,7 +306,7 @@ impl Server {
             conn,
             mode: ClientMode::Normal,
             authenticated,
-            watched_keys: Vec::new(),
+            watched_keys: HashSet::new(),
             dirty: Rc::clone(&client.dirty),
             response_buf: Reply::default(),
             held: Vec::new(),
@@ -338,7 +339,9 @@ impl Server {
     }
 
     fn clear_watches(&mut self) {
-        for (db, key) in self.watched_keys.drain(..) {
+        // Taken, not drained, so a set grown large frees its storage: `EXEC`
+        // walks the whole of it.
+        for (db, key) in std::mem::take(&mut self.watched_keys) {
             self.config.dbs.db(db).remove_watcher(&key, &self.dirty);
         }
         self.dirty.set(false);
@@ -1085,7 +1088,15 @@ impl Server {
                     bail!("Expected transaction mode")
                 };
                 let aborted = *aborted;
-                let watch_violated = self.dirty.get();
+                // As Redis' `isWatchedKeyExpired`, a key watched live that
+                // has expired since counts as changed.
+                let watch_violated = self.dirty.get()
+                    || self.watched_keys.iter().any(|(db, key)| {
+                        self.config
+                            .dbs
+                            .db(*db)
+                            .watched_key_expired(key, &self.dirty)
+                    });
                 let commands = std::mem::take(queued_commands);
                 self.mode = ClientMode::Normal;
                 self.conn.set_queued(0);
@@ -1847,9 +1858,12 @@ impl Server {
 
     // WATCH key [key ...]
     fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
+        // A key already watched is not watched again, as in Redis'
+        // `watchForKey`, so `EXEC` checks each once.
         for key in args.bulks_from(0)? {
-            self.store().add_watcher(key, Rc::clone(&self.dirty));
-            self.watched_keys.push((self.db_index(), key.to_string()));
+            if self.watched_keys.insert((self.db_index(), key.to_string())) {
+                self.store().add_watcher(key, Rc::clone(&self.dirty));
+            }
         }
         Ok(Value::String("OK".into()))
     }
