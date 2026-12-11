@@ -13,7 +13,8 @@ use tokio::task::AbortHandle;
 
 use crate::config::Config;
 
-use super::aof::{rewrite_without_aof, RestartedAof};
+use super::aof::{rewrite_without_aof, RestartedAof, RewriteCancelled};
+use super::server::propagate_pending;
 
 /// After this many rewrites in a row fail, as Redis'
 /// `AOF_REWRITE_LIMITE_THRESHOLD`, automatic and scheduled ones wait
@@ -82,13 +83,13 @@ impl Rewrites {
 
     /// Record how a rewrite ended. One cancelled on purpose, as Redis'
     /// child killed with `SIGUSR1`, counts as neither success nor failure.
-    fn finish<T>(&self, result: &Result<T>, cancelled: bool) {
+    fn finish<T>(&self, result: &Result<T>) {
         if let Some(started) = self.started.take() {
             let secs = started.elapsed().as_secs();
             self.last_secs.set(i64::try_from(secs).unwrap_or(i64::MAX));
         }
         match result {
-            Err(_) if cancelled => println!("Background AOF rewrite cancelled"),
+            Err(e) if e.is::<RewriteCancelled>() => println!("Background AOF rewrite cancelled"),
             Ok(_) => {
                 println!("Background AOF rewrite finished successfully");
                 self.last_failed.set(false);
@@ -179,6 +180,10 @@ pub(super) fn bgrewriteaof(config: &Config, in_exec: bool) -> Result<&'static st
 /// Returns an error if the rewrite cannot begin; it counts as failed.
 fn start(config: &Config) -> Result<()> {
     let rewrites = Rc::clone(&config.aof_rewrites);
+    // Changes not yet propagated, as an element a cancelled `BLPOP` put
+    // back, are in the snapshot, so they must not follow it in the new
+    // incr file too.
+    propagate_pending(config);
     let snapshot = config.dbs.snapshot();
     if let Some(aof) = &config.aof {
         let rewrite = aof.begin_rewrite(snapshot).inspect_err(|_| {
@@ -189,7 +194,7 @@ fn start(config: &Config) -> Result<()> {
         tokio::task::spawn_local(async move {
             let written = run_blocking(move || rewrite.run()).await;
             aof.finish_restart(&written);
-            rewrites.finish(&written, aof.rewrite_cancelled());
+            rewrites.finish(&written);
         });
     } else {
         let dir = config.dir.clone();
@@ -200,7 +205,7 @@ fn start(config: &Config) -> Result<()> {
             let written =
                 run_blocking(move || rewrite_without_aof(&dir, &dirname, &filename, snapshot))
                     .await;
-            rewrites.finish(&written, false);
+            rewrites.finish(&written);
         });
     }
     println!("Background append only file rewriting started");
@@ -313,13 +318,13 @@ mod tests {
     #[test]
     fn a_cancelled_rewrite_counts_as_neither_success_nor_failure() {
         let rewrites = Rewrites::default();
-        rewrites.finish(&Err::<(), _>(anyhow!("disk full")), false);
+        rewrites.finish(&Err::<(), _>(anyhow!("disk full")));
         assert!(rewrites.last_failed.get());
         assert_eq!(rewrites.failures.get(), 1);
-        rewrites.finish(&Err::<(), _>(anyhow!("cancelled")), true);
+        rewrites.finish(&Err::<(), _>(RewriteCancelled.into()));
         assert!(rewrites.last_failed.get());
         assert_eq!(rewrites.failures.get(), 1);
-        rewrites.finish(&Ok(()), false);
+        rewrites.finish(&Ok(()));
         assert!(!rewrites.last_failed.get());
         assert_eq!(rewrites.failures.get(), 0);
     }

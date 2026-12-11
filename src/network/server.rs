@@ -2701,6 +2701,14 @@ fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
         .collect()
 }
 
+/// Send what earlier work left to propagate, such as an element a
+/// cancelled `BLPOP` put back while its client yields (see
+/// [`Server::propagate_returns`]), before a snapshot that holds it is
+/// taken, as for an AOF rewrite.
+pub(super) fn propagate_pending(config: &Config) {
+    Log::default().propagate(config, None);
+}
+
 /// # Errors
 /// Returns `UnknownCommand` if the name is not a supported command.
 pub fn extract_command(request: &Request) -> Result<Command> {

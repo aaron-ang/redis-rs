@@ -426,6 +426,9 @@ pub struct ReplicationHub {
     acked: Notify,
     /// The snapshot that replicas asking for a full resync now share.
     pending: RefCell<Option<PendingSync>>,
+    /// Snapshots started for replicas, whether or not a replica may still
+    /// join them, until they are encoded or no replica waits for them.
+    encoding: RefCell<Vec<Weak<SharedSnapshot>>>,
     /// Snapshots encoded so far: `rdb_saves`.
     rdb_saves: Cell<usize>,
     /// The database the stream is in at its current offset: on a leader,
@@ -465,6 +468,7 @@ impl ReplicationHub {
             pings_held: Cell::default(),
             acked: Notify::default(),
             pending: RefCell::default(),
+            encoding: RefCell::default(),
             rdb_saves: Cell::default(),
             stream_db: Cell::default(),
             encoding_hold: None,
@@ -922,13 +926,13 @@ impl ReplicationHub {
     }
 
     /// Whether a snapshot for replicas is being encoded, as Redis' RDB
-    /// child for a full resync, which an AOF rewrite waits for.
+    /// child for a full resync, which an AOF rewrite waits for. It counts
+    /// even once replicas joining later take a snapshot of their own.
     #[must_use]
     pub fn saving(&self) -> bool {
-        self.pending
-            .borrow()
-            .as_ref()
-            .is_some_and(|pending| pending.joinable().is_some())
+        let mut encoding = self.encoding.borrow_mut();
+        encoding.retain(|snapshot| snapshot.upgrade().is_some_and(|s| !s.is_done()));
+        !encoding.is_empty()
     }
 
     #[must_use]
@@ -997,6 +1001,7 @@ impl ReplicationHub {
         // Taken before anything yields, so it holds every write up to the
         // offset and none after it.
         let shared = SharedSnapshot::encode(encoder(), self.offset.get());
+        self.encoding.borrow_mut().push(Rc::downgrade(&shared));
         self.rdb_saves.set(self.rdb_saves.get() + 1);
         *self.pending.borrow_mut() = Some(PendingSync::new(&shared));
         (id, feed, shared)
@@ -1554,6 +1559,22 @@ mod tests {
         assert_eq!(second_snapshot.offset(), b"write".len());
         assert_eq!(&second_snapshot.rdb().await.unwrap()[..], b"new");
         assert_eq!(queued(&mut second), b"");
+    }
+
+    /// A snapshot counts as saving until it is encoded, even once replicas
+    /// asking later no longer join it.
+    #[tokio::test]
+    async fn a_snapshot_counts_as_saving_until_it_is_encoded() {
+        let hub = ReplicationHub::default();
+        let (gate, encoder) = gated(b"rdb");
+        let (_, _feed, snapshot) = hub.full_sync_with(|| encoder);
+        assert!(hub.saving());
+        hub.publish(&vec![b'x'; MAX_JOIN_BACKLOG + 1]);
+        assert!(hub.pending.borrow().is_none());
+        assert!(hub.saving());
+        gate.send(()).unwrap();
+        snapshot.rdb().await.unwrap();
+        assert!(!hub.saving());
     }
 
     /// A snapshot no replica waits for any more stops encoding, and the

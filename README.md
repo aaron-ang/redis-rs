@@ -135,7 +135,7 @@ One GET at a time per connection.
 
 ## Persistence
 
-- `BGREWRITEAOF`: Rewrites the AOF in the background into a new base and incr file, without losing writes made meanwhile. With `--auto-aof-rewrite-percentage` and `--auto-aof-rewrite-min-size`, the AOF is also rewritten automatically as it grows.
+- `BGREWRITEAOF`: With the AOF on, rewrites it in the background into a new base and incr file, without losing writes made meanwhile. With `--appendonly no`, writes only a base of the dataset as of the command, with no incr file and none of the writes made after it, which a server started later with the AOF on loads. With `--auto-aof-rewrite-percentage` and `--auto-aof-rewrite-min-size`, the AOF is also rewritten automatically as it grows.
 
 ## Architecture
 
