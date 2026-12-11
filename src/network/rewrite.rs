@@ -301,3 +301,26 @@ pub(super) fn info(config: &Config) -> String {
     }
     info
 }
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::*;
+
+    /// A cancelled rewrite leaves the failure record as it was, while a
+    /// failed one adds to it and a finished one clears it.
+    #[test]
+    fn a_cancelled_rewrite_counts_as_neither_success_nor_failure() {
+        let rewrites = Rewrites::default();
+        rewrites.finish(&Err::<(), _>(anyhow!("disk full")), false);
+        assert!(rewrites.last_failed.get());
+        assert_eq!(rewrites.failures.get(), 1);
+        rewrites.finish(&Err::<(), _>(anyhow!("cancelled")), true);
+        assert!(rewrites.last_failed.get());
+        assert_eq!(rewrites.failures.get(), 1);
+        rewrites.finish(&Ok(()), false);
+        assert!(!rewrites.last_failed.get());
+        assert_eq!(rewrites.failures.get(), 0);
+    }
+}

@@ -477,8 +477,9 @@ impl AofWriter {
 
     /// Stop the rewrite in progress, if any, before it names its files,
     /// as Redis' `restartAOFAfterSYNC` kills its rewrite child: it then
-    /// ends as failed, leaving the manifest naming every incr file. Return
-    /// whether one was running.
+    /// ends with an error that counts as neither success nor failure,
+    /// leaving the manifest naming every incr file. Return whether one was
+    /// running.
     pub(crate) fn cancel_rewrite(&self) -> bool {
         if self.rewriting.get() {
             self.rewrite_cancelled.store(true, Ordering::Relaxed);
@@ -1268,8 +1269,12 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Read the base and incr entries of a manifest, from Redis'
 /// `file <name> seq <n> type <b|i|h>` lines, keeping the incr files in
-/// order. A history file (`h`), one a rewrite replaced, is never loaded,
-/// but stays named until the next rewrite or restart removes it.
+/// order. As Redis' `aofLoadManifestFromFile`, each line is key/value
+/// pairs in any order, unknown keys are ignored, and a line missing a key,
+/// with a number that does not parse or an unknown type is an error.
+/// Comment lines (`#`) and blank lines are skipped. A history file (`h`),
+/// one a rewrite replaced, is never loaded, but stays named until the next
+/// rewrite or restart removes it.
 fn read_manifest(manifest_path: &Path) -> Result<Manifest> {
     let contents = fs::read_to_string(manifest_path)?;
     let mut manifest = Manifest {
@@ -1280,22 +1285,33 @@ fn read_manifest(manifest_path: &Path) -> Result<Manifest> {
     };
     for line in contents.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 6 || tokens[0] != "file" || tokens[4] != "type" {
+        if tokens.is_empty() || tokens[0].starts_with('#') {
             continue;
         }
-        // As Redis rejects a manifest whose numbers do not parse.
-        let ("seq", Ok(seq)) = (tokens[2], tokens[3].parse()) else {
+        if tokens.len() < 6 || !tokens.len().is_multiple_of(2) {
+            bail!("invalid AOF manifest line: {line}")
+        }
+        let (mut name, mut seq, mut kind) = (None, None, None);
+        for pair in tokens.chunks(2) {
+            match pair[0] {
+                "file" => name = Some(pair[1]),
+                "seq" => seq = Some(pair[1]),
+                "type" => kind = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let (Some(name), Some(Ok(seq)), Some(kind)) = (name, seq.map(str::parse), kind) else {
             bail!("invalid AOF manifest line: {line}")
         };
         let file = AofFile {
-            name: tokens[1].to_string(),
+            name: name.to_string(),
             seq,
         };
-        match tokens[5] {
+        match kind {
             "b" => manifest.base = Some(file),
             "h" => manifest.history.push(file),
             "i" => manifest.incrs.push(file),
-            _ => {}
+            _ => bail!("unknown AOF file type in manifest line: {line}"),
         }
         manifest.seq = manifest.seq.max(seq);
     }
@@ -1673,19 +1689,32 @@ mod tests {
         assert!(!aof_dir.join("a.aof.2.incr.aof").exists());
     }
 
-    /// As Redis, a manifest whose sequence number does not parse is
-    /// rejected.
+    /// As Redis, a manifest line missing a key, with a sequence number
+    /// that does not parse or with an unknown type is rejected, while one
+    /// with its keys in another order loads.
     #[test]
-    fn setup_errors_on_a_malformed_sequence_number() {
-        let dir = tempfile::tempdir().unwrap();
-        let aof_dir = dir.path().join("appendonlydir");
-        fs::create_dir_all(&aof_dir).unwrap();
-        fs::write(
-            aof_dir.join("a.aof.manifest"),
-            "file a.aof.1.incr.aof seq x type i\n",
-        )
-        .unwrap();
-        assert!(AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::No).is_err());
+    fn setup_errors_on_a_malformed_manifest_line() {
+        for (contents, valid) in [
+            ("file a.aof.1.incr.aof seq x type i\n", false),
+            ("file a.aof.1.incr.aof type i seq\n", false),
+            ("file a.aof.1.incr.aof seq 1 kind i\n", false),
+            ("file a.aof.1.incr.aof seq 1 type z\n", false),
+            (
+                "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.1.base.rdb\n",
+                false,
+            ),
+            (
+                "# comment\n\ntype i seq 1 file a.aof.1.incr.aof extra 0\n",
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let aof_dir = dir.path().join("appendonlydir");
+            fs::create_dir_all(&aof_dir).unwrap();
+            fs::write(aof_dir.join("a.aof.manifest"), contents).unwrap();
+            let loaded = AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::No);
+            assert_eq!(loaded.is_ok(), valid, "{contents:?}");
+        }
     }
 
     /// A cancelled rewrite names nothing and leaves no base behind: the
