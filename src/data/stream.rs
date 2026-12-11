@@ -433,7 +433,9 @@ impl StreamRecord {
 
 /// An entry's fields and values, in the order they were added. Redis keeps
 /// them in order, duplicates included, and never looks one up by name.
-pub type StreamFields = Vec<(String, String)>;
+/// Names are shared, so entries loaded with a node's master field names
+/// (`SAMEFIELDS`) point at one copy, as Redis' listpack stores them once.
+pub type StreamFields = Vec<(Arc<str>, String)>;
 
 /// Entries copied out of a stream, in ID order unless reversed.
 #[derive(Clone, Default)]
@@ -1455,7 +1457,7 @@ mod tests {
                 seq += next() % 3 + 1;
             }
             let id = StreamEntryId::new(ms, seq);
-            let fields = vec![("i".to_owned(), i.to_string())];
+            let fields = vec![("i".into(), i.to_string())];
             assert_eq!(stream.xadd(&id.to_string(), fields.clone()).unwrap(), id);
             model.insert(id, fields);
             check(&stream);
@@ -1511,7 +1513,7 @@ mod tests {
 
     #[test]
     fn a_write_copies_only_the_last_chunk_of_a_shared_stream() {
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let mut stream = StreamRecord::new();
         for i in 1..=10 * CHUNK + 5 {
             stream.xadd(&format!("{i}-0"), fields()).unwrap();
@@ -1575,7 +1577,7 @@ mod tests {
     #[test]
     fn xadd_rejects_a_time_past_u64() {
         let mut stream = StreamRecord::new();
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         assert!(stream.xadd("18446744073709551616-0", fields()).is_err());
         assert!(stream.xadd("18446744073709551616-*", fields()).is_err());
         assert!(stream.xadd("18446744073709551615-1", fields()).is_ok());
@@ -1583,7 +1585,7 @@ mod tests {
 
     /// The Redis error message of a failed `XADD`.
     fn xadd_err(stream: &mut StreamRecord, id: &str) -> String {
-        let fields = vec![("f".to_owned(), "v".to_owned())];
+        let fields = vec![("f".into(), "v".to_owned())];
         stream.xadd(id, fields).unwrap_err().to_string()
     }
 
@@ -1595,7 +1597,7 @@ mod tests {
 
     #[test]
     fn auto_sequence_after_the_largest_sequence_number_is_rejected() {
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let mut stream = StreamRecord::new();
         let top = format!("5-{}", u64::MAX);
         stream.xadd(&top, fields()).unwrap();
@@ -1611,7 +1613,7 @@ mod tests {
 
     #[test]
     fn auto_id_after_the_largest_sequence_number_moves_to_the_next_millisecond() {
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let mut stream = StreamRecord::new();
         // A millisecond far past the clock, so `*` builds on the last ID.
         let ms = u64::MAX - 1;
@@ -1631,7 +1633,7 @@ mod tests {
 
     #[test]
     fn a_stream_at_the_largest_id_is_exhausted() {
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let mut stream = StreamRecord::new();
         let max = StreamEntryId::MAX.to_string();
         stream.xadd(&max, fields()).unwrap();
@@ -1740,7 +1742,7 @@ mod tests {
     fn xread_budget_counts_reply_bytes_as_redis() {
         let mut stream = StreamRecord::new();
         let wide = (0..5)
-            .map(|i| (format!("f{i}"), "v".repeat(10)))
+            .map(|i| (format!("f{i}").into(), "v".repeat(10)))
             .collect::<StreamFields>();
         stream.push(id(1, 0), wide);
         stream.push(id(10_000_000_000, 12), vec![("f".into(), "v".into())]);
@@ -1808,7 +1810,7 @@ mod tests {
 
     #[test]
     fn xadd_zero_id_errors_match_redis() {
-        let fields = || vec![("f".to_owned(), "v".to_owned())];
+        let fields = || vec![("f".into(), "v".to_owned())];
         let mut stream = StreamRecord::new();
         assert_eq!(xadd_err(&mut stream, "0-0"), ZERO);
         assert_eq!(
