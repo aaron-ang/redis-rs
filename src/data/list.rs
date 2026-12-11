@@ -172,7 +172,7 @@ impl Encoding {
     /// `limit` bytes, as Redis' `listTypeTryConvertQuicklist`.
     fn try_listpack(&mut self, limit: usize) {
         if let Encoding::Quicklist(nodes) = self {
-            if let [node] = nodes.make_contiguous() {
+            if let (1, Some(node)) = (nodes.len(), nodes.front()) {
                 if !node.plain && node.bytes <= limit {
                     *self = Encoding::Listpack(node.bytes - LISTPACK_OVERHEAD);
                 }
@@ -238,6 +238,44 @@ impl ListRecord {
             encoding.push(element, false);
         }
         self.encoding = encoding;
+    }
+
+    /// Append a quicklist node read from an RDB file, keeping it as the
+    /// file has it, as Redis' loader does: a plain node holds one element
+    /// as is. An empty node is skipped, as in Redis. Call
+    /// [`ListRecord::finish_load`] once every node is in.
+    pub fn push_loaded_node(&mut self, elements: Vec<String>, plain: bool) {
+        if elements.is_empty() {
+            return;
+        }
+        let node = Node {
+            bytes: if plain {
+                elements.iter().map(String::len).sum()
+            } else {
+                LISTPACK_OVERHEAD
+                    + elements
+                        .iter()
+                        .map(|e| listpack_entry_size(e))
+                        .sum::<usize>()
+            },
+            count: elements.len(),
+            plain,
+        };
+        let mut nodes = match std::mem::take(&mut self.encoding) {
+            Encoding::Quicklist(nodes) => nodes,
+            Encoding::Listpack(_) => VecDeque::new(),
+        };
+        // Pushed with the encoding set aside, so it counts the node alone.
+        self.extend(elements);
+        nodes.push_back(node);
+        self.encoding = Encoding::Quicklist(nodes);
+    }
+
+    /// Settle the encoding of a quicklist just loaded node by node, as
+    /// Redis' `LIST_CONV_AUTO`: a listpack only if it is one packed node
+    /// that fits one.
+    pub fn finish_load(&mut self) {
+        self.encoding.try_listpack(LISTPACK_MAX);
     }
 
     pub fn len(&self) -> usize {
@@ -517,6 +555,37 @@ mod tests {
             rpush(&mut list, 1, &"z".repeat(90));
         }
         assert_eq!(list.encoding(), "quicklist");
+    }
+
+    /// As Redis loads a quicklist: node by node, a listpack only if it is
+    /// one packed node that fits one.
+    #[test]
+    fn a_loaded_quicklist_keeps_its_nodes() {
+        let small = |n: usize| vec!["v".to_owned(); n];
+        let mut one = ListRecord::default();
+        one.push_loaded_node(small(3), false);
+        one.push_loaded_node(Vec::new(), false);
+        one.finish_load();
+        assert_eq!(one.encoding(), "listpack");
+        assert_eq!(one.len(), 3);
+
+        let mut plain = ListRecord::default();
+        plain.push_loaded_node(small(1), true);
+        plain.finish_load();
+        assert_eq!(plain.encoding(), "quicklist");
+
+        let mut two = ListRecord::default();
+        two.push_loaded_node(small(2), false);
+        two.push_loaded_node(small(2), false);
+        two.finish_load();
+        assert_eq!(two.encoding(), "quicklist");
+        assert_eq!(two.iter().count(), 4);
+        // Once the first node is popped away, one small node is left.
+        two.pop_front();
+        assert_eq!(two.encoding(), "quicklist");
+        two.pop_front();
+        assert_eq!(two.encoding(), "listpack");
+        assert_eq!(two.len(), 2);
     }
 
     #[test]

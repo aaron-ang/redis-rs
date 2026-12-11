@@ -1768,19 +1768,20 @@ impl Store {
         Ok(true)
     }
 
-    /// `COPY` within this database: copy the value at `from` to `to`, with
-    /// its expiry, replacing what `to` holds only if `replace`. Returns
-    /// whether it copied. The copy shares the value until either is
-    /// written, as every stored container is copy-on-write.
-    pub fn copy(&self, from: &str, to: &str, replace: bool) -> bool {
+    /// `COPY`: copy the value at `from` to `to` in the database `into`,
+    /// which may be this one, with its expiry, replacing what `to` holds
+    /// only if `replace`. Returns whether it copied. The copy shares the
+    /// value until either is written, as every stored container is
+    /// copy-on-write.
+    pub fn copy(&self, from: &str, into: &Store, to: &str, replace: bool) -> bool {
         let Some(mut entry) = self.live(from).map(|entry| entry.clone()) else {
             return false;
         };
-        if self.live(to).is_some() && !replace {
+        if into.live(to).is_some() && !replace {
             return false;
         }
         entry.raw = entry.is_raw_string(from);
-        self.add_moved(to, entry);
+        into.add_moved(to, entry);
         true
     }
 
@@ -1925,7 +1926,8 @@ impl Store {
     /// `PERSIST`: remove the expiry of `key`, if it is live and has one.
     /// Returns whether it did.
     pub fn persist(&self, key: &str) -> bool {
-        if self.expire_if_needed(key) {
+        // Looked up as an access, as Redis' `lookupKeyWrite`.
+        if self.live(key).is_none() {
             return false;
         }
         let removed = self
@@ -4842,7 +4844,7 @@ mod tests {
         store.set("a", Arc::from(&b"v"[..]), Some(later));
         let expiry = expiry_of(&store, "a");
         assert!(expiry.is_some());
-        assert!(store.copy("a", "b", false));
+        assert!(store.copy("a", &store, "b", false));
         assert!(store.rename("a", "c", false).unwrap());
         assert_eq!(expiry_of(&store, "b"), expiry);
         assert_eq!(expiry_of(&store, "c"), expiry);
@@ -4850,7 +4852,7 @@ mod tests {
         store.set("d", Arc::from(&b"v"[..]), None);
         assert!(store.rename("d", "c", false).unwrap());
         assert_eq!(expiry_of(&store, "c"), None);
-        assert!(store.copy("b", "c", true));
+        assert!(store.copy("b", &store, "c", true));
         assert_eq!(expiry_of(&store, "c"), expiry);
     }
 
@@ -4864,7 +4866,7 @@ mod tests {
         };
         store.set("a", Arc::from(&b"v"[..]), None);
         let (a, b) = (watch("a"), watch("b"));
-        assert!(store.copy("a", "b", false));
+        assert!(store.copy("a", &store, "b", false));
         assert!(!a.get());
         assert!(b.get());
         let (a, c) = (watch("a"), watch("c"));
@@ -4874,7 +4876,7 @@ mod tests {
         // Neither touches anything when it moves nothing.
         let (b, c) = (watch("b"), watch("c"));
         assert!(!store.rename("b", "c", true).unwrap());
-        assert!(!store.copy("b", "c", false));
+        assert!(!store.copy("b", &store, "c", false));
         assert!(!store.rename("b", "b", false).unwrap());
         assert!(!b.get());
         assert!(!c.get());
@@ -4886,7 +4888,7 @@ mod tests {
         idmp_xadd(&store, "s", XAddId::Auto, "i");
         store.idmp_keys.borrow_mut().clear();
         assert!(store.rename("s", "t", false).unwrap());
-        assert!(store.copy("t", "u", false));
+        assert!(store.copy("t", &store, "u", false));
         let tracked: HashSet<String> = store
             .idmp_keys
             .borrow()
@@ -4914,11 +4916,13 @@ mod tests {
         assert_eq!(store.object_idletime("k"), Some(5));
         assert!(store.with_string("k", |v| v.is_some()).unwrap());
         assert_eq!(store.object_idletime("k"), Some(0));
-        // `TOUCH` and `EXPIRE` look keys up as accesses.
-        let accesses: [&dyn Fn(&Store); 2] =
-            [&|store| assert_eq!(store.touch(&["k"]), 1), &|store| {
-                assert_eq!(store.expiry("k"), Some(None));
-            }];
+        // `TOUCH`, `EXPIRE` and `PERSIST` look keys up as accesses, the
+        // last even with no expiry to remove.
+        let accesses: [&dyn Fn(&Store); 3] = [
+            &|store| assert_eq!(store.touch(&["k"]), 1),
+            &|store| assert_eq!(store.expiry("k"), Some(None)),
+            &|store| assert!(!store.persist("k")),
+        ];
         for access in accesses {
             store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
             access(&store);
@@ -4943,7 +4947,7 @@ mod tests {
         assert!(store.rename(&long_key, "r", false).unwrap());
         assert_eq!(store.object_encoding("r"), Some("raw"));
         // An embstr is checked again against its new name.
-        assert!(store.copy("e", &long_key, false));
+        assert!(store.copy("e", &store, &long_key, false));
         assert_eq!(store.object_encoding(&long_key), Some("raw"));
         // A new value is encoded afresh.
         store.set("r", value, None);

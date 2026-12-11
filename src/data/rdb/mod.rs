@@ -186,23 +186,23 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
         TYPE_LIST_QUICKLIST => {
             let mut list = ListRecord::default();
             for _ in 0..read_len(r)? {
-                list.extend(utf8_all::<Vec<_>>(ziplist(&read_bytes(r)?)?)?);
+                list.push_loaded_node(utf8_all(ziplist(&read_bytes(r)?)?)?, false);
             }
-            list.settle();
+            list.finish_load();
             Value::List(Arc::new(list))
         }
         TYPE_LIST_QUICKLIST_2 => {
             let mut list = ListRecord::default();
             for _ in 0..read_len(r)? {
                 match read_len(r)? {
-                    QUICKLIST_NODE_PLAIN => list.push_back(read_utf8(r)?),
+                    QUICKLIST_NODE_PLAIN => list.push_loaded_node(vec![read_utf8(r)?], true),
                     QUICKLIST_NODE_PACKED => {
-                        list.extend(utf8_all::<Vec<_>>(listpack(&read_bytes(r)?)?)?);
+                        list.push_loaded_node(utf8_all(listpack(&read_bytes(r)?)?)?, false);
                     }
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
             }
-            list.settle();
+            list.finish_load();
             Value::List(Arc::new(list))
         }
         TYPE_ZSET | TYPE_ZSET_2 => {

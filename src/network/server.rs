@@ -2675,29 +2675,36 @@ pub(crate) trait StoreCommands {
         args.min_len(2)?;
         let (from, to) = (args.bulk(0)?, args.bulk(1)?);
         let mut replace = false;
+        let mut db = None;
         let mut i = 2;
         while i < args.len() {
             if is_option(&args[i], b"replace") {
                 replace = true;
             } else if is_option(&args[i], b"db") && i + 1 < args.len() {
-                // Read as Redis' `getIntFromObjectOrReply`. Only database
-                // 0 exists here, as `SELECT` allows.
-                let db = crate::data::string2ll(arg_str(&args[i + 1])?)
-                    .and_then(|db| i32::try_from(db).ok())
-                    .ok_or(RedisError::InvalidInteger)?;
-                if db != 0 {
-                    bail!("ERR DB index is out of range");
-                }
+                // Read as Redis' `getIntFromObjectOrReply`.
+                db = Some(
+                    crate::data::string2ll(arg_str(&args[i + 1])?)
+                        .and_then(|db| i32::try_from(db).ok())
+                        .ok_or(RedisError::InvalidInteger)?,
+                );
                 i += 1;
             } else {
                 bail!(RedisError::SyntaxError);
             }
             i += 1;
         }
-        if from == to {
+        // Only database 0 exists here, as `SELECT` allows, and it is the
+        // one selected.
+        let selected = 0;
+        let db = db.unwrap_or(selected);
+        if db != selected {
+            bail!("ERR DB index is out of range");
+        }
+        let into = self.store();
+        if from == to && db == selected {
             bail!("ERR source and destination objects are the same");
         }
-        let copied = self.store().copy(from, to, replace);
+        let copied = self.store().copy(from, into, to, replace);
         Ok((Value::Integer(i64::from(copied)), copied))
     }
 
