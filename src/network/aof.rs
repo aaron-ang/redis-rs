@@ -1877,7 +1877,10 @@ mod tests {
             "file C:a.aof.1.incr.aof seq 1 type i\n",
         )
         .unwrap();
-        assert!(AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::No).is_err());
+        let Err(e) = read_manifest(&aof_dir.join("a.aof.manifest")) else {
+            panic!("a name with a drive prefix loaded");
+        };
+        assert!(e.to_string().contains("can't be a path"), "{e}");
     }
 
     /// A cancelled rewrite names nothing and leaves no base behind: the
