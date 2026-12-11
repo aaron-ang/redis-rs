@@ -310,23 +310,8 @@ impl AofWriter {
             // can end in a command a crash tore: the files after it are
             // empty, as when a rewrite named its new incr file but could
             // not make the name durable, so writes stayed in this one.
-            if valid < lens[i] && i + 1 < named {
-                if lens[i + 1..].iter().any(|&len| len > 0) {
-                    bail!(
-                        "the AOF file {} is truncated, though it is not the last",
-                        path.display()
-                    );
-                }
-                eprintln!(
-                    "Truncating {} from {} to {valid} bytes",
-                    path.display(),
-                    lens[i]
-                );
-                // Durable before writes go to a later file, or a crash
-                // could bring the torn bytes back in front of them.
-                let torn = OpenOptions::new().write(true).open(&path)?;
-                torn.set_len(valid)?;
-                torn.sync_all()?;
+            if i + 1 < named {
+                settle_earlier_incr(&path, valid, lens[i], &lens[i + 1..])?;
             }
             existing.extend(commands);
             size += valid;
@@ -1323,6 +1308,29 @@ fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Settle the incr file at `path`, of `len` bytes, the first `valid` of
+/// which hold whole commands, before writes go to a later file: cut a
+/// torn command, which is allowed only if every later file, of `later`
+/// bytes each, is empty, then fsync it, even if this setup cut nothing,
+/// since an earlier one may have cut torn bytes, then stopped before its
+/// fsync, and a power loss could bring them back in front of the later
+/// writes.
+fn settle_earlier_incr(path: &Path, valid: u64, len: u64, later: &[u64]) -> Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    if valid < len {
+        if later.iter().any(|&len| len > 0) {
+            bail!(
+                "the AOF file {} is truncated, though it is not the last",
+                path.display()
+            );
+        }
+        eprintln!("Truncating {} from {len} to {valid} bytes", path.display());
+        file.set_len(valid)?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Fsync `dir`, so the files created and renamed in it last.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
@@ -1335,8 +1343,9 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// with a sequence number that is zero or does not parse, with an unknown
 /// type, or naming a second base is an error. So is a name that is a path
 /// rather than a file name, as Redis' `pathIsBaseName` checks, since files
-/// a rewrite replaces are removed, and a file named twice, which would be
-/// loaded twice.
+/// a rewrite replaces are removed, a file named twice, which would be
+/// loaded twice, and a name the manifest itself or a temporary file of
+/// [`write_durably`] takes, which writing would truncate.
 /// Comment lines (`#`) and blank lines are skipped. A history file (`h`),
 /// one a rewrite replaced, is never loaded, but stays named until the next
 /// rewrite or restart removes it.
@@ -1377,6 +1386,9 @@ fn read_manifest(manifest_path: &Path) -> Result<Manifest> {
         }
         if !names.insert(name) {
             bail!("the AOF manifest names a file twice: {line}")
+        }
+        if name.starts_with("temp-") || manifest_path.file_name() == Some(name.as_ref()) {
+            bail!("the AOF manifest names a file of its own or a temporary file: {line}")
         }
         let file = AofFile {
             name: name.to_string(),
@@ -1769,8 +1781,9 @@ mod tests {
 
     /// As Redis, a manifest line missing a key, with a sequence number
     /// that is zero or does not parse, with an unknown type, naming a
-    /// second base, naming a path or naming a file twice is rejected, while
-    /// one with its keys in another order loads.
+    /// second base, naming a path, naming a file twice, or naming the
+    /// manifest or a temporary file is rejected, while one with its keys in
+    /// another order loads.
     #[test]
     fn setup_errors_on_a_malformed_manifest_line() {
         for (contents, valid) in [
@@ -1782,6 +1795,9 @@ mod tests {
             ("file ../a.aof.1.incr.aof seq 1 type i\n", false),
             ("file /tmp/a.aof.1.incr.aof seq 1 type i\n", false),
             ("file .. seq 1 type i\n", false),
+            ("file temp-a.aof.manifest seq 1 type i\n", false),
+            ("file temp-a.aof.2.base.rdb seq 1 type i\n", false),
+            ("file a.aof.manifest seq 1 type i\n", false),
             (
                 "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.1.incr.aof seq 2 type i\n",
                 false,
