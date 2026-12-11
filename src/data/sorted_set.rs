@@ -197,6 +197,11 @@ impl SortedSetRecord {
             .unwrap_or(i64::MAX)
     }
 
+    /// The members in order, borrowed.
+    pub fn members(&self) -> impl Iterator<Item = &str> {
+        self.by_score.iter_from(0).map(|e| &*e.member)
+    }
+
     /// The members from index `start` to `end` inclusive, where negative
     /// indices count from the end. As in Redis, a start before the first
     /// member is clamped to it, but an end before it selects nothing.
