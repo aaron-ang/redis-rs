@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 66] = [
+pub(super) static COMMANDS: [CommandSpec; 70] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -505,6 +505,906 @@ pub(super) static COMMANDS: [CommandSpec; 66] = [
                 },
                 Arg { name: "timeout", kind: "double", display_text: Some("timeout"), ..Arg::NONE },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "client",
+        arity: -2,
+        flags: &[],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["slow"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: Some(&[
+            CommandSpec {
+                name: "client|caching",
+                arity: 3,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Instructs the server whether to track the keys in the next request."),
+                    since: Some("6.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "mode",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "yes",
+                                    kind: "pure-token",
+                                    display_text: Some("yes"),
+                                    token: Some("YES"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "no",
+                                    kind: "pure-token",
+                                    display_text: Some("no"),
+                                    token: Some("NO"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|getname",
+                arity: 2,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the name of the connection."),
+                    since: Some("2.6.9"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "client|getredir",
+                arity: 2,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the client ID to which the connection's tracking notifications are redirected."),
+                    since: Some("6.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "client|help",
+                arity: 2,
+                flags: &["loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns helpful text about the different subcommands."),
+                    since: Some("5.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "client|id",
+                arity: 2,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the unique client ID of the connection."),
+                    since: Some("5.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "client|info",
+                arity: 2,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &["nondeterministic_output"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns information about the connection."),
+                    since: Some("6.2.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "client|kill",
+                arity: -3,
+                flags: &["admin", "noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Terminates open connections."),
+                    since: Some("2.4.0"),
+                    group: "connection",
+                    complexity: Some("O(N) where N is the number of client connections"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: Some(&[
+                        ("2.8.12", "Added new filter format."),
+                        ("2.8.12", "`ID` option."),
+                        ("3.2.0", "Added `master` type in for `TYPE` option."),
+                        (
+                            "5.0.0",
+                            "Replaced `slave` `TYPE` with `replica`. `slave` still supported for backward compatibility.",
+                        ),
+                        ("6.2.0", "`LADDR` option."),
+                        ("7.4.0", "`MAXAGE` option."),
+                    ]),
+                    arguments: Some(&[
+                        Arg {
+                            name: "filter",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "old-format",
+                                    kind: "string",
+                                    display_text: Some("ip:port"),
+                                    deprecated_since: Some("2.8.12"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "new-format",
+                                    kind: "oneof",
+                                    flags: &["multiple"],
+                                    arguments: Some(&[
+                                        Arg {
+                                            name: "client-id",
+                                            kind: "integer",
+                                            display_text: Some("client-id"),
+                                            token: Some("ID"),
+                                            since: Some("2.8.12"),
+                                            flags: &["optional"],
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "client-type",
+                                            kind: "oneof",
+                                            token: Some("TYPE"),
+                                            since: Some("2.8.12"),
+                                            flags: &["optional"],
+                                            arguments: Some(&[
+                                                Arg {
+                                                    name: "normal",
+                                                    kind: "pure-token",
+                                                    display_text: Some("normal"),
+                                                    token: Some("NORMAL"),
+                                                    ..Arg::NONE
+                                                },
+                                                Arg {
+                                                    name: "master",
+                                                    kind: "pure-token",
+                                                    display_text: Some("master"),
+                                                    token: Some("MASTER"),
+                                                    since: Some("3.2.0"),
+                                                    ..Arg::NONE
+                                                },
+                                                Arg {
+                                                    name: "slave",
+                                                    kind: "pure-token",
+                                                    display_text: Some("slave"),
+                                                    token: Some("SLAVE"),
+                                                    ..Arg::NONE
+                                                },
+                                                Arg {
+                                                    name: "replica",
+                                                    kind: "pure-token",
+                                                    display_text: Some("replica"),
+                                                    token: Some("REPLICA"),
+                                                    since: Some("5.0.0"),
+                                                    ..Arg::NONE
+                                                },
+                                                Arg {
+                                                    name: "pubsub",
+                                                    kind: "pure-token",
+                                                    display_text: Some("pubsub"),
+                                                    token: Some("PUBSUB"),
+                                                    ..Arg::NONE
+                                                },
+                                            ]),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "username",
+                                            kind: "string",
+                                            display_text: Some("username"),
+                                            token: Some("USER"),
+                                            flags: &["optional"],
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "addr",
+                                            kind: "string",
+                                            display_text: Some("ip:port"),
+                                            token: Some("ADDR"),
+                                            flags: &["optional"],
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "laddr",
+                                            kind: "string",
+                                            display_text: Some("ip:port"),
+                                            token: Some("LADDR"),
+                                            since: Some("6.2.0"),
+                                            flags: &["optional"],
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "skipme",
+                                            kind: "oneof",
+                                            token: Some("SKIPME"),
+                                            flags: &["optional"],
+                                            arguments: Some(&[
+                                                Arg {
+                                                    name: "yes",
+                                                    kind: "pure-token",
+                                                    display_text: Some("yes"),
+                                                    token: Some("YES"),
+                                                    ..Arg::NONE
+                                                },
+                                                Arg {
+                                                    name: "no",
+                                                    kind: "pure-token",
+                                                    display_text: Some("no"),
+                                                    token: Some("NO"),
+                                                    ..Arg::NONE
+                                                },
+                                            ]),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "maxage",
+                                            kind: "integer",
+                                            display_text: Some("maxage"),
+                                            token: Some("MAXAGE"),
+                                            since: Some("7.4.0"),
+                                            flags: &["optional"],
+                                            ..Arg::NONE
+                                        },
+                                    ]),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|list",
+                arity: -2,
+                flags: &["admin", "noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous", "connection"],
+                tips: &["nondeterministic_output"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Lists open connections."),
+                    since: Some("2.4.0"),
+                    group: "connection",
+                    complexity: Some("O(N) where N is the number of client connections"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: Some(&[
+                        ("2.8.12", "Added unique client `id` field."),
+                        ("5.0.0", "Added optional `TYPE` filter."),
+                        ("6.0.0", "Added `user` field."),
+                        (
+                            "6.2.0",
+                            "Added `argv-mem`, `tot-mem`, `laddr` and `redir` fields and the optional `ID` filter.",
+                        ),
+                        ("7.0.0", "Added `resp`, `multi-mem`, `rbs` and `rbp` fields."),
+                        ("7.0.3", "Added `ssub` field."),
+                        ("7.2.0", "Added `lib-name` and `lib-ver` fields."),
+                        ("7.4.0", "Added `watch` field."),
+                        ("8.0.0", "Added `io-thread` field."),
+                    ]),
+                    arguments: Some(&[
+                        Arg {
+                            name: "client-type",
+                            kind: "oneof",
+                            token: Some("TYPE"),
+                            since: Some("5.0.0"),
+                            flags: &["optional"],
+                            arguments: Some(&[
+                                Arg {
+                                    name: "normal",
+                                    kind: "pure-token",
+                                    display_text: Some("normal"),
+                                    token: Some("NORMAL"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "master",
+                                    kind: "pure-token",
+                                    display_text: Some("master"),
+                                    token: Some("MASTER"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "replica",
+                                    kind: "pure-token",
+                                    display_text: Some("replica"),
+                                    token: Some("REPLICA"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "pubsub",
+                                    kind: "pure-token",
+                                    display_text: Some("pubsub"),
+                                    token: Some("PUBSUB"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "client-id",
+                            kind: "integer",
+                            display_text: Some("client-id"),
+                            token: Some("ID"),
+                            since: Some("6.2.0"),
+                            flags: &["optional", "multiple"],
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|no-evict",
+                arity: 3,
+                flags: &["admin", "noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Sets the client eviction mode of the connection."),
+                    since: Some("7.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "enabled",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "on",
+                                    kind: "pure-token",
+                                    display_text: Some("on"),
+                                    token: Some("ON"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "off",
+                                    kind: "pure-token",
+                                    display_text: Some("off"),
+                                    token: Some("OFF"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|no-touch",
+                arity: 3,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Controls whether commands sent by the client affect the LRU/LFU of accessed keys."),
+                    since: Some("7.2.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "enabled",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "on",
+                                    kind: "pure-token",
+                                    display_text: Some("on"),
+                                    token: Some("ON"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "off",
+                                    kind: "pure-token",
+                                    display_text: Some("off"),
+                                    token: Some("OFF"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|pause",
+                arity: -3,
+                flags: &["admin", "noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Suspends commands processing."),
+                    since: Some("3.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: Some(&[
+                        ("6.2.0", "`CLIENT PAUSE WRITE` mode added along with the `mode` option."),
+                    ]),
+                    arguments: Some(&[
+                        Arg {
+                            name: "timeout",
+                            kind: "integer",
+                            display_text: Some("timeout"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "mode",
+                            kind: "oneof",
+                            since: Some("6.2.0"),
+                            flags: &["optional"],
+                            arguments: Some(&[
+                                Arg {
+                                    name: "write",
+                                    kind: "pure-token",
+                                    display_text: Some("write"),
+                                    token: Some("WRITE"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "all",
+                                    kind: "pure-token",
+                                    display_text: Some("all"),
+                                    token: Some("ALL"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|reply",
+                arity: 3,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Instructs the server whether to reply to commands."),
+                    since: Some("3.2.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "action",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "on",
+                                    kind: "pure-token",
+                                    display_text: Some("on"),
+                                    token: Some("ON"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "off",
+                                    kind: "pure-token",
+                                    display_text: Some("off"),
+                                    token: Some("OFF"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "skip",
+                                    kind: "pure-token",
+                                    display_text: Some("skip"),
+                                    token: Some("SKIP"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|setinfo",
+                arity: 4,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &["request_policy:all_nodes", "response_policy:all_succeeded"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Sets information specific to the client or connection."),
+                    since: Some("7.2.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "attr",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "libname",
+                                    kind: "string",
+                                    display_text: Some("libname"),
+                                    token: Some("LIB-NAME"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "libver",
+                                    kind: "string",
+                                    display_text: Some("libver"),
+                                    token: Some("LIB-VER"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|setname",
+                arity: 3,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &["request_policy:all_nodes", "response_policy:all_succeeded"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Sets the connection name."),
+                    since: Some("2.6.9"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "connection-name",
+                            kind: "string",
+                            display_text: Some("connection-name"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|tracking",
+                arity: -3,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Controls server-assisted client-side caching for the connection."),
+                    since: Some("6.0.0"),
+                    group: "connection",
+                    complexity: Some("O(1). Some options may introduce additional complexity."),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "status",
+                            kind: "oneof",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "on",
+                                    kind: "pure-token",
+                                    display_text: Some("on"),
+                                    token: Some("ON"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "off",
+                                    kind: "pure-token",
+                                    display_text: Some("off"),
+                                    token: Some("OFF"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "client-id",
+                            kind: "integer",
+                            display_text: Some("client-id"),
+                            token: Some("REDIRECT"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "prefix",
+                            kind: "string",
+                            display_text: Some("prefix"),
+                            token: Some("PREFIX"),
+                            flags: &["optional", "multiple", "multiple_token"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "bcast",
+                            kind: "pure-token",
+                            display_text: Some("bcast"),
+                            token: Some("BCAST"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "optin",
+                            kind: "pure-token",
+                            display_text: Some("optin"),
+                            token: Some("OPTIN"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "optout",
+                            kind: "pure-token",
+                            display_text: Some("optout"),
+                            token: Some("OPTOUT"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "noloop",
+                            kind: "pure-token",
+                            display_text: Some("noloop"),
+                            token: Some("NOLOOP"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|trackinginfo",
+                arity: 2,
+                flags: &["noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns information about server-assisted client-side caching for the connection."),
+                    since: Some("6.2.0"),
+                    group: "connection",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "client|unblock",
+                arity: -3,
+                flags: &["admin", "noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Unblocks a client blocked by a blocking command from a different connection."),
+                    since: Some("5.0.0"),
+                    group: "connection",
+                    complexity: Some("O(log N) where N is the number of client connections"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "client-id",
+                            kind: "integer",
+                            display_text: Some("client-id"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "unblock-type",
+                            kind: "oneof",
+                            flags: &["optional"],
+                            arguments: Some(&[
+                                Arg {
+                                    name: "timeout",
+                                    kind: "pure-token",
+                                    display_text: Some("timeout"),
+                                    token: Some("TIMEOUT"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "error",
+                                    kind: "pure-token",
+                                    display_text: Some("error"),
+                                    token: Some("ERROR"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "client|unpause",
+                arity: 2,
+                flags: &["admin", "noscript", "loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous", "connection"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Resumes processing commands from paused clients."),
+                    since: Some("6.2.0"),
+                    group: "connection",
+                    complexity: Some("O(N) Where N is the number of paused clients"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+        ]),
+        docs: Docs {
+            summary: Some("A container for client connection commands."),
+            since: Some("2.4.0"),
+            group: "connection",
+            complexity: Some("Depends on subcommand."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {
@@ -1929,6 +2829,78 @@ pub(super) static COMMANDS: [CommandSpec; 66] = [
         },
     },
     CommandSpec {
+        name: "hello",
+        arity: -1,
+        flags: &["noscript", "loading", "stale", "fast", "no_auth", "allow_busy"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["fast", "connection"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Handshakes with the Redis server."),
+            since: Some("6.0.0"),
+            group: "connection",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[
+                (
+                    "6.2.0",
+                    "`protover` made optional; when called without arguments the command reports the current connection's context.",
+                ),
+            ]),
+            arguments: Some(&[
+                Arg {
+                    name: "arguments",
+                    kind: "block",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "protover",
+                            kind: "integer",
+                            display_text: Some("protover"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "auth",
+                            kind: "block",
+                            token: Some("AUTH"),
+                            flags: &["optional"],
+                            arguments: Some(&[
+                                Arg {
+                                    name: "username",
+                                    kind: "string",
+                                    display_text: Some("username"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "password",
+                                    kind: "string",
+                                    display_text: Some("password"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "clientname",
+                            kind: "string",
+                            display_text: Some("clientname"),
+                            token: Some("SETNAME"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "incr",
         arity: 2,
         flags: &["write", "denyoom", "fast"],
@@ -2623,6 +3595,29 @@ pub(super) static COMMANDS: [CommandSpec; 66] = [
         },
     },
     CommandSpec {
+        name: "quit",
+        arity: -1,
+        flags: &["noscript", "loading", "stale", "fast", "no_auth", "allow_busy"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["fast", "connection"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Closes the connection."),
+            since: Some("1.0.0"),
+            group: "connection",
+            complexity: Some("O(1)"),
+            doc_flags: &["deprecated"],
+            deprecated_since: Some("7.2.0"),
+            replaced_by: Some("just closing the connection"),
+            history: None,
+            arguments: None,
+        },
+    },
+    CommandSpec {
         name: "randomkey",
         arity: 1,
         flags: &["readonly"],
@@ -2662,6 +3657,29 @@ pub(super) static COMMANDS: [CommandSpec; 66] = [
             group: "server",
             complexity: Some("O(1)"),
             doc_flags: &["syscmd"],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
+        },
+    },
+    CommandSpec {
+        name: "reset",
+        arity: 1,
+        flags: &["noscript", "loading", "stale", "fast", "no_auth", "allow_busy"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["fast", "connection"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Resets the connection."),
+            since: Some("6.2.0"),
+            group: "connection",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
             deprecated_since: None,
             replaced_by: None,
             history: None,

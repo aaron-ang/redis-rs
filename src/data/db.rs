@@ -305,6 +305,22 @@ pub struct Popped {
     pub logged: Option<u64>,
 }
 
+/// The client of a blocked `BLPOP`, as its waiter sees it.
+pub trait BlockedClient {
+    /// Whether the client is already known to be gone, or is otherwise
+    /// not to be served.
+    fn gone(&self) -> bool;
+
+    /// The waiter has been handed an element.
+    fn served(&self) {}
+}
+
+impl<F: Fn() -> bool> BlockedClient for F {
+    fn gone(&self) -> bool {
+        self()
+    }
+}
+
 /// One blocked `BLPOP`, queued on every key it waits on. An element popped
 /// for it is sent with its key, after which it is in no queue.
 struct ListWaiter {
@@ -312,9 +328,9 @@ struct ListWaiter {
     keys: Vec<String>,
     /// When it times out: past it, the waiter is not served.
     deadline: Option<Instant>,
-    /// Whether its client is already known to be gone: then it is not
-    /// served, as Redis never serves a client it has freed.
-    gone: Box<dyn Fn() -> bool>,
+    /// Its client: one known to be gone is not served, as Redis never
+    /// serves a client it has freed.
+    client: Box<dyn BlockedClient>,
     tx: mpsc::Sender<(String, String)>,
     /// Where the pop made for it ends (see [`Popped::sent`]).
     sent: Cell<Option<usize>>,
@@ -350,7 +366,7 @@ impl<'a> ListWait<'a> {
         store: &'a Store,
         keys: &[&str],
         deadline: Option<Instant>,
-        gone: Box<dyn Fn() -> bool>,
+        client: Box<dyn BlockedClient>,
     ) -> Self {
         let id = store.next_list_wait.get();
         store.next_list_wait.set(id + 1);
@@ -359,7 +375,7 @@ impl<'a> ListWait<'a> {
             id,
             keys: keys.iter().map(|&key| key.to_owned()).collect(),
             deadline,
-            gone,
+            client,
             tx,
             sent: Cell::new(None),
             logged: Cell::new(None),
@@ -395,6 +411,16 @@ impl Drop for ListWait<'_> {
             }
         }
     }
+}
+
+/// What a blocked `XREAD` waits for, so [`Store::stream_read_ready`] can
+/// tell whether its read, run again now, would serve it.
+pub struct StreamReady {
+    /// Each key waited on, once, with the signal set when it gets an entry.
+    signals: Vec<(String, Rc<Cell<StreamSignal>>)>,
+    /// Each key read, in argument order, with the ID read after.
+    starts: Vec<(String, StreamEntryId)>,
+    limits: XReadLimits,
 }
 
 /// The waiters one blocked `XREAD` registered, removed when it ends.
@@ -728,7 +754,7 @@ impl Store {
             if waiter
                 .deadline
                 .is_some_and(|deadline| deadline <= Instant::now())
-                || (waiter.gone)()
+                || waiter.client.gone()
             {
                 self.remove_list_waiter(&waiter);
                 continue;
@@ -742,6 +768,7 @@ impl Store {
                 break;
             };
             let pop = self.take_returned(key);
+            waiter.client.served();
             // Its first and only element: it is in no queue now.
             self.remove_list_waiter(&waiter);
             let mut lists = self.list_effects.borrow_mut();
@@ -1116,10 +1143,13 @@ impl Store {
                 self.notify_watchers(key);
                 if !self.expired(&entry) {
                     removed += 1;
-                } else if self.expiry_mode() == ExpiryMode::Drop {
+                } else if self.expiry_mode() != ExpiryMode::Ignore {
                     // As Redis expires the key first: its `DEL` reaches
                     // replicas and the AOF even when this `DEL` removed
-                    // nothing live, and so is not propagated itself.
+                    // nothing live, and so is not propagated itself. Also
+                    // under `Hide`, which a leader takes while `CLIENT
+                    // PAUSE` holds writes, as Redis' writes delete expired
+                    // keys even then; replicas take no writes from clients.
                     self.expired_dropped(key);
                 }
                 self.free_value(entry.value);
@@ -1380,8 +1410,9 @@ impl Store {
     /// the caller can propagate keys dropped on expiry by the lookup. An
     /// element found at once is for the caller to propagate; a blocked call
     /// gets the element that [`Store::serve_blocked_lists`] popped and
-    /// recorded for it. While it waits, `gone` tells whether its client is
-    /// known to be gone, so that it is not served.
+    /// recorded for it. While it waits, `client` tells whether its client
+    /// is known to be gone, so that it is not served, and learns when it
+    /// is served.
     ///
     /// # Errors
     /// Returns `WrongType` if any key holds a non-list value, or the error
@@ -1391,7 +1422,7 @@ impl Store {
         keys: &[&str],
         timeout: f64,
         mut before_wait: impl FnMut() -> Result<()>,
-        gone: Box<dyn Fn() -> bool>,
+        client: Box<dyn BlockedClient>,
     ) -> Result<Option<Popped>> {
         let deadline = if timeout > 0.0 {
             Some(Instant::now() + Duration::from_secs_f64(timeout))
@@ -1409,7 +1440,7 @@ impl Store {
         }
 
         before_wait()?;
-        let mut wait = ListWait::register(self, keys, deadline, gone);
+        let mut wait = ListWait::register(self, keys, deadline, client);
         // Queued until served, so a sender outlives the wait.
         let served = match deadline {
             None => wait.rx.recv().await,
@@ -1868,6 +1899,50 @@ impl Store {
             .is_some_and(|entry| matches!(entry.value, Value::Stream(_)))
     }
 
+    /// Whether the blocked `XREAD` that gave `ready` would be served if its
+    /// read ran again now, as Redis runs it right after the command that
+    /// signals one of its keys: a key was signalled since it last ran, as
+    /// [`StreamWait::woken_by_stream`] checks, and the read finds entries
+    /// or fails. Nothing is changed: an expired key reads as missing but
+    /// is not dropped, and no signal is cleared.
+    #[must_use]
+    pub fn stream_read_ready(&self, ready: &StreamReady) -> bool {
+        let woken = ready.signals.iter().any(|(key, signal)| {
+            let signal = signal.get();
+            signal.leader_woke
+                || (signal.leader_pending && self.holds_stream(key))
+                || (signal.client && matches!(self.peek_stream(key), Ok(Some(_))))
+        });
+        if !woken {
+            return false;
+        }
+        ready
+            .starts
+            .iter()
+            .map(|(key, start)| Ok((key.as_str(), *start, self.peek_stream(key)?)))
+            .collect::<Result<Vec<_>>>()
+            .map_or(true, |streams| {
+                !Self::read_streams_after(streams, ready.limits).is_empty()
+            })
+    }
+
+    /// [`stream_to_read`](Self::stream_to_read), but an expired key is
+    /// left in place rather than dropped.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-stream value.
+    fn peek_stream(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
+        match self.entries.borrow().get(key) {
+            Some(entry) if self.expired(entry) => Ok(None),
+            Some(Entry {
+                value: Value::Stream(stream),
+                ..
+            }) => Ok(Some(Arc::clone(stream))),
+            Some(_) => bail!(RedisError::WrongType),
+            None => Ok(None),
+        }
+    }
+
     /// The stream at `key` for `XREAD` to read, or `None` if the key is
     /// absent or has expired, which reads as a stream never created.
     ///
@@ -1983,7 +2058,28 @@ impl Store {
         streams: &[(&'k str, &str)],
         block_option: XReadBlockType,
         limits: XReadLimits,
+        before_wait: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<(&'k str, StreamValue)>> {
+        self.read_streams_blocking(streams, block_option, limits, before_wait, |_| {})
+            .await
+    }
+
+    /// [`get_bulk_stream_entries`](Self::get_bulk_stream_entries), which
+    /// gives `on_block`, once the read blocks, what it waits for. As Redis
+    /// serves a blocked `XREAD` right after the `XADD` that wakes it,
+    /// `CLIENT UNBLOCK` checks it with
+    /// [`stream_read_ready`](Self::stream_read_ready) to find a reader
+    /// that already has its entry.
+    ///
+    /// # Errors
+    /// As for [`get_bulk_stream_entries`](Self::get_bulk_stream_entries).
+    pub async fn read_streams_blocking<'k>(
+        &self,
+        streams: &[(&'k str, &str)],
+        block_option: XReadBlockType,
+        limits: XReadLimits,
         mut before_wait: impl FnMut() -> Result<()>,
+        on_block: impl FnOnce(StreamReady),
     ) -> Result<Vec<(&'k str, StreamValue)>> {
         // `$` resolves once, at the call, so a woken read starts from the IDs
         // the call saw. As in Redis, every key's type and ID are checked
@@ -2019,6 +2115,14 @@ impl Store {
         // Removed again however the read ends: served, timed out, failed,
         // or dropped.
         let waiting = StreamWait::register(self, &keys, &tx);
+        on_block(StreamReady {
+            signals: waiting.keys.clone(),
+            starts: starts
+                .iter()
+                .map(|&(key, start)| (key.to_owned(), start))
+                .collect(),
+            limits,
+        });
 
         // As in Redis, a woken reader runs its read again rather than take
         // the entry that woke it: by the time it runs, the stream may have

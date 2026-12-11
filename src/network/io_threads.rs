@@ -467,9 +467,21 @@ pub struct ThreadedConn {
     unwritten: Arc<Unwritten>,
     /// See [`Connection::state`].
     state: Arc<ClientState>,
+    /// The I/O thread's number, counting the command thread as 0.
+    thread: usize,
 }
 
 impl ClientConn {
+    /// The number of the thread that reads the socket, as Redis'
+    /// `io-thread` in `CLIENT LIST`: 0 for the command thread.
+    #[must_use]
+    pub fn io_thread(&self) -> usize {
+        match self {
+            ClientConn::Direct(_) => 0,
+            ClientConn::Threaded(conn) => conn.thread,
+        }
+    }
+
     /// See [`Connection::read_requests`]. Cancel-safe.
     ///
     /// # Errors
@@ -596,6 +608,26 @@ impl ClientConn {
             ClientConn::Threaded(conn) => {
                 let batches = Rc::clone(&conn.batches);
                 Box::new(move || batches.has_gone())
+            }
+        }
+    }
+
+    /// A handle that does what [`abort`](Self::abort) does, for use where
+    /// the connection is not at hand. The abort is sent to the I/O thread
+    /// at once, not with the next flush, so the thread stops writing as
+    /// soon as it reads it.
+    pub fn abort_handle(&self) -> Box<dyn Fn()> {
+        match self {
+            ClientConn::Direct(_) => Box::new(|| {}),
+            ClientConn::Threaded(conn) => {
+                let (id, batches, link) =
+                    (conn.id, Rc::clone(&conn.batches), Rc::clone(&conn.link));
+                Box::new(move || {
+                    if !batches.closed.get() {
+                        link.outbox.push(ToIo::Abort(id));
+                        link.outbox.send();
+                    }
+                })
             }
         }
     }
@@ -883,6 +915,7 @@ impl IoThreads {
             link: Rc::clone(link),
             unwritten,
             state,
+            thread: i + 1,
         }))
     }
 }

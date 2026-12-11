@@ -1,6 +1,7 @@
 mod aof;
 pub(crate) mod args;
 mod block;
+mod clients;
 mod command;
 mod connection;
 mod expire;
@@ -15,6 +16,7 @@ pub(crate) mod resp;
 mod server;
 
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
+pub use clients::Clients;
 pub use connection::InputLimits;
 pub use follower::Follower;
 pub use io_threads::command_runtime;
