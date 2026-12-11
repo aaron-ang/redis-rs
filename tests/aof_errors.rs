@@ -1006,10 +1006,18 @@ async fn always_refuses_psync_while_the_aof_holds_back_writes() {
     sink.allow(usize::MAX);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut replica = Client::connect(port).await;
-    while replica.call(&["PSYNC", "?", "-1"]).await == err(MISCONF) {
+    let reply = loop {
+        let reply = replica.call(&["PSYNC", "?", "-1"]).await;
+        if reply != err(MISCONF) {
+            break reply;
+        }
         assert!(Instant::now() < deadline, "PSYNC was never accepted");
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
+    assert!(
+        matches!(&reply, Value::String(s) if s.starts_with("FULLRESYNC ")),
+        "{reply:?}"
+    );
     client.finish().await;
 }
 
