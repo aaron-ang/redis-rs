@@ -8,6 +8,7 @@ mod dump;
 mod expire;
 mod follower;
 mod io_threads;
+mod lolwut;
 mod migrate;
 mod output_limit;
 mod pubsub;

@@ -8,12 +8,15 @@ use bytes::Bytes;
 use resp::Value;
 use tokio::time::{Duration, Instant};
 
-use super::{extract_command, unless_closed, ClientMode, Response, Server, StoreCommands};
+use super::{
+    extract_command, queued_output, unless_closed, ClientMode, Response, Server, StoreCommands,
+};
 use crate::data::string2ll;
 use crate::network::args::{check_arity, is_option};
 use crate::network::clients::{
     self, flag, valid_attr, Blocked, Client, ClientType, Tracking, Unblock, REDIS_VERSION,
 };
+use crate::network::pubsub::Output;
 use crate::network::replication::ReplicaType;
 use crate::network::request::Request;
 use crate::types::{quotable, Command, RedisError};
@@ -31,8 +34,17 @@ pub(super) struct ReplyMode {
     skip_this: bool,
 }
 
+impl ReplyMode {
+    /// Whether the client's output is dropped now: with `OFF`, or from a
+    /// `SKIP` until the end of the command after it, as Redis'
+    /// `CLIENT_REPLY_OFF` and `CLIENT_REPLY_SKIP` drop all of it.
+    pub(super) fn silenced(&self) -> bool {
+        self.off || self.skip_this
+    }
+}
+
 /// No reply: `CLIENT REPLY OFF` and `SKIP` give none.
-fn no_reply() -> Response {
+pub(super) fn no_reply() -> Response {
     Response::Many(Vec::new())
 }
 
@@ -428,17 +440,16 @@ impl Server {
     // RESET
     /// As Redis' `clearClientConnectionState`: the client is as when it
     /// connected, but for its `CLIENT SETINFO` values. Messages already
-    /// queued for a subscriber go before the reply.
+    /// queued for a subscriber or monitor go before the reply.
     pub(super) fn handle_reset(&mut self) -> Response {
         let client = Rc::clone(&self.client);
         *client.tracking_mut() = Tracking::default();
         self.select(0);
-        let messages = match &self.mode {
-            ClientMode::Subscribed { subscriber } => subscriber.take_all(),
-            _ => Vec::new(),
-        };
+        let messages = queued_output(&self.mode, self.monitor.as_ref())
+            .map_or_else(Vec::new, Output::take_all);
         // Dropping a subscriber unsubscribes it, without a reply.
         self.mode = ClientMode::Normal;
+        self.stop_monitoring();
         self.conn.set_queued(0);
         self.clear_watches();
         self.authenticated = self.default_authenticated();
@@ -475,6 +486,10 @@ impl Server {
     pub(super) fn paused(&mut self, command: Option<Command>, request: &Request) -> Option<bool> {
         self.refused = None;
         let command = command?;
+        // As Redis does not pause a replica, which it marks a monitor as.
+        if self.monitor.is_some() {
+            return None;
+        }
         let args = request.args();
         let queued_may_replicate = || match &self.mode {
             ClientMode::Transaction {
@@ -602,7 +617,7 @@ const MAY_REPLICATE: &[&str] = &["eval", "evalsha", "fcall", "pfcount", "publish
 
 /// Whether Redis flags the command, or its subcommand, as one that writes
 /// or may replicate, which a `CLIENT PAUSE WRITE` holds.
-fn may_replicate(command: Command, args: &[Bytes]) -> bool {
+pub(super) fn may_replicate(command: Command, args: &[Bytes]) -> bool {
     let spec = args
         .first()
         .filter(|_| command.has_subcommands())
@@ -757,7 +772,7 @@ fn check_prefixes(existing: &std::collections::BTreeSet<Vec<u8>>, new: &[&[u8]])
 }
 
 /// A client name that `CLIENT SETNAME` or `HELLO SETNAME` may set.
-fn valid_name(name: &[u8]) -> Result<&str> {
+pub(super) fn valid_name(name: &[u8]) -> Result<&str> {
     if !valid_attr(name) {
         bail!("ERR Client names cannot contain spaces, newlines or special characters.")
     }
@@ -770,7 +785,7 @@ fn parse_type(name: &[u8]) -> Result<ClientType> {
 }
 
 /// A whole number as Redis' `string2ll` reads one.
-fn parse_ll(arg: &[u8]) -> Option<i64> {
+pub(super) fn parse_ll(arg: &[u8]) -> Option<i64> {
     std::str::from_utf8(arg).ok().and_then(string2ll)
 }
 

@@ -85,6 +85,9 @@ pub mod flag {
     pub const NO_EVICT: u32 = 1 << 3;
     pub const NO_TOUCH: u32 = 1 << 4;
     pub const CLOSE_AFTER_REPLY: u32 = 1 << 5;
+    /// In `MONITOR` mode, which Redis also marks as a replica, but shows
+    /// as `O`, and counts as a normal client.
+    pub const MONITOR: u32 = 1 << 6;
 }
 
 /// `CLIENT TRACKING`'s settings. No invalidation messages are sent: those
@@ -411,6 +414,7 @@ impl Client {
         let tracking = self.tracking.borrow();
         let mut shown = String::new();
         for (on, c) in [
+            (flags & flag::MONITOR != 0, 'O'),
             (flags & flag::REPLICA != 0, 'S'),
             (flags & flag::PUBSUB != 0, 'P'),
             (flags & flag::MULTI != 0, 'x'),
@@ -905,6 +909,16 @@ mod tests {
         assert!(client.info_line().contains(" flags=Pxbe"));
         assert!(client.info_line().contains(" multi=2 "));
         assert_eq!(client.client_type(), ClientType::PubSub);
+    }
+
+    #[test]
+    fn a_monitor_shows_as_o_and_counts_as_normal() {
+        let clients = clients();
+        let client = clients.register(peer(), 0, Box::new(|| 0));
+        client.set_flag(flag::MONITOR, true);
+        client.set_multi(Some((0, 0)));
+        assert!(client.info_line().contains(" flags=Ox "));
+        assert_eq!(client.client_type(), ClientType::Normal);
     }
 
     #[test]
