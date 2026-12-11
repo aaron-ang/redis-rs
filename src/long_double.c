@@ -10,7 +10,8 @@
  * stay in Rust.
  *
  * string2ld and ld2string are copied from Redis 8.12's src/util.c, made
- * static and otherwise unchanged, under its licence:
+ * static and otherwise unchanged except for one marked cast, under its
+ * licence:
  *
  * Copyright (c) 2009-current, Redis Ltd.
  * Copyright (c) 2012, Twitter, Inc.
@@ -103,7 +104,8 @@ static int string2ld(const char *s, size_t slen, long double *dp) {
 
     errno = 0;
     value = strtold(buf, &eptr);
-    if (isspace(buf[0]) || eptr[0] != '\0' ||
+    /* Deviates from util.c: the cast avoids UB in isspace for a negative char. */
+    if (isspace((unsigned char)buf[0]) || eptr[0] != '\0' ||
         (size_t)(eptr-buf) != slen ||
         (errno == ERANGE &&
             (value == HUGE_VAL || value == -HUGE_VAL || fpclassify(value) == FP_ZERO)) ||
