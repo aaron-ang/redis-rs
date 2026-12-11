@@ -457,7 +457,7 @@ fn setup_with_incrs(
 fn setup_replays_every_incr_file_in_order() {
     let set = |v: &str| format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n{v}\r\n").into_bytes();
     let (tmp, names) = setup_with_incrs(
-        "file appendonly.aof.0.incr.aof seq 0 type h\n",
+        "file appendonly.aof.1.base.rdb seq 1 type h\n",
         &[
             ("appendonly.aof.1.incr.aof", &set("1")),
             ("appendonly.aof.2.incr.aof", &set("2")),

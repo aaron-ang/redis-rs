@@ -1271,7 +1271,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// `file <name> seq <n> type <b|i|h>` lines, keeping the incr files in
 /// order. As Redis' `aofLoadManifestFromFile`, each line is key/value
 /// pairs in any order, unknown keys are ignored, and a line missing a key,
-/// with a number that does not parse or an unknown type is an error.
+/// with a sequence number that is zero or does not parse, with an unknown
+/// type, or naming a second base is an error.
 /// Comment lines (`#`) and blank lines are skipped. A history file (`h`),
 /// one a rewrite replaced, is never loaded, but stays named until the next
 /// rewrite or restart removes it.
@@ -1303,11 +1304,17 @@ fn read_manifest(manifest_path: &Path) -> Result<Manifest> {
         let (Some(name), Some(Ok(seq)), Some(kind)) = (name, seq.map(str::parse), kind) else {
             bail!("invalid AOF manifest line: {line}")
         };
+        if seq == 0 {
+            bail!("invalid AOF manifest line: {line}")
+        }
         let file = AofFile {
             name: name.to_string(),
             seq,
         };
         match kind {
+            "b" if manifest.base.is_some() => {
+                bail!("found duplicate base file information in manifest line: {line}")
+            }
             "b" => manifest.base = Some(file),
             "h" => manifest.history.push(file),
             "i" => manifest.incrs.push(file),
@@ -1690,8 +1697,9 @@ mod tests {
     }
 
     /// As Redis, a manifest line missing a key, with a sequence number
-    /// that does not parse or with an unknown type is rejected, while one
-    /// with its keys in another order loads.
+    /// that is zero or does not parse, with an unknown type or naming a
+    /// second base is rejected, while one with its keys in another order
+    /// loads.
     #[test]
     fn setup_errors_on_a_malformed_manifest_line() {
         for (contents, valid) in [
@@ -1699,6 +1707,11 @@ mod tests {
             ("file a.aof.1.incr.aof type i seq\n", false),
             ("file a.aof.1.incr.aof seq 1 kind i\n", false),
             ("file a.aof.1.incr.aof seq 1 type z\n", false),
+            ("file a.aof.1.incr.aof seq 0 type i\n", false),
+            (
+                "file a.aof.1.base.rdb seq 1 type b\nfile a.aof.2.base.rdb seq 2 type b\n",
+                false,
+            ),
             (
                 "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.1.base.rdb\n",
                 false,
