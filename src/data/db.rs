@@ -305,6 +305,22 @@ pub struct Popped {
     pub logged: Option<u64>,
 }
 
+/// The client of a blocked `BLPOP`, as its waiter sees it.
+pub trait BlockedClient {
+    /// Whether the client is already known to be gone, or is otherwise
+    /// not to be served.
+    fn gone(&self) -> bool;
+
+    /// The waiter has been handed an element.
+    fn served(&self) {}
+}
+
+impl<F: Fn() -> bool> BlockedClient for F {
+    fn gone(&self) -> bool {
+        self()
+    }
+}
+
 /// One blocked `BLPOP`, queued on every key it waits on. An element popped
 /// for it is sent with its key, after which it is in no queue.
 struct ListWaiter {
@@ -312,9 +328,9 @@ struct ListWaiter {
     keys: Vec<String>,
     /// When it times out: past it, the waiter is not served.
     deadline: Option<Instant>,
-    /// Whether its client is already known to be gone: then it is not
-    /// served, as Redis never serves a client it has freed.
-    gone: Box<dyn Fn() -> bool>,
+    /// Its client: one known to be gone is not served, as Redis never
+    /// serves a client it has freed.
+    client: Box<dyn BlockedClient>,
     tx: mpsc::Sender<(String, String)>,
     /// Where the pop made for it ends (see [`Popped::sent`]).
     sent: Cell<Option<usize>>,
@@ -350,7 +366,7 @@ impl<'a> ListWait<'a> {
         store: &'a Store,
         keys: &[&str],
         deadline: Option<Instant>,
-        gone: Box<dyn Fn() -> bool>,
+        client: Box<dyn BlockedClient>,
     ) -> Self {
         let id = store.next_list_wait.get();
         store.next_list_wait.set(id + 1);
@@ -359,7 +375,7 @@ impl<'a> ListWait<'a> {
             id,
             keys: keys.iter().map(|&key| key.to_owned()).collect(),
             deadline,
-            gone,
+            client,
             tx,
             sent: Cell::new(None),
             logged: Cell::new(None),
@@ -728,7 +744,7 @@ impl Store {
             if waiter
                 .deadline
                 .is_some_and(|deadline| deadline <= Instant::now())
-                || (waiter.gone)()
+                || waiter.client.gone()
             {
                 self.remove_list_waiter(&waiter);
                 continue;
@@ -742,6 +758,7 @@ impl Store {
                 break;
             };
             let pop = self.take_returned(key);
+            waiter.client.served();
             // Its first and only element: it is in no queue now.
             self.remove_list_waiter(&waiter);
             let mut lists = self.list_effects.borrow_mut();
@@ -1383,8 +1400,9 @@ impl Store {
     /// the caller can propagate keys dropped on expiry by the lookup. An
     /// element found at once is for the caller to propagate; a blocked call
     /// gets the element that [`Store::serve_blocked_lists`] popped and
-    /// recorded for it. While it waits, `gone` tells whether its client is
-    /// known to be gone, so that it is not served.
+    /// recorded for it. While it waits, `client` tells whether its client
+    /// is known to be gone, so that it is not served, and learns when it
+    /// is served.
     ///
     /// # Errors
     /// Returns `WrongType` if any key holds a non-list value, or the error
@@ -1394,7 +1412,7 @@ impl Store {
         keys: &[&str],
         timeout: f64,
         mut before_wait: impl FnMut() -> Result<()>,
-        gone: Box<dyn Fn() -> bool>,
+        client: Box<dyn BlockedClient>,
     ) -> Result<Option<Popped>> {
         let deadline = if timeout > 0.0 {
             Some(Instant::now() + Duration::from_secs_f64(timeout))
@@ -1412,7 +1430,7 @@ impl Store {
         }
 
         before_wait()?;
-        let mut wait = ListWait::register(self, keys, deadline, gone);
+        let mut wait = ListWait::register(self, keys, deadline, client);
         // Queued until served, so a sender outlives the wait.
         let served = match deadline {
             None => wait.rx.recv().await,

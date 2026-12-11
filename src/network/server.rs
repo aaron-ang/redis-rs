@@ -21,9 +21,9 @@ use tokio::{
 
 use crate::config::Config;
 use crate::data::{
-    idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, Databases, IdmpArg, ListEffect,
-    Store, StreamEntryId, StreamValue, Trimmed, XAdded, XReadLimits, ZAddCompare, ZAddOnly,
-    ZAddRules,
+    idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, BlockedClient, Databases, IdmpArg,
+    ListEffect, Store, StreamEntryId, StreamValue, Trimmed, XAdded, XReadLimits, ZAddCompare,
+    ZAddOnly, ZAddRules,
 };
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
@@ -164,6 +164,8 @@ pub struct Server {
     client: Rc<Client>,
     /// What `CLIENT REPLY` set.
     reply_mode: ReplyMode,
+    /// Why the pause check found the running command not writable.
+    refused: Option<anyhow::Error>,
     /// The replica this connection feeds, once it is one, for `CLIENT
     /// KILL` to drop.
     replica_id: Option<usize>,
@@ -297,6 +299,7 @@ impl Server {
             hung_up: false,
             client,
             reply_mode: ReplyMode::default(),
+            refused: None,
             replica_id: None,
         }
     }
@@ -333,8 +336,10 @@ impl Server {
     pub async fn handle_conn(&mut self) -> Result<()> {
         let client = Rc::clone(&self.client);
         let result = tokio::select! {
-            result = self.serve_requests() => result,
+            // A kill seen first wins: the client runs nothing more.
+            biased;
             () = client.killed() => Ok(()),
+            result = self.serve_requests() => result,
         };
         if client.is_killed() {
             self.drop_killed().await;
@@ -352,8 +357,10 @@ impl Server {
         if let Some(id) = self.replica_id.take() {
             self.config.replication.unregister(id);
         }
-        self.settle_hang_up().await;
+        // Nothing queued for its socket is sent, even while what it
+        // held is settled.
         self.conn.abort();
+        self.settle_hang_up().await;
     }
 
     /// Note the request as the client's running command, for `CLIENT LIST`,
@@ -432,6 +439,8 @@ impl Server {
                     self.client.replied(out.len());
                     self.conn.write_reply(&mut out).await?;
                 }
+                // A pause may have started while those were written.
+                let paused = self.paused(known, request);
                 if let Some(may_replicate) = paused {
                     if !self.wait_for_pause(may_replicate).await {
                         self.settle_hang_up().await;
@@ -664,7 +673,7 @@ impl Server {
             return self.process_transaction(command, request).await;
         }
 
-        self.check_writable(command)?;
+        self.writable(command)?;
         // With `appendfsync always`, a read is refused while the AOF is
         // failing with frames it holds back, without retrying it: reads do
         // no AOF I/O while it fails.
@@ -1049,7 +1058,7 @@ impl Server {
                 bail!("ERR Command not allowed inside a transaction")
             }
             _ => {
-                let writable = self.check_writable(command);
+                let writable = self.writable(command);
                 if let ClientMode::Transaction {
                     queued_commands,
                     queued_bytes,
@@ -1602,6 +1611,16 @@ impl Server {
     /// writes and `PING` are refused while the AOF cannot be written, so
     /// none is applied that the file might never hold. Commands run by
     /// EXEC were checked when it started, so it is not cut short.
+    /// [`check_writable`](Self::check_writable), or the refusal it gave as
+    /// the pause check ran: an AOF retry in between must not let a write
+    /// that a pause would hold run at once.
+    fn writable(&mut self, command: Command) -> Result<()> {
+        match self.refused.take() {
+            Some(refusal) => Err(refusal),
+            None => self.check_writable(command),
+        }
+    }
+
     fn check_writable(&self, command: Command) -> Result<()> {
         if let Some(aof) = &self.config.aof {
             if (command.is_write() || command == Command::Ping) && !self.in_exec {
@@ -1649,13 +1668,12 @@ impl Server {
         let dbs = Rc::clone(&self.config.dbs);
         let store = dbs.db(self.db.get());
         // Send the `DEL`s for keys found expired before each wait.
-        // A client the I/O thread already knows is gone, that `CLIENT
-        // KILL` closed, or that `CLIENT UNBLOCK` ended, is not served.
-        let gone = self.conn.gone_check();
         let client = Rc::clone(&self.client);
-        let served = Rc::clone(&client);
-        let gone = Box::new(move || gone() || served.is_killed() || !served.serve());
-        let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), gone);
+        let waiter = Box::new(Waiter {
+            gone: self.conn.gone_check(),
+            client: Rc::clone(&client),
+        });
+        let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), waiter);
         // Dropping the wait before it takes its element puts the element
         // back for other clients.
         let popped =
@@ -3136,6 +3154,24 @@ impl Log {
     }
 }
 
+/// The client of a blocked `BLPOP`. One the I/O thread already knows is
+/// gone, that `CLIENT KILL` closed, or that `CLIENT UNBLOCK` ended, is not
+/// served.
+struct Waiter {
+    gone: Box<dyn Fn() -> bool>,
+    client: Rc<Client>,
+}
+
+impl BlockedClient for Waiter {
+    fn gone(&self) -> bool {
+        (self.gone)() || self.client.is_killed() || !self.client.may_serve()
+    }
+
+    fn served(&self) {
+        self.client.served();
+    }
+}
+
 /// How a blocking command's wait ended.
 enum Waited<T> {
     Done(T),
@@ -3190,14 +3226,17 @@ async fn unless_closed<T>(
     };
     let waited = tokio::select! {
         // A close seen first wins over a wake-up, so a client that closes
-        // while blocked takes nothing, and so does one unblocked.
+        // while blocked takes nothing. A wait that has its result wins over
+        // `CLIENT UNBLOCK`, as Redis serves a client as soon as its entry
+        // or acknowledgement arrives; a `BLPOP` unblocked first is never
+        // served.
         biased;
         () = conn.closed() => {
             *hung_up = true;
             Err(anyhow::anyhow!("Client closed the connection"))
         }
-        reason = unblocked => Ok(Waited::Unblocked(reason)),
         done = &mut wait => Ok(Waited::Done(done)),
+        reason = unblocked => Ok(Waited::Unblocked(reason)),
     };
     if let Some(client) = client {
         client.set_blocked(None);

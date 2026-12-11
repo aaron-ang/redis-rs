@@ -472,7 +472,8 @@ impl Server {
     /// Whether a command waits for `CLIENT PAUSE` before it runs, and if
     /// so whether it may write. As in Redis' `processCommand`, only once
     /// it passes the checks that would refuse it.
-    pub(super) fn paused(&self, command: Option<Command>, request: &Request) -> Option<bool> {
+    pub(super) fn paused(&mut self, command: Option<Command>, request: &Request) -> Option<bool> {
+        self.refused = None;
         let command = command?;
         let args = request.args();
         let queued_may_replicate = || match &self.mode {
@@ -491,9 +492,14 @@ impl Server {
         let refused = check_arity(command, args).is_err()
             || (!self.authenticated && !command.spec().has_flag("no_auth"))
             || (matches!(self.mode, ClientMode::Subscribed { .. })
-                && !allowed_when_subscribed(command))
-            || self.check_writable(command).is_err();
-        (!refused).then_some(may_replicate)
+                && !allowed_when_subscribed(command));
+        if refused {
+            return None;
+        }
+        // Kept for the command to reply with, as Redis refuses it before
+        // it checks for a pause.
+        self.refused = self.check_writable(command).err();
+        self.refused.is_none().then_some(may_replicate)
     }
 
     /// Bring what the registry shows of this client up to date after a

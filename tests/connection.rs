@@ -35,6 +35,18 @@ async fn id(client: &mut Client) -> i64 {
     }
 }
 
+/// Poll, as `observer`, until the client with `id` shows as blocked.
+async fn until_blocked(observer: &mut Client, id: &str) {
+    for _ in 0..200 {
+        let line = text(observer.call(&["CLIENT", "LIST", "ID", id]).await);
+        if field(&line, "flags").contains('b') {
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!("client {id} never blocked");
+}
+
 /// Check that no reply has arrived within a short wait.
 async fn no_reply_yet(client: &mut Client) {
     sleep(Duration::from_millis(200)).await;
@@ -172,7 +184,7 @@ async fn kill_frees_another_client_and_closes_itself_after_the_reply() {
     // it waits on is left as it was.
     let blocked_id = id_of(&mut blocked).await;
     blocked.send(&["BLPOP", "list", "0"]).await;
-    sleep(Duration::from_millis(100)).await;
+    until_blocked(&mut killer, &blocked_id).await;
     assert_eq!(
         killer.call(&["CLIENT", "KILL", "ID", &blocked_id]).await,
         int(1)
@@ -252,7 +264,9 @@ async fn an_all_pause_holds_every_command_and_ends_by_itself() {
     let port = common::start_server(None);
     let mut admin = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
-    assert_eq!(admin.call(&["CLIENT", "PAUSE", "300"]).await, ok());
+    // Long enough that the held command is seen held, however slowly
+    // this test runs; it then ends by itself.
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "1000"]).await, ok());
     reader.send(&["GET", "k"]).await;
     no_reply_yet(&mut reader).await;
     assert_eq!(reader.reply().await, Value::Null);
@@ -342,7 +356,7 @@ async fn unblock_ends_a_blocking_wait_with_a_timeout_or_an_error() {
     ];
     for (command, reason, expected) in cases {
         blocked.send(command).await;
-        sleep(Duration::from_millis(100)).await;
+        until_blocked(&mut admin, &blocked_id).await;
         assert_eq!(
             admin
                 .call(&["CLIENT", "UNBLOCK", &blocked_id, reason])
@@ -368,7 +382,7 @@ async fn unblock_ends_a_blocking_wait_with_a_timeout_or_an_error() {
         ok()
     );
     blocked.send(&["SET", "k", "v"]).await;
-    sleep(Duration::from_millis(100)).await;
+    until_blocked(&mut admin, &blocked_id).await;
     assert_eq!(
         admin
             .call(&["CLIENT", "UNBLOCK", &blocked_id, "ERROR"])
@@ -569,9 +583,9 @@ async fn unblock_after_a_push_served_the_client_finds_it_not_blocked() {
     let port = common::start_server(None);
     let mut blocked = Client::connect(port).await;
     let blocked_id = id_of(&mut blocked).await;
-    blocked.send(&["BLPOP", "l", "0"]).await;
-    sleep(Duration::from_millis(100)).await;
     let mut c = Client::connect(port).await;
+    blocked.send(&["BLPOP", "l", "0"]).await;
+    until_blocked(&mut c, &blocked_id).await;
     c.send_many(&[
         &["RPUSH", "l", "x"],
         &["SET", "k", "v"],
@@ -583,7 +597,7 @@ async fn unblock_after_a_push_served_the_client_finds_it_not_blocked() {
 
     // Unblocked first, it is not served, and the element stays.
     blocked.send(&["BLPOP", "l", "0"]).await;
-    sleep(Duration::from_millis(100)).await;
+    until_blocked(&mut c, &blocked_id).await;
     c.send_many(&[&["CLIENT", "UNBLOCK", &blocked_id], &["RPUSH", "l", "y"]])
         .await;
     assert_eq!(c.replies(2).await, [int(1), int(1)]);
@@ -652,8 +666,15 @@ async fn a_del_of_an_expired_key_during_a_pause_reaches_replicas() {
             break;
         }
     }
-    assert_eq!(leader.call(&["SET", "k", "v", "PX", "100"]).await, ok());
-    sleep(Duration::from_millis(200)).await;
+    assert_eq!(leader.call(&["SET", "k", "v", "PX", "500"]).await, ok());
+    for attempt in 0.. {
+        assert!(attempt < 100, "the expiring key never reached the replica");
+        if replica.call(&["DBSIZE"]).await == int(2) {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    sleep(Duration::from_millis(600)).await;
     assert_eq!(leader.call(&["MULTI"]).await, ok());
     leader.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await;
     leader.call(&["DEL", "k"]).await;

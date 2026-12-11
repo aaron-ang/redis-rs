@@ -286,26 +286,31 @@ impl Client {
     }
 
     /// End the client's wait in a command, as `CLIENT UNBLOCK` does, and
-    /// return whether it was waiting in one.
+    /// return whether it was waiting in one. As in Redis, the client is
+    /// unblocked at once, so a second `CLIENT UNBLOCK` finds it not
+    /// blocked and keeps the first reason.
     pub fn unblock(&self, reason: Unblock) -> bool {
         if self.blocked.get() != Some(Blocked::Command) {
             return false;
         }
+        self.blocked.set(None);
         self.unblock.set(Some(reason));
         self.unblock_notify.notify_one();
         true
     }
 
     /// Whether a wait may hand the client its result: not once `CLIENT
-    /// UNBLOCK` has ended it. If it may, the client is no longer blocked,
-    /// as Redis unblocks a client as it serves it, so a `CLIENT UNBLOCK`
-    /// that runs before the client does finds nothing to end.
-    pub fn serve(&self) -> bool {
-        if self.unblock.get().is_some() {
-            return false;
-        }
+    /// UNBLOCK` has ended it.
+    #[must_use]
+    pub fn may_serve(&self) -> bool {
+        self.unblock.get().is_none()
+    }
+
+    /// A wait has handed the client its result. The client is no longer
+    /// blocked, as Redis unblocks a client as it serves it, so a `CLIENT
+    /// UNBLOCK` that runs before the client does finds nothing to end.
+    pub fn served(&self) {
         self.blocked.set(None);
-        true
     }
 
     /// Complete once [`unblock`](Self::unblock) is called. Cancel-safe.
@@ -544,6 +549,8 @@ pub struct Clients {
     pause_eased: Notify,
     /// The databases whose expiry the pause held, to be restored.
     held_expiry: RefCell<Option<Rc<Databases>>>,
+    /// The task that ends the pause at its end, if it has one.
+    timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Clients {
@@ -645,12 +652,24 @@ impl Clients {
             dbs.set_expiry_mode(ExpiryMode::Hide);
             *self.held_expiry.borrow_mut() = Some(Rc::clone(dbs));
         }
-        if let Some(end) = end {
-            let clients = Rc::clone(self);
-            tokio::task::spawn_local(async move {
-                tokio::time::sleep_until(end).await;
-                clients.current_pause(Instant::now());
-            });
+        // One timer for the pause in effect, replaced when its end moves.
+        let unchanged = current.is_some_and(|p| p.end == end);
+        if !unchanged {
+            self.stop_timer();
+            if let Some(end) = end {
+                let clients = Rc::clone(self);
+                let timer = tokio::task::spawn_local(async move {
+                    tokio::time::sleep_until(end).await;
+                    clients.current_pause(Instant::now());
+                });
+                *self.timer.borrow_mut() = Some(timer);
+            }
+        }
+    }
+
+    fn stop_timer(&self) {
+        if let Some(timer) = self.timer.borrow_mut().take() {
+            timer.abort();
         }
     }
 
@@ -672,6 +691,7 @@ impl Clients {
     }
 
     fn end_pause(&self) {
+        self.stop_timer();
         if let Some(dbs) = self.held_expiry.borrow_mut().take() {
             if dbs.expiry_mode() == ExpiryMode::Hide {
                 dbs.set_expiry_mode(ExpiryMode::Drop);
@@ -828,6 +848,10 @@ mod tests {
         assert!(!client.unblock(Unblock::Timeout));
         client.set_blocked(Some(Blocked::Command));
         assert!(client.unblock(Unblock::Error));
+        // Only the first one counts, and keeps its reason.
+        assert!(!client.unblock(Unblock::Timeout));
+        assert_eq!(client.unblock.get(), Some(Unblock::Error));
+        assert!(!client.may_serve());
         client.set_blocked(None);
         // The reason is dropped with the wait.
         client.set_blocked(Some(Blocked::Command));
@@ -873,6 +897,37 @@ mod tests {
             .await;
     }
 
+    /// Repeated pauses share one timer, which `CLIENT UNPAUSE` stops, and
+    /// which by itself restores expiry at the pause's end.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_keeps_one_timer() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let clients = clients();
+                let dbs = Rc::new(Databases::new(2));
+                let end = Instant::now() + Duration::from_millis(100);
+                clients.pause(Some(end), false, &dbs);
+                let first = clients.timer.borrow().as_ref().map(JoinHandle::id);
+                clients.pause(Some(end), false, &dbs);
+                let second = clients.timer.borrow().as_ref().map(JoinHandle::id);
+                assert!(first.is_some());
+                assert_eq!(first, second);
+                clients.unpause();
+                assert!(clients.timer.borrow().is_none());
+
+                clients.pause(
+                    Some(Instant::now() + Duration::from_millis(100)),
+                    false,
+                    &dbs,
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert_eq!(dbs.expiry_mode(), ExpiryMode::Drop);
+                assert!(clients.timer.borrow().is_none());
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn write_pause_holds_only_writes_until_unpaused() {
         let local = tokio::task::LocalSet::new();
@@ -906,4 +961,6 @@ mod tests {
     }
 
     use std::time::Duration;
+
+    use tokio::task::JoinHandle;
 }
