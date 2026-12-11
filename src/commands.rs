@@ -156,11 +156,24 @@ const IMPLEMENTED_SUBCOMMANDS: &[&str] = &[
     "command|info",
     "command|list",
     "config|get",
+    "config|help",
+    "config|set",
+    "latency|doctor",
+    "latency|graph",
+    "latency|help",
+    "latency|histogram",
+    "latency|history",
+    "latency|latest",
+    "latency|reset",
     "object|encoding",
     "object|freq",
     "object|help",
     "object|idletime",
     "object|refcount",
+    "slowlog|get",
+    "slowlog|help",
+    "slowlog|len",
+    "slowlog|reset",
 ];
 
 /// The metadata of `command`.
@@ -244,7 +257,7 @@ mod tests {
         assert_eq!(lookup(b"GET").map(|s| s.name), Some("get"));
         assert_eq!(lookup(b"Config|Get").map(|s| s.name), Some("config|get"));
         // Redis has it, but it is not implemented here.
-        assert!(lookup(b"config|set").is_none());
+        assert!(lookup(b"config|resetstat").is_none());
         assert!(lookup(b"get|x").is_none());
         assert!(lookup(b"config|").is_none());
         assert!(lookup(b"|get").is_none());

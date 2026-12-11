@@ -57,6 +57,7 @@ pub enum Command {
     IncrEx,
     Info,
     Keys,
+    Latency,
     Lcs,
     LLen,
     Lolwut,
@@ -97,6 +98,7 @@ pub enum Command {
     SetNx,
     SetRange,
     SlaveOf,
+    SlowLog,
     Sort,
     #[strum(serialize = "SORT_RO")]
     SortRo,

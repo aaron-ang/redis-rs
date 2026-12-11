@@ -197,12 +197,21 @@ fn push_repr(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// The indexes, in ascending order and counting the name as 0, of the
-/// arguments a monitor must not see, as Redis' commands redact them with
-/// `redactClientCommandArgument`: passwords. Each as far as the command
-/// parses its arguments before it fails, as Redis does. Those of
-/// administrative commands, which no monitor sees, are not found.
-fn redacted(command: Command, args: &[Bytes]) -> Vec<usize> {
+/// arguments a monitor or the slow log must not show, as Redis' commands
+/// redact them with `redactClientCommandArgument`: passwords, and the
+/// users and rules `ACL` is given. Each as far as the command parses its
+/// arguments before it fails, as Redis does.
+pub(super) fn redacted(command: Command, args: &[Bytes]) -> Vec<usize> {
     match command {
+        // ACL SETUSER username [rule ...] | ACL DELUSER username [...] |
+        // ACL GETUSER username
+        Command::Acl
+            if args.len() >= 2
+                && (is_option(&args[0], b"setuser") || is_option(&args[0], b"deluser")) =>
+        {
+            (2..=args.len()).collect()
+        }
+        Command::Acl if args.len() == 2 && is_option(&args[0], b"getuser") => vec![2],
         // AUTH [username] password
         Command::Auth => match args.len() {
             1 => vec![1],
@@ -315,6 +324,17 @@ mod tests {
         // Refused as a syntax error first.
         assert_eq!(redacted(Command::Auth, &words(&[b"a", b"b", b"c"])), NONE);
         assert_eq!(redacted(Command::Get, &words(&[b"pw"])), NONE);
+    }
+
+    #[test]
+    fn acl_hides_the_users_and_rules_it_is_given() {
+        let acl = |args: &[&[u8]]| redacted(Command::Acl, &words(args));
+        assert_eq!(acl(&[b"SETUSER", b"u", b">pw"]), [2, 3]);
+        assert_eq!(acl(&[b"deluser", b"a", b"b"]), [2, 3]);
+        assert_eq!(acl(&[b"GETUSER", b"u"]), [2]);
+        assert_eq!(acl(&[b"GETUSER", b"u", b"x"]), NONE);
+        assert_eq!(acl(&[b"DELUSER"]), NONE);
+        assert_eq!(acl(&[b"LIST"]), NONE);
     }
 
     #[test]

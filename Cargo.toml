@@ -13,6 +13,7 @@ clap = { version = "4.5.60", features = ["derive"] }
 compact_str = "0.9"
 hashbrown = { version = "0.16", default-features = false, features = ["inline-more"] }
 itoa = "1.0.18"
+libc = "0.2"
 ordered-float = "5.1.0"
 resp = "1.0.3"
 sha2 = "0.10.9"

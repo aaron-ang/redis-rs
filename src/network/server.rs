@@ -19,6 +19,7 @@ use tokio::{
     time::{timeout, Duration},
 };
 
+use crate::commands::CommandSpec;
 use crate::config::Config;
 use crate::data::{
     idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, BlockedClient, Databases, IdmpArg,
@@ -41,6 +42,7 @@ use super::dump::{handle_dump, handle_restore, Propagate};
 use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use super::failover::failover_command;
 use super::io_threads::{clock, ClientConn, IoThreads};
+use super::latency::Latency;
 use super::lolwut::lolwut;
 use super::migrate::handle_migrate;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
@@ -50,6 +52,8 @@ use super::request::Request;
 use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
 use super::rewrite;
 use super::role;
+use super::settings;
+use super::slowlog::Logged;
 use super::sort::handle_sort;
 
 mod connection_commands;
@@ -186,6 +190,9 @@ pub struct Server {
     /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
     /// each command in it is added to the client as it ends.
     ran: usize,
+    /// When the running command passed the checks made before it runs,
+    /// so its time counts from then, as Redis times only `c->cmd->proc`.
+    accepted: Rc<Cell<Option<std::time::Instant>>>,
     /// The connection is to close without another reply: the client closed
     /// it while a command waited, or it queued more than the query buffer
     /// limit in `MULTI`.
@@ -366,6 +373,7 @@ impl Server {
             log: Log::default(),
             in_exec: false,
             ran: 0,
+            accepted: Rc::default(),
             hung_up: false,
             client,
             reply_mode: ReplyMode::default(),
@@ -523,6 +531,7 @@ impl Server {
                 }
             };
             self.client.batch_read(requests.len(), consumed);
+            self.config.slowlog.checkpoint();
             // Messages published before these requests were read go first,
             // as Redis has already added them to the client's output.
             if !self.forward_messages(&Event::Ready)? {
@@ -668,6 +677,17 @@ impl Server {
     /// Run one command, turning a failure into an error reply.
     async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
         let args = request.args();
+        let known = command.as_ref().ok().copied();
+        // The latency monitor's event, for a command that runs.
+        let event = known
+            .map(|command| running_spec(command, args))
+            .filter(|spec| spec.is_implemented())
+            .map(latency_event);
+        let latency = Rc::clone(&self.config.latency);
+        let accepted = Rc::clone(&self.accepted);
+        // Whether it ran, as `tot-cmds` counts it.
+        let ran_before = self.ran;
+        let mut timing = None;
         // Replies that what is propagated after them must not hold.
         let is_exec = matches!(command, Ok(Command::Exec));
         let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
@@ -675,26 +695,33 @@ impl Server {
         let response = match command {
             Ok(command) => match check_arity(command, args) {
                 // The transaction's time holds for the commands in it.
-                Ok(()) if self.in_exec => self
-                    .process(command, request)
-                    .await
-                    .map_err(|e| name_arity_error(e, command, args)),
+                Ok(()) if self.in_exec => {
+                    let (result, run) =
+                        timed(self.process(command, request), &latency, &accepted, event).await;
+                    timing = Some(run);
+                    result.map_err(|e| name_arity_error(e, command, args))
+                }
                 Ok(()) => {
                     // Every database shares the command's time, so any
                     // one sets it, even for a command that selects another.
                     let dbs = Rc::clone(&self.config.dbs);
-                    at_command_time(
+                    let (result, run) = at_command_time(
                         dbs.db(0),
                         command.may_block(),
-                        self.process(command, request),
+                        timed(self.process(command, request), &latency, &accepted, event),
                     )
-                    .await
-                    .map_err(|e| name_arity_error(e, command, args))
+                    .await;
+                    timing = Some(run);
+                    result.map_err(|e| name_arity_error(e, command, args))
                 }
                 Err(e) => Err(self.refuse(command, request, e)),
             },
             Err(e) => Err(self.reject(None, e)),
         };
+        let ran = self.ran > ran_before;
+        if let (true, Some(command), Some(timing)) = (ran, known, timing) {
+            self.record_call(command, request, &timing);
+        }
         // As in Redis, blocked clients are served once the command, or the
         // whole transaction, has run, with what their keys hold then.
         if !self.in_exec {
@@ -733,6 +760,41 @@ impl Server {
             self.feed_monitors(command, request);
         }
         self.reject(Some(command), error)
+    }
+
+    /// Note a command that ran in the latency monitor, its histogram and
+    /// the slow log, as Redis' `call()` does once it returns, or, for a
+    /// command that blocked, once it ends.
+    /// Count the running command as run, and start its time.
+    fn accept(&mut self) {
+        self.ran += 1;
+        self.accepted.set(Some(std::time::Instant::now()));
+    }
+
+    fn record_call(&self, command: Command, request: &Request, timing: &Timing) {
+        let args = request.args();
+        let spec = running_spec(command, args);
+        if !spec.is_implemented() {
+            return;
+        }
+        let latency = &self.config.latency;
+        latency.add_sample_if_needed(latency_event(spec), timing.last);
+        latency.record_call(spec.name, timing.busy);
+        let slowlog = &self.config.slowlog;
+        if spec.has_flag("skip_slowlog") || !slowlog.would_log(timing.busy) {
+            return;
+        }
+        let words: Vec<&[u8]> = std::iter::once(request.name())
+            .chain(args.iter().map(|arg| &arg[..]))
+            .collect();
+        slowlog.push(&Logged {
+            words: &words,
+            redacted: &monitor::redacted(command, args),
+            peer: &self.client.peer().addr,
+            client_name: self.client.name(),
+            duration: timing.busy,
+            measurable: !timing.blocked,
+        });
     }
 
     /// Refuse a command that does not exist, or has the wrong number of
@@ -816,7 +878,7 @@ impl Server {
         // Past every check Redis makes before a command runs, so counted:
         // the read refusal below is this server's own, and Redis counts
         // each command an `EXEC` runs.
-        self.ran += 1;
+        self.accept();
         let aof_read = self.aof_always().is_some() && spec.has_flag("readonly");
         if aof_read {
             if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
@@ -860,7 +922,7 @@ impl Server {
                 }
                 Command::Client => self.handle_client(args)?,
                 Command::Cmd => handle_command(args)?.into(),
-                Command::Config => self.handle_config(args)?.into(),
+                Command::Config => settings::handle_config(&self.config, args)?.into(),
                 Command::Copy => {
                     let (reply, copied) = self.handle_copy(args)?;
                     if !copied {
@@ -927,6 +989,11 @@ impl Server {
                 Command::Hello => self.handle_hello(args)?.into(),
                 Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
+                Command::Latency => self
+                    .config
+                    .latency
+                    .handle(args, &self.config.slowlog)?
+                    .into(),
                 Command::LLen => self.handle_llen(args)?.into(),
                 Command::Lolwut => Value::BufBulk(lolwut(args)?).into(),
                 Command::LPop => {
@@ -1004,6 +1071,7 @@ impl Server {
                     Value::String("OK".into()).into()
                 }
                 Command::ReplicaOf | Command::SlaveOf => self.handle_replicaof(args)?,
+                Command::SlowLog => self.config.slowlog.handle(args)?.into(),
                 Command::Sync => self.handle_sync()?,
                 Command::Reset => self.handle_reset(),
                 Command::Restore => {
@@ -1204,6 +1272,9 @@ impl Server {
     ) -> Result<Response> {
         match command {
             Command::Exec => {
+                // Its time counts from here, as Redis times all of
+                // `execCommand`, its watched-key checks included.
+                self.accepted.set(Some(std::time::Instant::now()));
                 let ClientMode::Transaction {
                     queued_commands,
                     aborted,
@@ -1270,7 +1341,7 @@ impl Server {
                 Ok(Response::Array(replies))
             }
             Command::Discard => {
-                self.ran += 1;
+                self.accept();
                 self.mode = ClientMode::Normal;
                 self.conn.set_queued(0);
                 self.clear_watches();
@@ -1278,11 +1349,11 @@ impl Server {
             }
             // Refused as they run, so counted.
             Command::Watch => {
-                self.ran += 1;
+                self.accept();
                 bail!(RedisError::WatchInsideMulti)
             }
             Command::Multi => {
-                self.ran += 1;
+                self.accept();
                 bail!("ERR MULTI calls can not be nested")
             }
             // These reply more than once, or not at all, so they cannot fit EXEC's reply array.
@@ -1412,71 +1483,6 @@ impl Server {
         }
         self.authenticated = true;
         Ok(())
-    }
-
-    // CONFIG GET parameter
-    fn handle_config(&self, args: &[Bytes]) -> Result<Value> {
-        let subcommand = args.bulk(0)?;
-        let res = match subcommand.to_ascii_lowercase().as_str() {
-            "get" => {
-                let name = args.bulk(1)?;
-                let lower = name.to_lowercase();
-                let value = match lower.as_str() {
-                    "dir" => Some(Value::Bulk(
-                        self.config
-                            .dir
-                            .clone()
-                            .into_os_string()
-                            .into_string()
-                            .unwrap_or_default(),
-                    )),
-                    "databases" => Some(Value::Bulk(self.config.dbs.len().to_string())),
-                    "dbfilename" => Some(Value::Bulk(self.config.dbfilename.clone())),
-                    "appendonly" => Some(Value::Bulk(
-                        if self.config.appendonly { "yes" } else { "no" }.to_string(),
-                    )),
-                    "appenddirname" => Some(Value::Bulk(self.config.appenddirname.clone())),
-                    "appendfilename" => Some(Value::Bulk(self.config.appendfilename.clone())),
-                    "appendfsync" => Some(Value::Bulk(self.config.appendfsync.clone())),
-                    "auto-aof-rewrite-percentage" => Some(Value::Bulk(
-                        self.config.auto_aof_rewrite_percentage.to_string(),
-                    )),
-                    "auto-aof-rewrite-min-size" => Some(Value::Bulk(
-                        self.config.auto_aof_rewrite_min_size.to_string(),
-                    )),
-                    "client-query-buffer-limit" => Some(Value::Bulk(
-                        self.config.input_limits.query_buffer.to_string(),
-                    )),
-                    "proto-max-bulk-len" => Some(Value::Bulk(
-                        self.config.input_limits.max_bulk_len.to_string(),
-                    )),
-                    "repl-ping-replica-period" | "repl-ping-slave-period" => Some(Value::Bulk(
-                        self.config.replication.ping_period().as_secs().to_string(),
-                    )),
-                    "repl-timeout" => Some(Value::Bulk(
-                        self.config.replication.timeout().as_secs().to_string(),
-                    )),
-                    "stream-idmp-duration" => Some(Value::Bulk(idmp::DEFAULT_DURATION.to_string())),
-                    "stream-idmp-maxsize" => Some(Value::Bulk(idmp::DEFAULT_MAX_SIZE.to_string())),
-                    "repl-backlog-size" => Some(Value::Bulk(
-                        self.config.replication.backlog_size().to_string(),
-                    )),
-                    "repl-backlog-ttl" => Some(Value::Bulk(
-                        self.config.replication.backlog_ttl().as_secs().to_string(),
-                    )),
-                    _ => None,
-                };
-                match value {
-                    Some(v) => Value::Array(vec![Value::Bulk(lower), v]),
-                    None => Value::Array(vec![]),
-                }
-            }
-            _ => bail!(
-                "ERR Unsupported CONFIG subcommand: {}",
-                quotable(subcommand.as_bytes()).to_ascii_uppercase()
-            ),
-        };
-        Ok(res)
     }
 
     fn handle_db_size(&self) -> Value {
@@ -2888,6 +2894,71 @@ async fn at_command_time<F: Future>(store: &Store, rerun: bool, command: F) -> F
         command.as_mut().poll(cx)
     })
     .await
+}
+
+/// How long a command ran, as Redis times it in `call()`: only while it
+/// runs, not while it waits.
+struct Timing {
+    /// The time spent running, summed over every time it was polled.
+    busy: Duration,
+    /// How long it ran the last time it was polled, when it ended.
+    last: Duration,
+    /// Whether it waited, as for a blocked command.
+    blocked: bool,
+}
+
+/// Run `command`, timing it. A run that marks `accepted` counts only from
+/// then, not the checks before it. Each run that ends waiting is noted in
+/// the latency monitor at once as `event`, as Redis' `call()` notes every
+/// run of a command, including one that blocks again after it wakes.
+async fn timed<F: Future>(
+    command: F,
+    latency: &Latency,
+    accepted: &Cell<Option<std::time::Instant>>,
+    event: Option<&'static str>,
+) -> (F::Output, Timing) {
+    let mut command = std::pin::pin!(command);
+    let mut timing = Timing {
+        busy: Duration::ZERO,
+        last: Duration::ZERO,
+        blocked: false,
+    };
+    let output = poll_fn(|cx| {
+        // An enclosing `EXEC`'s mark is set aside while a command in it runs.
+        let outer = accepted.take();
+        let start = std::time::Instant::now();
+        let poll = command.as_mut().poll(cx);
+        let mine = accepted.replace(outer);
+        let spent = mine.map_or(start, |at| at.max(start)).elapsed();
+        timing.busy += spent;
+        timing.last = spent;
+        if poll.is_pending() {
+            if let Some(event) = event {
+                latency.add_sample_if_needed(event, spent);
+            }
+            timing.blocked = true;
+        }
+        poll
+    })
+    .await;
+    (output, timing)
+}
+
+/// The command or subcommand `command` with `args` runs, whose flags hold.
+fn running_spec(command: Command, args: &[Bytes]) -> &'static CommandSpec {
+    let spec = command.spec();
+    args.first()
+        .and_then(|name| spec.subcommand(name))
+        .unwrap_or(spec)
+}
+
+/// The latency monitor's event for a command, as Redis' `call()` names it.
+fn latency_event(spec: &CommandSpec) -> &'static str {
+    if spec.has_flag("fast") {
+        "fast-command"
+    } else {
+        "command"
+    }
 }
 
 /// Puts the store's time back when dropped, so a command that panics does
