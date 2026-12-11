@@ -255,12 +255,17 @@ impl Client {
         self.qbuf.set(qbuf);
     }
 
-    /// The command ran.
-    pub fn end_command(&self, counted: bool) {
+    /// The request is done, having run `ran` commands: none if it was
+    /// refused or queued, one otherwise. The commands an `EXEC` runs are
+    /// counted as each ends, with `count_commands`.
+    pub fn end_command(&self, ran: usize) {
         self.argv_mem.set(0);
-        if counted {
-            add(&self.commands, 1);
-        }
+        self.count_commands(ran);
+    }
+
+    /// `ran` more commands ran, as each in an `EXEC` does.
+    pub fn count_commands(&self, ran: usize) {
+        add(&self.commands, ran);
     }
 
     /// The batch ran: no request is buffered.

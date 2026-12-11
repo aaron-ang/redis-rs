@@ -644,6 +644,54 @@ async fn writes_queued_before_demotion_are_refused() {
     server.finish().await;
 }
 
+/// The commands `client` has run, from its `CLIENT INFO` `tot-cmds`.
+async fn tot_cmds(client: &mut Client) -> u64 {
+    let Value::Bulk(info) = client.call(&["CLIENT", "INFO"]).await else {
+        panic!("CLIENT INFO did not reply with a bulk string");
+    };
+    info.split_whitespace()
+        .find_map(|field| field.strip_prefix("tot-cmds="))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// As Redis refuses an `EXEC` whose queued commands write on a replica
+/// before it runs: ahead of a changed watched key or an error while
+/// queueing, and without counting it in `tot-cmds`.
+#[tokio::test]
+async fn a_demoted_servers_readonly_refusal_comes_before_exec_runs() {
+    let leader_port = common::start_server(None);
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    let mut watching = Client::connect(port).await;
+    assert_eq!(watching.call(&["WATCH", "w"]).await, ok());
+    assert_eq!(watching.call(&["MULTI"]).await, ok());
+    assert_eq!(watching.call(&["SET", "a", "1"]).await, simple("QUEUED"));
+    assert_eq!(server.call(&["SET", "w", "1"]).await, ok());
+    let mut failed = Client::connect(port).await;
+    assert_eq!(failed.call(&["MULTI"]).await, ok());
+    assert_eq!(failed.call(&["SET", "b", "1"]).await, simple("QUEUED"));
+    assert!(matches!(failed.call(&["GET"]).await, Value::Error(_)));
+
+    let leader_port = leader_port.to_string();
+    assert_eq!(
+        server.call(&["REPLICAOF", "127.0.0.1", &leader_port]).await,
+        ok()
+    );
+    let refused = err(&format!(
+        "EXECABORT Transaction discarded because of: {READONLY}"
+    ));
+    assert_eq!(watching.call(&["EXEC"]).await, refused);
+    assert_eq!(failed.call(&["EXEC"]).await, refused);
+    // `WATCH` and `MULTI`; `MULTI` alone.
+    assert_eq!(tot_cmds(&mut watching).await, 2);
+    assert_eq!(tot_cmds(&mut failed).await, 1);
+    watching.finish().await;
+    failed.finish().await;
+    server.finish().await;
+}
+
 /// Expired keys stay, hidden, on a replica until its leader deletes them,
 /// and a promoted replica deletes them itself, once any pause in effect
 /// ends: a pause that ends on a replica must not start deleting them.
