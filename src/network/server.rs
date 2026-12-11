@@ -252,8 +252,9 @@ pub struct Server {
     in_exec: bool,
     /// Messages an `UNSUBSCRIBE` inside `EXEC` took, sent after its reply.
     exec_messages: Vec<u8>,
-    /// The bytes of the replies `EXEC` has gathered so far, which Redis
-    /// would have in the output buffer already.
+    /// The bytes of the replies the `EXEC`s of this batch have gathered,
+    /// and of the messages taken into them, which Redis would have in the
+    /// output buffer already: until they are handed to the connection.
     exec_reply_bytes: usize,
     /// The commands the current request ran, for `tot-cmds`: as Redis
     /// counts in `call`, not one refused before it runs, nor one queued
@@ -560,6 +561,7 @@ impl Server {
             self.conn.write_reply(out).await?;
             // The monitor lines held among those replies no longer count
             // toward its output limit, as at the end of a batch.
+            self.exec_reply_bytes = 0;
             if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
                 output.replies_written();
             }
@@ -690,6 +692,7 @@ impl Server {
                 // Dropping the connection sends what is queued, then closes it.
                 return Ok(());
             }
+            self.exec_reply_bytes = 0;
             if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
                 output.replies_written();
                 // As Redis checks the limit once it adds replies.
@@ -1378,14 +1381,14 @@ impl Server {
         // As Redis adds the reply to the output buffer, and checks the
         // limit of a subscribed client then, before a later command in
         // `EXEC` can end the subscription. Not a reply `CLIENT REPLY`
-        // drops.
-        if !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_)) {
+        // drops, nor one made while not subscribed, which Redis does not
+        // hold to the limit of a later subscription.
+        let counted = !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_));
+        if let (true, ClientMode::Subscribed { subscriber }) = (counted, &self.mode) {
             let bytes = reply.encoded_len();
             self.exec_reply_bytes += bytes;
-            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
-                output.hold(bytes);
-                output.check();
-            }
+            subscriber.hold(bytes);
+            subscriber.check();
         }
         // Marked per command, so a failed AOF flush errors only the
         // replies of the commands that appended to it.
@@ -1461,13 +1464,13 @@ impl Server {
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
                 self.ran = exec_ran;
-                self.exec_reply_bytes = 0;
                 // As Redis sends what a `SUBSCRIBE` in it let in after the
                 // reply.
                 let mut messages = std::mem::take(&mut self.exec_messages);
                 if let ClientMode::Subscribed { subscriber } = &self.mode {
                     messages.extend(subscriber.take_all());
                 }
+                self.exec_reply_bytes += messages.len();
                 let reply = Response::Array(replies);
                 if messages.is_empty() {
                     return Ok(reply);
@@ -2263,7 +2266,19 @@ impl Server {
 
     // UNSUBSCRIBE [channel [channel ...]]
     fn handle_unsubscribe(&mut self, args: &[Bytes]) -> Result<Response> {
+        let channels = args.bulks_from(0)?;
         let ClientMode::Subscribed { subscriber } = &mut self.mode else {
+            // As Redis: each channel named, or a nil one when none is.
+            if !channels.is_empty() {
+                let replies = channels.iter().map(|&channel| {
+                    Value::Array(vec![
+                        Value::Bulk("unsubscribe".into()),
+                        Value::Bulk(channel.into()),
+                        Value::Integer(0),
+                    ])
+                });
+                return Ok(Response::Many(replies.collect()));
+            }
             return Ok(Value::Array(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::Null,
@@ -2271,8 +2286,6 @@ impl Server {
             ])
             .into());
         };
-
-        let channels = args.bulks_from(0)?;
 
         let target_channels: Vec<String> = if channels.is_empty() {
             subscriber.channels().to_vec()
