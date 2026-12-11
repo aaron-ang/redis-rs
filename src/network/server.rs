@@ -219,6 +219,19 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         })
         .abort_handle(),
     );
+    // As Redis' serverCron at its default `hz`: the clock keys are stamped
+    // with when looked up, for `OBJECT IDLETIME`. The databases share it.
+    let dbs = Rc::clone(&config.dbs);
+    let _lru_clock = AbortOnDrop(
+        tokio::task::spawn_local(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                ticks.tick().await;
+                dbs.db(0).update_lru_clock();
+            }
+        })
+        .abort_handle(),
+    );
     // A replica passes on its leader's pings rather than sending its own,
     // so its replicas count the same offsets.
     let _ping_replicas = (config.role == ReplicaType::Leader).then(|| {
@@ -690,7 +703,14 @@ impl Server {
         // With `appendfsync always`, a read is refused while the AOF is
         // failing with frames it holds back, without retrying it: reads do
         // no AOF I/O while it fails.
-        let aof_read = self.aof_always().is_some() && command.spec().has_flag("readonly");
+        // A container command reads as its subcommand does: `OBJECT
+        // ENCODING` is a read, `OBJECT HELP` is not.
+        let spec = command.spec();
+        let spec = args
+            .first()
+            .and_then(|name| spec.subcommand(name))
+            .unwrap_or(spec);
+        let aof_read = self.aof_always().is_some() && spec.has_flag("readonly");
         if aof_read {
             if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
                 bail!(e);
@@ -725,6 +745,13 @@ impl Server {
                 Command::Client => self.handle_client(args)?,
                 Command::Cmd => handle_command(args)?.into(),
                 Command::Config => self.handle_config(args)?.into(),
+                Command::Copy => {
+                    let (reply, copied) = self.handle_copy(args)?;
+                    if !copied {
+                        propagate = None;
+                    }
+                    reply.into()
+                }
                 Command::DbSize => self.handle_db_size().into(),
                 Command::Del | Command::Unlink => {
                     let reply = self.handle_del(args)?;
@@ -736,7 +763,9 @@ impl Server {
                 }
                 Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
                 Command::Echo => handle_echo(args)?.into(),
-                Command::Exists | Command::Touch => self.handle_exists(args)?.into(),
+                Command::Exists | Command::Touch => {
+                    self.handle_exists(args, command == Command::Touch)?.into()
+                }
                 Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {
                     // As Redis' `checkAlreadyExpired`, only a leader
                     // deletes a key whose time has passed.
@@ -806,6 +835,7 @@ impl Server {
                     Value::Integer(i64::from(moved)).into()
                 }
                 Command::Multi => self.handle_multi().into(),
+                Command::Object => self.handle_object(args)?.into(),
                 Command::Persist => {
                     let removed = self.store().persist(args.bulk(0)?);
                     if !removed {
@@ -833,9 +863,17 @@ impl Server {
                     .random_key()
                     .map_or(Value::Null, Value::Bulk)
                     .into(),
+                Command::Rename | Command::RenameNx => {
+                    let (reply, moved) = self.handle_rename(args, command == Command::RenameNx)?;
+                    if !moved {
+                        propagate = None;
+                    }
+                    reply.into()
+                }
                 Command::ReplConf => Value::String("OK".into()).into(),
                 Command::Reset => self.handle_reset(),
                 Command::RPush => self.handle_rpush(args)?.into(),
+                Command::Scan => self.handle_scan(args)?.into(),
                 Command::Select => {
                     self.handle_select(args)?;
                     Response::Static(b"+OK\r\n")
@@ -1261,10 +1299,16 @@ impl Server {
     }
 
     // EXISTS key [key ...]
-    fn handle_exists(&self, args: &[Bytes]) -> Result<Value> {
+    // EXISTS key [key ...], or with `touch` TOUCH key [key ...]
+    fn handle_exists(&self, args: &[Bytes], touch: bool) -> Result<Value> {
         args.min_len(1)?;
         let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
-        let found = self.store().exists(&keys);
+        let store = self.store();
+        let found = if touch {
+            store.touch(&keys)
+        } else {
+            store.exists(&keys)
+        };
         Ok(Value::Integer(i64::try_from(found).unwrap_or(i64::MAX)))
     }
 
@@ -1362,6 +1406,98 @@ impl Server {
 
         let values = self.store().lrange(key, start, end)?;
         Ok(Value::Array(values.into_iter().map(Value::Bulk).collect()))
+    }
+
+    // OBJECT ENCODING | FREQ | IDLETIME | REFCOUNT key, or OBJECT HELP
+    fn handle_object(&self, args: &[Bytes]) -> Result<Value> {
+        let store = self.store();
+        let subcommand = &args[0];
+        if is_option(subcommand, b"help") && args.len() == 1 {
+            return Ok(object_help());
+        }
+        let Some(key) = args.get(1).filter(|_| args.len() == 2) else {
+            bail!(RedisError::UnknownSubcommand(
+                quotable(subcommand),
+                Command::Object
+            ));
+        };
+        let key = arg_str(key)?;
+        Ok(if is_option(subcommand, b"encoding") {
+            store
+                .object_encoding(key)
+                .map_or(Value::Null, |encoding| Value::Bulk(encoding.to_owned()))
+        } else if is_option(subcommand, b"idletime") {
+            store.object_idletime(key).map_or(Value::Null, |idle| {
+                Value::Integer(i64::try_from(idle).unwrap_or(i64::MAX))
+            })
+        } else if is_option(subcommand, b"refcount") {
+            // Values are never shared between keys as Redis counts it.
+            if store.object_exists(key) {
+                Value::Integer(1)
+            } else {
+                Value::Null
+            }
+        } else if is_option(subcommand, b"freq") {
+            if !store.object_exists(key) {
+                return Ok(Value::Null);
+            }
+            // As Redis under its default `noeviction` policy, the only one
+            // here.
+            bail!(
+                "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."
+            )
+        } else {
+            bail!(RedisError::UnknownSubcommand(
+                quotable(subcommand),
+                Command::Object
+            ))
+        })
+    }
+
+    // SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]
+    fn handle_scan(&self, args: &[Bytes]) -> Result<Value> {
+        let cursor = parse_cursor(&args[0]).ok_or_else(|| anyhow::anyhow!("ERR invalid cursor"))?;
+        let mut count = 10;
+        let mut pattern = None;
+        let mut type_ = None;
+        let mut i = 1;
+        while i < args.len() {
+            let option = &args[i];
+            let value = args.get(i + 1);
+            match value {
+                Some(value) if is_option(option, b"count") => {
+                    let n = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(crate::data::string2ll)
+                        .ok_or(RedisError::InvalidInteger)?;
+                    count = usize::try_from(n)
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or(RedisError::SyntaxError)?;
+                }
+                // As Redis, `*` matches every key, so it filters nothing.
+                Some(value) if is_option(option, b"match") => {
+                    pattern = (&value[..] != b"*").then_some(&value[..]);
+                }
+                // Read up to a NUL, as Redis compares it as a C string. An
+                // unknown type matches no key, as in Redis, nor does one
+                // that is not even UTF-8.
+                Some(value) if is_option(option, b"type") => {
+                    let name = bytes_until_nul(value);
+                    type_ = Some(String::from_utf8_lossy(name).to_ascii_lowercase());
+                }
+                _ if is_option(option, b"novalues") => {
+                    bail!("ERR NOVALUES option can only be used in HSCAN")
+                }
+                _ => bail!(RedisError::SyntaxError),
+            }
+            i += 2;
+        }
+        let (next, keys) = self.store().scan(cursor, count, pattern, type_.as_deref());
+        Ok(Value::Array(vec![
+            Value::Bulk(next.to_string()),
+            Value::Array(keys.into_iter().map(Value::Bulk).collect()),
+        ]))
     }
 
     // PING [message]
@@ -2376,6 +2512,62 @@ fn leading_options<const N: usize>(
 }
 
 // ECHO message
+/// A `SCAN` cursor, read as Redis' `string2ull`: an integer that is not
+/// negative, or else what C's `strtoull` reads from the whole of `arg`,
+/// which allows leading spaces and a sign, a minus wrapping around.
+fn parse_cursor(arg: &[u8]) -> Option<u64> {
+    // As C strings, which Redis parses, end at a NUL.
+    let text = std::str::from_utf8(bytes_until_nul(arg)).ok()?;
+    if let Some(n) = crate::data::string2ll(text) {
+        return u64::try_from(n).ok();
+    }
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u64>().ok()?;
+    Some(if negative { n.wrapping_neg() } else { n })
+}
+
+/// `bytes` up to its first NUL, as a C string reads it.
+fn bytes_until_nul(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(bytes, |end| &bytes[..end])
+}
+
+/// `OBJECT HELP`'s reply, as Redis words it.
+fn object_help() -> Value {
+    Value::Array(
+        [
+            "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "ENCODING <key>",
+            "    Return the kind of internal representation used in order to store the value",
+            "    associated with a <key>.",
+            "FREQ <key>",
+            "    Return the access frequency index of the <key>. The returned integer is",
+            "    proportional to the logarithm of the recent access frequency of the key.",
+            "IDLETIME <key>",
+            "    Return the idle time of the <key>, that is the approximated number of",
+            "    seconds elapsed since the last access to the key.",
+            "REFCOUNT <key>",
+            "    Return the number of references of the value associated with the specified",
+            "    <key>.",
+            "HELP",
+            "    Print this help.",
+        ]
+        .into_iter()
+        .map(|line| Value::String(line.to_owned()))
+        .collect(),
+    )
+}
+
 fn handle_echo(args: &[Bytes]) -> Result<Value> {
     args.exact_len(1)?;
     Ok(Value::BufBulk(args[0].to_vec()))
@@ -2482,6 +2674,49 @@ pub(crate) trait StoreCommands {
         let (key, value, expiry) = set_args(args, true, self.store().now_ms())?;
         self.store().set(key, value.into(), expiry);
         Ok(())
+    }
+
+    // RENAME key newkey, or with `nx` RENAMENX key newkey. The reply, and
+    // whether the key moved, which only then is propagated.
+    fn handle_rename(&self, args: &[Bytes], nx: bool) -> Result<(Value, bool)> {
+        args.exact_len(2)?;
+        let moved = self.store().rename(args.bulk(0)?, args.bulk(1)?, nx)?;
+        let reply = if nx {
+            Value::Integer(i64::from(moved))
+        } else {
+            Value::String("OK".into())
+        };
+        Ok((reply, moved))
+    }
+
+    // COPY source destination [DB destination-db] [REPLACE]. The reply,
+    // and whether it copied, which only then is propagated.
+    fn handle_copy(&self, args: &[Bytes]) -> Result<(Value, bool)> {
+        args.min_len(2)?;
+        let (from, to) = (args.bulk(0)?, args.bulk(1)?);
+        let mut replace = false;
+        let mut db = None;
+        let mut i = 2;
+        while i < args.len() {
+            if is_option(&args[i], b"replace") {
+                replace = true;
+            } else if is_option(&args[i], b"db") && i + 1 < args.len() {
+                // Checked at once, as Redis selects each one as it reads it.
+                let index = parse_db_index(&args[i + 1], None)?;
+                db = Some(self.db_at(index).context("ERR DB index is out of range")?);
+                i += 1;
+            } else {
+                bail!(RedisError::SyntaxError);
+            }
+            i += 1;
+        }
+        let selected = self.db_index();
+        let db = db.unwrap_or(selected);
+        if from == to && db == selected {
+            bail!("ERR source and destination objects are the same");
+        }
+        let copied = self.store().copy(from, self.dbs().db(db), to, replace);
+        Ok((Value::Integer(i64::from(copied)), copied))
     }
 
     // DEL key [key ...]
@@ -2876,6 +3111,12 @@ pub(crate) trait StoreCommands {
             }
             Command::Persist => {
                 self.store().persist(args.bulk(0)?);
+            }
+            Command::Rename | Command::RenameNx => {
+                self.handle_rename(args, command == Command::RenameNx)?;
+            }
+            Command::Copy => {
+                self.handle_copy(args)?;
             }
             // Honour a propagated ASYNC, so a replica does not stall either.
             Command::FlushAll => {

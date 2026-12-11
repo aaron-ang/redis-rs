@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 70] = [
+pub(super) static COMMANDS: [CommandSpec; 75] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -1848,6 +1848,73 @@ pub(super) static COMMANDS: [CommandSpec; 70] = [
         },
     },
     CommandSpec {
+        name: "copy",
+        arity: -3,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: 2,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(2),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Copies the value of a key to a new key."),
+            since: Some("6.2.0"),
+            group: "generic",
+            complexity: Some("O(N) worst case for collections, where N is the number of nested items. O(1) for string values."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "source",
+                    kind: "key",
+                    display_text: Some("source"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "destination",
+                    kind: "key",
+                    display_text: Some("destination"),
+                    key_spec_index: Some(1),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "destination-db",
+                    kind: "integer",
+                    display_text: Some("destination-db"),
+                    token: Some("DB"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "replace",
+                    kind: "pure-token",
+                    display_text: Some("replace"),
+                    token: Some("REPLACE"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "dbsize",
         arity: 1,
         flags: &["readonly", "fast"],
@@ -3231,6 +3298,205 @@ pub(super) static COMMANDS: [CommandSpec; 70] = [
         },
     },
     CommandSpec {
+        name: "object",
+        arity: -2,
+        flags: &[],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["slow"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: Some(&[
+            CommandSpec {
+                name: "object|encoding",
+                arity: 3,
+                flags: &["readonly"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["keyspace", "read", "slow"],
+                tips: &["nondeterministic_output"],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RO"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the internal encoding of a Redis object."),
+                    since: Some("2.2.3"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "object|freq",
+                arity: 3,
+                flags: &["readonly"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["keyspace", "read", "slow"],
+                tips: &["nondeterministic_output"],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RO"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the logarithmic access frequency counter of a Redis object."),
+                    since: Some("4.0.0"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "object|help",
+                arity: 2,
+                flags: &["loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["keyspace", "slow"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns helpful text about the different subcommands."),
+                    since: Some("6.2.0"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "object|idletime",
+                arity: 3,
+                flags: &["readonly"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["keyspace", "read", "slow"],
+                tips: &["nondeterministic_output"],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RO"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the time since the last access to a Redis object."),
+                    since: Some("2.2.3"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "object|refcount",
+                arity: 3,
+                flags: &["readonly"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["keyspace", "read", "slow"],
+                tips: &["nondeterministic_output"],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RO"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the reference count of a value of a key."),
+                    since: Some("2.2.3"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+        ]),
+        docs: Docs {
+            summary: Some("A container for object introspection commands."),
+            since: Some("2.2.3"),
+            group: "generic",
+            complexity: Some("Depends on subcommand."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
+        },
+    },
+    CommandSpec {
         name: "persist",
         arity: 2,
         flags: &["write", "fast"],
@@ -3641,6 +3907,113 @@ pub(super) static COMMANDS: [CommandSpec; 70] = [
         },
     },
     CommandSpec {
+        name: "rename",
+        arity: 3,
+        flags: &["write"],
+        first_key: 1,
+        last_key: 2,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "delete"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(2),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Renames a key and overwrites the destination."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "newkey",
+                    kind: "key",
+                    display_text: Some("newkey"),
+                    key_spec_index: Some(1),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "renamenx",
+        arity: 3,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 2,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "delete"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: None,
+                flags: &["OW", "insert"],
+                begin_search: BeginSearch::Index(2),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Renames a key only when the target key name doesn't exist."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[
+                (
+                    "3.2.0",
+                    "The command no longer returns an error when source and destination names are the same.",
+                ),
+            ]),
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "newkey",
+                    kind: "key",
+                    display_text: Some("newkey"),
+                    key_spec_index: Some(1),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "replconf",
         arity: -1,
         flags: &["admin", "noscript", "loading", "stale", "allow_busy"],
@@ -3726,6 +4099,56 @@ pub(super) static COMMANDS: [CommandSpec; 70] = [
                     kind: "string",
                     display_text: Some("element"),
                     flags: &["multiple"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "scan",
+        arity: -2,
+        flags: &["readonly"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["keyspace", "read", "slow"],
+        tips: &["nondeterministic_output", "request_policy:special", "response_policy:special"],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Iterates over the key names in the database."),
+            since: Some("2.8.0"),
+            group: "generic",
+            complexity: Some("O(1) for every call. O(N) for a complete iteration, including enough command calls for the cursor to return back to 0. N is the number of elements inside the collection."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("6.0.0", "Added the `TYPE` subcommand.")]),
+            arguments: Some(&[
+                Arg { name: "cursor", kind: "integer", display_text: Some("cursor"), ..Arg::NONE },
+                Arg {
+                    name: "pattern",
+                    kind: "pattern",
+                    display_text: Some("pattern"),
+                    token: Some("MATCH"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "count",
+                    kind: "integer",
+                    display_text: Some("count"),
+                    token: Some("COUNT"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "type",
+                    kind: "string",
+                    display_text: Some("type"),
+                    token: Some("TYPE"),
+                    since: Some("6.0.0"),
+                    flags: &["optional"],
                     ..Arg::NONE
                 },
             ]),

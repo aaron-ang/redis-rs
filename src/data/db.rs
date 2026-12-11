@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU64,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     time::SystemTime,
@@ -24,8 +24,9 @@ use crate::pattern::string_match;
 use crate::types::{RedisError, XReadBlockType};
 
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
-use super::list::ListRecord;
+use super::list::{as_integer, ListRecord};
 use super::rdb;
+use super::shard_map::ShardMap;
 use super::sorted_set::{NanScore, SortedSetRecord, ZAddOnly, ZAddOutcome, ZAddRules, ZAdded};
 use super::stream::{
     until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
@@ -60,39 +61,116 @@ pub enum Value {
     SortedSet(Arc<SortedSetRecord>),
 }
 
-#[derive(Clone)]
 pub struct Entry {
     pub(super) value: Value,
     /// Unix milliseconds, the resolution Redis keeps. Half the size of an
     /// `Option<SystemTime>`, which keeps map buckets small.
     pub(super) expiry: Option<NonZeroU64>,
+    /// The [`Store::lru_clock`] when the key was last looked up, for
+    /// `OBJECT IDLETIME`. Atomic only so the keyspace can go to the lazy
+    /// free thread; it is read and written on the command thread alone.
+    lru: AtomicU32,
+    /// Whether a string is stored as Redis' `raw` encoding whatever its
+    /// length, as a string Redis made `raw` stays so when renamed.
+    pub(super) raw: bool,
+}
+
+impl Clone for Entry {
+    fn clone(&self) -> Self {
+        Entry {
+            value: self.value.clone(),
+            expiry: self.expiry,
+            lru: AtomicU32::new(self.lru()),
+            raw: self.raw,
+        }
+    }
 }
 
 impl Entry {
     pub fn new(value: Value, expiry: Option<SystemTime>) -> Self {
+        Entry::with_expiry(value, expiry.map(unix_millis))
+    }
+
+    pub(super) fn with_expiry(value: Value, expiry: Option<NonZeroU64>) -> Self {
         Entry {
             value,
-            expiry: expiry.map(unix_millis),
+            expiry,
+            lru: AtomicU32::new(0),
+            raw: false,
         }
     }
 
     pub(super) fn new_stream() -> Self {
-        Entry {
-            value: Value::Stream(Arc::new(StreamRecord::new())),
-            expiry: None,
-        }
+        Entry::with_expiry(Value::Stream(Arc::new(StreamRecord::new())), None)
     }
 
     pub(super) fn new_sorted_set() -> Self {
-        Entry {
-            value: Value::SortedSet(Arc::new(SortedSetRecord::new())),
-            expiry: None,
-        }
+        Entry::with_expiry(Value::SortedSet(Arc::new(SortedSetRecord::new())), None)
+    }
+
+    fn lru(&self) -> u32 {
+        self.lru.load(Ordering::Relaxed)
+    }
+
+    /// Record a lookup at `clock`, as Redis' `lookupKey` does.
+    pub(super) fn touch(&self, clock: u32) {
+        self.lru.store(clock, Ordering::Relaxed);
     }
 
     /// Whether the entry has expired at `now`, in Unix milliseconds.
     pub(super) fn is_expired(&self, now: u64) -> bool {
         self.expiry.is_some_and(|expiry| expiry.get() < now)
+    }
+}
+
+impl Value {
+    /// The name `TYPE` replies with.
+    pub(super) fn type_name(&self) -> &'static str {
+        match self {
+            Value::String(_) => "string",
+            Value::Stream(_) => "stream",
+            Value::List(_) => "list",
+            Value::SortedSet(_) => "zset",
+        }
+    }
+}
+
+/// The most bytes Redis' `int` encoding holds: no longer string spells an
+/// `i64`.
+const INT_ENCODING_MAX: usize = 20;
+
+/// The most bytes Redis' `embstr` encoding holds (`OBJ_ENCODING_EMBSTR_SIZE_LIMIT`).
+const EMBSTR_MAX: usize = 44;
+
+/// What Redis' `kvobjSet` counts to embed a string with its key: the
+/// object header, the key's and the value's string headers and NULs, which
+/// must fit in a cache line with the key and value bytes.
+const EMBSTR_OVERHEAD: usize = 16 + 1 + 2 + 4;
+
+impl Entry {
+    /// Redis' encoding of the string at `key`: `int` if it spells an
+    /// integer, else `embstr` if it fits one cache line with its key, as
+    /// Redis' `tryObjectEncoding` and `kvobjSet` decide, else `raw`. A
+    /// string Redis made `raw` stays so (see [`Entry::raw`]).
+    fn string_encoding(&self, key: &str) -> &'static str {
+        let Value::String(value) = &self.value else {
+            return "";
+        };
+        if self.raw {
+            "raw"
+        } else if value.len() <= INT_ENCODING_MAX && as_integer(value).is_some() {
+            "int"
+        } else if value.len() <= EMBSTR_MAX && EMBSTR_OVERHEAD + key.len() + value.len() <= 64 {
+            "embstr"
+        } else {
+            "raw"
+        }
+    }
+
+    /// Whether this entry, at `key`, is a string Redis holds as `raw`: one
+    /// that keeps that encoding under any other name.
+    fn is_raw_string(&self, key: &str) -> bool {
+        self.string_encoding(key) == "raw"
     }
 }
 
@@ -129,6 +207,10 @@ fn unix_millis(time: SystemTime) -> NonZeroU64 {
 /// Store key. Keys up to 24 bytes live inline in the map bucket, so a lookup
 /// compares them without chasing a pointer to a separate heap allocation.
 pub(super) type Key = CompactString;
+
+/// The keys and their entries. Sharded, so `SCAN` can walk it in an order
+/// that its growing and shrinking leave unchanged (see [`ShardMap::scan`]).
+pub(super) type Keyspace = ShardMap<Key, Entry>;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
 /// Wakes a blocked `XREAD`, which then reads the store again. A wake-up
@@ -494,7 +576,7 @@ impl Drop for StreamWait<'_> {
 /// borrow must never be held across an `.await`.
 #[derive(Default)]
 pub struct Store {
-    pub(super) entries: RefCell<Map<Key, Entry>>,
+    pub(super) entries: RefCell<Keyspace>,
     /// Blocked `BLPOP`s by the keys they wait on, each queue ordered by the
     /// ID of the `BLPOP`, oldest first.
     list_waiters: RefCell<Map<String, ListWaiters>>,
@@ -562,6 +644,11 @@ pub(super) struct Shared {
     /// list changes and expiry `DEL`s not yet taken, in the order they
     /// were first listed, so each command visits only those.
     pub(super) pending: RefCell<Vec<usize>>,
+    /// Redis' LRU clock: Unix seconds, in 24 bits, as entries keep it for
+    /// `OBJECT IDLETIME`. One for the server, as in Redis. Refreshed by
+    /// [`Store::update_lru_clock`], as Redis' `serverCron` refreshes its
+    /// own, so a lookup reads no clock. Zero until first read.
+    pub(super) lru_clock: Cell<u32>,
     /// Drops large removed values off the command thread.
     pub(super) lazy_free: LazyFree,
 }
@@ -580,6 +667,17 @@ impl Store {
     #[must_use]
     pub fn index(&self) -> usize {
         self.index
+    }
+
+    /// Set up what a snapshot just loaded needs: each key counts as just
+    /// accessed, as Redis' `dbAddRDBLoad` stamps it, and its IDMP streams
+    /// are tracked.
+    fn loaded(&self) {
+        let clock = self.lru_clock();
+        for (_, entry) in self.entries.borrow().iter() {
+            entry.touch(clock);
+        }
+        self.track_loaded_idmp_keys();
     }
 
     /// Tracks every stream that holds IIDs, after a snapshot was loaded,
@@ -633,7 +731,7 @@ impl Store {
                 .collect(),
         );
         self.free_entries(old);
-        self.track_loaded_idmp_keys();
+        self.loaded();
         self.changed();
         for flag in self.watchers.borrow().values().flatten() {
             flag.set(true);
@@ -872,6 +970,9 @@ impl Store {
                     debug_assert_eq!(ahead.len(), at, "the list holds the run");
                     // Never so, but if it were, the change would not match.
                     let copies = (ahead.len() == at).then(|| ahead[from..].to_vec());
+                    // The pops may have made it a listpack again.
+                    let back = copies.as_ref().map(|_| value.as_str());
+                    list.before_push(back.into_iter().chain(ahead.iter().map(String::as_str)));
                     if copies.is_some() {
                         list.push_front(value.clone());
                     }
@@ -971,6 +1072,7 @@ impl Store {
     /// did.
     fn push_front(&self, key: &str, value: String, create: bool) -> bool {
         let push = |list: &mut ListRecord| {
+            list.before_push([value.as_str()]);
             list.push_front(value);
             Ok((true, true))
         };
@@ -1115,19 +1217,69 @@ impl Store {
         expired
     }
 
-    /// The entry at `key`, or `None` if it is absent or has expired.
+    /// The entry at `key`, or `None` if it is absent or has expired. As
+    /// Redis' `lookupKey`, it counts as an access for `OBJECT IDLETIME`.
     fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
+        let entry = self.live_untouched(key)?;
+        entry.touch(self.lru_clock());
+        Some(entry)
+    }
+
+    /// [`Store::live`] without counting an access, as Redis' lookups with
+    /// `LOOKUP_NOTOUCH`, such as `TYPE`'s and `EXISTS`'s.
+    fn live_untouched(&self, key: &str) -> Option<Ref<'_, Entry>> {
         if self.expire_if_needed(key) {
             return None;
         }
         Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()
     }
 
+    /// See [`Store::lru_clock`]: `LRU_CLOCK_MAX` in Redis.
+    const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
+
+    /// Refresh the LRU clock from the system clock. The server does it
+    /// every 100 ms, as Redis' `serverCron` does at its default `hz`.
+    pub fn update_lru_clock(&self) {
+        let seconds = unix_millis(SystemTime::now()).get() / 1000;
+        let clock = u32::try_from(seconds & u64::from(Self::LRU_CLOCK_MAX)).unwrap_or(0);
+        self.shared.lru_clock.set(clock);
+    }
+
+    /// The LRU clock entries are stamped with when looked up.
+    pub(super) fn lru_clock(&self) -> u32 {
+        if self.shared.lru_clock.get() == 0 {
+            self.update_lru_clock();
+        }
+        self.shared.lru_clock.get()
+    }
+
+    /// How many seconds ago `entry` was last looked up, as Redis'
+    /// `estimateObjectIdleTime`, which allows for the clock wrapping.
+    fn idle_seconds(&self, entry: &Entry) -> u64 {
+        let now = self.lru_clock();
+        let then = entry.lru();
+        if now >= then {
+            u64::from(now - then)
+        } else {
+            u64::from(now) + u64::from(Self::LRU_CLOCK_MAX - then)
+        }
+    }
+
+    /// `TOUCH`: how many of `keys` exist and have not expired, counting a
+    /// key once for each time it is named, as Redis does. Unlike `EXISTS`,
+    /// each counts as an access for `OBJECT IDLETIME`.
+    #[must_use]
+    pub fn touch(&self, keys: &[&str]) -> usize {
+        keys.iter().filter(|key| self.live(key).is_some()).count()
+    }
+
     /// `EXISTS`: how many of `keys` exist and have not expired, counting a
     /// key once for each time it is named, as Redis does.
     #[must_use]
     pub fn exists(&self, keys: &[&str]) -> usize {
-        keys.iter().filter(|key| self.live(key).is_some()).count()
+        keys.iter()
+            .filter(|key| self.live_untouched(key).is_some())
+            .count()
     }
 
     /// `DEL`: remove `keys`, and return how many existed and had not
@@ -1138,7 +1290,7 @@ impl Store {
         self.changed();
         let mut removed = 0;
         for key in keys {
-            let entry = self.entries.borrow_mut().remove(*key);
+            let entry = self.entries.borrow_mut().remove(key);
             if let Some(entry) = entry {
                 self.notify_watchers(key);
                 if !self.expired(&entry) {
@@ -1306,7 +1458,7 @@ impl Store {
 
     /// Swap in an empty keyspace, mark watchers of keys that existed as
     /// modified, and return the old keyspace for the caller to free.
-    fn empty(&self) -> Map<Key, Entry> {
+    fn empty(&self) -> Keyspace {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
         self.changed();
         // The flush ends the ranks' epoch, so free them now rather than at
@@ -1332,7 +1484,7 @@ impl Store {
     /// Drop a whole keyspace that has been swapped out. A large one goes to
     /// the background as one piece, like Redis' `emptyDbAsync`; a small one
     /// is freed entry by entry, so only its large values leave the thread.
-    fn free_entries(&self, entries: Map<Key, Entry>) {
+    fn free_entries(&self, entries: Keyspace) {
         if entries.len() > LAZYFREE_THRESHOLD {
             self.shared.lazy_free.free(entries);
         } else {
@@ -1377,10 +1529,9 @@ impl Store {
 
     pub fn set(&self, key: &str, value: Arc<[u8]>, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
-        let old = self
-            .entries
-            .borrow_mut()
-            .insert(Key::from(key), Entry::new(Value::String(value), expiry));
+        let entry = Entry::new(Value::String(value), expiry);
+        entry.touch(self.lru_clock());
+        let old = self.entries.borrow_mut().insert(Key::from(key), entry);
         if let Some(old) = old {
             self.free_value(old.value);
         }
@@ -1396,6 +1547,7 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn rpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
         let len = self.with_value_mut(key, |list: &mut ListRecord| {
+            list.before_push(elements.iter().copied());
             for element in elements {
                 list.push_back(element.to_string());
             }
@@ -1498,6 +1650,7 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
         let len = self.with_value_mut(key, |list: &mut ListRecord| {
+            list.before_push(elements.iter().copied());
             for element in elements {
                 list.push_front(element.to_string());
             }
@@ -1579,24 +1732,173 @@ impl Store {
 
     #[must_use]
     pub fn type_(&self, key: &str) -> String {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.live_untouched(key) else {
             return "none".into();
         };
-        let type_ = match &entry.value {
-            Value::String(_) => "string",
-            Value::Stream(_) => "stream",
-            Value::List(_) => "list",
-            Value::SortedSet(_) => "zset",
-        };
-        type_.into()
+        entry.value.type_name().into()
     }
 
-    /// The expiry of `key` in Unix milliseconds, looked up as `TTL` and
-    /// `EXPIRE` look keys up: `None` if the key is absent or has expired,
-    /// and `Some(None)` if it has no expiry.
+    /// `RENAME`, or with `nx` `RENAMENX`: move the value at `from` to `to`,
+    /// with its expiry, replacing what `to` holds unless `nx`. Returns
+    /// whether it moved, which a rename of a key to itself does not, nor
+    /// `RENAMENX` onto a key that exists. As Redis, it touches watchers of
+    /// both keys, wakes clients blocked on `to`, and counts the moved key
+    /// as just accessed.
+    ///
+    /// # Errors
+    /// Returns `NoSuchKey` if `from` is absent or has expired.
+    pub fn rename(&self, from: &str, to: &str, nx: bool) -> Result<bool> {
+        if self.live(from).is_none() {
+            bail!(RedisError::NoSuchKey);
+        }
+        if from == to {
+            return Ok(false);
+        }
+        // Looked up first, so a `to` that has expired is dropped, and its
+        // `DEL` propagated, before the rename.
+        if self.live(to).is_some() && nx {
+            return Ok(false);
+        }
+        let Some(mut entry) = self.entries.borrow_mut().remove(from) else {
+            unreachable!("the key was just found");
+        };
+        self.notify_watchers(from);
+        entry.raw = entry.is_raw_string(from);
+        self.add_moved(to, entry);
+        Ok(true)
+    }
+
+    /// `COPY`: copy the value at `from` to `to` in the database `into`,
+    /// which may be this one, with its expiry, replacing what `to` holds
+    /// only if `replace`. Returns whether it copied. The copy shares the
+    /// value until either is written, as every stored container is
+    /// copy-on-write.
+    pub fn copy(&self, from: &str, into: &Store, to: &str, replace: bool) -> bool {
+        let Some(mut entry) = self.live(from).map(|entry| entry.clone()) else {
+            return false;
+        };
+        if into.live(to).is_some() && !replace {
+            return false;
+        }
+        entry.raw = entry.is_raw_string(from);
+        into.add_moved(to, entry);
+        true
+    }
+
+    /// Store `entry`, which `RENAME` or `COPY` made, at `key`, as Redis'
+    /// `dbAddInternal`: it counts as just accessed, wakes the clients
+    /// blocked on the key for its type, and a stream with IDMP IIDs is
+    /// tracked under its new name. Watchers of `key` count it modified.
+    fn add_moved(&self, key: &str, entry: Entry) {
+        entry.touch(self.lru_clock());
+        let (list, stream, idmp) = match &entry.value {
+            Value::List(_) => (true, false, false),
+            Value::Stream(stream) => (
+                false,
+                true,
+                stream.idmp().is_some_and(|idmp| !idmp.is_empty()),
+            ),
+            _ => (false, false, false),
+        };
+        let old = self.entries.borrow_mut().insert(Key::from(key), entry);
+        if let Some(old) = old {
+            self.free_value(old.value);
+        }
+        self.notify_watchers(key);
+        if idmp {
+            self.idmp_keys.borrow_mut().insert(Key::from(key));
+        }
+        if list {
+            self.mark_list_ready(key);
+        }
+        if stream {
+            self.notify_stream_waiters(key);
+        }
+    }
+
+    /// `SCAN`: visit keys from `cursor`, as [`ShardMap::scan`] does, until
+    /// about `count` were looked at, and return the next cursor with the
+    /// live keys among them that match `pattern` and, if given, hold the
+    /// type named `type_`. As Redis, a key is matched before it is checked
+    /// for expiry, and a leader drops a matched key that expired.
+    pub fn scan(
+        &self,
+        cursor: u64,
+        count: usize,
+        pattern: Option<&[u8]>,
+        type_: Option<&str>,
+    ) -> (u64, Vec<String>) {
+        let mut keys = Vec::new();
+        let mut expired = Vec::new();
+        let drop_expired = self.expiry_mode() == ExpiryMode::Drop;
+        // As Redis, which walks at most ten buckets per key asked for.
+        let shards = count.saturating_mul(10).saturating_add(1);
+        let next = self
+            .entries
+            .borrow()
+            .scan(cursor, count, shards, |key, entry| {
+                if pattern.is_some_and(|pattern| !string_match(pattern, key.as_bytes(), false)) {
+                    return;
+                }
+                if self.expired(entry) {
+                    if drop_expired {
+                        expired.push(key.clone());
+                    }
+                    return;
+                }
+                if type_.is_some_and(|type_| type_ != entry.value.type_name()) {
+                    return;
+                }
+                keys.push(key.to_string());
+            });
+        for key in &expired {
+            self.expire_if_needed(key);
+        }
+        (next, keys)
+    }
+
+    /// `OBJECT ENCODING`: the name of Redis' encoding for the value at
+    /// `key`, or `None` if it is absent or has expired. Not an access.
+    #[must_use]
+    pub fn object_encoding(&self, key: &str) -> Option<&'static str> {
+        let entry = self.live_untouched(key)?;
+        Some(match &entry.value {
+            Value::String(_) => entry.string_encoding(key),
+            Value::List(list) => list.encoding(),
+            Value::SortedSet(set) => set.encoding(),
+            Value::Stream(_) => "stream",
+        })
+    }
+
+    /// `OBJECT IDLETIME`: the seconds since the key was last looked up, or
+    /// `None` if it is absent or has expired. Not an access.
+    #[must_use]
+    pub fn object_idletime(&self, key: &str) -> Option<u64> {
+        let entry = self.live_untouched(key)?;
+        Some(self.idle_seconds(&entry))
+    }
+
+    /// Whether `key` exists and has not expired, as `OBJECT` looks it up:
+    /// not an access.
+    #[must_use]
+    pub fn object_exists(&self, key: &str) -> bool {
+        self.live_untouched(key).is_some()
+    }
+
+    /// The expiry of `key` in Unix milliseconds, looked up as `EXPIRE`
+    /// looks keys up: `None` if the key is absent or has expired, and
+    /// `Some(None)` if it has no expiry.
     #[must_use]
     pub fn expiry(&self, key: &str) -> Option<Option<u64>> {
         self.live(key)
+            .map(|entry| entry.expiry.map(NonZeroU64::get))
+    }
+
+    /// [`Store::expiry`] as `TTL` looks keys up: not an access, as with
+    /// Redis' `LOOKUP_NOTOUCH`.
+    #[must_use]
+    pub fn expiry_untouched(&self, key: &str) -> Option<Option<u64>> {
+        self.live_untouched(key)
             .map(|entry| entry.expiry.map(NonZeroU64::get))
     }
 
@@ -1624,7 +1926,8 @@ impl Store {
     /// `PERSIST`: remove the expiry of `key`, if it is live and has one.
     /// Returns whether it did.
     pub fn persist(&self, key: &str) -> bool {
-        if self.expire_if_needed(key) {
+        // Looked up as an access, as Redis' `lookupKeyWrite`.
+        if self.live(key).is_none() {
             return false;
         }
         let removed = self
@@ -1854,7 +2157,7 @@ impl Store {
     /// The stream at `key`, or `None` if the key is absent, has expired, or
     /// holds another type.
     fn live_stream(&self, key: &str) -> Option<Arc<StreamRecord>> {
-        match &self.live(key)?.value {
+        match &self.live_untouched(key)?.value {
             Value::Stream(stream) => Some(Arc::clone(stream)),
             _ => None,
         }
@@ -2191,6 +2494,7 @@ impl Store {
         }
         // One lookup for every member, so the key cannot expire midway.
         let add = |s: &mut SortedSetRecord| {
+            s.before_zadd(members.len(), members[0].1.len());
             let mut done = ZAdded::default();
             for &(score, member) in members {
                 match s.add_with(member, score, rules) {
@@ -4254,7 +4558,7 @@ mod tests {
         store
             .entries
             .borrow_mut()
-            .insert(Key::from(key), Entry { value, expiry });
+            .insert(Key::from(key), Entry::with_expiry(value, expiry));
     }
 
     #[test]
@@ -4527,6 +4831,203 @@ mod tests {
     fn a_snapshot_can_move_to_another_thread() {
         fn assert_send<T: Send + 'static>() {}
         assert_send::<Snapshot>();
+    }
+
+    fn expiry_of(store: &Store, key: &str) -> Option<NonZeroU64> {
+        store.entries.borrow()[key].expiry
+    }
+
+    #[test]
+    fn rename_and_copy_keep_the_expiry() {
+        let store = Store::default();
+        let later = SystemTime::now() + std::time::Duration::from_secs(100);
+        store.set("a", Arc::from(&b"v"[..]), Some(later));
+        let expiry = expiry_of(&store, "a");
+        assert!(expiry.is_some());
+        assert!(store.copy("a", &store, "b", false));
+        assert!(store.rename("a", "c", false).unwrap());
+        assert_eq!(expiry_of(&store, "b"), expiry);
+        assert_eq!(expiry_of(&store, "c"), expiry);
+        // The destination's own expiry goes with what it held.
+        store.set("d", Arc::from(&b"v"[..]), None);
+        assert!(store.rename("d", "c", false).unwrap());
+        assert_eq!(expiry_of(&store, "c"), None);
+        assert!(store.copy("b", &store, "c", true));
+        assert_eq!(expiry_of(&store, "c"), expiry);
+    }
+
+    #[test]
+    fn rename_touches_watchers_of_both_keys_and_copy_of_the_destination() {
+        let store = Store::default();
+        let watch = |key| {
+            let flag = Rc::new(Cell::new(false));
+            store.add_watcher(key, Rc::clone(&flag));
+            flag
+        };
+        store.set("a", Arc::from(&b"v"[..]), None);
+        let (a, b) = (watch("a"), watch("b"));
+        assert!(store.copy("a", &store, "b", false));
+        assert!(!a.get());
+        assert!(b.get());
+        let (a, c) = (watch("a"), watch("c"));
+        assert!(store.rename("a", "c", false).unwrap());
+        assert!(a.get());
+        assert!(c.get());
+        // Neither touches anything when it moves nothing.
+        let (b, c) = (watch("b"), watch("c"));
+        assert!(!store.rename("b", "c", true).unwrap());
+        assert!(!store.copy("b", &store, "c", false));
+        assert!(!store.rename("b", "b", false).unwrap());
+        assert!(!b.get());
+        assert!(!c.get());
+    }
+
+    /// A reader already blocked on the destination is served by a list or
+    /// stream renamed or copied there, or copied there from another
+    /// database, as Redis signals the key ready.
+    #[tokio::test]
+    async fn a_list_or_stream_moved_or_copied_serves_a_blocked_reader() {
+        for how in ["rename", "copy", "copy from another database"] {
+            let store = Rc::new(Store::default());
+            let other = Store::default();
+            let source = if how == "copy from another database" {
+                &other
+            } else {
+                &*store
+            };
+            let move_to_dst = |store: &Store| match how {
+                "rename" => assert!(store.rename("src", "dst", false).unwrap()),
+                _ => assert!(source.copy("src", store, "dst", false)),
+            };
+            let pop = pending_pop(&store, &["dst"]).await;
+            source.rpush("src", &["a", "b"]).unwrap();
+            move_to_dst(&store);
+            store.serve_blocked_lists();
+            let mut pop = pop;
+            let std::task::Poll::Ready(popped) = futures::poll!(pop.as_mut()) else {
+                panic!("the blocked BLPOP was not served ({how})");
+            };
+            let popped = popped.unwrap().unwrap();
+            assert_eq!((popped.key.as_str(), popped.value.as_str()), ("dst", "a"));
+            assert!(popped.served, "{how}");
+            store.del(&["src", "dst"]);
+            source.del(&["src"]);
+
+            let fields = vec![("f".to_owned(), "v".to_owned())];
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let read = read_after(&store, "dst", "$", || {
+                        source.add_stream_entry("src", "1-1", fields).unwrap();
+                        move_to_dst(&store);
+                    })
+                    .await;
+                    assert_eq!(read, Some(vec!["1-1".to_owned()]), "{how}");
+                })
+                .await;
+        }
+    }
+
+    #[test]
+    fn a_stream_moved_or_copied_is_visited_by_the_idmp_cron() {
+        let store = Store::default();
+        idmp_xadd(&store, "s", XAddId::Auto, "i");
+        store.idmp_keys.borrow_mut().clear();
+        assert!(store.rename("s", "t", false).unwrap());
+        assert!(store.copy("t", &store, "u", false));
+        let tracked: HashSet<String> = store
+            .idmp_keys
+            .borrow()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(tracked, HashSet::from(["t".to_owned(), "u".to_owned()]));
+        store.expire_idmp(idmp::now_ms() + idmp::DEFAULT_DURATION * 1000 + 1000);
+        assert_eq!(idmp_counts(&store, "t"), Some((0, 0)));
+        assert_eq!(idmp_counts(&store, "u"), Some((0, 0)));
+    }
+
+    #[test]
+    fn idletime_counts_from_the_last_lookup_and_allows_for_the_clock_wrapping() {
+        let store = Store::default();
+        // A clock well clear of wrapping, which is checked on its own.
+        store.shared.lru_clock.set(100);
+        store.set("k", Arc::from(&b"v"[..]), None);
+        let now = store.lru_clock();
+        store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
+        assert_eq!(store.object_idletime("k"), Some(5));
+        // Neither `TYPE` nor `OBJECT` counts as an access, a read does.
+        assert_eq!(store.type_("k"), "string");
+        assert_eq!(store.object_encoding("k"), Some("embstr"));
+        assert_eq!(store.exists(&["k"]), 1);
+        assert_eq!(store.expiry_untouched("k"), Some(None));
+        assert_eq!(store.object_idletime("k"), Some(5));
+        assert!(store.with_string("k", |v| v.is_some()).unwrap());
+        assert_eq!(store.object_idletime("k"), Some(0));
+        // `TOUCH`, `EXPIRE` and `PERSIST` look keys up as accesses, the
+        // last even with no expiry to remove.
+        let accesses: [&dyn Fn(&Store); 3] = [
+            &|store| assert_eq!(store.touch(&["k"]), 1),
+            &|store| assert_eq!(store.expiry("k"), Some(None)),
+            &|store| assert!(!store.persist("k")),
+        ];
+        for access in accesses {
+            store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
+            access(&store);
+            assert_eq!(store.object_idletime("k"), Some(0));
+        }
+        // A key last seen just before the clock wrapped.
+        store.shared.lru_clock.set(3);
+        store.entries.borrow()["k"].touch(Store::LRU_CLOCK_MAX - 1);
+        assert_eq!(store.object_idletime("k"), Some(4));
+        assert_eq!(store.object_idletime("missing"), None);
+    }
+
+    #[test]
+    fn a_raw_string_stays_raw_under_a_new_name() {
+        let store = Store::default();
+        let value: Arc<[u8]> = Arc::from(&[b'v'; 30][..]);
+        let long_key = "k".repeat(20);
+        store.set(&long_key, Arc::clone(&value), None);
+        store.set("e", Arc::clone(&value), None);
+        assert_eq!(store.object_encoding(&long_key), Some("raw"));
+        assert_eq!(store.object_encoding("e"), Some("embstr"));
+        assert!(store.rename(&long_key, "r", false).unwrap());
+        assert_eq!(store.object_encoding("r"), Some("raw"));
+        // An embstr is checked again against its new name.
+        assert!(store.copy("e", &store, &long_key, false));
+        assert_eq!(store.object_encoding(&long_key), Some("raw"));
+        // A new value is encoded afresh.
+        store.set("r", value, None);
+        assert_eq!(store.object_encoding("r"), Some("embstr"));
+    }
+
+    #[test]
+    fn scan_skips_expired_keys_and_a_leader_drops_them() {
+        let store = Store::default();
+        let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
+        for key in ["live", "gone", "other"] {
+            store.set(key, Arc::from(&b"v"[..]), None);
+        }
+        store.entries.borrow_mut().get_mut("gone").unwrap().expiry =
+            Entry::new(Value::List(Arc::default()), past).expiry;
+        store.entries.borrow_mut().get_mut("other").unwrap().expiry =
+            Entry::new(Value::List(Arc::default()), past).expiry;
+
+        // A replica's client sees none of them, and keeps them.
+        store.set_expiry_mode(ExpiryMode::Hide);
+        assert_eq!(store.scan(0, 10, None, None), (0, vec!["live".to_owned()]));
+        assert_eq!(store.entries.borrow().len(), 3);
+
+        // A leader drops only the expired keys the pattern matched.
+        store.set_expiry_mode(ExpiryMode::Drop);
+        assert_eq!(store.scan(0, 10, Some(b"g*"), None), (0, vec![]));
+        assert_eq!(expired_keys(&store), ["gone"]);
+        assert!(store.entries.borrow().contains_key("other"));
+        assert_eq!(
+            store.scan(0, 10, None, Some("string")),
+            (0, vec!["live".to_owned()])
+        );
+        assert_eq!(store.scan(0, 10, None, Some("list")), (0, vec![]));
     }
 
     /// Prints how long a full resync holds the command thread, against how
