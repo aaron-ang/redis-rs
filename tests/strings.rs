@@ -494,45 +494,37 @@ async fn integer_commands_reply_as_redis() {
 async fn string_writes_keep_or_clear_the_expiry_as_redis() {
     let mut c = Client::connect(common::start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
-        (&["set", "k", "v", "EX", "100"], ok()),
-        (&["ttl", "k"], int(100)),
+        (&["set", "k", "v", "EXAT", "9999999999"], ok()),
+        (&["expiretime", "k"], int(9_999_999_999)),
         (&["set", "k", "w", "KEEPTTL"], ok()),
-        (&["ttl", "k"], int(100)),
+        (&["expiretime", "k"], int(9_999_999_999)),
         (&["set", "k", "x"], ok()),
         (&["ttl", "k"], int(-1)),
-        (&["set", "k", "v", "EX", "100"], ok()),
+        (&["set", "k", "v", "EXAT", "9999999999"], ok()),
         (&["set", "k", "w", "GET", "KEEPTTL", "XX"], bulk("v")),
-        (&["ttl", "k"], int(100)),
+        (&["expiretime", "k"], int(9_999_999_999)),
         (&["setrange", "k", "0", "z"], int(1)),
-        (&["ttl", "k"], int(100)),
+        (&["expiretime", "k"], int(9_999_999_999)),
         (&["append", "k", "y"], int(2)),
-        (&["ttl", "k"], int(100)),
-        (
-            &["incr", "k"],
-            err("ERR value is not an integer or out of range"),
-        ),
-        (&["set", "n", "1", "EX", "100"], ok()),
+        (&["expiretime", "k"], int(9_999_999_999)),
+        (&["set", "n", "1", "EXAT", "9999999999"], ok()),
         (&["incrby", "n", "2"], int(3)),
-        (&["ttl", "n"], int(100)),
+        (&["expiretime", "n"], int(9_999_999_999)),
         (&["getset", "n", "5"], bulk("3")),
         (&["ttl", "n"], int(-1)),
-        (&["psetex", "p", "100000", "v"], ok()),
-        (&["setex", "s", "100", "v"], ok()),
-        (&["ttl", "s"], int(100)),
-        (&["set", "e", "v", "EXAT", "9999999999"], ok()),
-        (&["expiretime", "e"], int(9_999_999_999)),
         (&["set", "e", "v", "PXAT", "9999999999123"], ok()),
         (&["pexpiretime", "e"], int(9_999_999_999_123)),
-        (&["msetex", "2", "a", "1", "b", "2", "EX", "100"], int(1)),
-        (&["ttl", "a"], int(100)),
-        (&["ttl", "b"], int(100)),
+        (
+            &["msetex", "2", "a", "1", "b", "2", "EXAT", "9999999999"],
+            int(1),
+        ),
+        (&["expiretime", "a"], int(9_999_999_999)),
+        (&["expiretime", "b"], int(9_999_999_999)),
         (&["msetex", "1", "a", "3", "KEEPTTL"], int(1)),
-        (&["ttl", "a"], int(100)),
+        (&["expiretime", "a"], int(9_999_999_999)),
         (&["mset", "a", "4"], ok()),
         (&["ttl", "a"], int(-1)),
-        (&["msetex", "1", "a", "5", "EXAT", "9999999999"], int(1)),
-        (&["expiretime", "a"], int(9_999_999_999)),
-        (&["set", "k", "v", "EX", "100"], ok()),
+        (&["set", "k", "v", "EXAT", "9999999999"], ok()),
         (&["delex", "k", "IFEQ", "v"], int(1)),
         (&["ttl", "k"], int(-2)),
         (&["setnx", "nx", "v"], int(1)),
@@ -772,6 +764,14 @@ async fn relative_expiries_propagate_as_pxat() {
             ms >= now + ttl && ms < now + ttl + 60_000,
             "{command:?}: {ms}"
         );
+        // The leader keeps the time it sent.
+        let key = if command[0] == "MSETEX" {
+            command[2]
+        } else {
+            command[1]
+        };
+        let stored = c.call(&["PEXPIRETIME", key]).await;
+        assert_eq!(stored, int(i64::try_from(ms).unwrap()), "{command:?}");
     }
     c.finish().await;
 }
@@ -807,13 +807,19 @@ const WRITES: &[&[&str]] = &[
     &["DECR", "incr"],
     &["DECRBY", "incr", "3"],
     &["INCR", "incr"],
+    // The second value for `dup` must not expire the first and send a
+    // `DEL` that makes the `XX` fail on replay.
+    &["MSET", "dup", "0", "dup2", "0"],
+    &[
+        "MSETEX", "3", "dup", "1", "dup", "2", "dup2", "3", "XX", "PXAT", "1",
+    ],
 ];
 
 /// The keys `WRITES` leave, and the ones it deletes.
 const KEYS: &[&str] = &[
     "set", "ifeq", "ifdne", "exat", "gone", "setnx", "setex", "psetex", "getset", "getdel",
     "delex", "delex2", "mset1", "mset2", "msetnx1", "msetnx2", "msetex1", "msetex2", "append",
-    "setrange", "incr",
+    "setrange", "incr", "dup", "dup2",
 ];
 
 async fn values(c: &mut Client) -> Value {
@@ -861,6 +867,8 @@ fn expected_values() -> Value {
         present("abcd"),
         Value::Bulk("\0\0\0xy".into()),
         present("7"),
+        Value::Null,
+        Value::Null,
     ])
 }
 
@@ -870,6 +878,20 @@ async fn a_replica_applies_every_string_write() {
     let replica_port = common::start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
+    // Synced first, so the replica applies the writes from the stream
+    // rather than loading them with the snapshot.
+    let mut linked = false;
+    for _ in 0..250 {
+        let Value::Bulk(info) = replica.call(&["INFO", "replication"]).await else {
+            panic!("INFO is not a bulk string");
+        };
+        if info.contains("master_link_status:up") {
+            linked = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(linked, "the replica never synced");
     for command in WRITES {
         assert!(
             !matches!(leader.call(command).await, Value::Error(_)),
@@ -877,12 +899,15 @@ async fn a_replica_applies_every_string_write() {
         );
     }
     assert_eq!(leader.call(&["SET", "end", "1"]).await, ok());
-    for _ in 0..100 {
+    let mut ended = false;
+    for _ in 0..250 {
         if replica.call(&["GET", "end"]).await != Value::Null {
+            ended = true;
             break;
         }
         sleep(Duration::from_millis(20)).await;
     }
+    assert!(ended, "the writes never reached the replica");
     assert_eq!(values(&mut leader).await, expected_values());
     assert_eq!(values(&mut replica).await, expected_values());
     check_expiries(&mut leader).await;
@@ -1012,6 +1037,9 @@ fn replay_reads_every_set_option() {
         &["SET", "c", "w", "NX"],
         &["SETEX", "d", "100", "v"],
         &["MSETEX", "1", "e", "v", "PXAT", "9999999999999"],
+        // Older versions took `01` for an integer, and logged the `INCR`.
+        &["SET", "n", "01"],
+        &["INCR", "n"],
     ] {
         log.extend(encode(command));
     }
@@ -1038,4 +1066,5 @@ fn replay_reads_every_set_option() {
     assert_eq!(get("c").as_deref(), Some(&b"v"[..]));
     assert_eq!(get("d").as_deref(), Some(&b"v"[..]));
     assert_eq!(get("e").as_deref(), Some(&b"v"[..]));
+    assert_eq!(get("n").as_deref(), Some(&b"2"[..]));
 }

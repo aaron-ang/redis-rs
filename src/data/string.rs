@@ -25,14 +25,36 @@ pub enum Ttl {
 /// Redis' error for a string that would pass `proto-max-bulk-len`.
 const TOO_LONG: &str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
 
-/// Whether a string of `len` bytes, after writing `added` bytes at
-/// `offset`, would pass `max_len`, as Redis' `checkStringLength`. Without
-/// a limit, as for writes from the leader or the AOF, only an overflow is.
+/// The length a string has after writing `added` bytes at `offset`, or
+/// an error if it would pass `max_len`, as Redis' `checkStringLength`.
+/// Without a limit, as for writes from the leader or the AOF, only a
+/// length no allocation can hold is an error.
 fn check_length(offset: usize, added: usize, max_len: Option<usize>) -> Result<usize> {
+    let max = max_len.unwrap_or(isize::MAX.unsigned_abs());
     match offset.checked_add(added) {
-        Some(total) if max_len.is_none_or(|max| total <= max) => Ok(total),
+        Some(total) if total <= max => Ok(total),
         _ => bail!(TOO_LONG),
     }
+}
+
+/// An empty buffer for a string of `len` bytes, or an error if it cannot
+/// be allocated, so a write from the AOF or the leader fails instead of
+/// stopping the server.
+fn buffer(len: usize) -> Result<Vec<u8>> {
+    let mut value = Vec::new();
+    value
+        .try_reserve_exact(len)
+        .map_err(|_| anyhow!(TOO_LONG))?;
+    Ok(value)
+}
+
+/// What a key held when a write looked it up.
+#[derive(Debug)]
+pub enum Current {
+    Missing,
+    String(Arc<[u8]>),
+    /// A value of another type.
+    Other,
 }
 
 /// The decimal integer in `value`, as Redis' `string2ll` reads it.
@@ -49,11 +71,36 @@ impl Store {
         self.with_string(key, |value| value.map(Arc::clone))
     }
 
+    /// Look `key` up for a write, as Redis' `lookupKeyWrite`: a leader
+    /// drops it if it has expired. A write that decides on what this
+    /// returns then stores with [`Store::store_string`], which does not
+    /// look again, so the key cannot expire between the two.
+    pub fn current(&self, key: &str) -> Current {
+        if self.expire_if_needed(key) {
+            return Current::Missing;
+        }
+        match self.entries.borrow().get(key) {
+            None => Current::Missing,
+            Some(Entry {
+                value: Value::String(value),
+                ..
+            }) => Current::String(Arc::clone(value)),
+            Some(_) => Current::Other,
+        }
+    }
+
     /// Store `value` at `key`, replacing whatever it held, with its time
     /// to live as `ttl` says.
     pub fn set_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) {
         // As Redis' `setKey`, which looks the key up first.
         self.expire_if_needed(key);
+        self.store_string(key, value, ttl);
+    }
+
+    /// [`Store::set_string`] for a write that has already looked the key
+    /// up with [`Store::current`]. With `Ttl::Keep`, the key keeps the
+    /// expiry it had then, even one that has passed since.
+    pub fn store_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) {
         let mut entries = self.entries.borrow_mut();
         let expiry = match ttl {
             Ttl::Clear => None,
@@ -81,8 +128,24 @@ impl Store {
     /// Returns `WrongType` if the key holds another type, `InvalidInteger`
     /// if its value is not an integer, and an error if the sum overflows.
     pub fn incr_by(&self, key: &str, delta: i64) -> Result<i64> {
+        self.add(key, delta, integer)
+    }
+
+    /// [`Store::incr_by`] for a write from the AOF or the leader. Older
+    /// versions read the value with `str::parse`, so took `+1` or `01`
+    /// for integers, and logged an `INCR` of such a value.
+    ///
+    /// # Errors
+    /// As [`Store::incr_by`].
+    pub fn replay_incr_by(&self, key: &str, delta: i64) -> Result<i64> {
+        self.add(key, delta, |value| {
+            integer(value).or_else(|| std::str::from_utf8(value).ok()?.parse().ok())
+        })
+    }
+
+    fn add(&self, key: &str, delta: i64, parse: impl Fn(&[u8]) -> Option<i64>) -> Result<i64> {
         self.with_value_mut(key, |value: &mut Arc<[u8]>| {
-            let n = integer(value).ok_or(RedisError::InvalidInteger)?;
+            let n = parse(value).ok_or(RedisError::InvalidInteger)?;
             let n = n
                 .checked_add(delta)
                 .ok_or_else(|| anyhow!("ERR increment or decrement would overflow"))?;
@@ -98,16 +161,20 @@ impl Store {
     /// Returns `WrongType` if the key holds another type, and an error if
     /// the string would be longer than `max_len`.
     pub fn append(&self, key: &str, tail: &[u8], max_len: Option<usize>) -> Result<usize> {
-        let Some(current) = self.get_string(key)? else {
-            // Redis checks only a string that grows.
-            self.set_string(key, Arc::from(tail), Ttl::Clear);
-            return Ok(tail.len());
+        let current = match self.current(key) {
+            Current::String(current) => current,
+            Current::Other => bail!(RedisError::WrongType),
+            Current::Missing => {
+                // Redis checks only a string that grows.
+                self.store_string(key, Arc::from(tail), Ttl::Clear);
+                return Ok(tail.len());
+            }
         };
         let total = check_length(current.len(), tail.len(), max_len)?;
-        let mut value = Vec::with_capacity(total);
+        let mut value = buffer(total)?;
         value.extend_from_slice(&current);
         value.extend_from_slice(tail);
-        self.set_string(key, value.into(), Ttl::Keep);
+        self.store_string(key, value.into(), Ttl::Keep);
         Ok(total)
     }
 
@@ -126,13 +193,17 @@ impl Store {
         bytes: &[u8],
         max_len: Option<usize>,
     ) -> Result<usize> {
-        let current = self.get_string(key)?;
+        let current = match self.current(key) {
+            Current::String(current) => Some(current),
+            Current::Other => bail!(RedisError::WrongType),
+            Current::Missing => None,
+        };
         let current_len = current.as_ref().map_or(0, |value| value.len());
         if bytes.is_empty() {
             return Ok(current_len);
         }
         let end = check_length(offset, bytes.len(), max_len)?;
-        let mut value = Vec::with_capacity(end.max(current_len));
+        let mut value = buffer(end.max(current_len))?;
         if let Some(current) = &current {
             value.extend_from_slice(current);
         }
@@ -146,7 +217,7 @@ impl Store {
         } else {
             Ttl::Clear
         };
-        self.set_string(key, value.into(), ttl);
+        self.store_string(key, value.into(), ttl);
         Ok(len)
     }
 }
@@ -220,6 +291,30 @@ mod tests {
             string(&store, "max").as_deref(),
             Some(&b"9223372036854775807"[..])
         );
+    }
+
+    #[test]
+    fn replay_incr_by_reads_what_older_versions_logged() {
+        let store = Store::default();
+        for (value, sum) in [("01", 2), ("+1", 2), ("-01", 0), ("7", 8)] {
+            store.set("s", Arc::from(value.as_bytes()), None);
+            assert_eq!(store.replay_incr_by("s", 1).unwrap(), sum, "{value:?}");
+        }
+        store.set("s", Arc::from(&b" 1"[..]), None);
+        assert!(store.replay_incr_by("s", 1).is_err());
+    }
+
+    /// Replay has no length limit, but a length no allocation can hold is
+    /// still an error rather than a panic.
+    #[test]
+    fn writes_without_a_limit_refuse_lengths_no_allocation_holds() {
+        let store = Store::default();
+        let huge = isize::MAX.unsigned_abs();
+        assert!(store.set_range("k", huge, b"x", None).is_err());
+        assert!(store.set_range("k", usize::MAX, b"x", None).is_err());
+        #[cfg(target_pointer_width = "64")]
+        assert!(store.set_range("k", 1 << 62, b"x", None).is_err());
+        assert!(string(&store, "k").is_none());
     }
 
     #[test]

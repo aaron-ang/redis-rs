@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
-use crate::data::{string2ll, Store, Ttl};
+use crate::data::{string2ll, Current, Store, Ttl};
 use crate::types::{Command, RedisError};
 
 use super::super::args::{arg_str, is_option, Args};
@@ -372,12 +372,15 @@ impl<'a> SetCommand<'a> {
     ) -> Result<(Option<Arc<[u8]>>, SetOutcome)> {
         let name = self.command.to_string().to_ascii_lowercase();
         let expiry = self.options.expiry(&name, lenient)?;
-        let old = if self.options.get {
-            store.get_string(self.key)?
-        } else {
-            None
+        // One lookup decides the command, so the key cannot expire
+        // between a condition that found it and the write.
+        let current = store.current(self.key);
+        let old = match &current {
+            Current::String(value) if self.options.get => Some(Arc::clone(value)),
+            Current::Other if self.options.get => bail!(RedisError::WrongType),
+            _ => None,
         };
-        let found = store.exists(&[self.key]) > 0;
+        let found = !matches!(current, Current::Missing);
         let aborted = match self.options.condition {
             Some(Condition::Nx) => found,
             Some(Condition::Xx | Condition::IfEq(_) | Condition::IfDeq(_)) => !found,
@@ -387,26 +390,25 @@ impl<'a> SetCommand<'a> {
             return Ok((old, SetOutcome::Aborted));
         }
         if let Some(condition) = self.options.condition.filter(|c| c.on_value() && found) {
-            let holds = match store.get_string(self.key)? {
-                Some(current) => condition.holds(&current)?,
-                None => false,
+            let holds = match &current {
+                Current::String(value) => condition.holds(value)?,
+                Current::Other => bail!(RedisError::WrongType),
+                Current::Missing => false,
             };
             if !holds {
                 return Ok((old, SetOutcome::Aborted));
             }
         }
         if expiry.is_some_and(|at| delete_expired && at <= SystemTime::now()) {
-            if found {
-                store.del(&[self.key]);
-            }
-            return Ok((old, SetOutcome::Expired { deleted: found }));
+            let deleted = found && store.del(&[self.key]) > 0;
+            return Ok((old, SetOutcome::Expired { deleted }));
         }
         let ttl = match expiry {
             Some(at) => Ttl::At(at),
             None if self.options.keep_ttl => Ttl::Keep,
             None => Ttl::Clear,
         };
-        store.set_string(self.key, self.value.into(), ttl);
+        store.store_string(self.key, self.value.into(), ttl);
         Ok((old, SetOutcome::Stored(expiry)))
     }
 
@@ -521,14 +523,8 @@ impl<'a> MSetEx<'a> {
             Some(Condition::Xx) => Some(true),
             _ => None,
         };
-        if let Some(wanted) = wanted {
-            if self
-                .pairs
-                .iter()
-                .any(|(key, _)| (store.exists(&[key]) > 0) != wanted)
-            {
-                return Ok(None);
-            }
+        if !look_up(store, self.pairs.iter().map(|&(key, _)| key), wanted) {
+            return Ok(None);
         }
         // As Redis, an expiry already past is set, not refused.
         let ttl = match expiry {
@@ -537,7 +533,7 @@ impl<'a> MSetEx<'a> {
             None => Ttl::Clear,
         };
         for &(key, value) in &self.pairs {
-            store.set_string(key, value.into(), ttl);
+            store.store_string(key, value.into(), ttl);
         }
         Ok(Some(ttl))
     }
@@ -573,7 +569,7 @@ impl<'a> MSetEx<'a> {
 /// The key/value pairs of `MSET` or `MSETNX`.
 fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&str, &[u8])>> {
     // An odd number of words, counting the name, as Redis checks.
-    if args.len() % 2 == 1 {
+    if args.is_empty() || args.len() % 2 == 1 {
         bail!(RedisError::InvalidArgument);
     }
     args.chunks(2)
@@ -581,21 +577,47 @@ fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&str, &[u8])>> {
         .collect()
 }
 
+/// Look up each of `keys` for a write, before any is written, so a key
+/// named twice is not expired by the value written for it first. With
+/// `exists`, as for `NX` or `XX`, whether every key exists (or none does);
+/// as Redis, the lookups stop at the first key that does not.
+fn look_up<'a>(
+    store: &Store,
+    mut keys: impl Iterator<Item = &'a str>,
+    exists: Option<bool>,
+) -> bool {
+    keys.all(|key| {
+        let found = !matches!(store.current(key), Current::Missing);
+        exists.is_none_or(|exists| found == exists)
+    })
+}
+
 /// `MSET key value [key value ...]`, or with `nx`, `MSETNX`, which sets
 /// nothing if any key exists. Returns whether the keys were set.
 pub(super) fn mset(store: &Store, args: &[Bytes], nx: bool) -> Result<bool> {
     let pairs = mset_pairs(args)?;
-    if nx && pairs.iter().any(|(key, _)| store.exists(&[key]) > 0) {
+    if !look_up(
+        store,
+        pairs.iter().map(|&(key, _)| key),
+        nx.then_some(false),
+    ) {
         return Ok(false);
     }
     for (key, value) in pairs {
-        store.set_string(key, value.into(), Ttl::Clear);
+        store.store_string(key, value.into(), Ttl::Clear);
     }
     Ok(true)
 }
 
-/// `INCR`, `DECR`, `INCRBY` or `DECRBY`: the new value.
-pub(super) fn incr_decr(store: &Store, command: Command, args: &[Bytes]) -> Result<i64> {
+/// `INCR`, `DECR`, `INCRBY` or `DECRBY`: the new value. With `lenient`,
+/// for replay, the value is read as older versions read it (see
+/// [`Store::replay_incr_by`]).
+pub(super) fn incr_decr(
+    store: &Store,
+    command: Command,
+    args: &[Bytes],
+    lenient: bool,
+) -> Result<i64> {
     let key = args.bulk(0)?;
     let delta = match command {
         Command::Incr => 1,
@@ -608,7 +630,11 @@ pub(super) fn incr_decr(store: &Store, command: Command, args: &[Bytes]) -> Resu
         }
         _ => bail!("not an INCR command: {command}"),
     };
-    store.incr_by(key, delta)
+    if lenient {
+        store.replay_incr_by(key, delta)
+    } else {
+        store.incr_by(key, delta)
+    }
 }
 
 /// `SETRANGE key offset value`: the new length, and whether it wrote.
@@ -719,7 +745,7 @@ impl Server {
                 })
             }),
             Command::Incr | Command::Decr | Command::IncrBy | Command::DecrBy => {
-                incr_decr(store, command, args)
+                incr_decr(store, command, args, false)
                     .map(|n| (Value::Integer(n).into(), Propagate::AsReceived))
             }
             Command::Append => args.bulk(0).and_then(|key| {
@@ -834,7 +860,7 @@ pub(super) fn replay_string_write(
         Command::MSet | Command::MSetNx => mset(store, args, command == Command::MSetNx).map(drop),
         Command::MSetEx => MSetEx::parse(args, true).and_then(|msetex| msetex.replay(store)),
         Command::Incr | Command::Decr | Command::IncrBy | Command::DecrBy => {
-            incr_decr(store, command, args).map(drop)
+            incr_decr(store, command, args, true).map(drop)
         }
         Command::Append => args
             .bulk(0)
@@ -1027,10 +1053,14 @@ mod tests {
                 assert!(replay_string_write(&store, command, &words(args)).is_some());
             }
         }
-        assert!(
-            replay_string_write(&store, Command::SetRange, &words(&["k", "1"]))
-                .unwrap()
-                .is_err()
-        );
+        for (command, args) in [
+            (Command::SetRange, &["k", "1"][..]),
+            (Command::MSet, &[]),
+            (Command::MSetNx, &[]),
+            (Command::MSet, &["k"]),
+        ] {
+            let result = replay_string_write(&store, command, &words(args)).unwrap();
+            assert!(result.is_err(), "{command} {args:?}");
+        }
     }
 }
