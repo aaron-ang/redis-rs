@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,6 +63,10 @@ struct Replica {
     aof_acked: usize,
     /// Whether its snapshot has been sent, so `WAIT` may count it.
     online: bool,
+    /// The address it gave, or its connection's, and the port it listens
+    /// on, 0 until it says: how `FAILOVER` names it, as Redis'
+    /// `findReplica`.
+    addr: (String, u16),
 }
 
 /// A new random replication ID: 40 hex digits, as Redis makes one for each
@@ -414,6 +418,10 @@ pub struct ReplicationHub {
     /// Whether this hub serves a replica, whose backlog is kept whether or
     /// not it has replicas of its own, as Redis does.
     follows_leader: Cell<bool>,
+    /// Whether `PING`s are held, as Redis holds them while a `FAILOVER`
+    /// with a timeout pauses writes, so they do not move the offset the
+    /// replicas must reach.
+    pings_held: Cell<bool>,
     /// Wakes `WAIT` callers when a replica acknowledges.
     acked: Notify,
     /// The snapshot that replicas asking for a full resync now share.
@@ -454,6 +462,7 @@ impl ReplicationHub {
             backlog_ttl: Some(BACKLOG_TTL),
             no_replicas_since: Cell::default(),
             follows_leader: Cell::default(),
+            pings_held: Cell::default(),
             acked: Notify::default(),
             pending: RefCell::default(),
             rdb_saves: Cell::default(),
@@ -508,6 +517,7 @@ impl ReplicationHub {
             if self.offset() != seen {
                 last_io = now;
             } else if !self.follows_leader.get()
+                && !self.pings_held.get()
                 && self.num_replicas() > 0
                 && now.duration_since(last_io) >= period
             {
@@ -853,6 +863,64 @@ impl ReplicationHub {
         self.acked.notified().await;
     }
 
+    /// Hold `PING`s to the replicas, or send them again.
+    pub fn hold_pings(&self, held: bool) {
+        self.pings_held.set(held);
+    }
+
+    /// Note the address replica `id` is known by: `ip`, and the port it
+    /// listens on.
+    pub fn set_replica_addr(&self, id: usize, ip: String, port: u16) {
+        if let Some(replica) = self.replicas.borrow_mut().get_mut(&id) {
+            replica.addr = (ip, port);
+        }
+    }
+
+    /// Whether the first replica known by `host` and `port` has had its
+    /// snapshot sent, or `None` if no replica is known by them.
+    #[must_use]
+    pub fn replica_online(&self, host: &str, port: i64) -> Option<bool> {
+        self.by_addr(host, port).map(|replica| replica.online)
+    }
+
+    /// The address of a replica that acknowledged the whole stream, as
+    /// Redis' `updateFailoverStatus` looks for one: the first known by
+    /// `target`, or else the first, oldest first, of any.
+    #[must_use]
+    pub fn caught_up(&self, target: Option<(&str, u16)>) -> Option<(String, u16)> {
+        let offset = self.offset.get();
+        let replicas = self.replicas.borrow();
+        let replica = if let Some((host, port)) = target {
+            Self::by_addr_in(&replicas, host, i64::from(port))
+        } else {
+            let mut ids: Vec<_> = replicas.keys().copied().collect();
+            ids.sort_unstable();
+            ids.into_iter()
+                .map(|id| &replicas[&id])
+                .find(|replica| replica.acked == offset)
+        }?;
+        (replica.acked == offset).then(|| replica.addr.clone())
+    }
+
+    fn by_addr(&self, host: &str, port: i64) -> Option<Ref<'_, Replica>> {
+        let replicas = self.replicas.borrow();
+        Ref::filter_map(replicas, |replicas| Self::by_addr_in(replicas, host, port)).ok()
+    }
+
+    /// The oldest replica known by `host`, matched as Redis does, without
+    /// case, and `port`.
+    fn by_addr_in<'a>(
+        replicas: &'a HashMap<usize, Replica, RandomState>,
+        host: &str,
+        port: i64,
+    ) -> Option<&'a Replica> {
+        let mut ids: Vec<_> = replicas.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter().map(|id| &replicas[&id]).find(|replica| {
+            replica.addr.0.eq_ignore_ascii_case(host) && i64::from(replica.addr.1) == port
+        })
+    }
+
     #[must_use]
     pub fn rdb_saves(&self) -> usize {
         self.rdb_saves.get()
@@ -968,6 +1036,7 @@ impl ReplicationHub {
                 acked: 0,
                 aof_acked: 0,
                 online: false,
+                addr: (String::new(), 0),
             },
         );
         (id, ReplicaFeed { rx, state })

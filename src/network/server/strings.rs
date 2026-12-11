@@ -15,7 +15,7 @@ use crate::data::{string2ll, Current, Store, Ttl};
 use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
 
-use super::super::args::{arg_str, is_option, Args};
+use super::super::args::{arg_str, integer_arg, is_option, Args};
 use super::super::request::Request;
 use super::super::resp::{encode_bulk_bytes, encode_header};
 use super::StoreCommands;
@@ -70,14 +70,6 @@ fn set_pxat_frame(name: &[u8], key: &[u8], value: &[u8], expiry: SystemTime) -> 
 /// `DEL key`, RESP-encoded.
 fn del_key_frame(key: &str) -> Vec<u8> {
     frame([&b"DEL"[..], key.as_bytes()])
-}
-
-/// An integer argument, as Redis' `getLongLongFromObjectOrReply` reads it.
-fn integer_arg(word: &[u8]) -> Result<i64> {
-    std::str::from_utf8(word)
-        .ok()
-        .and_then(string2ll)
-        .ok_or_else(|| RedisError::InvalidInteger.into())
 }
 
 /// How long a digest is: the 64-bit XXH3 hash in hexadecimal.

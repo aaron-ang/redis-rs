@@ -37,6 +37,7 @@ pub enum Command {
     Expire,
     ExpireAt,
     ExpireTime,
+    Failover,
     FlushAll,
     FlushDb,
     GeoAdd,
