@@ -41,7 +41,9 @@ impl Databases {
     }
 
     /// `count` databases holding the RDB file at `dir/dbfilename`, if
-    /// there is one.
+    /// there is one. A `leader` drops the keys that had expired, as Redis'
+    /// `rdbLoad` does on a master; a replica keeps them until its leader's
+    /// `DEL`.
     ///
     /// # Errors
     /// Returns an error if the file cannot be read or parsed, or holds a
@@ -50,13 +52,21 @@ impl Databases {
         dir: Option<&Path>,
         dbfilename: Option<&str>,
         count: usize,
+        leader: bool,
     ) -> Result<Rc<Self>> {
         let dbs = Self::new(count);
         if let (Some(dir), Some(filename)) = (dir, dbfilename) {
             let path = dir.join(filename);
             if path.exists() {
                 let file = io::BufReader::new(fs::File::open(&path)?);
-                dbs.replace(rdb::load_dbs(file)?.0)?;
+                let mut loaded = rdb::load_dbs(file)?.0;
+                if leader {
+                    let now = Store::clock_ms().get();
+                    for entries in loaded.values_mut() {
+                        entries.retain(|_, entry| !entry.is_expired(now));
+                    }
+                }
+                dbs.replace(loaded)?;
             }
         }
         Ok(Rc::new(dbs))
@@ -276,6 +286,36 @@ mod tests {
         assert_eq!(loaded.db(1).db_size(), 0);
         assert_eq!(loaded.db(3).keys(b"*"), ["b"]);
         assert_eq!(loaded.keyspace(), [(0, 1, 0), (3, 1, 0)]);
+    }
+
+    /// As Redis' `rdbLoad` on a master, a leader starting from an RDB file
+    /// drops the keys that had expired, in every database. A replica keeps
+    /// them, as do a `FULLRESYNC` snapshot and an AOF preamble, which
+    /// `load_rdb` loads.
+    #[test]
+    fn a_leader_drops_keys_that_expired_before_it_loaded_them() {
+        let past = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(1));
+        let later = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(60));
+        let dbs = Databases::new(4);
+        for db in [0, 3] {
+            let db = dbs.db(db);
+            db.set("gone", b"x".as_slice().into(), past);
+            db.set("later", b"x".as_slice().into(), later);
+            db.set("kept", b"x".as_slice().into(), None);
+        }
+        let rdb = dbs.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("dump.rdb"), &rdb).unwrap();
+        let sizes = |dbs: &Databases| [0, 3].map(|db| dbs.db(db).db_size());
+
+        let from_path =
+            |leader| Databases::from_path(Some(dir.path()), Some("dump.rdb"), 4, leader).unwrap();
+        assert_eq!(sizes(&from_path(true)), [2, 2]);
+        assert_eq!(sizes(&from_path(false)), [3, 3]);
+
+        let loaded = Databases::new(4);
+        loaded.load_rdb(&rdb).unwrap();
+        assert_eq!(sizes(&loaded), [3, 3]);
     }
 
     #[test]
