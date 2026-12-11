@@ -385,6 +385,37 @@ impl Server {
         }
     }
 
+    /// Waits until `request` may run: first sends what is owed, if it may
+    /// wait, then waits out a pause. Returns `false` if the client hung up
+    /// meanwhile, once that is settled.
+    async fn wait_to_run(
+        &mut self,
+        known: Option<Command>,
+        request: &Request,
+        out: &mut Reply,
+    ) -> Result<bool> {
+        let paused = self.paused(known, request);
+        if (!self.held.is_empty() || self.log.aof_owed > 0)
+            && (paused.is_some() || known.is_some_and(Command::may_block))
+        {
+            // Earlier pipelined replies must not wait for this one,
+            // nor earlier writes for the AOF, even with their
+            // replies dropped by `CLIENT REPLY`.
+            self.release_replies(out);
+            self.client.replied(out.len());
+            self.conn.write_reply(out).await?;
+        }
+        // A pause may have started while those were written.
+        let paused = self.paused(known, request);
+        if let Some(may_replicate) = paused {
+            if !self.wait_for_pause(may_replicate).await {
+                self.settle_hang_up().await;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn serve_requests(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
@@ -429,24 +460,8 @@ impl Server {
                 let known = command.as_ref().ok().copied();
                 self.start_request(known, request, unrun);
                 unrun -= request.raw().len();
-                let paused = self.paused(known, request);
-                if (!self.held.is_empty() || self.log.aof_owed > 0)
-                    && (paused.is_some() || command.as_ref().is_ok_and(|c| c.may_block()))
-                {
-                    // Earlier pipelined replies must not wait for this one,
-                    // nor earlier writes for the AOF, even with their
-                    // replies dropped by `CLIENT REPLY`.
-                    self.release_replies(&mut out);
-                    self.client.replied(out.len());
-                    self.conn.write_reply(&mut out).await?;
-                }
-                // A pause may have started while those were written.
-                let paused = self.paused(known, request);
-                if let Some(may_replicate) = paused {
-                    if !self.wait_for_pause(may_replicate).await {
-                        self.settle_hang_up().await;
-                        return Ok(());
-                    }
+                if !self.wait_to_run(known, request, &mut out).await? {
+                    return Ok(());
                 }
                 self.log.logged = false;
                 let response = self.execute(command, request).await;
