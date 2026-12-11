@@ -460,6 +460,58 @@ async fn an_exec_refused_for_its_arity_is_shown() {
 }
 
 #[tokio::test]
+async fn an_exec_refused_by_noauth_or_subscribed_mode_aborts_and_is_shown() {
+    let port = common::start_server(None);
+    let mut monitor = monitor(port).await;
+    // As in Redis 8.12, a subscribed RESP2 client's `EXEC` aborts.
+    let mut subscriber = Client::connect(port).await;
+    let from = addr(&mut subscriber).await;
+    next_line(&mut monitor).await;
+    let reply = subscriber.call(&["SUBSCRIBE", "ch"]).await;
+    assert_eq!(reply, array(vec![bulk("subscribe"), bulk("ch"), int(1)]));
+    assert_eq!(
+        subscriber.call(&["EXEC"]).await,
+        err(
+            "EXECABORT Transaction discarded because of: Can't execute 'exec': only \
+             (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+        )
+    );
+    for expected in ["SUBSCRIBE\" \"ch\"", "EXEC\""] {
+        assert_eq!(
+            next_line(&mut monitor).await,
+            format!("[0 {from}] \"{expected}")
+        );
+    }
+    // Other refused commands are not shown: the next line is the `EXEC`
+    // below.
+    let reply = subscriber.call(&["GET", "k"]).await;
+    assert!(matches!(reply, Value::Error(e) if e.starts_with("ERR Can't execute 'get'")));
+    // So is an unauthenticated one's, and the client still runs `AUTH`.
+    let mut admin = Client::connect(port).await;
+    assert_eq!(
+        admin.call(&["ACL", "SETUSER", "default", ">pw"]).await,
+        ok()
+    );
+    let mut client = Client::connect(port).await;
+    assert_eq!(
+        client.call(&["EXEC"]).await,
+        err("EXECABORT Transaction discarded because of: NOAUTH Authentication required.")
+    );
+    let line = next_line(&mut monitor).await;
+    let (from, command) = line.split_once("] ").unwrap();
+    assert!(from.starts_with("[0 "), "{line}");
+    assert_eq!(command, "\"EXEC\"");
+    assert_eq!(
+        client.call(&["GET", "k"]).await,
+        err("NOAUTH Authentication required.")
+    );
+    assert_eq!(client.call(&["AUTH", "pw"]).await, ok());
+    let line = next_line(&mut monitor).await;
+    assert!(line.ends_with("] \"AUTH\" \"(redacted)\""), "{line}");
+    monitor.finish().await;
+}
+
+#[tokio::test]
 async fn reset_ends_both_monitoring_and_subscriptions() {
     let port = common::start_server(None);
     let mut monitor = monitor(port).await;
