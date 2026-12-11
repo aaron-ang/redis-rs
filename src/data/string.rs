@@ -73,20 +73,23 @@ impl Store {
     }
 
     /// Look `key` up for a write, as Redis' `lookupKeyWrite`: a leader
-    /// drops it if it has expired. A write that decides on what this
-    /// returns then stores with [`Store::store_string`], which does not
-    /// look again, so the key cannot expire between the two.
+    /// drops it if it has expired, and a key found counts as accessed for
+    /// `OBJECT IDLETIME`, even if the write then declines. A write that
+    /// decides on what this returns then stores with
+    /// [`Store::store_string`], which does not look again, so the key
+    /// cannot expire between the two.
     pub fn current(&self, key: &str) -> Current {
         if self.expire_if_needed(key) {
             return Current::Missing;
         }
-        match self.entries.borrow().get(key) {
-            None => Current::Missing,
-            Some(Entry {
-                value: Value::String(value),
-                ..
-            }) => Current::String(Arc::clone(value)),
-            Some(_) => Current::Other,
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(key) else {
+            return Current::Missing;
+        };
+        entry.touch(self.lru_clock());
+        match &entry.value {
+            Value::String(value) => Current::String(Arc::clone(value)),
+            _ => Current::Other,
         }
     }
 
@@ -237,6 +240,19 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// A write's lookup counts as an access even when the write then
+    /// declines, as `SET ... NX` does on a live key.
+    #[test]
+    fn a_write_lookup_counts_as_an_access() {
+        let store = Store::default();
+        store.set("k", Arc::from(&b"v"[..]), None);
+        let earlier = store.lru_clock().wrapping_sub(5) & Store::LRU_CLOCK_MAX;
+        store.entries.borrow()["k"].touch(earlier);
+        assert_eq!(store.object_idletime("k"), Some(5));
+        assert!(matches!(store.current("k"), Current::String(_)));
+        assert_eq!(store.object_idletime("k"), Some(0));
+    }
 
     fn string(store: &Store, key: &str) -> Option<Vec<u8>> {
         store.get_string(key).unwrap().map(|value| value.to_vec())

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{bulk, err, int, ok, simple, Client, Value};
+use common::{array, bulk, err, int, ok, simple, Client, Value};
 
 use redis_rs::{AofSink, AofWriter, AppendFsync};
 
@@ -533,16 +533,18 @@ async fn always_replies_misconf_to_a_set_get_that_wrote_nothing() {
 
     assert_eq!(client.call(&["PING"]).await, simple("PONG"));
     sink.allow(0);
-    client
-        .send_many(&[
-            &["SET", "a", "1"],
-            &["SET", "a", "ignored", "NX", "GET"],
-            &["PING"],
-        ])
-        .await;
-    client
-        .expect_raw(format!("-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"))
-        .await;
+    // Inside EXEC, so both run before the flush whatever reads the
+    // server's socket takes.
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["SET", "a", "1"]).await, simple("QUEUED"));
+    assert_eq!(
+        client.call(&["SET", "a", "ignored", "NX", "GET"]).await,
+        simple("QUEUED")
+    );
+    assert_eq!(
+        client.call(&["EXEC"]).await,
+        array(vec![err(MISCONF), err(MISCONF)])
+    );
     client.finish().await;
 }
 
