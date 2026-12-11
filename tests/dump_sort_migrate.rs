@@ -105,6 +105,15 @@ async fn dump_and_restore_round_trip_every_type() {
     assert_eq!(c.call(&["XLEN", "x2"]).await, int(1));
 }
 
+/// A list dumps as Redis 8.12 dumps it, byte for byte: a listpack, saved
+/// as a quicklist of one packed node.
+#[tokio::test]
+async fn a_list_dumps_as_redis_dumps_it() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    assert_eq!(c.call(&["RPUSH", "l", "a", "b", "c"]).await, int(3));
+    assert_eq!(dump(&mut c, "l").await, Some(unhex(REDIS_LIST)));
+}
+
 #[tokio::test]
 async fn restore_reads_payloads_from_redis() {
     let mut c = Client::connect(common::start_server(None)).await;
