@@ -1,0 +1,331 @@
+//! AOF rewrites, as Redis' `BGREWRITEAOF` and the automatic rewrites of
+//! its `serverCron`.
+
+use std::{
+    cell::Cell,
+    fmt::Write,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Result};
+use tokio::task::AbortHandle;
+
+use crate::config::Config;
+
+use super::aof::{rewrite_without_aof, RestartedAof, RewriteCancelled};
+use super::server::propagate_pending;
+
+/// After this many rewrites in a row fail, as Redis'
+/// `AOF_REWRITE_LIMITE_THRESHOLD`, automatic and scheduled ones wait
+/// longer between tries.
+const LIMIT_THRESHOLD: u32 = 3;
+
+/// The longest wait, in minutes, between such tries, as Redis'
+/// `AOF_REWRITE_LIMITE_MAX_MINUTES`.
+const LIMIT_MAX_MINUTES: u64 = 60;
+
+/// The state and statistics of AOF rewrites, for `INFO`.
+pub struct Rewrites {
+    /// When the rewrite in progress began, if one is.
+    started: Cell<Option<Instant>>,
+    /// Whether a rewrite waits to start, as Redis'
+    /// `aof_rewrite_scheduled`: for a snapshot or transaction to end, for
+    /// a stale AOF to restart, or for the wait after repeated failures.
+    scheduled: Cell<bool>,
+    /// Rewrites started, as Redis' `stat_aof_rewrites`.
+    count: Cell<u64>,
+    /// Rewrites failed in a row, as Redis'
+    /// `stat_aofrw_consecutive_failures`.
+    failures: Cell<u32>,
+    /// Whether the last rewrite failed: `aof_last_bgrewrite_status`.
+    last_failed: Cell<bool>,
+    /// How long the last rewrite took, in seconds, or -1 before any.
+    last_secs: Cell<i64>,
+    /// The minutes the last limited try waited, doubled for each next.
+    delay_minutes: Cell<u64>,
+    /// When the next limited try may run, once one has been put off.
+    next_try: Cell<Option<Instant>>,
+}
+
+impl Default for Rewrites {
+    fn default() -> Self {
+        Rewrites {
+            started: Cell::new(None),
+            scheduled: Cell::new(false),
+            count: Cell::new(0),
+            failures: Cell::new(0),
+            last_failed: Cell::new(false),
+            last_secs: Cell::new(-1),
+            delay_minutes: Cell::new(0),
+            next_try: Cell::new(None),
+        }
+    }
+}
+
+impl Rewrites {
+    /// Whether a rewrite started by this module runs.
+    fn running(&self) -> bool {
+        self.started.get().is_some()
+    }
+
+    fn begin(&self) {
+        self.started.set(Some(Instant::now()));
+        self.scheduled.set(false);
+        self.count.set(self.count.get() + 1);
+    }
+
+    /// Record a rewrite that could not start.
+    fn not_started(&self) {
+        self.last_failed.set(true);
+        self.failures.set(self.failures.get() + 1);
+    }
+
+    /// Record how a rewrite ended. One cancelled on purpose, as Redis'
+    /// child killed with `SIGUSR1`, counts as neither success nor failure.
+    fn finish<T>(&self, result: &Result<T>) {
+        if let Some(started) = self.started.take() {
+            let secs = started.elapsed().as_secs();
+            self.last_secs.set(i64::try_from(secs).unwrap_or(i64::MAX));
+        }
+        match result {
+            Err(e) if e.is::<RewriteCancelled>() => println!("Background AOF rewrite cancelled"),
+            Ok(_) => {
+                println!("Background AOF rewrite finished successfully");
+                self.last_failed.set(false);
+                self.failures.set(0);
+            }
+            Err(e) => {
+                eprintln!("Background AOF rewrite failed: {e:#}");
+                self.not_started();
+            }
+        }
+    }
+
+    /// Whether automatic and scheduled rewrites must wait after failing
+    /// too often, as Redis' `aofRewriteLimited`: once a try is put off,
+    /// the next waits 1 minute, then twice as long each time, up to an
+    /// hour. Each call that finds no wait set starts one.
+    fn limited(&self) -> bool {
+        if self.failures.get() < LIMIT_THRESHOLD {
+            self.delay_minutes.set(0);
+            self.next_try.set(None);
+            return false;
+        }
+        if let Some(next) = self.next_try.get() {
+            if Instant::now() < next {
+                return true;
+            }
+            self.next_try.set(None);
+            return false;
+        }
+        let minutes = match self.delay_minutes.get() {
+            0 => 1,
+            minutes => (minutes * 2).min(LIMIT_MAX_MINUTES),
+        };
+        self.delay_minutes.set(minutes);
+        self.next_try
+            .set(Some(Instant::now() + Duration::from_secs(minutes * 60)));
+        eprintln!(
+            "Background AOF rewrite has repeatedly failed and triggered the limit, \
+             will retry in {minutes} minutes"
+        );
+        true
+    }
+}
+
+/// Whether a rewrite runs: one started here, or a replica's restart of
+/// its AOF after a full resync, which is one in Redis.
+fn in_progress(config: &Config) -> bool {
+    config.aof_rewrites.running() || config.aof.as_ref().is_some_and(|aof| aof.restarting())
+}
+
+/// Whether a rewrite must wait: while a snapshot for replicas is encoded,
+/// as Redis waits for its RDB child, or while the AOF holds a dataset a
+/// full resync replaced, which only a restart from the new one replaces.
+fn must_wait(config: &Config) -> bool {
+    config.replication.saving() || config.role.aof_stale()
+}
+
+/// `BGREWRITEAOF`, as Redis' `bgrewriteaofCommand`, returning its reply.
+/// Inside a transaction, the rewrite waits for it to end.
+///
+/// # Errors
+/// Returns the error to reply with if a rewrite is in progress, or one
+/// cannot start.
+pub(super) fn bgrewriteaof(config: &Config, in_exec: bool) -> Result<&'static str> {
+    if in_progress(config) {
+        bail!("ERR Background append only file rewriting already in progress");
+    }
+    if in_exec || must_wait(config) {
+        config.aof_rewrites.scheduled.set(true);
+        // As Redis: a rewrite asked for starts its tries afresh.
+        config.aof_rewrites.failures.set(0);
+        return Ok("Background append only file rewriting scheduled");
+    }
+    if let Err(e) = start(config) {
+        eprintln!("Cannot start the background AOF rewrite: {e:#}");
+        bail!(
+            "ERR Can't execute an AOF background rewriting. \
+             Please check the server logs for more information."
+        );
+    }
+    Ok("Background append only file rewriting started")
+}
+
+/// Start a rewrite from the dataset as of now. It ends on a task of its
+/// own once the base is written off the command thread.
+///
+/// # Errors
+/// Returns an error if the rewrite cannot begin; it counts as failed.
+fn start(config: &Config) -> Result<()> {
+    let rewrites = Rc::clone(&config.aof_rewrites);
+    // Changes not yet propagated, as an element a cancelled `BLPOP` put
+    // back, are in the snapshot, so they must not follow it in the new
+    // incr file too.
+    propagate_pending(config);
+    let snapshot = config.dbs.snapshot();
+    if let Some(aof) = &config.aof {
+        let rewrite = aof.begin_rewrite(snapshot).inspect_err(|_| {
+            rewrites.not_started();
+        })?;
+        rewrites.begin();
+        let aof = Rc::clone(aof);
+        tokio::task::spawn_local(async move {
+            let written = run_blocking(move || rewrite.run()).await;
+            aof.finish_restart(&written);
+            rewrites.finish(&written);
+        });
+    } else {
+        let dir = config.dir.clone();
+        let dirname = config.appenddirname.clone();
+        let filename = config.appendfilename.clone();
+        rewrites.begin();
+        tokio::task::spawn_local(async move {
+            let written =
+                run_blocking(move || rewrite_without_aof(&dir, &dirname, &filename, snapshot))
+                    .await;
+            rewrites.finish(&written);
+        });
+    }
+    println!("Background append only file rewriting started");
+    Ok(())
+}
+
+/// Run `write` on a blocking thread.
+async fn run_blocking(
+    write: impl FnOnce() -> Result<RestartedAof> + Send + 'static,
+) -> Result<RestartedAof> {
+    match tokio::task::spawn_blocking(write).await {
+        Ok(written) => written,
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Run [`cron`] at Redis' default `hz`, until the returned task is
+/// aborted.
+pub(super) fn spawn_cron(config: Config) -> AbortHandle {
+    tokio::task::spawn_local(async move {
+        let mut ticks = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            ticks.tick().await;
+            cron(&config);
+        }
+    })
+    .abort_handle()
+}
+
+/// As Redis' `serverCron`: start a scheduled rewrite once nothing holds
+/// it back, or, with the AOF on, an automatic one once the AOF grew by
+/// `auto-aof-rewrite-percentage` since the last rewrite, past
+/// `auto-aof-rewrite-min-size`.
+pub(super) fn cron(config: &Config) {
+    if in_progress(config) || must_wait(config) {
+        return;
+    }
+    let rewrites = &config.aof_rewrites;
+    if rewrites.scheduled.get() {
+        if !rewrites.limited() {
+            if let Err(e) = start(config) {
+                eprintln!("Cannot start the scheduled AOF rewrite: {e:#}");
+            }
+        }
+        return;
+    }
+    let Some(aof) = &config.aof else {
+        return;
+    };
+    let percentage = u64::from(config.auto_aof_rewrite_percentage);
+    let (size, base) = aof.sizes();
+    if percentage == 0 || size <= config.auto_aof_rewrite_min_size {
+        return;
+    }
+    let growth = (size * 100 / base.max(1)).saturating_sub(100);
+    if growth >= percentage && !rewrites.limited() {
+        println!("Starting automatic rewriting of AOF on {growth}% growth");
+        if let Err(e) = start(config) {
+            eprintln!("Cannot start the automatic AOF rewrite: {e:#}");
+        }
+    }
+}
+
+/// The `aof_*` fields of Redis' `INFO` persistence section, each after a
+/// line break, for the one block `INFO` gives here. Those of the AOF's
+/// size follow only with the AOF on.
+pub(super) fn info(config: &Config) -> String {
+    let rewrites = &config.aof_rewrites;
+    let aof = config.aof.as_deref();
+    let current = rewrites.started.get().map_or(-1, |started| {
+        i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX)
+    });
+    let status = |failed: bool| if failed { "err" } else { "ok" };
+    let mut info = format!(
+        "\r\naof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_rewrite_scheduled:{}\r\n\
+         aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:{current}\r\n\
+         aof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\n\
+         aof_rewrites_consecutive_failures:{}\r\naof_last_write_status:{}\r\n\
+         aof_last_cow_size:0",
+        u8::from(aof.is_some()),
+        u8::from(in_progress(config)),
+        u8::from(rewrites.scheduled.get()),
+        rewrites.last_secs.get(),
+        status(rewrites.last_failed.get()),
+        rewrites.count.get(),
+        rewrites.failures.get(),
+        status(aof.is_some_and(super::aof::AofWriter::write_failing)),
+    );
+    if let Some(aof) = aof {
+        let (size, base) = aof.sizes();
+        let _ = write!(
+            info,
+            "\r\naof_current_size:{size}\r\naof_base_size:{base}\r\naof_pending_rewrite:{}\r\n\
+             aof_buffer_length:{}\r\naof_pending_bio_fsync:0\r\naof_delayed_fsync:0",
+            u8::from(rewrites.scheduled.get()),
+            aof.buffer_len(),
+        );
+    }
+    info
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::*;
+
+    /// A cancelled rewrite leaves the failure record as it was, while a
+    /// failed one adds to it and a finished one clears it.
+    #[test]
+    fn a_cancelled_rewrite_counts_as_neither_success_nor_failure() {
+        let rewrites = Rewrites::default();
+        rewrites.finish(&Err::<(), _>(anyhow!("disk full")));
+        assert!(rewrites.last_failed.get());
+        assert_eq!(rewrites.failures.get(), 1);
+        rewrites.finish(&Err::<(), _>(RewriteCancelled.into()));
+        assert!(rewrites.last_failed.get());
+        assert_eq!(rewrites.failures.get(), 1);
+        rewrites.finish(&Ok(()));
+        assert!(!rewrites.last_failed.get());
+        assert_eq!(rewrites.failures.get(), 0);
+    }
+}

@@ -48,6 +48,7 @@ use super::replication::{ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_bulk_bytes, encode_header, encode_into, ParseError};
+use super::rewrite;
 use super::role;
 use super::sort::handle_sort;
 
@@ -261,6 +262,9 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
             .abort_handle(),
         )
     });
+    // As Redis' serverCron at its default `hz`: AOF rewrites that were
+    // scheduled, or that the AOF's growth calls for, start.
+    let _aof_rewrite = AbortOnDrop(rewrite::spawn_cron(config.clone()));
     // As Redis' serverCron, on leaders and replicas alike: expired IDMP
     // IIDs go even from streams no one writes.
     let dbs = Rc::clone(&config.dbs);
@@ -851,6 +855,9 @@ impl Server {
                         None => Value::NullArray.into(),
                     }
                 }
+                Command::BgRewriteAof => {
+                    Value::String(rewrite::bgrewriteaof(&self.config, self.in_exec)?.into()).into()
+                }
                 Command::Client => self.handle_client(args)?,
                 Command::Cmd => handle_command(args)?.into(),
                 Command::Config => self.handle_config(args)?.into(),
@@ -1431,6 +1438,12 @@ impl Server {
                     "appenddirname" => Some(Value::Bulk(self.config.appenddirname.clone())),
                     "appendfilename" => Some(Value::Bulk(self.config.appendfilename.clone())),
                     "appendfsync" => Some(Value::Bulk(self.config.appendfsync.clone())),
+                    "auto-aof-rewrite-percentage" => Some(Value::Bulk(
+                        self.config.auto_aof_rewrite_percentage.to_string(),
+                    )),
+                    "auto-aof-rewrite-min-size" => Some(Value::Bulk(
+                        self.config.auto_aof_rewrite_min_size.to_string(),
+                    )),
                     "client-query-buffer-limit" => Some(Value::Bulk(
                         self.config.input_limits.query_buffer.to_string(),
                     )),
@@ -1506,9 +1519,6 @@ impl Server {
             }
             _ => String::new(),
         };
-        // A replica's AOF restart after a full resync, the only AOF rewrite
-        // here.
-        let aof_rewrite = self.config.aof.as_ref().is_some_and(|aof| aof.restarting());
         // On a replica, the ID and offset of the leader's stream it has
         // applied, which its own replicas share.
         let hub = &self.config.replication;
@@ -1525,7 +1535,7 @@ impl Server {
              second_repl_offset:{second_offset}\r\n\
              repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\n\
              repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n\
-             connected_slaves:{}\r\nrdb_saves:{}\r\naof_rewrite_in_progress:{}",
+             connected_slaves:{}\r\nrdb_saves:{}{}",
             role.kind(),
             role.failover.state(),
             hub.replid(),
@@ -1536,7 +1546,7 @@ impl Server {
             backlog.histlen,
             hub.num_replicas(),
             hub.rdb_saves(),
-            u8::from(aof_rewrite)
+            rewrite::info(&self.config),
         );
         // As Redis' keyspace section, after a blank line: a line for each
         // database that holds keys. Neither average TTLs nor field expiries
@@ -2689,6 +2699,14 @@ fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
             ])
         })
         .collect()
+}
+
+/// Send what earlier work left to propagate, such as an element a
+/// cancelled `BLPOP` put back while its client yields (see
+/// [`Server::propagate_returns`]), before a snapshot that holds it is
+/// taken, as for an AOF rewrite.
+pub(super) fn propagate_pending(config: &Config) {
+    Log::default().propagate(config, None);
 }
 
 /// # Errors

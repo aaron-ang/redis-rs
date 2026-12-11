@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 110] = [
+pub(super) static COMMANDS: [CommandSpec; 111] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -502,6 +502,29 @@ pub(super) static COMMANDS: [CommandSpec; 110] = [
                     ..Arg::NONE
                 },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "bgrewriteaof",
+        arity: 1,
+        flags: &["admin", "noscript", "no_async_loading"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["admin", "slow", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Asynchronously rewrites the append-only file to disk."),
+            since: Some("1.0.0"),
+            group: "server",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {

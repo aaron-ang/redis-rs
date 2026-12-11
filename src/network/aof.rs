@@ -1,8 +1,10 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     str::FromStr,
     sync::{
@@ -104,10 +106,11 @@ pub struct AofWriter {
     /// the manifest names the old files, so what the new incr file holds
     /// is not safe, however it is fsynced.
     unsafe_base: Cell<bool>,
-    /// Whether the last restart renamed its manifest into place but could
-    /// not fsync the directory: once [`finish_rename`](Self::finish_rename)
-    /// does, its files are safe. A later restart clears it, as its own
-    /// files are then the ones that count.
+    /// Whether the last restart or rewrite renamed its manifest into place
+    /// but could not fsync the directory: once
+    /// [`finish_rename`](Self::finish_rename) does, its files are safe. A
+    /// later restart clears it, as its own files are then the ones that
+    /// count.
     rename_unsynced: Cell<bool>,
     /// The directory and manifest this writer keeps, if it writes files.
     files: Option<AofFiles>,
@@ -116,11 +119,26 @@ pub struct AofWriter {
     stale: RefCell<Vec<PathBuf>>,
     /// Whether a restart has begun and not finished.
     restarting: Cell<bool>,
+    /// Whether a rewrite has begun and not finished.
+    rewriting: Cell<bool>,
+    /// Woken when a rewrite finishes.
+    rewritten: Notify,
+    /// Set to cancel the rewrite in progress (see
+    /// [`cancel_rewrite`](Self::cancel_rewrite)).
+    rewrite_cancelled: Arc<AtomicBool>,
     /// Held by a test to hold up every restart until it lets go.
     restart_hold: Option<Arc<Mutex<()>>>,
     /// Makes the sink each restart writes its new incr file through, so
     /// tests can make it fail.
     restart_sink: Option<RestartSink>,
+    /// The bytes of the files the manifest names, as Redis'
+    /// `aof_current_size`.
+    size: Cell<u64>,
+    /// What `size` was after the last rewrite, or at startup, as Redis'
+    /// `aof_rewrite_base_size`, which automatic rewrites grow from.
+    base_size: Cell<u64>,
+    /// The bytes written to the incr file written now.
+    incr_size: Cell<u64>,
 }
 
 /// See [`AofWriter::with_restart_sink`].
@@ -154,8 +172,8 @@ impl FileSync {
 }
 
 /// The files of a multi-part AOF, as Redis keeps them: an optional RDB
-/// base, the incr file of commands that follow it, and the manifest that
-/// names both.
+/// base, the incr files of commands that follow it, and the manifest that
+/// names them.
 struct AofFiles {
     dir: PathBuf,
     /// `appendfilename`, the prefix of every file name.
@@ -163,11 +181,26 @@ struct AofFiles {
     manifest: RefCell<Manifest>,
 }
 
+/// A file a manifest names, with its sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AofFile {
+    name: String,
+    seq: u64,
+}
+
 /// The files a manifest names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Manifest {
-    base: Option<String>,
-    incr: String,
+    base: Option<AofFile>,
+    /// Files Redis marked as replaced by a rewrite (`type h`), which it
+    /// removes in time. Never loaded; kept named until the next rewrite or
+    /// restart removes them.
+    history: Vec<AofFile>,
+    /// The incr files, in the order their commands are replayed. Writes
+    /// go to the last. While a rewrite runs there are several, as in
+    /// Redis: the ones the rewrite replaces, then the one written
+    /// meanwhile. Only a manifest written with the AOF off has none.
+    incrs: Vec<AofFile>,
     /// The highest sequence number of any file, so a new file never takes
     /// the name of one still in use.
     seq: u64,
@@ -175,20 +208,59 @@ struct Manifest {
 
 impl Manifest {
     fn encode(&self) -> String {
-        let incr = format!("file {} seq {} type i\n", self.incr, self.seq);
-        match &self.base {
-            Some(base) => format!("file {base} seq {} type b\n{incr}", self.seq),
-            None => incr,
+        let line = |kind: char| {
+            move |file: &AofFile| format!("file {} seq {} type {kind}\n", file.name, file.seq)
+        };
+        let base = self.base.iter().map(line('b'));
+        let history = self.history.iter().map(line('h'));
+        let incrs = self.incrs.iter().map(line('i'));
+        base.chain(history).chain(incrs).collect()
+    }
+
+    /// The paths in `dir` of every file it names.
+    fn paths(&self, dir: &Path) -> Vec<PathBuf> {
+        self.base
+            .iter()
+            .chain(&self.history)
+            .chain(&self.incrs)
+            .map(|file| dir.join(&file.name))
+            .collect()
+    }
+
+    /// The manifest naming only a new base of sequence number `seq`, for
+    /// `appendfilename` `name`, followed by the incr file of the same
+    /// number if `incr`.
+    fn rewritten(name: &str, seq: u64, incr: bool) -> Self {
+        Manifest {
+            base: Some(AofFile {
+                name: format!("{name}.{seq}.base.rdb"),
+                seq,
+            }),
+            history: Vec::new(),
+            incrs: incr.then(|| incr_file(name, seq)).into_iter().collect(),
+            seq,
         }
     }
 }
 
+/// The incr file of sequence number `seq`, for `appendfilename` `name`.
+fn incr_file(name: &str, seq: u64) -> AofFile {
+    AofFile {
+        name: format!("{name}.{seq}.incr.aof"),
+        seq,
+    }
+}
+
 impl AofWriter {
-    /// Set up the AOF directory, active incr file, and manifest. If a manifest already
-    /// exists, reuse its `type i` entry; otherwise create the default one.
+    /// Set up the AOF directory, active incr file, and manifest, and read
+    /// the commands of every incr file the manifest names, in order. If no
+    /// manifest exists, create the default one; if it names no incr file,
+    /// as one written with the AOF off, add one.
     ///
     /// # Errors
-    /// Returns an error if filesystem operations fail or the manifest is malformed.
+    /// Returns an error if filesystem operations fail, the manifest is
+    /// malformed, or a file it names is missing or truncated, other than
+    /// the last incr file, whose torn tail is cut.
     pub fn setup(
         dir: &Path,
         appenddirname: &str,
@@ -201,28 +273,62 @@ impl AofWriter {
 
         let manifest_name = format!("{appendfilename}.manifest");
         let manifest_path = aof_dir.join(&manifest_name);
-        let new_manifest = !manifest_path.exists();
-        let manifest = if new_manifest {
-            let manifest = Manifest {
+        let mut new_manifest = !manifest_path.exists();
+        let mut manifest = if new_manifest {
+            Manifest {
                 base: None,
-                incr: format!("{appendfilename}.1.incr.aof"),
+                history: Vec::new(),
+                incrs: vec![incr_file(appendfilename, 1)],
                 seq: 1,
-            };
-            write_durably(&aof_dir, &manifest_name, manifest.encode().as_bytes())?;
-            manifest
+            }
         } else {
             read_manifest(&manifest_path)?
         };
 
-        let incr_path = aof_dir.join(&manifest.incr);
-        // A rewrite creates the incr file before the manifest names it, so
-        // one missing after a base means files were lost: loading only the
-        // base would bring back what the lost commands changed.
-        if manifest.base.is_some() && !incr_path.exists() {
-            bail!("the AOF file {} is missing", incr_path.display());
+        let mut size = manifest.base.as_ref().map_or(0, |base| {
+            fs::metadata(aof_dir.join(&base.name)).map_or(0, |meta| meta.len())
+        });
+        let mut existing = Vec::new();
+        let mut valid_len = 0;
+        let named = manifest.incrs.len();
+        let lens: Vec<u64> = manifest
+            .incrs
+            .iter()
+            .map(|incr| fs::metadata(aof_dir.join(&incr.name)).map_or(0, |meta| meta.len()))
+            .collect();
+        for (i, incr) in manifest.incrs.iter().enumerate() {
+            let path = aof_dir.join(&incr.name);
+            // Each incr file is created before the manifest names it, so
+            // one missing after another file means files were lost:
+            // loading the rest would bring back what the lost commands
+            // changed.
+            if (manifest.base.is_some() || named > 1) && !path.exists() {
+                bail!("the AOF file {} is missing", path.display());
+            }
+            let (commands, valid) = read_resp_commands(&path)?;
+            // Writes moved on to the next file, so only the last written
+            // can end in a command a crash tore: the files after it are
+            // empty, as when a rewrite named its new incr file but could
+            // not make the name durable, so writes stayed in this one.
+            if i + 1 < named {
+                settle_earlier_incr(&path, valid, lens[i], &lens[i + 1..])?;
+            }
+            existing.extend(commands);
+            size += valid;
+            valid_len = valid;
         }
-        let (existing, valid_len) = read_resp_commands(&incr_path)?;
+        let incr_name = if let Some(incr) = manifest.incrs.last() {
+            incr.name.clone()
+        } else {
+            manifest.seq += 1;
+            let incr = incr_file(appendfilename, manifest.seq);
+            let name = incr.name.clone();
+            manifest.incrs.push(incr);
+            new_manifest = true;
+            name
+        };
 
+        let incr_path = aof_dir.join(incr_name);
         let new_incr = !incr_path.exists();
         let file = OpenOptions::new()
             .create(true)
@@ -237,6 +343,15 @@ impl AofWriter {
             );
             file.set_len(valid_len)?;
         }
+        // Written once the incr file it names exists, and its name is
+        // durable, so a crash never leaves a base followed by a missing
+        // incr file.
+        if new_manifest {
+            if new_incr {
+                sync_dir(&aof_dir)?;
+            }
+            write_durably(&aof_dir, &manifest_name, manifest.encode().as_bytes())?;
+        }
 
         // As Redis' `persistAofManifest` fsyncs the directory: a write
         // fsynced to the incr file is durable only once the files' names
@@ -244,13 +359,17 @@ impl AofWriter {
         if new_dir {
             sync_dir(dir)?;
         }
-        if new_dir || new_manifest || new_incr {
-            sync_dir(&aof_dir)?;
-        }
+        // Always, as a rewrite may have renamed the manifest just before a
+        // crash kept it from making the rename durable: what is written
+        // from now on must not follow a manifest a power loss could undo.
+        sync_dir(&aof_dir)?;
         let fsynced = Arc::default();
         let sync = start_fsync_thread(&file, fsync, FileSync::at(0), &fsynced)?;
         let mut writer = Self::new(Box::new(file), fsync, sync);
         writer.fsynced = fsynced;
+        // As Redis sets `aof_rewrite_base_size` once the AOF is loaded.
+        writer.size.set(size);
+        writer.base_size.set(size);
         writer.files = Some(AofFiles {
             dir: aof_dir,
             name: appendfilename.to_string(),
@@ -269,7 +388,13 @@ impl AofWriter {
         let Some(files) = &self.files else {
             return Ok(None);
         };
-        let Some(base) = files.manifest.borrow().base.clone() else {
+        let Some(base) = files
+            .manifest
+            .borrow()
+            .base
+            .as_ref()
+            .map(|b| b.name.clone())
+        else {
             return Ok(None);
         };
         if Path::new(&base).extension() != Some("rdb".as_ref()) {
@@ -308,33 +433,18 @@ impl AofWriter {
             bail!("this AOF writes no files, so it cannot start from an RDB");
         };
         // Its worker might still name files of the next sequence number,
-        // which another restart would then overwrite.
-        if self.restarting.get() {
-            bail!("an AOF restart is already in progress");
+        // which another restart would then overwrite. A rewrite's worker
+        // would replace this restart's manifest with its own.
+        if self.restarting.get() || self.rewriting.get() {
+            bail!("an AOF restart or rewrite is already in progress");
         }
         let old = files.manifest.borrow().clone();
-        let seq = old.seq + 1;
-        let manifest = Manifest {
-            incr: format!("{}.{seq}.incr.aof", files.name),
-            base: Some(format!("{}.{seq}.base.rdb", files.name)),
-            seq,
-        };
-        let file = File::create(files.dir.join(&manifest.incr))?;
-        // The new base holds the dataset as of now.
-        let sync = FileSync::at(self.offset());
-        let sync = start_fsync_thread(&file, self.fsync, sync, &self.fsynced)?;
-        let sink = match &self.restart_sink {
-            Some(make) => make(file),
-            None => Box::new(file),
-        };
+        let manifest = Manifest::rewritten(&files.name, old.seq + 1, true);
+        let incr = self.create_incr(files, &manifest.incrs[0].name)?;
         self.pending.borrow_mut().clear();
         self.done.set(self.appended.get());
         self.written.notify_waiters();
-        // The new incr file starts with a `SELECT`, as Redis forces one
-        // after a rewrite starts.
-        self.selected.set(None);
-        *self.file.borrow_mut() = sink;
-        *self.sync.borrow_mut() = sync;
+        self.switch_to(incr);
         // A failed write of the old file no longer matters once it is
         // replaced. But while an earlier restart's rename is not durable,
         // the old files a crash may bring back are still needed, so writes
@@ -351,31 +461,186 @@ impl AofWriter {
             dir: files.dir.clone(),
             name: files.name.clone(),
             manifest,
-            old: old
-                .base
-                .iter()
-                .chain([&old.incr])
-                .map(|name| files.dir.join(name))
-                .collect(),
+            old: old.paths(&files.dir),
             hold: self.restart_hold.clone(),
+            cancelled: Arc::default(),
         })
     }
 
-    /// End the restart [`begin_restart`](Self::begin_restart) began: on
-    /// success, follow the manifest [`AofRestart::run`] wrote. On failure,
-    /// the manifest still names the old files, and the commands appended
+    /// Stop the rewrite in progress, if any, before it names its files,
+    /// as Redis' `restartAOFAfterSYNC` kills its rewrite child: it then
+    /// ends with an error that counts as neither success nor failure,
+    /// leaving the manifest naming every incr file. Return whether one was
+    /// running.
+    pub(crate) fn cancel_rewrite(&self) -> bool {
+        if self.rewriting.get() {
+            self.rewrite_cancelled.store(true, Ordering::Relaxed);
+        }
+        self.rewriting.get()
+    }
+
+    /// Rewrite the AOF from `snapshot`, the dataset as of now, as Redis'
+    /// `BGREWRITEAOF`: the snapshot becomes a new base, followed by a new
+    /// incr file, and the old files are removed.
+    ///
+    /// Unlike [`begin_restart`](Self::begin_restart), no write is lost
+    /// meanwhile, as in Redis' `openNewIncrAofForAppend`: every byte
+    /// appended so far is first written and fsynced to the old incr file,
+    /// then the manifest durably names the new incr file after the old
+    /// files, and only then do writes go to it. So a crash at any point
+    /// loads every write acknowledged, from the old files and the new
+    /// incr file, or from the new base and the new incr file once the
+    /// returned part has named them. That part blocks on the disk, so it
+    /// runs off the command thread; then
+    /// [`finish_restart`](Self::finish_restart) follows its manifest. If
+    /// it fails, the manifest keeps naming every incr file, so the next
+    /// rewrite replaces them all.
+    ///
+    /// # Errors
+    /// Returns an error, with writes still going to the old incr file, if a
+    /// restart or rewrite is in progress, if the AOF cannot be written
+    /// now (as while `MISCONF` refuses writes), or if the new incr file
+    /// cannot be created and named durably. Also fails for a writer made
+    /// by [`with_sink`](Self::with_sink), which has no files.
+    pub(crate) fn begin_rewrite(&self, snapshot: Snapshot) -> Result<AofRestart> {
+        let Some(files) = &self.files else {
+            bail!("this AOF writes no files, so it cannot be rewritten");
+        };
+        if self.restarting.get() || self.rewriting.get() {
+            bail!("an AOF rewrite is already in progress");
+        }
+        // Everything appended so far must be in the old files, which stay
+        // named, before the new incr file claims the offset as fsynced. It
+        // fails while an earlier restart's rename is not durable, too, so
+        // the files a crash may bring back are kept until it is.
+        self.write_pending()?;
+        // After a restart failed, the manifest names files of a dataset a
+        // full resync replaced, which the new one must not follow: only
+        // another restart replaces them.
+        if self.unsafe_base.get() {
+            bail!("the AOF holds a dataset a full resync replaced");
+        }
+        if self.fsync != AppendFsync::Always {
+            self.file.borrow_mut().sync_data()?;
+            // Counted at once, so a `WAITAOF` already waiting sees it even
+            // if the rotation below fails.
+            self.sync
+                .borrow()
+                .fsynced
+                .fetch_max(self.offset(), Ordering::AcqRel);
+            self.fsynced.notify_waiters();
+        }
+        let old = files.manifest.borrow().clone();
+        let seq = old.seq + 1;
+        let rewritten = Manifest::rewritten(&files.name, seq, true);
+        let old_paths = old.paths(&files.dir);
+        check_unnamed(&rewritten, &files.dir, &old_paths)?;
+        let mut kept = old.clone();
+        kept.incrs.push(incr_file(&files.name, seq));
+        kept.seq = seq;
+        let incr = self.create_incr(files, &incr_file(&files.name, seq).name)?;
+        // The new file's name is durable before the manifest names it, so
+        // a crash never leaves a manifest naming a missing file.
+        sync_dir(&files.dir)?;
+        // The manifest goes through a temporary file, so a crash leaves
+        // the old one or this one, and both name every write so far.
+        let manifest_name = format!("{}.manifest", files.name);
+        write_durably(&files.dir, &manifest_name, kept.encode().as_bytes())?;
+        // Until the rename is durable, a crash may bring back the old
+        // manifest, which does not name the new file: writes stay in the
+        // old one, which both name. The new file stays named, empty, so
+        // its name is never taken again, and the next rewrite or restart
+        // removes it.
+        files.manifest.replace(kept);
+        sync_dir(&files.dir)?;
+        self.switch_to(incr);
+        self.rewriting.set(true);
+        self.rewrite_cancelled.store(false, Ordering::Relaxed);
+        // With `appendfsync no`, the fsync above may have moved the offset.
+        self.fsynced.notify_waiters();
+        Ok(AofRestart {
+            snapshot,
+            dir: files.dir.clone(),
+            name: files.name.clone(),
+            manifest: rewritten,
+            old: old_paths,
+            hold: self.restart_hold.clone(),
+            cancelled: Arc::clone(&self.rewrite_cancelled),
+        })
+    }
+
+    /// Create the incr file `name` and its fsync thread, which counts it
+    /// fsynced up to the offset of now, for [`switch_to`](Self::switch_to).
+    fn create_incr(
+        &self,
+        files: &AofFiles,
+        name: &str,
+    ) -> Result<(Box<dyn AofSink>, Arc<FileSync>)> {
+        let file = File::create(files.dir.join(name))?;
+        let sync = FileSync::at(self.offset());
+        let sync = start_fsync_thread(&file, self.fsync, sync, &self.fsynced)?;
+        let sink = match &self.restart_sink {
+            Some(make) => make(file),
+            None => Box::new(file),
+        };
+        Ok((sink, sync))
+    }
+
+    /// Write to the incr file [`create_incr`](Self::create_incr) made
+    /// from now on.
+    fn switch_to(&self, (sink, sync): (Box<dyn AofSink>, Arc<FileSync>)) {
+        // The new incr file starts with a `SELECT`, as Redis forces one
+        // after a rewrite starts.
+        self.selected.set(None);
+        *self.file.borrow_mut() = sink;
+        *self.sync.borrow_mut() = sync;
+        self.incr_size.set(0);
+    }
+
+    /// The size of the files the manifest names, and what it was after
+    /// the last rewrite or at startup, as Redis' `aof_current_size` and
+    /// `aof_rewrite_base_size`.
+    #[must_use]
+    pub fn sizes(&self) -> (u64, u64) {
+        (self.size.get(), self.base_size.get())
+    }
+
+    /// How many bytes are appended and not yet written, as Redis'
+    /// `aof_buffer_length`.
+    #[must_use]
+    pub fn buffer_len(&self) -> usize {
+        self.pending.borrow().len()
+    }
+
+    /// Whether the last write failed and writes still fail, as Redis'
+    /// `aof_last_write_status`.
+    #[must_use]
+    pub fn write_failing(&self) -> bool {
+        self.error.borrow().is_some()
+    }
+
+    /// End the restart [`begin_restart`](Self::begin_restart) or rewrite
+    /// [`begin_rewrite`](Self::begin_rewrite) began: on success, follow
+    /// the manifest [`AofRestart::run`] wrote. When a restart fails, the
+    /// manifest still names the old files, and the commands appended
     /// since went only to the new incr file, which the next restart
-    /// replaces.
+    /// replaces. When a rewrite fails, the manifest names the new incr
+    /// file after the old ones, which the next rewrite replaces.
     ///
     /// If the worker could not fsync the directory after the manifest's
     /// rename, the old files stay, and the fsync is retried, with writes
     /// failing as they do while the AOF cannot be written, until it works.
     pub(crate) fn finish_restart(&self, restarted: &Result<RestartedAof>) {
         self.restarting.set(false);
+        if self.rewriting.replace(false) {
+            self.rewritten.notify_waiters();
+        }
         let (Some(files), Ok(restarted)) = (&self.files, restarted) else {
             return;
         };
         files.manifest.replace(restarted.manifest.clone());
+        self.size.set(restarted.base_len + self.incr_size.get());
+        self.base_size.set(self.size.get());
         // Until the rename is durable, a crash may bring the old manifest
         // back, so the new files stay unsafe until `finish_rename`.
         if restarted.unsynced.is_none() {
@@ -394,11 +659,31 @@ impl AofWriter {
         }
     }
 
-    /// Whether a restart has begun and not finished, for
-    /// `aof_rewrite_in_progress` in `INFO`.
+    /// Whether a restart has begun and not finished.
     #[must_use]
     pub fn restarting(&self) -> bool {
         self.restarting.get()
+    }
+
+    /// Whether a rewrite has begun and not finished.
+    #[must_use]
+    pub fn rewriting(&self) -> bool {
+        self.rewriting.get()
+    }
+
+    /// Complete once no rewrite runs, so a restart may begin.
+    pub async fn until_rewritten(&self) {
+        loop {
+            // Registered before the check, so a rewrite that ends right
+            // after it still wakes this.
+            let notified = self.rewritten.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.rewriting.get() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// This writer, with each restart waiting off the command thread until
@@ -469,8 +754,14 @@ impl AofWriter {
             files: None,
             stale: RefCell::default(),
             restarting: Cell::new(false),
+            rewriting: Cell::new(false),
+            rewritten: Notify::default(),
+            rewrite_cancelled: Arc::default(),
             restart_hold: None,
             restart_sink: None,
+            size: Cell::new(0),
+            base_size: Cell::new(0),
+            incr_size: Cell::new(0),
         }
     }
 
@@ -513,9 +804,11 @@ impl AofWriter {
 
     /// The replication offset the AOF is fsynced up to, as Redis'
     /// `fsynced_reploff`, for `WAITAOF` and a replica's `FACK`. With
-    /// `appendfsync no` only a restart moves it, to the offset of its
-    /// base, which it fsyncs, as Redis' rewrite does. It is 0 while a
-    /// restart has not succeeded, as Redis' is during its rewrite.
+    /// `appendfsync no` only a restart or rewrite moves it: a restart to
+    /// the offset of its base, which it fsyncs, and a rewrite to the
+    /// offset it began at, fsyncing the old incr file, as Redis' rewrite
+    /// does. It is 0 while a restart has not succeeded, as Redis' is
+    /// during its rewrite.
     #[must_use]
     pub fn fsynced_offset(&self) -> usize {
         if self.unsafe_base.get() {
@@ -623,6 +916,9 @@ impl AofWriter {
         let mut file = self.file.borrow_mut();
         let (written, result) = write_from(&mut **file, &pending);
         pending.drain(..written);
+        let bytes = written as u64;
+        self.size.set(self.size.get() + bytes);
+        self.incr_size.set(self.incr_size.get() + bytes);
         if pending.is_empty() && pending.capacity() > REUSE_MAX {
             // As Redis frees a large `aof_buf`: one large batch must not
             // keep its memory for good.
@@ -754,6 +1050,9 @@ pub(crate) struct AofRestart {
     /// durable.
     old: Vec<PathBuf>,
     hold: Option<Arc<Mutex<()>>>,
+    /// Set to stop a rewrite before it names its files, as Redis kills its
+    /// rewrite child.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl AofRestart {
@@ -779,35 +1078,140 @@ impl AofRestart {
             manifest,
             old,
             hold: _,
+            cancelled,
         } = self;
-        let rdb = snapshot.into_rdb(&AtomicBool::new(false))?;
-        let base = manifest.base.as_deref().unwrap_or_default();
+        let rdb = snapshot.into_rdb(&cancelled).map_err(|e| {
+            if cancelled.load(Ordering::Relaxed) {
+                RewriteCancelled.into()
+            } else {
+                e
+            }
+        })?;
+        let base = manifest.base.as_ref().map_or("", |base| &base.name);
         write_durably(&dir, base, &rdb)?;
-        sync_dir(&dir)?;
-        write_durably(
-            &dir,
-            &format!("{name}.manifest"),
-            manifest.encode().as_bytes(),
-        )?;
+        let named = sync_dir(&dir).map_err(anyhow::Error::from).and_then(|()| {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(RewriteCancelled.into());
+            }
+            Ok(write_durably(
+                &dir,
+                &format!("{name}.manifest"),
+                manifest.encode().as_bytes(),
+            )?)
+        });
+        if let Err(e) = named {
+            // Named by no manifest, and never taken again.
+            let _ = fs::remove_file(dir.join(base));
+            return Err(e);
+        }
         // The manifest names the new files from here, so the restart has
         // succeeded even if the rename is not durable yet.
         let unsynced = match sync_dir(&dir) {
             Ok(()) => {
-                for path in &old {
-                    if let Err(e) = fs::remove_file(path) {
-                        eprintln!("Cannot remove the old AOF file {}: {e}", path.display());
-                    }
-                }
+                remove_old(&old);
                 None
             }
             Err(e) => Some((strerror(&e), old)),
         };
-        Ok(RestartedAof { manifest, unsynced })
+        Ok(RestartedAof {
+            manifest,
+            unsynced,
+            base_len: rdb.len() as u64,
+        })
     }
 }
 
+/// Rewrite the AOF in `dir`/`appenddirname` from `snapshot` while no
+/// writer appends to it, as Redis' `BGREWRITEAOF` with `appendonly no`:
+/// the snapshot becomes a new base, which the manifest names alone, and
+/// the files it named before are removed. A server started later with
+/// the AOF on loads it and appends to a new incr file. It blocks on the
+/// disk, so run it off the command thread.
+///
+/// # Errors
+/// Returns an error if the files cannot be written, or an existing
+/// manifest is malformed; the manifest then names what it did before.
+pub(crate) fn rewrite_without_aof(
+    dir: &Path,
+    appenddirname: &str,
+    appendfilename: &str,
+    snapshot: Snapshot,
+) -> Result<RestartedAof> {
+    let aof_dir = dir.join(appenddirname);
+    if !aof_dir.exists() {
+        fs::create_dir_all(&aof_dir)?;
+        sync_dir(dir)?;
+    }
+    let manifest_path = aof_dir.join(format!("{appendfilename}.manifest"));
+    let (seq, old) = if manifest_path.exists() {
+        let old = read_manifest(&manifest_path)?;
+        (old.seq, old.paths(&aof_dir))
+    } else {
+        (0, Vec::new())
+    };
+    let manifest = Manifest::rewritten(appendfilename, seq + 1, false);
+    check_unnamed(&manifest, &aof_dir, &old)?;
+    let mut written = AofRestart {
+        snapshot,
+        dir: aof_dir.clone(),
+        name: appendfilename.to_owned(),
+        manifest,
+        old,
+        hold: None,
+        cancelled: Arc::default(),
+    }
+    .run()?;
+    // No writer retries the directory's fsync later, so the rewrite has
+    // succeeded only once the manifest's rename is durable. Until then,
+    // the old files stay, which a crash may bring back the manifest of.
+    if let Some((_, old)) = written.unsynced.take() {
+        sync_dir(&aof_dir)?;
+        remove_old(&old);
+    }
+    Ok(written)
+}
+
+/// Fail if `old`, the files the current manifest names, include one of
+/// those `new` names, as when a manifest edited by hand took a name of a
+/// later sequence number: rewriting it would truncate a file still named,
+/// then remove it with the old files.
+fn check_unnamed(new: &Manifest, dir: &Path, old: &[PathBuf]) -> Result<()> {
+    if let Some(path) = new.paths(dir).iter().find(|path| old.contains(path)) {
+        bail!(
+            "the AOF manifest already names {}, which the rewrite would take",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Remove the files a rewrite replaced, logging any that cannot be.
+fn remove_old(old: &[PathBuf]) {
+    for path in old {
+        if let Err(e) = fs::remove_file(path) {
+            eprintln!("Cannot remove the old AOF file {}: {e}", path.display());
+        }
+    }
+}
+
+/// The error of a rewrite stopped by
+/// [`AofWriter::cancel_rewrite`], which counts as neither success nor
+/// failure. An error the rewrite met before it saw the cancel is not one.
+#[derive(Debug)]
+pub(crate) struct RewriteCancelled;
+
+impl fmt::Display for RewriteCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the AOF rewrite was cancelled")
+    }
+}
+
+impl std::error::Error for RewriteCancelled {}
+
 /// What an [`AofRestart`] wrote, for [`AofWriter::finish_restart`].
 pub(crate) struct RestartedAof {
+    /// The bytes of the new base.
+    base_len: u64,
     manifest: Manifest,
     /// Why the directory could not be fsynced after the manifest's
     /// rename, if it could not, and the old files kept until it is.
@@ -853,7 +1257,9 @@ fn fsync_every_second(file: &File, sync: &Weak<FileSync>, fsynced: &Notify) {
             let written = sync.written.load(Ordering::Relaxed);
             match file.sync_data() {
                 Ok(()) => {
-                    sync.fsynced.store(written, Ordering::Release);
+                    // Never backward, as a rewrite may have counted a later
+                    // offset meanwhile (see `AofWriter::begin_rewrite`).
+                    sync.fsynced.fetch_max(written, Ordering::AcqRel);
                     fsynced.notify_waiters();
                 }
                 Err(e) => {
@@ -890,10 +1296,39 @@ fn start_fsync_thread(
 /// it. The rename itself is durable once [`sync_dir`] runs.
 fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
     let temp = dir.join(format!("temp-{name}"));
-    let mut file = File::create(&temp)?;
-    file.write_all(contents)?;
+    let result = File::create(&temp).and_then(|mut file| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temp, dir.join(name))
+    });
+    // As Redis removes its temporary file after a failed rewrite.
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Settle the incr file at `path`, of `len` bytes, the first `valid` of
+/// which hold whole commands, before writes go to a later file: cut a
+/// torn command, which is allowed only if every later file, of `later`
+/// bytes each, is empty, then fsync it, even if this setup cut nothing,
+/// since an earlier one may have cut torn bytes, then stopped before its
+/// fsync, and a power loss could bring them back in front of the later
+/// writes.
+fn settle_earlier_incr(path: &Path, valid: u64, len: u64, later: &[u64]) -> Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    if valid < len {
+        if later.iter().any(|&len| len > 0) {
+            bail!(
+                "the AOF file {} is truncated, though it is not the last",
+                path.display()
+            );
+        }
+        eprintln!("Truncating {} from {len} to {valid} bytes", path.display());
+        file.set_len(valid)?;
+    }
     file.sync_all()?;
-    fs::rename(&temp, dir.join(name))
+    Ok(())
 }
 
 /// Fsync `dir`, so the files created and renamed in it last.
@@ -901,30 +1336,86 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-/// Read the base and active incr entries of a manifest, from Redis'
-/// `file <name> seq <n> type <b|i>` lines.
+/// Read the base and incr entries of a manifest, from Redis'
+/// `file <name> seq <n> type <b|i|h>` lines, keeping the incr files in
+/// order. As Redis' `aofLoadManifestFromFile`, each line is key/value
+/// pairs in any order, unknown keys are ignored, and a line missing a key,
+/// with a sequence number that is zero or does not parse, with an unknown
+/// type, or naming a second base is an error. So is a name that is a path
+/// rather than a file name, as Redis' `pathIsBaseName` checks, since files
+/// a rewrite replaces are removed, a file named twice, which would be
+/// loaded twice, and a name the manifest itself or a temporary file of
+/// [`write_durably`] takes, which writing would truncate.
+/// Comment lines (`#`) and blank lines are skipped. A history file (`h`),
+/// one a rewrite replaced, is never loaded, but stays named until the next
+/// rewrite or restart removes it.
 fn read_manifest(manifest_path: &Path) -> Result<Manifest> {
     let contents = fs::read_to_string(manifest_path)?;
-    let (mut base, mut incr, mut seq) = (None, None, 0);
+    let mut manifest = Manifest {
+        base: None,
+        history: Vec::new(),
+        incrs: Vec::new(),
+        seq: 0,
+    };
+    let mut names = HashSet::new();
     for line in contents.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 6 || tokens[0] != "file" || tokens[4] != "type" {
+        if tokens.is_empty() || tokens[0].starts_with('#') {
             continue;
         }
-        let name = Some(tokens[1].to_string());
-        match tokens[5] {
-            "b" => base = name,
-            "i" if incr.is_none() => incr = name,
-            _ => {}
+        if tokens.len() < 6 || !tokens.len().is_multiple_of(2) {
+            bail!("invalid AOF manifest line: {line}")
         }
-        if tokens[2] == "seq" {
-            seq = seq.max(tokens[3].parse().unwrap_or(0));
+        let (mut name, mut seq, mut kind) = (None, None, None);
+        for pair in tokens.chunks(2) {
+            match pair[0] {
+                "file" => name = Some(pair[1]),
+                "seq" => seq = Some(pair[1]),
+                "type" => kind = Some(pair[1]),
+                _ => {}
+            }
         }
+        let (Some(name), Some(Ok(seq)), Some(kind)) = (name, seq.map(str::parse), kind) else {
+            bail!("invalid AOF manifest line: {line}")
+        };
+        if seq == 0 {
+            bail!("invalid AOF manifest line: {line}")
+        }
+        // A single plain component, so joining it onto the directory stays
+        // inside it on every platform, as a Windows drive prefix would not.
+        let mut parts = Path::new(name).components();
+        let plain = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(part)), None) if part == name
+        );
+        if !plain || name.contains(['/', '\\']) {
+            bail!("an AOF manifest file name can't be a path, just a file name: {line}")
+        }
+        if !names.insert(name) {
+            bail!("the AOF manifest names a file twice: {line}")
+        }
+        if name.starts_with("temp-") || manifest_path.file_name() == Some(name.as_ref()) {
+            bail!("the AOF manifest names a file of its own or a temporary file: {line}")
+        }
+        let file = AofFile {
+            name: name.to_string(),
+            seq,
+        };
+        match kind {
+            "b" if manifest.base.is_some() => {
+                bail!("found duplicate base file information in manifest line: {line}")
+            }
+            "b" => manifest.base = Some(file),
+            "h" => manifest.history.push(file),
+            "i" => manifest.incrs.push(file),
+            _ => bail!("unknown AOF file type in manifest line: {line}"),
+        }
+        manifest.seq = manifest.seq.max(seq);
     }
-    let Some(incr) = incr else {
+    if manifest.base.is_none() && manifest.incrs.is_empty() {
         bail!("no active incremental entry in manifest")
-    };
-    Ok(Manifest { base, incr, seq })
+    }
+    Ok(manifest)
 }
 
 /// Read every command in the incr file, and the length of the bytes that
@@ -1071,7 +1562,11 @@ mod tests {
             "Input/output error".to_owned(),
             vec![dir.path().join("gone")],
         ));
-        writer.finish_restart(&Ok(RestartedAof { manifest, unsynced }));
+        writer.finish_restart(&Ok(RestartedAof {
+            manifest,
+            unsynced,
+            base_len: 0,
+        }));
         assert_eq!(writer.fsynced_offset(), 0);
 
         offset.set(20);
@@ -1099,6 +1594,7 @@ mod tests {
         writer.finish_restart(&Ok(RestartedAof {
             manifest: first.manifest.clone(),
             unsynced,
+            base_len: 0,
         }));
         drop(first);
         let second = writer
@@ -1153,6 +1649,7 @@ mod tests {
         writer.finish_restart(&Ok(RestartedAof {
             manifest: first.manifest.clone(),
             unsynced,
+            base_len: 0,
         }));
         drop(first);
         let _second = writer
@@ -1165,6 +1662,258 @@ mod tests {
 
         fs::rename(parent.path().join("moved"), &dir).unwrap();
         assert!(writer.check().is_ok());
+    }
+
+    /// While an earlier restart's rename is not durable, a rewrite does
+    /// not begin, so the old files a crash may bring back are kept, and
+    /// writes stay refused, until the directory fsync works.
+    #[test]
+    fn a_rewrite_waits_until_an_earlier_rename_is_durable() {
+        let parent = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(parent.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        writer.track_offset(|| 10);
+        let restart = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        let unsynced = Some((
+            "Input/output error".to_owned(),
+            vec![parent.path().join("gone")],
+        ));
+        writer.finish_restart(&Ok(RestartedAof {
+            manifest: restart.manifest.clone(),
+            unsynced,
+            base_len: 0,
+        }));
+        drop(restart);
+        let manifest = writer.files.as_ref().unwrap().manifest.borrow().clone();
+        // The directory fsync keeps failing: the directory is gone.
+        let dir = parent.path().join("appendonlydir");
+        fs::rename(&dir, parent.path().join("moved")).unwrap();
+        assert!(writer
+            .begin_rewrite(Databases::default().snapshot())
+            .is_err());
+        assert!(!writer.restarting());
+        assert!(writer.check().is_err());
+        assert_eq!(writer.fsynced_offset(), 0);
+        assert_eq!(*writer.files.as_ref().unwrap().manifest.borrow(), manifest);
+
+        fs::rename(parent.path().join("moved"), &dir).unwrap();
+        let rewrite = writer
+            .begin_rewrite(Databases::default().snapshot())
+            .unwrap();
+        assert!(writer.check().is_ok());
+        assert_eq!(writer.fsynced_offset(), 10);
+        assert_eq!(rewrite.manifest, Manifest::rewritten("a.aof", 3, true));
+    }
+
+    /// After a restart failed, the manifest names the files of a dataset
+    /// a full resync replaced, so a rewrite must not keep them.
+    #[test]
+    fn a_rewrite_does_not_follow_a_failed_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        let restart = writer
+            .begin_restart(Databases::default().snapshot())
+            .unwrap();
+        drop(restart);
+        writer.finish_restart(&Err(anyhow::anyhow!("the base could not be written")));
+        assert!(writer
+            .begin_rewrite(Databases::default().snapshot())
+            .is_err());
+        assert!(!writer.restarting());
+    }
+
+    /// A rewrite's new incr file counts as fsynced up to the offset it
+    /// began at, as everything before is fsynced to the old one, and its
+    /// own writes count as the old file's did.
+    #[test]
+    fn a_rewrite_keeps_counting_fsynced_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::No).unwrap();
+        let offset = Rc::new(Cell::new(0));
+        let source = Rc::clone(&offset);
+        writer.track_offset(move || source.get());
+        offset.set(25);
+        writer.append_in(0, b"*1\r\n$4\r\nPING\r\n");
+        // With `no`, nothing is fsynced until the rewrite fsyncs it.
+        assert_eq!(writer.fsynced_offset(), 0);
+        let rewrite = writer
+            .begin_rewrite(Databases::default().snapshot())
+            .unwrap();
+        assert!(writer.is_written(writer.appended()));
+        assert_eq!(writer.fsynced_offset(), 25);
+        assert_eq!(
+            fs::read(dir.path().join("appendonlydir/a.aof.1.incr.aof")).unwrap(),
+            b"*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n*1\r\n$4\r\nPING\r\n"
+        );
+        let written = rewrite.run();
+        writer.finish_restart(&written);
+        assert_eq!(writer.fsynced_offset(), 25);
+    }
+
+    /// History files Redis' manifest names stay named, never loaded,
+    /// until a rewrite removes them with the files it replaces.
+    #[test]
+    fn a_rewrite_removes_history_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let aof_dir = dir.path().join("appendonlydir");
+        fs::create_dir_all(&aof_dir).unwrap();
+        fs::write(aof_dir.join("a.aof.1.incr.aof"), b"*1\r\n$4\r\nPING\r\n").unwrap();
+        fs::write(aof_dir.join("a.aof.2.incr.aof"), b"").unwrap();
+        fs::write(
+            aof_dir.join("a.aof.manifest"),
+            "file a.aof.1.incr.aof seq 1 type h\nfile a.aof.2.incr.aof seq 2 type i\n",
+        )
+        .unwrap();
+        let (writer, commands) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        assert_eq!(commands.len(), 0);
+        let rewrite = writer
+            .begin_rewrite(Databases::default().snapshot())
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(aof_dir.join("a.aof.manifest")).unwrap(),
+            "file a.aof.1.incr.aof seq 1 type h\nfile a.aof.2.incr.aof seq 2 type i\n\
+             file a.aof.3.incr.aof seq 3 type i\n"
+        );
+        let written = rewrite.run();
+        writer.finish_restart(&written);
+        assert!(written.is_ok());
+        assert!(!aof_dir.join("a.aof.1.incr.aof").exists());
+        assert!(!aof_dir.join("a.aof.2.incr.aof").exists());
+    }
+
+    /// As Redis, a manifest line missing a key, with a sequence number
+    /// that is zero or does not parse, with an unknown type, naming a
+    /// second base, naming a path, naming a file twice, or naming the
+    /// manifest or a temporary file is rejected, while one with its keys in
+    /// another order loads.
+    #[test]
+    fn setup_errors_on_a_malformed_manifest_line() {
+        for (contents, valid) in [
+            ("file a.aof.1.incr.aof seq x type i\n", false),
+            ("file a.aof.1.incr.aof type i seq\n", false),
+            ("file a.aof.1.incr.aof seq 1 kind i\n", false),
+            ("file a.aof.1.incr.aof seq 1 type z\n", false),
+            ("file a.aof.1.incr.aof seq 0 type i\n", false),
+            ("file ../a.aof.1.incr.aof seq 1 type i\n", false),
+            ("file /tmp/a.aof.1.incr.aof seq 1 type i\n", false),
+            ("file .. seq 1 type i\n", false),
+            ("file temp-a.aof.manifest seq 1 type i\n", false),
+            ("file temp-a.aof.2.base.rdb seq 1 type i\n", false),
+            ("file a.aof.manifest seq 1 type i\n", false),
+            (
+                "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.1.incr.aof seq 2 type i\n",
+                false,
+            ),
+            (
+                "file a.aof.1.base.rdb seq 1 type b\nfile a.aof.2.base.rdb seq 2 type b\n",
+                false,
+            ),
+            (
+                "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.1.base.rdb\n",
+                false,
+            ),
+            (
+                "# comment\n\ntype i seq 1 file a.aof.1.incr.aof extra 0\n",
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let aof_dir = dir.path().join("appendonlydir");
+            fs::create_dir_all(&aof_dir).unwrap();
+            fs::write(aof_dir.join("a.aof.manifest"), contents).unwrap();
+            let loaded = AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::No);
+            assert_eq!(loaded.is_ok(), valid, "{contents:?}");
+        }
+    }
+
+    /// A rewrite refuses to take the name of a file the manifest names,
+    /// which it would truncate, then remove with the old files.
+    #[test]
+    fn a_rewrite_takes_no_name_the_manifest_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let aof_dir = dir.path().join("appendonlydir");
+        fs::create_dir_all(&aof_dir).unwrap();
+        fs::write(aof_dir.join("a.aof.2.incr.aof"), b"*1\r\n$4\r\nPING\r\n").unwrap();
+        fs::write(
+            aof_dir.join("a.aof.manifest"),
+            "file a.aof.2.incr.aof seq 1 type i\n",
+        )
+        .unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        assert!(writer
+            .begin_rewrite(Databases::default().snapshot())
+            .is_err());
+        assert!(!writer.rewriting());
+        assert_eq!(
+            fs::read(aof_dir.join("a.aof.2.incr.aof")).unwrap(),
+            b"*1\r\n$4\r\nPING\r\n"
+        );
+        drop(writer);
+        // With the AOF off, a rewrite takes a base name alone.
+        fs::write(
+            aof_dir.join("a.aof.manifest"),
+            "file a.aof.2.base.rdb seq 1 type i\n",
+        )
+        .unwrap();
+        let snapshot = Databases::default().snapshot();
+        assert!(rewrite_without_aof(dir.path(), "appendonlydir", "a.aof", snapshot).is_err());
+    }
+
+    /// A name with a drive prefix would join onto another directory.
+    #[cfg(windows)]
+    #[test]
+    fn setup_errors_on_a_manifest_name_with_a_drive_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let aof_dir = dir.path().join("appendonlydir");
+        fs::create_dir_all(&aof_dir).unwrap();
+        fs::write(
+            aof_dir.join("a.aof.manifest"),
+            "file C:a.aof.1.incr.aof seq 1 type i\n",
+        )
+        .unwrap();
+        let Err(e) = read_manifest(&aof_dir.join("a.aof.manifest")) else {
+            panic!("a name with a drive prefix loaded");
+        };
+        assert!(e.to_string().contains("can't be a path"), "{e}");
+    }
+
+    /// A cancelled rewrite names nothing and leaves no base behind: the
+    /// manifest keeps naming the new incr file after the old one.
+    #[test]
+    fn a_cancelled_rewrite_names_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (writer, _) =
+            AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::Always).unwrap();
+        assert!(!writer.cancel_rewrite());
+        let rewrite = writer
+            .begin_rewrite(Databases::default().snapshot())
+            .unwrap();
+        assert!(writer.cancel_rewrite());
+        let written = rewrite.run();
+        assert!(written
+            .as_ref()
+            .is_err_and(anyhow::Error::is::<RewriteCancelled>));
+        writer.finish_restart(&written);
+        assert!(!writer.rewriting());
+        let aof_dir = dir.path().join("appendonlydir");
+        assert_eq!(
+            fs::read_to_string(aof_dir.join("a.aof.manifest")).unwrap(),
+            "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.2.incr.aof seq 2 type i\n"
+        );
+        assert!(!aof_dir.join("a.aof.2.base.rdb").exists());
+        // The next rewrite runs to the end.
+        let rewrite = writer
+            .begin_rewrite(Databases::default().snapshot())
+            .unwrap();
+        let written = rewrite.run();
+        writer.finish_restart(&written);
+        assert!(written.is_ok());
     }
 
     #[test]

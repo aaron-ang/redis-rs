@@ -17,6 +17,7 @@ pub enum Command {
     Acl,
     Append,
     Auth,
+    BgRewriteAof,
     BLPop,
     Client,
     #[strum(serialize = "COMMAND")]
