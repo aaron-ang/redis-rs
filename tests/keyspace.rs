@@ -156,6 +156,14 @@ async fn rename_and_copy_keep_the_ttl() {
     assert_eq!(c.call(&["COPY", "f", "h"]).await, int(0));
     assert_eq!(c.call(&["RENAMENX", "e", "g"]).await, int(1));
     assert_eq!(c.call(&["COPY", "g", "f"]).await, int(1));
+
+    // The expiry a key takes along still ends it. Long enough that the
+    // copy and rename run first, and checked only after the wait.
+    assert_eq!(c.call(&["SET", "x", "1", "PX", "1000"]).await, ok());
+    assert_eq!(c.call(&["COPY", "x", "z"]).await, int(1));
+    assert_eq!(c.call(&["RENAME", "x", "y"]).await, ok());
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(c.call(&["EXISTS", "y", "z"]).await, int(0));
     c.finish().await;
 }
 
