@@ -260,8 +260,8 @@ pub(super) fn cron(config: &Config) {
     }
 }
 
-/// The `aof_*` fields of `INFO`'s persistence section, as Redis gives
-/// them, each after a line break. Those of the AOF's size follow only
+/// The `aof_*` fields of Redis' `INFO` persistence section, each after a
+/// line break, for the one block `INFO` gives here. Those of the AOF's size follow only
 /// with the AOF on.
 pub(super) fn info(config: &Config) -> String {
     let rewrites = &config.aof_rewrites;

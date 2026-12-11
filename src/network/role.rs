@@ -204,7 +204,9 @@ pub(super) fn restart_stale_aof(config: &Config) {
     let Some(aof) = &config.aof else {
         return;
     };
-    if !role.is_leader() || !role.aof_stale.get() || aof.restarting() {
+    // A rewrite running ends first: its worker would replace the
+    // restart's manifest.
+    if !role.is_leader() || !role.aof_stale.get() || aof.restarting() || aof.rewriting() {
         return;
     }
     let snapshot = config.dbs.snapshot();

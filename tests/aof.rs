@@ -511,6 +511,21 @@ fn setup_errors_on_a_torn_or_missing_incr_file_before_the_last() {
     )
     .is_err());
 
+    // So may one followed only by empty files, as when a rewrite named
+    // its new incr file but could not make the name durable, and writes
+    // stayed in the old one: its tail is cut.
+    let ping_torn = [ping, torn].concat();
+    let (tmp, names) = setup_with_incrs(
+        "",
+        &[
+            ("appendonly.aof.1.incr.aof", &ping_torn),
+            ("appendonly.aof.2.incr.aof", b""),
+        ],
+    );
+    assert_eq!(names.unwrap(), [b"PING".to_vec()]);
+    let first = fs::read(tmp.path().join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap();
+    assert_eq!(first, ping);
+
     // The last may be torn: its tail is cut.
     let (_tmp, names) = setup_with_incrs(
         "",

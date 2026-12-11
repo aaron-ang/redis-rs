@@ -193,6 +193,13 @@ impl Follower {
         };
         let mut restart = None;
         if let Some(replid) = resynced {
+            // A rewrite that began before the snapshot came ends first, as
+            // its worker would replace the restart's manifest. The AOF is
+            // stale meanwhile, so no other begins. The leader's stream
+            // waits unread, so the snapshot is still the dataset.
+            if let Some(aof) = &self.aof {
+                aof.until_rewritten().await;
+            }
             match self.begin_aof_restart()? {
                 Some(files) => restart = Some((replid, files)),
                 None => self.role.set_psync_replid(Some(replid)),

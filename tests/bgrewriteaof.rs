@@ -465,3 +465,68 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
     sleep(Duration::from_millis(300)).await;
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "1");
 }
+
+/// A full resync that lands while the replica's rewrite runs waits for
+/// it, then restarts the AOF from the new dataset, so the rewrite of the
+/// old dataset never replaces the restart's manifest.
+#[tokio::test]
+// The lock is what holds up the rewrite and the restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_full_resync_during_a_rewrite_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = common::start_server(None);
+    let mut first_leader = Client::connect(first).await;
+    assert_eq!(first_leader.call(&["SET", "old", "1"]).await, simple("OK"));
+    let second = common::start_server(None);
+    let mut second_leader = Client::connect(second).await;
+    assert_eq!(second_leader.call(&["SET", "new", "2"]).await, simple("OK"));
+    let hold = Arc::new(Mutex::new(()));
+    let port = common::start_replica_with_aof_restart_held(
+        first,
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let mut replica = Client::connect(port).await;
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
+
+    let rewrite_held = hold.lock().unwrap();
+    assert_eq!(replica.call(&["BGREWRITEAOF"]).await, simple(STARTED));
+    let second_port = second.to_string();
+    assert_eq!(
+        replica
+            .call(&["REPLICAOF", "127.0.0.1", &second_port])
+            .await,
+        simple("OK")
+    );
+    // The snapshot is loaded, but the link stays down until the AOF
+    // restarts from it, after the rewrite.
+    for _ in 0..250 {
+        if replica.call(&["GET", "new"]).await == bulk("2") {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(replica.call(&["GET", "new"]).await, bulk("2"));
+    assert_eq!(info_field(&mut replica, "master_link_status").await, "down");
+    drop(rewrite_held);
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
+    assert_eq!(
+        info_field(&mut replica, "aof_last_bgrewrite_status").await,
+        "ok"
+    );
+    assert_eq!(
+        second_leader.call(&["SET", "streamed", "3"]).await,
+        simple("OK")
+    );
+    assert_eq!(second_leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    // One full resync, not one more after the restart failed.
+    assert_eq!(info_field(&mut second_leader, "rdb_saves").await, "1");
+
+    let copy = copy_aof(dir.path());
+    let mut loaded = load(copy.path().to_owned()).await;
+    assert_eq!(loaded.call(&["GET", "old"]).await, Value::Null);
+    assert_eq!(loaded.call(&["GET", "new"]).await, bulk("2"));
+    assert_eq!(loaded.call(&["GET", "streamed"]).await, bulk("3"));
+}
