@@ -151,6 +151,13 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     for client in config.clients.all() {
         client.unblock(Unblock::RoleChange);
     }
+    // A `BLPOP` served before this has taken its element, as Redis replied
+    // at once. If its client is gone before it runs, the element stays
+    // popped: the replicas and the AOF have the pop, and the new leader
+    // never had the element.
+    for store in config.dbs.iter() {
+        store.end_returns();
+    }
     follow(config, host.to_owned(), port);
     true
 }

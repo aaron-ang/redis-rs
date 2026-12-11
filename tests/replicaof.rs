@@ -545,6 +545,68 @@ async fn blocked_clients_are_unblocked_when_a_leader_becomes_a_replica() {
     server.finish().await;
 }
 
+/// A `BLPOP` served by a push that runs just before `REPLICAOF` has been
+/// handed its element, as Redis replies at once: the unblock that the
+/// demotion sends does not take it from the client.
+#[tokio::test]
+async fn a_blpop_served_before_demotion_keeps_its_element() {
+    // A leader that never answers, so no resync replaces the dataset.
+    let leader = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port().to_string();
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    let mut waiter = Client::connect(port).await;
+    let id = waiter.id().await;
+    waiter.send(&["BLPOP", "list", "0"]).await;
+    server.wait_until_blocked(id).await;
+
+    // One read: the push serves the waiter, and the demotion runs before
+    // the waiter's task does.
+    server
+        .send_many(&[
+            &["LPUSH", "list", "a"],
+            &["REPLICAOF", "127.0.0.1", &leader_port],
+        ])
+        .await;
+    assert_eq!(server.replies(2).await, vec![int(1), ok()]);
+    assert_eq!(waiter.reply().await, array(vec![bulk("list"), bulk("a")]));
+    assert_eq!(server.call(&["LLEN", "list"]).await, int(0));
+    waiter.finish().await;
+    server.finish().await;
+}
+
+/// A `BLPOP` served just before `REPLICAOF`, whose client is killed
+/// before it runs, has still taken its element, as Redis served it at
+/// once: the demoted server does not put the element back, which its new
+/// leader never had.
+#[tokio::test]
+async fn a_blpop_served_before_demotion_and_killed_does_not_put_back() {
+    let leader = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port().to_string();
+    let port = common::start_server(None);
+    let mut server = Client::connect(port).await;
+    let mut waiter = Client::connect(port).await;
+    let id = waiter.id().await;
+    waiter.send(&["BLPOP", "list", "0"]).await;
+    server.wait_until_blocked(id).await;
+
+    let id = id.to_string();
+    server
+        .send_many(&[
+            &["LPUSH", "list", "a"],
+            &["REPLICAOF", "127.0.0.1", &leader_port],
+            &["CLIENT", "KILL", "ID", &id],
+        ])
+        .await;
+    assert_eq!(server.replies(3).await, vec![int(1), ok(), int(1)]);
+    // Its task drops the wait, which would put the element back, before
+    // it closes the connection. It sends no reply.
+    let (read, _) = waiter.read_to_close().await;
+    assert_eq!(String::from_utf8_lossy(&read), "");
+    assert_eq!(server.call(&["LLEN", "list"]).await, int(0));
+    server.finish().await;
+}
+
 /// A transaction that writes, queued on a leader that has since become a
 /// replica, is discarded at `EXEC`, as is a write held by a pause.
 #[tokio::test]
