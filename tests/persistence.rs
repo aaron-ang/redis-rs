@@ -650,6 +650,40 @@ async fn role_on_a_replica_without_a_link_has_no_offset() {
     replica.finish().await;
 }
 
+/// ROLE follows `REPLICAOF` at runtime, as in Redis.
+#[tokio::test]
+async fn role_follows_replicaof_at_runtime() {
+    let leader_port = common::start_server(None);
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    assert_eq!(
+        client
+            .call(&["REPLICAOF", "127.0.0.1", &leader_port.to_string()])
+            .await,
+        ok()
+    );
+    wait_for_info(&mut client, "master_link_status", "up").await;
+    let Value::Array(role) = client.call(&["ROLE"]).await else {
+        panic!("ROLE is not an array");
+    };
+    assert_eq!(
+        role[..4],
+        [
+            bulk("slave"),
+            bulk("127.0.0.1"),
+            int(i64::from(leader_port)),
+            bulk("connected"),
+        ]
+    );
+    assert_eq!(client.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    let Value::Array(role) = client.call(&["ROLE"]).await else {
+        panic!("ROLE is not an array");
+    };
+    assert_eq!(role[0], bulk("master"));
+    assert_eq!(role[2], array(vec![]));
+    client.finish().await;
+}
+
 #[tokio::test]
 async fn save_on_a_replica_writes_its_dataset() {
     let dir = tempfile::tempdir().unwrap();

@@ -22,8 +22,7 @@ use super::io_threads::clock;
 use super::persistence::Persistence;
 use super::replication::{silence, ReplicationHub};
 use super::request::Request;
-use super::role::LinkState;
-use super::role::{LeaderLink, Role};
+use super::role::{LeaderLink, LinkState, Role};
 use super::server::{self, StoreCommands};
 
 /// How often to report the offset unprompted. Redis replicas do it every

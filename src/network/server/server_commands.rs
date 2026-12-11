@@ -121,45 +121,41 @@ impl Server {
     }
 
     // ROLE
-    pub(super) fn handle_role(&self) -> Result<Value> {
+    pub(super) fn handle_role(&self) -> Value {
         let hub = &self.config.replication;
         let offset = |offset: usize| Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX));
         let role = &self.config.role;
-        Ok(match (role.leader(), role.link()) {
-            (Some((host, port)), Some(link)) => {
-                let state = link.state.get();
-                // As Redis' `master->reploff`: only with a link.
-                let reploff = if state == LinkState::Connected {
-                    offset(hub.offset())
-                } else {
-                    Value::Integer(-1)
-                };
+        if let (Some((host, port)), Some(link)) = (role.leader(), role.link()) {
+            let state = link.state.get();
+            // As Redis' `master->reploff`: only with a link.
+            let reploff = if state == LinkState::Connected {
+                offset(hub.offset())
+            } else {
+                Value::Integer(-1)
+            };
+            return Value::Array(vec![
+                Value::Bulk("slave".into()),
+                Value::Bulk(host),
+                Value::Integer(port.into()),
+                Value::Bulk(state.name().into()),
+                reploff,
+            ]);
+        }
+        let replicas = hub
+            .online_replicas()
+            .into_iter()
+            .map(|(ip, port, acked)| {
                 Value::Array(vec![
-                    Value::Bulk("slave".into()),
-                    Value::Bulk(host),
-                    Value::Integer(port.into()),
-                    Value::Bulk(state.name().into()),
-                    reploff,
+                    Value::Bulk(ip),
+                    Value::Bulk(port.to_string()),
+                    Value::Bulk(acked.to_string()),
                 ])
-            }
-            _ => {
-                let replicas = hub
-                    .online_replicas()
-                    .into_iter()
-                    .map(|(ip, port, acked)| {
-                        Value::Array(vec![
-                            Value::Bulk(ip),
-                            Value::Bulk(port.to_string()),
-                            Value::Bulk(acked.to_string()),
-                        ])
-                    })
-                    .collect();
-                Value::Array(vec![
-                    Value::Bulk("master".into()),
-                    offset(hub.offset()),
-                    Value::Array(replicas),
-                ])
-            }
-        })
+            })
+            .collect();
+        Value::Array(vec![
+            Value::Bulk("master".into()),
+            offset(hub.offset()),
+            Value::Array(replicas),
+        ])
     }
 }

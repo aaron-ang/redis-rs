@@ -36,6 +36,6 @@ pub use pubsub::PubSub;
 pub use replication::{ReplicaType, ReplicationHub};
 pub use request::Request;
 pub use rewrite::Rewrites;
-pub use role::{start_following, LinkState, Role};
+pub use role::{start_following, Role};
 pub use server::{serve, Server};
 pub use slowlog::SlowLog;

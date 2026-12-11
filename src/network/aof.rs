@@ -135,9 +135,6 @@ pub struct AofWriter {
     /// Set to cancel the rewrite in progress (see
     /// [`cancel_rewrite`](Self::cancel_rewrite)).
     rewrite_cancelled: Arc<AtomicBool>,
-    /// Whether a restart has been tried and has not yet succeeded, so the
-    /// files do not hold the dataset, as Redis' `AOF_WAIT_REWRITE`.
-    unrestarted: Cell<bool>,
     /// Held by a test to hold up every restart until it lets go.
     restart_hold: Option<Arc<Mutex<()>>>,
     /// Makes the sink each restart writes its new incr file through, so
@@ -444,8 +441,6 @@ impl AofWriter {
         let Some(files) = &self.files else {
             bail!("this AOF writes no files, so it cannot start from an RDB");
         };
-        // Until a restart succeeds, even if this one cannot begin.
-        self.unrestarted.set(true);
         // Its worker might still name files of the next sequence number,
         // which another restart would then overwrite. A rewrite's worker
         // would replace this restart's manifest with its own.
@@ -668,7 +663,6 @@ impl AofWriter {
         if !rewrite {
             self.replaced.set(false);
         }
-        self.unrestarted.set(false);
         files.manifest.replace(restarted.manifest.clone());
         self.size.set(restarted.base_len + self.incr_size.get());
         self.base_size.set(self.size.get());
@@ -715,14 +709,6 @@ impl AofWriter {
             }
             notified.await;
         }
-    }
-
-    /// Whether the files do not yet hold the dataset: a restart is under
-    /// way, or the last one failed and the next has not succeeded, as
-    /// Redis' `AOF_WAIT_REWRITE`.
-    #[must_use]
-    pub fn awaiting_restart(&self) -> bool {
-        self.restarting.get() || self.unrestarted.get()
     }
 
     /// This writer, with each restart waiting off the command thread until
@@ -797,7 +783,6 @@ impl AofWriter {
             rewriting: Cell::new(false),
             rewritten: Notify::default(),
             rewrite_cancelled: Arc::default(),
-            unrestarted: Cell::new(false),
             restart_hold: None,
             restart_sink: None,
             size: Cell::new(0),

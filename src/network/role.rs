@@ -126,7 +126,8 @@ impl Role {
         *self.psync_replid.borrow_mut() = replid;
     }
 
-    /// Whether the AOF still holds a dataset a full resync replaced.
+    /// Whether the AOF still holds a dataset that a full resync replaced,
+    /// as Redis' `AOF_WAIT_REWRITE`.
     pub(super) fn aof_stale(&self) -> bool {
         self.aof_stale.get()
     }

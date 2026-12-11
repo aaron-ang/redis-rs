@@ -1206,7 +1206,7 @@ impl Server {
                     }
                     Response::Static(b"+OK\r\n")
                 }
-                Command::Role => self.handle_role()?.into(),
+                Command::Role => self.handle_role().into(),
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Save => self.handle_save()?,
                 Command::Scan => self.handle_scan(args)?.into(),

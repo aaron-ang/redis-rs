@@ -19,7 +19,6 @@ use tokio::{sync::Notify, time::Instant};
 
 use crate::config::Config;
 use crate::data::Databases;
-use crate::network::ReplicaType;
 
 /// How long a `BGSAVE SCHEDULE` waits after a failed `BGSAVE` before it
 /// tries again, as Redis' `CONFIG_BGSAVE_RETRY_DELAY`.
@@ -365,7 +364,7 @@ impl Shutdown {
         // As in Redis, not while a `CLIENT PAUSE` holds writes, which the
         // `GETACK` would be, and not on a replica, whose stream must stay its
         // leader's byte for byte. Its replicas acknowledge on their own.
-        if config.role == ReplicaType::Leader && !config.clients.holds(true) {
+        if config.role.is_leader() && !config.clients.holds(true) {
             hub.request_acks();
         }
         config.clients.pause_for_shutdown(&config.dbs);
@@ -445,7 +444,7 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
     if let Some(aof) = &config.aof {
         // The AOF does not hold the dataset until its restart after a full
         // resync succeeds, as Redis' initial AOF rewrite.
-        if aof.awaiting_restart() {
+        if aof.restarting() || config.role.aof_stale() {
             if !flags.force {
                 bail!("Writing initial AOF, can't exit");
             }
