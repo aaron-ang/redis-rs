@@ -12,6 +12,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::data::{string2ll, Current, Store, Ttl};
+use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
 
 use super::super::args::{arg_str, is_option, Args};
@@ -155,9 +156,10 @@ impl ExpireKind {
 pub(super) enum OptionsFor {
     Set,
     MSetEx,
+    GetEx,
 }
 
-/// The options of `SET` or `MSETEX`, as Redis'
+/// The options of `SET`, `MSETEX` or `GETEX`, as Redis'
 /// `parseExtendedStringArgumentsOrReply` reads them.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct StringOptions<'a> {
@@ -165,6 +167,8 @@ pub(super) struct StringOptions<'a> {
     pub get: bool,
     pub keep_ttl: bool,
     pub expire: Option<(ExpireKind, &'a [u8])>,
+    /// `GETEX`'s `PERSIST`.
+    pub persist: bool,
 }
 
 impl<'a> StringOptions<'a> {
@@ -196,6 +200,7 @@ impl<'a> StringOptions<'a> {
         target: OptionsFor,
     ) -> Option<usize> {
         let set = target == OptionsFor::Set;
+        let getex = target == OptionsFor::GetEx;
         let condition = |condition: Condition<'a>| {
             // Only one kind of condition, but the same one may repeat.
             let free = self.condition.is_none_or(|given| {
@@ -203,11 +208,18 @@ impl<'a> StringOptions<'a> {
             });
             free.then_some(condition)
         };
-        if is_option(word, b"nx") {
+        if getex && is_option(word, b"persist") {
+            if self.expire.is_some() {
+                return None;
+            }
+            self.persist = true;
+            return Some(1);
+        }
+        if !getex && is_option(word, b"nx") {
             self.condition = Some(condition(Condition::Nx)?);
             return Some(1);
         }
-        if is_option(word, b"xx") {
+        if !getex && is_option(word, b"xx") {
             self.condition = Some(condition(Condition::Xx)?);
             return Some(1);
         }
@@ -215,7 +227,7 @@ impl<'a> StringOptions<'a> {
             self.get = true;
             return Some(1);
         }
-        if is_option(word, b"keepttl") {
+        if !getex && is_option(word, b"keepttl") {
             if self.expire.is_some() {
                 return None;
             }
@@ -232,7 +244,9 @@ impl<'a> StringOptions<'a> {
         .find(|(name, _)| is_option(word, name))
         .map(|(_, kind)| kind);
         if let Some(kind) = kind {
-            let free = !self.keep_ttl && self.expire.is_none_or(|(given, _)| given == kind);
+            let free = !self.keep_ttl
+                && !self.persist
+                && self.expire.is_none_or(|(given, _)| given == kind);
             let next = next.filter(|_| free)?;
             self.expire = Some((kind, next));
             return Some(2);
@@ -687,6 +701,517 @@ pub(super) fn delex(store: &Store, args: &[Bytes]) -> Result<bool> {
     Ok(condition.holds(&current)? && store.del(&[key]) > 0)
 }
 
+/// The string `key` holds for an increment, looked up for a write, or
+/// `None` if missing.
+fn number_at(store: &Store, key: &str) -> Result<Option<Arc<[u8]>>> {
+    match store.current(key) {
+        Current::Missing => Ok(None),
+        Current::String(value) => Ok(Some(value)),
+        Current::Other => bail!(RedisError::WrongType),
+    }
+}
+
+/// `INCRBYFLOAT key increment`, as Redis' `incrbyfloatCommand`: the new
+/// value, formatted as Redis formats a long double. The key keeps its
+/// expiry. A leader propagates `SET key value KEEPTTL`, so replicas and
+/// the AOF store the same string whatever their long double.
+pub(super) fn incr_by_float(store: &Store, args: &[Bytes]) -> Result<(Arc<[u8]>, Propagate)> {
+    // Replay reaches here without the arity check clients get.
+    args.exact_len(2)?;
+    let key = args.bulk(0)?;
+    let current = number_at(store, key)?;
+    let value: Arc<[u8]> = long_double::incr_by_float(current.as_deref(), &args[1])?.into();
+    store.store_string(key, Arc::clone(&value), Ttl::Keep);
+    let propagate = Propagate::Frame(frame([&b"SET"[..], key.as_bytes(), &value, b"KEEPTTL"]));
+    Ok((value, propagate))
+}
+
+/// What `INCREX` adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Increment<'a> {
+    /// `BYINT`, or 1 by default.
+    Int(i64),
+    /// `BYFLOAT`, as received.
+    Float(&'a [u8]),
+}
+
+/// `INCREX key [BYFLOAT increment | BYINT increment] [LBOUND lowerbound]
+/// [UBOUND upperbound] [SATURATE] [EX seconds | PX milliseconds |
+/// EXAT unix-time-seconds | PXAT unix-time-milliseconds | PERSIST] [ENX]`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct IncrEx<'a> {
+    key: &'a str,
+    increment: Increment<'a>,
+    /// The bounds, as received: their type depends on the increment's.
+    lower: Option<&'a [u8]>,
+    upper: Option<&'a [u8]>,
+    saturate: bool,
+    expiry: ExpiryChange,
+}
+
+/// What `INCREX` does to the key's expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpiryChange {
+    /// None given: the key keeps its expiry.
+    Keep,
+    /// `PERSIST`: the key no longer expires.
+    Persist,
+    /// The key is to expire then.
+    At {
+        at: SystemTime,
+        /// Whether it was given as a time rather than a duration.
+        absolute: bool,
+        /// `ENX`: only if the key has no expiry.
+        enx: bool,
+    },
+}
+
+/// Check `INCREX`'s bounds, read as the increment's type, as Redis does
+/// once it has read every option.
+fn check_bounds(increment: Increment, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Result<()> {
+    if matches!(increment, Increment::Float(_)) {
+        return long_double::check_increx_args(None, lower, upper).map_err(Status::error);
+    }
+    let bound = |word: Option<&[u8]>, name: &str, default: i64| {
+        word.map_or(Ok(default), |word| {
+            std::str::from_utf8(word)
+                .ok()
+                .and_then(string2ll)
+                .ok_or_else(|| anyhow!("ERR {name} is not an integer or out of range"))
+        })
+    };
+    let lower = bound(lower, "LBOUND", i64::MIN)?;
+    let upper = bound(upper, "UBOUND", i64::MAX)?;
+    if lower > upper {
+        bail!("ERR LBOUND can't be greater than UBOUND");
+    }
+    Ok(())
+}
+
+/// The values an `INCREX` replies: the new value and the increment
+/// applied, or if the result was rejected, the current value and 0.
+enum IncrExResult {
+    Int { value: i64, delta: i64 },
+    Float { value: Vec<u8>, delta: Vec<u8> },
+}
+
+impl<'a> IncrEx<'a> {
+    /// Read the arguments, as Redis' `parseIncrExArgumentsOrReply`, with
+    /// its errors in its order. A relative expiry counts from `now_ms`, the
+    /// command's time.
+    pub(super) fn parse(args: &'a [Bytes], now_ms: u64) -> Result<Self> {
+        let key = args.bulk(0)?;
+        let mut increment = None;
+        let (mut lower, mut upper, mut expire_option) = (None, None, None);
+        let (mut saturate, mut persist, mut enx) = (false, false, false);
+        let mut i = 1;
+        while i < args.len() {
+            let word = &args[i];
+            let next = args.get(i + 1).map(|next| &next[..]);
+            let expiry_free = expire_option.is_none() && !persist;
+            let kind = [
+                (&b"ex"[..], ExpireKind::Ex),
+                (b"px", ExpireKind::Px),
+                (b"exat", ExpireKind::ExAt),
+                (b"pxat", ExpireKind::PxAt),
+            ]
+            .into_iter()
+            .find(|(name, _)| is_option(word, name))
+            .map(|(_, kind)| kind);
+            match next {
+                Some(next) if increment.is_none() && is_option(word, b"byint") => {
+                    let n = std::str::from_utf8(next)
+                        .ok()
+                        .and_then(string2ll)
+                        .ok_or_else(|| {
+                            anyhow!("ERR Increment is not an integer or out of range")
+                        })?;
+                    increment = Some(Increment::Int(n));
+                }
+                Some(next) if increment.is_none() && is_option(word, b"byfloat") => {
+                    long_double::check_increx_args(Some(next), None, None).map_err(|status| {
+                        match status {
+                            Status::InvalidIncrement => {
+                                anyhow!("ERR Increment is not a valid float")
+                            }
+                            status => status.error(),
+                        }
+                    })?;
+                    increment = Some(Increment::Float(next));
+                }
+                Some(next) if lower.is_none() && is_option(word, b"lbound") => lower = Some(next),
+                Some(next) if upper.is_none() && is_option(word, b"ubound") => upper = Some(next),
+                Some(next) if expiry_free && kind.is_some() => {
+                    expire_option = kind.map(|kind| (kind, next));
+                }
+                _ if !saturate && is_option(word, b"saturate") => {
+                    saturate = true;
+                    i += 1;
+                    continue;
+                }
+                _ if !enx && !persist && is_option(word, b"enx") => {
+                    enx = true;
+                    i += 1;
+                    continue;
+                }
+                _ if expiry_free && !enx && is_option(word, b"persist") => {
+                    persist = true;
+                    i += 1;
+                    continue;
+                }
+                _ => bail!(RedisError::SyntaxError),
+            }
+            i += 2;
+        }
+        let increment = increment.unwrap_or(Increment::Int(1));
+        check_bounds(increment, lower, upper)?;
+        if enx && expire_option.is_none() {
+            bail!("ERR ENX flag requires an expiration");
+        }
+        let expiry = match expire_option {
+            Some((kind, word)) => ExpiryChange::At {
+                at: expire_time(kind, word, "increx", false, now_ms)?,
+                absolute: !kind.relative(),
+                enx,
+            },
+            None if persist => ExpiryChange::Persist,
+            None => ExpiryChange::Keep,
+        };
+        Ok(IncrEx {
+            key,
+            increment,
+            lower,
+            upper,
+            saturate,
+            expiry,
+        })
+    }
+
+    /// The integer bounds, which `parse` has checked.
+    fn int_bounds(&self) -> (i64, i64) {
+        let read = |word: Option<&[u8]>, default| {
+            word.and_then(|word| std::str::from_utf8(word).ok().and_then(string2ll))
+                .unwrap_or(default)
+        };
+        (read(self.lower, i64::MIN), read(self.upper, i64::MAX))
+    }
+
+    /// Add to `current`, as Redis' `increxCommand`. Returns the reply's
+    /// values, and the new value to store unless the result was rejected.
+    fn add(&self, current: Option<&[u8]>) -> Result<(IncrExResult, Option<Vec<u8>>)> {
+        match self.increment {
+            Increment::Float(incr) => {
+                let out = long_double::increx(current, incr, self.lower, self.upper, self.saturate)
+                    .map_err(Status::error)?;
+                let stored = (!out.rejected).then(|| out.value.clone());
+                Ok((
+                    IncrExResult::Float {
+                        value: out.value,
+                        delta: out.delta,
+                    },
+                    stored,
+                ))
+            }
+            Increment::Int(incr) => {
+                let old = match current {
+                    Some(value) => std::str::from_utf8(value)
+                        .ok()
+                        .and_then(string2ll)
+                        .ok_or(RedisError::InvalidInteger)?,
+                    None => 0,
+                };
+                let (lower, upper) = self.int_bounds();
+                let sum = old.checked_add(incr);
+                let value = match sum {
+                    Some(sum) if (lower..=upper).contains(&sum) => sum,
+                    _ if !self.saturate => {
+                        let rejected = IncrExResult::Int {
+                            value: old,
+                            delta: 0,
+                        };
+                        return Ok((rejected, None));
+                    }
+                    None if incr >= 0 => upper,
+                    None => lower,
+                    Some(sum) => sum.clamp(lower, upper),
+                };
+                let delta = value
+                    .checked_sub(old)
+                    .ok_or_else(|| anyhow!("ERR applied increment would overflow"))?;
+                let stored = itoa::Buffer::new().format(value).as_bytes().to_vec();
+                Ok((IncrExResult::Int { value, delta }, Some(stored)))
+            }
+        }
+    }
+
+    /// Run the command. With `delete_past`, as on a leader serving a
+    /// client, an expiry given as a time that has passed deletes the key;
+    /// a replica and the AOF load set it. Returns the reply and what to
+    /// propagate: a `SET` of the result, or a `DEL`.
+    fn run(&self, store: &Store, delete_past: bool) -> Result<(Value, Propagate)> {
+        let current = number_at(store, self.key)?;
+        let (result, stored) = self.add(current.as_deref())?;
+        let reply = match result {
+            IncrExResult::Int { value, delta } => {
+                Value::Array(vec![Value::Integer(value), Value::Integer(delta)])
+            }
+            IncrExResult::Float { value, delta } => {
+                Value::Array(vec![Value::BufBulk(value), Value::BufBulk(delta)])
+            }
+        };
+        let Some(stored) = stored else {
+            return Ok((reply, Propagate::Nothing));
+        };
+        let has_expiry = current.is_some() && store.expiry(self.key).flatten().is_some();
+        // With `ENX`, a key that has an expiry keeps it.
+        let expiry = match self.expiry {
+            ExpiryChange::At { enx: true, .. } if has_expiry => ExpiryChange::Keep,
+            expiry => expiry,
+        };
+        let now = UNIX_EPOCH + Duration::from_millis(store.now_ms());
+        let past = matches!(expiry, ExpiryChange::At { at, absolute: true, .. } if at <= now);
+        if delete_past && past {
+            if current.is_none() {
+                return Ok((reply, Propagate::Nothing));
+            }
+            store.del(&[self.key]);
+            return Ok((reply, Propagate::Frame(del_key_frame(self.key))));
+        }
+        let (ttl, tail): (Ttl, Vec<Vec<u8>>) = match expiry {
+            ExpiryChange::Persist => (Ttl::Clear, vec![]),
+            ExpiryChange::At { at, .. } => (
+                Ttl::At(at),
+                vec![b"PXAT".to_vec(), unix_ms(at).into_bytes()],
+            ),
+            ExpiryChange::Keep => (Ttl::Keep, vec![b"KEEPTTL".to_vec()]),
+        };
+        let key = self.key.as_bytes();
+        let propagate = frame(
+            [&b"SET"[..], key, &stored]
+                .into_iter()
+                .chain(tail.iter().map(Vec::as_slice)),
+        );
+        store.store_string(self.key, stored.into(), ttl);
+        Ok((reply, Propagate::Frame(propagate)))
+    }
+}
+
+/// `expiry` in Unix milliseconds, as `Store::expire_at` takes it.
+fn unix_ms_i64(expiry: SystemTime) -> i64 {
+    expiry.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
+}
+
+/// `GETEX key [EX seconds | PX milliseconds | EXAT unix-time-seconds |
+/// PXAT unix-time-milliseconds | PERSIST]`, as Redis' `getexCommand`: the
+/// value, and what to propagate, which is never the command as received.
+/// With `delete_past`, as on a leader serving a client, an absolute time
+/// that has passed deletes the key; a replica and the AOF load set it.
+///
+/// # Errors
+/// As Redis, in its order: a syntax error, then `WRONGTYPE`, then an
+/// invalid expire time. A missing key replies null before the time is
+/// read.
+pub(super) fn getex(
+    store: &Store,
+    args: &[Bytes],
+    delete_past: bool,
+) -> Result<(Option<Arc<[u8]>>, Propagate)> {
+    let key = args.bulk(0)?;
+    let options = StringOptions::parse(&args[1..], OptionsFor::GetEx, false)?;
+    let Some(value) = store.get_string(key)? else {
+        return Ok((None, Propagate::Nothing));
+    };
+    let now_ms = store.now_ms();
+    let propagate = match options.expiry("getex", false, now_ms)? {
+        Some(at)
+            if delete_past
+                && options.expire.is_some_and(|(kind, _)| !kind.relative())
+                && at <= UNIX_EPOCH + Duration::from_millis(now_ms) =>
+        {
+            store.del(&[key]);
+            Propagate::Frame(del_key_frame(key))
+        }
+        Some(at) => {
+            store.expire_at(key, unix_ms_i64(at));
+            Propagate::Frame(frame([
+                &b"PEXPIREAT"[..],
+                key.as_bytes(),
+                unix_ms(at).as_bytes(),
+            ]))
+        }
+        None if options.persist && store.persist(key) => {
+            Propagate::Frame(frame([&b"PERSIST"[..], key.as_bytes()]))
+        }
+        None => Propagate::Nothing,
+    };
+    Ok((Some(value), propagate))
+}
+
+/// The options of `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len]
+/// [WITHMATCHLEN]`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LcsOptions {
+    len: bool,
+    idx: bool,
+    with_match_len: bool,
+    min_match_len: usize,
+}
+
+impl LcsOptions {
+    fn parse(words: &[Bytes]) -> Result<Self> {
+        let mut options = LcsOptions::default();
+        let mut i = 0;
+        while i < words.len() {
+            let word = &words[i];
+            if is_option(word, b"idx") {
+                options.idx = true;
+            } else if is_option(word, b"len") {
+                options.len = true;
+            } else if is_option(word, b"withmatchlen") {
+                options.with_match_len = true;
+            } else if is_option(word, b"minmatchlen") && i + 1 < words.len() {
+                // As Redis, a negative length counts as 0.
+                let n = integer_arg(&words[i + 1])?;
+                options.min_match_len = usize::try_from(n).unwrap_or(0);
+                i += 1;
+            } else {
+                bail!(RedisError::SyntaxError);
+            }
+            i += 1;
+        }
+        if options.len && options.idx {
+            bail!("ERR If you want both the length and indexes, please just use IDX.");
+        }
+        Ok(options)
+    }
+}
+
+/// Redis' error for an `LCS` table it cannot allocate.
+const LCS_NO_MEMORY: &str = "ERR Insufficient memory, failed allocating transient memory for LCS";
+
+/// `LCS`, as Redis' `lcsCommand`: the longest common subsequence of two
+/// strings, its length, or with `IDX` the ranges that match. A missing key
+/// counts as an empty string. `max_table` caps the bytes of the table it
+/// builds, as Redis' `proto-max-bulk-len` does.
+///
+/// # Errors
+/// As Redis, in its order: a key of another type, the options, then the
+/// size of the table.
+pub(super) fn lcs(store: &Store, args: &[Bytes], max_table: usize) -> Result<Value> {
+    args.min_len(2)?;
+    let string = |key: &Bytes| -> Result<Arc<[u8]>> {
+        match store.get_string(arg_str(key)?) {
+            Ok(value) => Ok(value.unwrap_or_else(|| Arc::from(&b""[..]))),
+            Err(_) => bail!("ERR The specified keys must contain string values"),
+        }
+    };
+    // Both keys are looked up before either type is checked.
+    let (a, b) = (string(&args[0]), string(&args[1]));
+    let (a, b) = (a?, b?);
+    let options = LcsOptions::parse(&args[2..])?;
+    let too_long = usize::try_from(u32::MAX - 1).unwrap_or(usize::MAX);
+    if a.len() >= too_long || b.len() >= too_long {
+        bail!("ERR String too long for LCS");
+    }
+    let width = b.len() + 1;
+    let cells = (a.len() + 1)
+        .checked_mul(width)
+        .ok_or_else(|| anyhow!(LCS_NO_MEMORY))?;
+    if cells.saturating_mul(std::mem::size_of::<u32>()) > max_table {
+        bail!("ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
+    }
+    let mut table: Vec<u32> = Vec::new();
+    table
+        .try_reserve_exact(cells)
+        .map_err(|_| anyhow!(LCS_NO_MEMORY))?;
+    table.resize(cells, 0);
+    // `table[i * width + j]` is the length of the LCS of `a[..i]` and `b[..j]`.
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            table[i * width + j] = if a[i - 1] == b[j - 1] {
+                table[(i - 1) * width + j - 1] + 1
+            } else {
+                table[(i - 1) * width + j].max(table[i * width + j - 1])
+            };
+        }
+    }
+    let total = i64::from(table[a.len() * width + b.len()]);
+    if options.len {
+        return Ok(Value::Integer(total));
+    }
+    let (common, matches) = lcs_walk(&a, &b, &table, &options);
+    if options.idx {
+        return Ok(Value::Array(vec![
+            Value::Bulk("matches".into()),
+            Value::Array(matches),
+            Value::Bulk("len".into()),
+            Value::Integer(total),
+        ]));
+    }
+    Ok(Value::BufBulk(common))
+}
+
+/// Walk `table` back from its end, as Redis does: the common subsequence,
+/// and the ranges that match, last first, as `IDX` replies them.
+fn lcs_walk(a: &[u8], b: &[u8], table: &[u32], options: &LcsOptions) -> (Vec<u8>, Vec<Value>) {
+    let width = b.len() + 1;
+    let at = |i: usize, j: usize| table[i * width + j];
+    let mut common = Vec::new();
+    let mut matches = Vec::new();
+    // The range being matched: where it starts and ends in `a`, then in `b`.
+    let mut range: Option<(usize, usize, usize, usize)> = None;
+    let int = |n: usize| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+    let (mut i, mut j) = (a.len(), b.len());
+    while i > 0 && j > 0 {
+        let mut emit = false;
+        if a[i - 1] == b[j - 1] {
+            common.push(a[i - 1]);
+            match &mut range {
+                None => range = Some((i - 1, i - 1, j - 1, j - 1)),
+                // Extend the range back while the match is contiguous.
+                Some((a_start, _, b_start, _)) if *a_start == i && *b_start == j => {
+                    *a_start -= 1;
+                    *b_start -= 1;
+                }
+                Some(_) => emit = true,
+            }
+            // At the first byte of either string the walk ends, so emit.
+            if range.is_some_and(|(a_start, _, b_start, _)| a_start == 0 || b_start == 0) {
+                emit = true;
+            }
+            i -= 1;
+            j -= 1;
+        } else {
+            if at(i - 1, j) > at(i, j - 1) {
+                i -= 1;
+            } else {
+                j -= 1;
+            }
+            emit = range.is_some();
+        }
+        if !emit {
+            continue;
+        }
+        if let Some((a_start, a_end, b_start, b_end)) = range.take() {
+            let len = a_end - a_start + 1;
+            if options.idx && len >= options.min_match_len {
+                let mut entry = vec![
+                    Value::Array(vec![int(a_start), int(a_end)]),
+                    Value::Array(vec![int(b_start), int(b_end)]),
+                ];
+                if options.with_match_len {
+                    entry.push(int(len));
+                }
+                matches.push(Value::Array(entry));
+            }
+        }
+    }
+    common.reverse();
+    (common, matches)
+}
+
 /// The part of `value` from `start` to `end`, both included, counted from
 /// its end if negative, as Redis' `getrangeCommand`.
 fn substring(value: &[u8], start: i64, end: i64) -> &[u8] {
@@ -705,6 +1230,20 @@ fn substring(value: &[u8], start: i64, end: i64) -> &[u8] {
         usize::try_from(end).unwrap_or(0),
     );
     &value[start..=end]
+}
+
+/// `MGET key [key ...]`: each value, any other type reading as missing.
+fn mget(store: &Store, args: &[Bytes]) -> Result<Value> {
+    args.iter()
+        .map(|key| {
+            let key = arg_str(key)?;
+            Ok(match store.get_string(key) {
+                Ok(Some(value)) => Value::BufBulk(value.to_vec()),
+                _ => Value::Null,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
 }
 
 /// A stored string as a reply, or a null reply if missing.
@@ -778,6 +1317,21 @@ impl Server {
                 };
                 Ok((bulk_or_null(value), propagate))
             }),
+            Command::GetEx => {
+                let leader = self.config.role == ReplicaType::Leader;
+                getex(store, args, leader)
+                    .map(|(value, propagate)| (bulk_or_null(value), propagate))
+            }
+            Command::IncrByFloat => incr_by_float(store, args)
+                .map(|(value, propagate)| (Response::Bulk(value), propagate)),
+            Command::IncrEx => {
+                let leader = self.config.role == ReplicaType::Leader;
+                IncrEx::parse(args, store.now_ms())
+                    .and_then(|increx| increx.run(store, leader))
+                    .map(|(reply, propagate)| (reply.into(), propagate))
+            }
+            Command::Lcs => lcs(store, args, self.max_string_len())
+                .map(|reply| (reply.into(), Propagate::Nothing)),
             Command::DelEx => delex(store, args).map(|deleted| {
                 let propagate = match (deleted, args.len()) {
                     (false, _) => Propagate::Nothing,
@@ -798,18 +1352,7 @@ impl Server {
             Command::GetRange | Command::SubStr => self
                 .handle_getrange(args)
                 .map(|reply| (reply, Propagate::Nothing)),
-            Command::MGet => args
-                .iter()
-                .map(|key| {
-                    let key = arg_str(key)?;
-                    // Any other type reads as missing.
-                    Ok(match store.get_string(key) {
-                        Ok(Some(value)) => Value::BufBulk(value.to_vec()),
-                        _ => Value::Null,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(|values| (Value::Array(values).into(), Propagate::Nothing)),
+            Command::MGet => mget(store, args).map(|reply| (reply.into(), Propagate::Nothing)),
             Command::StrLen => args.bulk(0).and_then(|key| {
                 let len = store.with_string(key, |value| value.map_or(0, |v| v.len()))?;
                 Ok((
@@ -877,6 +1420,11 @@ pub(super) fn replay_string_write(
             store.del(&[key]);
         }),
         Command::DelEx => delex(store, args).map(drop),
+        // Never propagated as received, but Redis runs it from an AOF.
+        Command::GetEx => getex(store, args, false).map(drop),
+        Command::IncrByFloat => incr_by_float(store, args).map(drop),
+        Command::IncrEx => IncrEx::parse(args, store.now_ms())
+            .and_then(|increx| increx.run(store, false).map(drop)),
         _ => return None,
     };
     Some(result)

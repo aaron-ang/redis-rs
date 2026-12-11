@@ -489,6 +489,645 @@ async fn integer_commands_reply_as_redis() {
     c.finish().await;
 }
 
+/// `GETEX` and its options.
+#[tokio::test]
+async fn getex_replies_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["SET", "g", "v"], ok()),
+        (&["GETEX", "g"], bulk("v")),
+        (&["GETEX", "missing"], Value::Null),
+        (&["GETEX", "missing", "EX", "abc"], Value::Null),
+        (&["GETEX", "missing", "FOO"], err("ERR syntax error")),
+        (&["GETEX", "g", "FOO"], err("ERR syntax error")),
+        (&["GETEX", "g", "EX"], err("ERR syntax error")),
+        (
+            &["GETEX", "g", "EX", "abc"],
+            err("ERR value is not an integer or out of range"),
+        ),
+        (
+            &["GETEX", "g", "EX", "0"],
+            err("ERR invalid expire time in 'getex' command"),
+        ),
+        (
+            &["GETEX", "g", "EX", "-1"],
+            err("ERR invalid expire time in 'getex' command"),
+        ),
+        (
+            &["GETEX", "g", "PX", "0"],
+            err("ERR invalid expire time in 'getex' command"),
+        ),
+        (
+            &["GETEX", "g", "EXAT", "0"],
+            err("ERR invalid expire time in 'getex' command"),
+        ),
+        (
+            &["GETEX", "g", "EX", "9223372036854776"],
+            err("ERR invalid expire time in 'getex' command"),
+        ),
+        (&["GETEX", "g", "KEEPTTL"], err("ERR syntax error")),
+        (&["GETEX", "g", "NX"], err("ERR syntax error")),
+        (&["GETEX", "g", "GET"], err("ERR syntax error")),
+        (
+            &["GETEX", "g", "EX", "10", "PX", "100"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["GETEX", "g", "EX", "10", "PERSIST"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["GETEX", "g", "PERSIST", "EX", "10"],
+            err("ERR syntax error"),
+        ),
+        (&["GETEX", "g", "PERSIST", "PERSIST"], bulk("v")),
+        (&["GETEX", "g", "EX", "10", "EX", "100"], bulk("v")),
+        (&["TTL", "g"], int(100)),
+        (&["GETEX", "g", "PXAT", "4102444800000"], bulk("v")),
+        (&["PEXPIRETIME", "g"], int(4_102_444_800_000)),
+        (&["GETEX", "g", "EXAT", "4102444801"], bulk("v")),
+        (&["PEXPIRETIME", "g"], int(4_102_444_801_000)),
+        (&["GETEX", "g", "persist"], bulk("v")),
+        (&["TTL", "g"], int(-1)),
+        (&["GETEX", "g", "PERSIST"], bulk("v")),
+        (&["GETEX", "g", "ex", "100"], bulk("v")),
+        (&["TTL", "g"], int(100)),
+        (&["GETEX", "g", "px", "5000000"], bulk("v")),
+        (&["GETEX", "g", "PXAT", "1"], bulk("v")),
+        (&["EXISTS", "g"], int(0)),
+        (&["LPUSH", "l", "a"], int(1)),
+        (
+            &["GETEX", "l"],
+            err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        ),
+        (
+            &["GETEX", "l", "EX", "abc"],
+            err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        ),
+        (&["GETEX", "l", "FOO"], err("ERR syntax error")),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `INCRBYFLOAT`, with values that format alike for 80-bit and
+/// 128-bit long double.
+#[tokio::test]
+async fn incrbyfloat_replies_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["LPUSH", "l", "a"], int(1)),
+        (&["INCRBYFLOAT", "f", "0.1"], bulk("0.1")),
+        (&["INCRBYFLOAT", "f", "0.2"], bulk("0.3")),
+        (&["INCRBYFLOAT", "f", "10.5"], bulk("10.8")),
+        (&["INCRBYFLOAT", "f", "-10.8"], bulk("0")),
+        (&["INCRBYFLOAT", "f", "3.0e3"], bulk("3000")),
+        (
+            &["INCRBYFLOAT", "f", "abc"],
+            err("ERR value is not a valid float"),
+        ),
+        (
+            &["INCRBYFLOAT", "f", "inf"],
+            err("ERR increment would produce NaN or Infinity"),
+        ),
+        (
+            &["INCRBYFLOAT", "f", "nan"],
+            err("ERR value is not a valid float"),
+        ),
+        (
+            &["INCRBYFLOAT", "f", " 1"],
+            err("ERR value is not a valid float"),
+        ),
+        (
+            &["INCRBYFLOAT", "f", ""],
+            err("ERR value is not a valid float"),
+        ),
+        (
+            &["INCRBYFLOAT", "l", "1"],
+            err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        ),
+        (&["SET", "s", "abc"], ok()),
+        (
+            &["INCRBYFLOAT", "s", "1"],
+            err("ERR value is not a valid float"),
+        ),
+        (&["SET", "i", "10"], ok()),
+        (&["INCRBYFLOAT", "i", "1"], bulk("11")),
+        (&["INCRBYFLOAT", "i", "-11"], bulk("0")),
+        (&["INCRBYFLOAT", "i", "0x10"], bulk("16")),
+        (&["INCRBYFLOAT", "i", "1e5"], bulk("100016")),
+        (
+            &["INCRBYFLOAT", "i", "1", "2"],
+            err("ERR wrong number of arguments for 'incrbyfloat' command"),
+        ),
+        (&["SET", "e", "1", "EX", "100"], ok()),
+        (&["INCRBYFLOAT", "e", "1.5"], bulk("2.5")),
+        (&["TTL", "e"], int(100)),
+        (&["GET", "f"], bulk("3000")),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `INCREX`'s options, and the order of its errors.
+#[tokio::test]
+async fn increx_options_reply_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["INCREX", "x"], array(vec![int(1), int(1)])),
+        (&["INCREX", "x"], array(vec![int(2), int(1)])),
+        (&["INCREX", "x", "1"], err("ERR syntax error")),
+        (&["INCREX", "x", "BYINT", "5"], array(vec![int(7), int(5)])),
+        (
+            &["INCREX", "x", "BYINT", "abc"],
+            err("ERR Increment is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "x", "BYINT", "5", "BYINT", "6"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "x", "BYINT", "5", "BYFLOAT", "6"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "x", "BYFLOAT", "abc", "FOO"],
+            err("ERR Increment is not a valid float"),
+        ),
+        (
+            &["INCREX", "x", "FOO", "BYFLOAT", "abc"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "x", "BYFLOAT", "inf"],
+            err("ERR BYFLOAT increment cannot be Infinity"),
+        ),
+        (
+            &["INCREX", "x", "BYFLOAT", "-inf"],
+            err("ERR BYFLOAT increment cannot be Infinity"),
+        ),
+        (
+            &["INCREX", "x", "BYFLOAT", "1.5"],
+            array(vec![bulk("8.5"), bulk("1.5")]),
+        ),
+        (
+            &["INCREX", "x", "BYINT", "1"],
+            err("ERR value is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "y", "BYFLOAT", "1.5"],
+            array(vec![bulk("1.5"), bulk("1.5")]),
+        ),
+        (
+            &["INCREX", "y", "BYFLOAT", "0.1"],
+            array(vec![bulk("1.6"), bulk("0.1")]),
+        ),
+        (
+            &["INCREX", "y", "BYINT", "1"],
+            err("ERR value is not an integer or out of range"),
+        ),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `INCREX`'s errors for bounds and expiry options, in Redis' order.
+#[tokio::test]
+async fn increx_option_errors_reply_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (
+            &["INCREX", "y", "BYFLOAT", "1", "LBOUND", "abc"],
+            err("ERR LBOUND is not a valid float"),
+        ),
+        (
+            &["INCREX", "y", "BYFLOAT", "1", "UBOUND", "abc"],
+            err("ERR UBOUND is not a valid float"),
+        ),
+        (
+            &["INCREX", "y", "BYFLOAT", "1", "LBOUND", "5", "UBOUND", "2"],
+            err("ERR LBOUND can't be greater than UBOUND"),
+        ),
+        (
+            &["INCREX", "y", "BYINT", "1", "LBOUND", "5", "UBOUND", "2"],
+            err("ERR LBOUND can't be greater than UBOUND"),
+        ),
+        (
+            &["INCREX", "y", "LBOUND", "abc"],
+            err("ERR LBOUND is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "y", "LBOUND", "1.5"],
+            err("ERR LBOUND is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "y", "UBOUND", "1.5", "LBOUND", "2.5"],
+            err("ERR LBOUND is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "y", "LBOUND", "1", "LBOUND", "2"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "SATURATE", "SATURATE"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "BYFLOAT", "1", "LBOUND"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "ENX"],
+            err("ERR ENX flag requires an expiration"),
+        ),
+        (&["INCREX", "y", "ENX", "PERSIST"], err("ERR syntax error")),
+        (&["INCREX", "y", "PERSIST", "ENX"], err("ERR syntax error")),
+        (
+            &["INCREX", "y", "PERSIST", "EX", "10"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "EX", "10", "PX", "10"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "EX", "10", "EX", "10"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "ENX", "ENX", "EX", "10"],
+            err("ERR syntax error"),
+        ),
+        (
+            &["INCREX", "y", "EX", "0"],
+            err("ERR invalid expire time in 'increx' command"),
+        ),
+        (
+            &["INCREX", "y", "EX", "abc"],
+            err("ERR value is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "y", "PXAT", "0"],
+            err("ERR invalid expire time in 'increx' command"),
+        ),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `INCREX`'s bounds and `SATURATE`.
+#[tokio::test]
+async fn increx_bounds_reply_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["LPUSH", "l", "a"], int(1)),
+        (
+            &["INCREX", "z", "BYINT", "10", "UBOUND", "5"],
+            array(vec![int(0), int(0)]),
+        ),
+        (&["EXISTS", "z"], int(0)),
+        (
+            &["INCREX", "z", "BYINT", "10", "UBOUND", "5", "SATURATE"],
+            array(vec![int(5), int(5)]),
+        ),
+        (
+            &["INCREX", "z", "BYINT", "-100", "LBOUND", "-3", "SATURATE"],
+            array(vec![int(-3), int(-8)]),
+        ),
+        (
+            &["INCREX", "z", "BYINT", "9223372036854775807"],
+            array(vec![
+                int(9_223_372_036_854_775_804),
+                int(9_223_372_036_854_775_807),
+            ]),
+        ),
+        (
+            &["INCREX", "z", "BYINT", "9223372036854775807", "SATURATE"],
+            array(vec![int(9_223_372_036_854_775_807), int(3)]),
+        ),
+        (
+            &["INCREX", "z", "BYINT", "1", "SATURATE"],
+            array(vec![int(9_223_372_036_854_775_807), int(0)]),
+        ),
+        (
+            &["INCREX", "z", "BYINT", "-9223372036854775808"],
+            array(vec![int(-1), int(-9_223_372_036_854_775_808)]),
+        ),
+        (&["SET", "big", "9223372036854775807"], ok()),
+        (
+            &[
+                "INCREX",
+                "big",
+                "BYINT",
+                "1",
+                "SATURATE",
+                "LBOUND",
+                "-9223372036854775808",
+                "UBOUND",
+                "-9223372036854775808",
+            ],
+            err("ERR applied increment would overflow"),
+        ),
+        (&["SET", "neg", "-9223372036854775808"], ok()),
+        (
+            &[
+                "INCREX",
+                "neg",
+                "BYINT",
+                "0",
+                "SATURATE",
+                "LBOUND",
+                "9223372036854775807",
+            ],
+            err("ERR applied increment would overflow"),
+        ),
+        (
+            &["INCREX", "neg", "BYINT", "-1", "SATURATE"],
+            array(vec![int(-9_223_372_036_854_775_808), int(0)]),
+        ),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `INCREX`'s bounds and `SATURATE` with `BYFLOAT`, and its type errors.
+#[tokio::test]
+async fn increx_float_bounds_reply_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["LPUSH", "l", "a"], int(1)),
+        (&["SET", "fl", "5"], ok()),
+        (
+            &["INCREX", "fl", "BYFLOAT", "10", "UBOUND", "8"],
+            array(vec![bulk("5"), bulk("0")]),
+        ),
+        (
+            &["INCREX", "fl", "BYFLOAT", "10", "UBOUND", "8", "SATURATE"],
+            array(vec![bulk("8"), bulk("3")]),
+        ),
+        (
+            &[
+                "INCREX", "fl", "BYFLOAT", "-10", "LBOUND", "1.5", "SATURATE",
+            ],
+            array(vec![bulk("1.5"), bulk("-6.5")]),
+        ),
+        (&["GET", "fl"], bulk("1.5")),
+        (&["SET", "fi", "inf"], ok()),
+        (
+            &["INCREX", "fi", "BYFLOAT", "1"],
+            err("ERR value cannot be Infinity"),
+        ),
+        (
+            &["INCREX", "fi", "BYINT", "1"],
+            err("ERR value is not an integer or out of range"),
+        ),
+        (&["SET", "fs", "abc"], ok()),
+        (
+            &["INCREX", "fs", "BYFLOAT", "1"],
+            err("ERR value is not a valid float"),
+        ),
+        (
+            &["INCREX", "fs"],
+            err("ERR value is not an integer or out of range"),
+        ),
+        (
+            &["INCREX", "l"],
+            err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+        ),
+        (&["INCREX", "l", "FOO"], err("ERR syntax error")),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `INCREX`'s expiry options.
+#[tokio::test]
+async fn increx_expiry_options_reply_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["INCREX", "t", "EX", "100"], array(vec![int(1), int(1)])),
+        (&["TTL", "t"], int(100)),
+        (&["INCREX", "t", "PERSIST"], array(vec![int(2), int(1)])),
+        (&["TTL", "t"], int(-1)),
+        (
+            &["INCREX", "t", "PXAT", "4102444800000"],
+            array(vec![int(3), int(1)]),
+        ),
+        (&["PEXPIRETIME", "t"], int(4_102_444_800_000)),
+        (
+            &["INCREX", "t", "PXAT", "4102444900000", "ENX"],
+            array(vec![int(4), int(1)]),
+        ),
+        (&["PEXPIRETIME", "t"], int(4_102_444_800_000)),
+        (&["INCREX", "t", "PERSIST"], array(vec![int(5), int(1)])),
+        (
+            &["INCREX", "t", "PXAT", "4102444900000", "ENX"],
+            array(vec![int(6), int(1)]),
+        ),
+        (&["PEXPIRETIME", "t"], int(4_102_444_900_000)),
+        (&["INCREX", "t", "EX", "10"], array(vec![int(7), int(1)])),
+        (&["TTL", "t"], int(10)),
+        (&["INCREX", "t"], array(vec![int(8), int(1)])),
+        (&["TTL", "t"], int(10)),
+        (&["INCREX", "t", "PXAT", "1"], array(vec![int(9), int(1)])),
+        (&["EXISTS", "t"], int(0)),
+        (&["INCREX", "nt", "PXAT", "1"], array(vec![int(1), int(1)])),
+        (&["EXISTS", "nt"], int(0)),
+        (
+            &["INCREX", "nt", "BYINT", "1", "UBOUND", "0", "PXAT", "1"],
+            array(vec![int(0), int(0)]),
+        ),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `LCS` and its options.
+#[tokio::test]
+async fn lcs_replies_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["LPUSH", "l", "a"], int(1)),
+        (&["SET", "a", "ohmytext"], ok()),
+        (&["SET", "b", "mynewtext"], ok()),
+        (&["LCS", "a", "b"], bulk("mytext")),
+        (&["LCS", "a", "b", "LEN"], int(6)),
+        (
+            &["LCS", "a", "b", "IDX"],
+            array(vec![
+                bulk("matches"),
+                array(vec![
+                    array(vec![
+                        array(vec![int(4), int(7)]),
+                        array(vec![int(5), int(8)]),
+                    ]),
+                    array(vec![
+                        array(vec![int(2), int(3)]),
+                        array(vec![int(0), int(1)]),
+                    ]),
+                ]),
+                bulk("len"),
+                int(6),
+            ]),
+        ),
+        (
+            &["LCS", "a", "b", "IDX", "WITHMATCHLEN"],
+            array(vec![
+                bulk("matches"),
+                array(vec![
+                    array(vec![
+                        array(vec![int(4), int(7)]),
+                        array(vec![int(5), int(8)]),
+                        int(4),
+                    ]),
+                    array(vec![
+                        array(vec![int(2), int(3)]),
+                        array(vec![int(0), int(1)]),
+                        int(2),
+                    ]),
+                ]),
+                bulk("len"),
+                int(6),
+            ]),
+        ),
+        (
+            &["LCS", "a", "b", "IDX", "MINMATCHLEN", "4"],
+            array(vec![
+                bulk("matches"),
+                array(vec![array(vec![
+                    array(vec![int(4), int(7)]),
+                    array(vec![int(5), int(8)]),
+                ])]),
+                bulk("len"),
+                int(6),
+            ]),
+        ),
+        (
+            &["LCS", "a", "b", "IDX", "MINMATCHLEN", "4", "WITHMATCHLEN"],
+            array(vec![
+                bulk("matches"),
+                array(vec![array(vec![
+                    array(vec![int(4), int(7)]),
+                    array(vec![int(5), int(8)]),
+                    int(4),
+                ])]),
+                bulk("len"),
+                int(6),
+            ]),
+        ),
+        (
+            &["LCS", "a", "b", "IDX", "MINMATCHLEN", "-1"],
+            array(vec![
+                bulk("matches"),
+                array(vec![
+                    array(vec![
+                        array(vec![int(4), int(7)]),
+                        array(vec![int(5), int(8)]),
+                    ]),
+                    array(vec![
+                        array(vec![int(2), int(3)]),
+                        array(vec![int(0), int(1)]),
+                    ]),
+                ]),
+                bulk("len"),
+                int(6),
+            ]),
+        ),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
+/// `LCS`'s errors, and missing keys.
+#[tokio::test]
+async fn lcs_errors_and_missing_keys_reply_as_redis() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let steps: &[(&[&str], Value)] = &[
+        (&["LPUSH", "l", "a"], int(1)),
+        (&["SET", "a", "ohmytext"], ok()),
+        (&["SET", "b", "mynewtext"], ok()),
+        (
+            &["LCS", "a", "b", "IDX", "MINMATCHLEN", "abc"],
+            err("ERR value is not an integer or out of range"),
+        ),
+        (
+            &["LCS", "a", "b", "IDX", "LEN"],
+            err("ERR If you want both the length and indexes, please just use IDX."),
+        ),
+        (
+            &["LCS", "a", "b", "LEN", "IDX"],
+            err("ERR If you want both the length and indexes, please just use IDX."),
+        ),
+        (&["LCS", "a", "b", "FOO"], err("ERR syntax error")),
+        (&["LCS", "a", "b", "MINMATCHLEN"], err("ERR syntax error")),
+        (&["LCS", "a", "missing"], bulk("")),
+        (
+            &["LCS", "missing", "missing2", "IDX"],
+            array(vec![bulk("matches"), array(vec![]), bulk("len"), int(0)]),
+        ),
+        (
+            &["LCS", "a", "l"],
+            err("ERR The specified keys must contain string values"),
+        ),
+        (
+            &["LCS", "l", "a"],
+            err("ERR The specified keys must contain string values"),
+        ),
+        (
+            &["LCS", "l", "a", "FOO"],
+            err("ERR The specified keys must contain string values"),
+        ),
+        (
+            &["LCS", "a", "a", "IDX", "WITHMATCHLEN"],
+            array(vec![
+                bulk("matches"),
+                array(vec![array(vec![
+                    array(vec![int(0), int(7)]),
+                    array(vec![int(0), int(7)]),
+                    int(8),
+                ])]),
+                bulk("len"),
+                int(8),
+            ]),
+        ),
+        (&["SET", "c", "abcabc"], ok()),
+        (&["SET", "d", "cbacba"], ok()),
+        (
+            &["LCS", "c", "d", "IDX", "WITHMATCHLEN"],
+            array(vec![
+                bulk("matches"),
+                array(vec![
+                    array(vec![
+                        array(vec![int(5), int(5)]),
+                        array(vec![int(3), int(3)]),
+                        int(1),
+                    ]),
+                    array(vec![
+                        array(vec![int(4), int(4)]),
+                        array(vec![int(1), int(1)]),
+                        int(1),
+                    ]),
+                    array(vec![
+                        array(vec![int(2), int(2)]),
+                        array(vec![int(0), int(0)]),
+                        int(1),
+                    ]),
+                ]),
+                bulk("len"),
+                int(3),
+            ]),
+        ),
+        (&["LCS", "d", "c"], bulk("aba")),
+        (
+            &["LCS", "a", "b", "len", "idx"],
+            err("ERR If you want both the length and indexes, please just use IDX."),
+        ),
+        (&["LCS", "a", "b", "withmatchlen"], bulk("mytext")),
+    ];
+    check(&mut c, steps).await;
+    c.finish().await;
+}
+
 /// Which writes keep a key's expiry, which set one and which clear it.
 #[tokio::test]
 async fn string_writes_keep_or_clear_the_expiry_as_redis() {
@@ -702,6 +1341,75 @@ async fn string_writes_propagate_as_redis() {
     c.finish().await;
 }
 
+/// `GETEX` goes out as `PEXPIREAT`, `PERSIST` or `DEL`, and `INCRBYFLOAT`
+/// and `INCREX` as a `SET` of their result, as Redis rewrites them.
+#[tokio::test]
+async fn getex_and_float_writes_propagate_as_redis() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut c = Client::connect(leader_port).await;
+    // Past the snapshot and the `SELECT`.
+    assert_eq!(c.call(&["SET", "sync", "1"]).await, ok());
+    replica.read_until(&encode(&["SET", "sync", "1"])).await;
+    let commands: &[&[&str]] = &[
+        &["set", "g", "v"],
+        &["getex", "g"],
+        &["getex", "g", "pxat", "4102444800000"],
+        &["getex", "g", "exat", "4102444801"],
+        &["getex", "g", "persist"],
+        &["getex", "g", "persist"],
+        &["getex", "missing", "ex", "10"],
+        &["getex", "g", "pxat", "1"],
+        &["incrbyfloat", "f", "0.1"],
+        &["incrbyfloat", "f", "0.2"],
+        &["incrbyfloat", "f", "abc"],
+        &["increx", "x"],
+        &["increx", "x", "byint", "5", "pxat", "4102444800000"],
+        &["increx", "x", "byfloat", "1.5", "persist"],
+        &["increx", "x", "byfloat", "1", "pxat", "4102444800000"],
+        &[
+            "increx",
+            "x",
+            "byfloat",
+            "1",
+            "pxat",
+            "4102444900000",
+            "enx",
+        ],
+        &["increx", "x", "byint", "100", "ubound", "5"],
+        &["increx", "x", "byfloat", "100", "ubound", "5", "saturate"],
+        &["increx", "x", "pxat", "1"],
+        &["increx", "nx", "pxat", "1"],
+        &["increx", "y", "exat", "4102444801"],
+    ];
+    for command in commands {
+        c.call(command).await;
+    }
+    let expected: &[&[&str]] = &[
+        &["set", "g", "v"],
+        &["PEXPIREAT", "g", "4102444800000"],
+        &["PEXPIREAT", "g", "4102444801000"],
+        &["PERSIST", "g"],
+        &["DEL", "g"],
+        &["SET", "f", "0.1", "KEEPTTL"],
+        &["SET", "f", "0.3", "KEEPTTL"],
+        &["SET", "x", "1", "KEEPTTL"],
+        &["SET", "x", "6", "PXAT", "4102444800000"],
+        &["SET", "x", "7.5"],
+        &["SET", "x", "8.5", "PXAT", "4102444800000"],
+        &["SET", "x", "9.5", "KEEPTTL"],
+        &["SET", "x", "5", "KEEPTTL"],
+        &["DEL", "x"],
+        &["SET", "y", "1", "PXAT", "4102444801000"],
+    ];
+    let mut frames = Vec::new();
+    for frame in expected {
+        frames.extend(encode(frame));
+    }
+    replica.expect_raw(&frames).await;
+    c.finish().await;
+}
+
 /// A relative expiry goes out as the absolute time it ends at.
 #[tokio::test]
 async fn relative_expiries_propagate_as_pxat() {
@@ -813,13 +1521,36 @@ const WRITES: &[&[&str]] = &[
     &[
         "MSETEX", "3", "dup", "1", "dup", "2", "dup2", "3", "XX", "PXAT", "1",
     ],
+    &["SET", "getex", "v"],
+    &["GETEX", "getex", "EX", "100"],
+    &["SET", "getex2", "v", "EX", "100"],
+    &["GETEX", "getex2", "PERSIST"],
+    &["SET", "getex3", "v"],
+    &["GETEX", "getex3", "EXAT", "1"],
+    &["INCRBYFLOAT", "float", "0.1"],
+    &["INCRBYFLOAT", "float", "0.2"],
+    &["INCREX", "increx", "BYINT", "5", "EX", "100"],
+    &[
+        "INCREX",
+        "increx2",
+        "BYFLOAT",
+        "1.5",
+        "PXAT",
+        "9999999999000",
+    ],
+    &[
+        "INCREX", "increx2", "BYFLOAT", "1", "UBOUND", "2", "SATURATE",
+    ],
+    &["SET", "increx3", "1"],
+    &["INCREX", "increx3", "EXAT", "1"],
 ];
 
 /// The keys `WRITES` leave, and the ones it deletes.
 const KEYS: &[&str] = &[
     "set", "ifeq", "ifdne", "exat", "gone", "setnx", "setex", "psetex", "getset", "getdel",
     "delex", "delex2", "mset1", "mset2", "msetnx1", "msetnx2", "msetex1", "msetex2", "append",
-    "setrange", "incr", "dup", "dup2",
+    "setrange", "incr", "dup", "dup2", "getex", "getex2", "getex3", "float", "increx", "increx2",
+    "increx3",
 ];
 
 async fn values(c: &mut Client) -> Value {
@@ -830,16 +1561,21 @@ async fn values(c: &mut Client) -> Value {
 /// Check the expiries `WRITES` leave: the relative ones in seconds, which
 /// replay keeps as the absolute time the leader set.
 async fn check_expiries(c: &mut Client) {
-    for key in ["set", "setex", "psetex", "msetex1", "msetex2"] {
+    for key in [
+        "set", "setex", "psetex", "msetex1", "msetex2", "getex", "increx",
+    ] {
         let Value::Integer(ttl) = c.call(&["TTL", key]).await else {
             panic!("{key} has no TTL");
         };
         assert!((90..=100).contains(&ttl), "{key}: {ttl}");
     }
-    for key in ["ifeq", "setnx", "mset1", "append", "setrange", "incr"] {
+    for key in [
+        "ifeq", "setnx", "mset1", "append", "setrange", "incr", "getex2", "float",
+    ] {
         assert_eq!(c.call(&["TTL", key]).await, int(-1), "{key}");
     }
     assert_eq!(c.call(&["EXPIRETIME", "exat"]).await, int(9_999_999_999));
+    assert_eq!(c.call(&["EXPIRETIME", "increx2"]).await, int(9_999_999_999));
 }
 
 /// The values `WRITES` leave.
@@ -868,6 +1604,13 @@ fn expected_values() -> Value {
         Value::Bulk("\0\0\0xy".into()),
         present("7"),
         Value::Null,
+        Value::Null,
+        present("v"),
+        present("v"),
+        Value::Null,
+        present("0.3"),
+        present("5"),
+        present("2"),
         Value::Null,
     ])
 }
@@ -970,6 +1713,7 @@ async fn a_replica_refuses_string_writes() {
         &["GETRANGE", "k", "0", "1"],
         &["SUBSTR", "k", "0", "1"],
         &["DIGEST", "k"],
+        &["LCS", "k", "j"],
     ] {
         assert!(
             !matches!(replica.call(command).await, Value::Error(_)),
@@ -1048,6 +1792,9 @@ async fn string_writes_in_a_transaction_count_from_one_time() {
         &["PSETEX", "c", "100000", "v"],
         &["MSETEX", "1", "d", "v", "PX", "100000"],
         &["SET", "e", "v", "PX", "1"],
+        &["SET", "f", "v"],
+        &["GETEX", "f", "PX", "100000"],
+        &["INCREX", "g", "PX", "100000"],
     ];
     // Enough work that the transaction takes a few milliseconds.
     commands.extend(std::iter::repeat_n(&["MGET", "a", "b", "c", "d"][..], 2000));
@@ -1056,6 +1803,8 @@ async fn string_writes_in_a_transaction_count_from_one_time() {
         &["PTTL", "b"],
         &["PTTL", "c"],
         &["PTTL", "d"],
+        &["PTTL", "f"],
+        &["PTTL", "g"],
         &["GET", "e"],
         &["EXEC"],
     ]);
@@ -1065,8 +1814,10 @@ async fn string_writes_in_a_transaction_count_from_one_time() {
         panic!("EXEC did not reply an array: {:?}", replies.last());
     };
     assert_eq!(
-        results[results.len() - 5..],
+        results[results.len() - 7..],
         [
+            int(100_000),
+            int(100_000),
             int(100_000),
             int(100_000),
             int(100_000),
@@ -1089,6 +1840,10 @@ async fn string_commands_run_in_a_transaction() {
         &["GETRANGE", "k", "0", "0"],
         &["GETDEL", "k"],
         &["MSETNX", "k", "1", "j", "2"],
+        &["INCRBYFLOAT", "k", "0.5"],
+        &["GETEX", "k", "PERSIST"],
+        &["INCREX", "j", "BYINT", "3"],
+        &["LCS", "k", "j"],
     ] {
         assert_eq!(c.call(command).await, simple("QUEUED"), "{command:?}");
     }
@@ -1101,6 +1856,10 @@ async fn string_commands_run_in_a_transaction() {
             bulk("5"),
             bulk("5x"),
             int(1),
+            bulk("1.5"),
+            bulk("1.5"),
+            array(vec![int(5), int(3)]),
+            bulk("5"),
         ])
     );
     c.finish().await;
@@ -1126,6 +1885,10 @@ fn replay_reads_every_set_option() {
         // Older versions took `01` for an integer, and logged the `INCR`.
         &["SET", "n", "01"],
         &["INCR", "n"],
+        // Redis never logs these as received, but runs them from an AOF.
+        &["INCRBYFLOAT", "f", "1.5"],
+        &["INCREX", "x", "BYINT", "2", "PXAT", "1"],
+        &["GETEX", "a", "PERSIST"],
     ] {
         log.extend(encode(command));
     }
@@ -1154,4 +1917,7 @@ fn replay_reads_every_set_option() {
     assert_eq!(get("d").as_deref(), Some(&b"v"[..]));
     assert_eq!(get("e").as_deref(), Some(&b"v"[..]));
     assert_eq!(get("n").as_deref(), Some(&b"2"[..]));
+    assert_eq!(get("f").as_deref(), Some(&b"1.5"[..]));
+    assert_eq!(get("x"), None);
+    assert_eq!(store.expiry("a"), Some(None));
 }

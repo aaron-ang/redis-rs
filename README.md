@@ -64,11 +64,15 @@ One GET at a time per connection.
 - `GET`, `MGET`: Return the values of one or more keys.
 - `MSET`, `MSETNX`, `MSETEX`: Set several keys at once, if none exist, or with a condition and an expiry.
 - `GETDEL`: Returns a value and deletes its key.
+- `GETEX`: Returns a value and sets or removes its key's expiry (`EX`, `PX`, `EXAT`, `PXAT` or `PERSIST`).
 - `DELEX`: Deletes a key, optionally only if its value or digest matches.
 - `DIGEST`: Returns the XXH3 digest of a value, in hexadecimal.
 - `APPEND`, `SETRANGE`: Append to or overwrite part of a value.
 - `STRLEN`, `GETRANGE`: Return the length or a substring of a value.
 - `INCR`, `INCRBY`, `DECR`, `DECRBY`: Add to or subtract from an integer value.
+- `INCRBYFLOAT`: Adds to a floating-point value, computed and formatted as Redis does with C `long double`.
+- `INCREX`: Adds an integer or a float, within optional bounds that reject or saturate the result, and sets or keeps the expiry.
+- `LCS`: Returns the longest common subsequence of two values, its length, or the ranges that match.
 - `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `SUBSTR`: Deprecated forms of the commands above.
 
 ## Transactions
