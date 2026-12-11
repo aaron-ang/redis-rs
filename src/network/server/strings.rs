@@ -1,0 +1,1091 @@
+//! The string commands, as Redis' `t_string.c` runs them: their options,
+//! replies, and what each sends to replicas and the AOF.
+
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{anyhow, bail, Result};
+use bytes::Bytes;
+use resp::Value;
+
+use crate::data::{string2ll, Current, Store, Ttl};
+use crate::types::{Command, RedisError};
+
+use super::super::args::{arg_str, is_option, Args};
+use super::super::replication::ReplicaType;
+use super::super::request::Request;
+use super::super::resp::{encode_bulk_bytes, encode_header};
+use super::StoreCommands;
+use super::{Response, Server};
+
+/// What a write sends to replicas and the AOF.
+pub(super) enum Propagate {
+    /// Nothing: the command changed nothing.
+    Nothing,
+    /// The request as received.
+    AsReceived,
+    /// The command rewritten, RESP-encoded.
+    Frame(Vec<u8>),
+}
+
+impl Propagate {
+    /// What to propagate, given the request as received.
+    pub(super) fn resolve(self, received: Option<Cow<'_, [u8]>>) -> Option<Cow<'_, [u8]>> {
+        match self {
+            Propagate::Nothing => None,
+            Propagate::AsReceived => received,
+            Propagate::Frame(frame) => Some(Cow::Owned(frame)),
+        }
+    }
+}
+
+/// `parts` as one RESP command.
+pub(super) fn frame<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let parts: Vec<&[u8]> = parts.into_iter().collect();
+    let mut frame = Vec::with_capacity(16 + parts.iter().map(|p| p.len() + 16).sum::<usize>());
+    encode_header(b'*', parts.len(), &mut frame);
+    for part in parts {
+        encode_bulk_bytes(part, &mut frame);
+    }
+    frame
+}
+
+/// `expiry` in Unix milliseconds, as `PXAT` takes it.
+fn unix_ms(expiry: SystemTime) -> String {
+    expiry
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string()
+}
+
+/// `name key value PXAT unix-time-milliseconds`, RESP-encoded.
+fn set_pxat_frame(name: &[u8], key: &[u8], value: &[u8], expiry: SystemTime) -> Vec<u8> {
+    frame([name, key, value, b"PXAT", unix_ms(expiry).as_bytes()])
+}
+
+/// `DEL key`, RESP-encoded.
+fn del_key_frame(key: &str) -> Vec<u8> {
+    frame([&b"DEL"[..], key.as_bytes()])
+}
+
+/// An integer argument, as Redis' `getLongLongFromObjectOrReply` reads it.
+fn integer_arg(word: &[u8]) -> Result<i64> {
+    std::str::from_utf8(word)
+        .ok()
+        .and_then(string2ll)
+        .ok_or_else(|| RedisError::InvalidInteger.into())
+}
+
+/// How long a digest is: the 64-bit XXH3 hash in hexadecimal.
+const DIGEST_HEX_LENGTH: usize = 16;
+
+/// The digest of a string value, as Redis' `stringDigest`: its XXH3 hash
+/// in lowercase hexadecimal, zero-padded.
+fn digest(value: &[u8]) -> String {
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(value))
+}
+
+/// A condition on the value a key holds, as `SET` and `DELEX` take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Condition<'a> {
+    Nx,
+    Xx,
+    IfEq(&'a [u8]),
+    IfNe(&'a [u8]),
+    IfDeq(&'a [u8]),
+    IfDne(&'a [u8]),
+}
+
+impl Condition<'_> {
+    /// Whether the condition holds for `current`, the string the key holds.
+    /// Only for the conditions on its value.
+    ///
+    /// # Errors
+    /// Returns an error if a digest is not 16 characters long, as Redis'
+    /// `validateHexDigest`.
+    fn holds(self, current: &[u8]) -> Result<bool> {
+        Ok(match self {
+            Condition::Nx | Condition::Xx => true,
+            Condition::IfEq(value) => current == value,
+            Condition::IfNe(value) => current != value,
+            Condition::IfDeq(match_digest) | Condition::IfDne(match_digest) => {
+                if match_digest.len() != DIGEST_HEX_LENGTH {
+                    bail!("ERR must be exactly {DIGEST_HEX_LENGTH} hexadecimal characters");
+                }
+                // As `strcasecmp`: the digest has no NUL to stop at.
+                let equal = digest(current)
+                    .as_bytes()
+                    .eq_ignore_ascii_case(match_digest);
+                equal == matches!(self, Condition::IfDeq(_))
+            }
+        })
+    }
+
+    /// Whether this is a condition on the key's value.
+    fn on_value(self) -> bool {
+        !matches!(self, Condition::Nx | Condition::Xx)
+    }
+}
+
+/// The ways an expiry is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpireKind {
+    Ex,
+    Px,
+    ExAt,
+    PxAt,
+}
+
+impl ExpireKind {
+    fn in_seconds(self) -> bool {
+        matches!(self, ExpireKind::Ex | ExpireKind::ExAt)
+    }
+
+    fn relative(self) -> bool {
+        matches!(self, ExpireKind::Ex | ExpireKind::Px)
+    }
+}
+
+/// Which command's options to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptionsFor {
+    Set,
+    MSetEx,
+}
+
+/// The options of `SET` or `MSETEX`, as Redis'
+/// `parseExtendedStringArgumentsOrReply` reads them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct StringOptions<'a> {
+    pub condition: Option<Condition<'a>>,
+    pub get: bool,
+    pub keep_ttl: bool,
+    pub expire: Option<(ExpireKind, &'a [u8])>,
+}
+
+impl<'a> StringOptions<'a> {
+    /// Read `words` as options. As in Redis, an option may repeat, the last
+    /// one counting, but options that exclude each other are a syntax
+    /// error. With `lenient`, reading stops without an error at anything
+    /// after the first option that does not continue them, as older
+    /// versions read no further and so logged and relayed such a command.
+    pub(super) fn parse(words: &'a [Bytes], target: OptionsFor, lenient: bool) -> Result<Self> {
+        let mut options = StringOptions::default();
+        let mut i = 0;
+        while i < words.len() {
+            match options.read(&words[i], words.get(i + 1), target) {
+                Some(taken) => i += taken,
+                None if lenient && i > 0 => break,
+                None => bail!(RedisError::SyntaxError),
+            }
+        }
+        Ok(options)
+    }
+
+    /// Read the option `word`, followed by `next` if it takes a value.
+    /// Returns how many words it took, or `None` if it is not an option
+    /// here.
+    fn read(
+        &mut self,
+        word: &'a [u8],
+        next: Option<&'a Bytes>,
+        target: OptionsFor,
+    ) -> Option<usize> {
+        let set = target == OptionsFor::Set;
+        let condition = |condition: Condition<'a>| {
+            // Only one kind of condition, but the same one may repeat.
+            let free = self.condition.is_none_or(|given| {
+                std::mem::discriminant(&given) == std::mem::discriminant(&condition)
+            });
+            free.then_some(condition)
+        };
+        if is_option(word, b"nx") {
+            self.condition = Some(condition(Condition::Nx)?);
+            return Some(1);
+        }
+        if is_option(word, b"xx") {
+            self.condition = Some(condition(Condition::Xx)?);
+            return Some(1);
+        }
+        if set && is_option(word, b"get") {
+            self.get = true;
+            return Some(1);
+        }
+        if is_option(word, b"keepttl") {
+            if self.expire.is_some() {
+                return None;
+            }
+            self.keep_ttl = true;
+            return Some(1);
+        }
+        let kind = [
+            (&b"ex"[..], ExpireKind::Ex),
+            (b"px", ExpireKind::Px),
+            (b"exat", ExpireKind::ExAt),
+            (b"pxat", ExpireKind::PxAt),
+        ]
+        .into_iter()
+        .find(|(name, _)| is_option(word, name))
+        .map(|(_, kind)| kind);
+        if let Some(kind) = kind {
+            let free = !self.keep_ttl && self.expire.is_none_or(|(given, _)| given == kind);
+            let next = next.filter(|_| free)?;
+            self.expire = Some((kind, next));
+            return Some(2);
+        }
+        if !set {
+            return None;
+        }
+        let value: fn(&'a [u8]) -> Condition<'a> = if is_option(word, b"ifeq") {
+            Condition::IfEq
+        } else if is_option(word, b"ifne") {
+            Condition::IfNe
+        } else if is_option(word, b"ifdeq") {
+            Condition::IfDeq
+        } else if is_option(word, b"ifdne") {
+            Condition::IfDne
+        } else {
+            return None;
+        };
+        let next = next?;
+        self.condition = Some(condition(value(next))?);
+        Some(2)
+    }
+
+    /// When the key is to expire, if an expiry was given, a relative one
+    /// counting from `now_ms`. `name` is the command's, for the error.
+    fn expiry(&self, name: &str, lenient: bool, now_ms: u64) -> Result<Option<SystemTime>> {
+        self.expire
+            .map(|(kind, word)| expire_time(kind, word, name, lenient, now_ms))
+            .transpose()
+    }
+}
+
+/// The time `word` names, given as `kind`, as Redis'
+/// `getExpireMillisecondsOrReply` reads it: a relative time counts from
+/// `now_ms`, the command's time in Unix milliseconds. With `lenient`, the
+/// number is read as older versions did, which logged and relayed such
+/// forms as `+5`.
+fn expire_time(
+    kind: ExpireKind,
+    word: &[u8],
+    name: &str,
+    lenient: bool,
+    now_ms: u64,
+) -> Result<SystemTime> {
+    let n = if lenient {
+        arg_str(&Bytes::copy_from_slice(word))?
+            .parse::<i64>()
+            .map_err(|_| RedisError::InvalidInteger)?
+    } else {
+        integer_arg(word)?
+    };
+    let invalid = || anyhow!("ERR invalid expire time in '{name}' command");
+    if n <= 0 || (kind.in_seconds() && n > i64::MAX / 1000) {
+        return Err(invalid());
+    }
+    let mut ms = if kind.in_seconds() { n * 1000 } else { n };
+    if kind.relative() {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        ms = ms.checked_add(now).ok_or_else(invalid)?;
+    }
+    let ms = u64::try_from(ms).map_err(|_| invalid())?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(ms))
+        .ok_or_else(invalid)
+}
+
+/// `SET` and the commands Redis runs as it: `SETNX`, `SETEX`, `PSETEX`
+/// and `GETSET`.
+pub(super) struct SetCommand<'a> {
+    command: Command,
+    key: &'a str,
+    value: &'a [u8],
+    options: StringOptions<'a>,
+}
+
+/// What a `SET` did.
+#[derive(Debug, PartialEq, Eq)]
+enum SetOutcome {
+    /// Its condition did not hold.
+    Aborted,
+    /// Its expiry had passed, so the key was deleted if it existed.
+    Expired { deleted: bool },
+    /// The value was stored, to expire then if given.
+    Stored(Option<SystemTime>),
+}
+
+impl<'a> SetCommand<'a> {
+    /// Read the arguments of `command`. With `lenient`, `SET`'s options are
+    /// read as a replica or the AOF load reads them (see
+    /// [`StringOptions::parse`]).
+    pub(super) fn parse(command: Command, args: &'a [Bytes], lenient: bool) -> Result<Self> {
+        let mut options = StringOptions::default();
+        let (key, value) = match command {
+            Command::Set => {
+                args.min_len(2)?;
+                options = StringOptions::parse(&args[2..], OptionsFor::Set, lenient)?;
+                (&args[0], &args[1])
+            }
+            Command::SetNx => {
+                args.exact_len(2)?;
+                options.condition = Some(Condition::Nx);
+                (&args[0], &args[1])
+            }
+            Command::SetEx | Command::PSetEx => {
+                args.exact_len(3)?;
+                let kind = if command == Command::SetEx {
+                    ExpireKind::Ex
+                } else {
+                    ExpireKind::Px
+                };
+                options.expire = Some((kind, &args[1]));
+                (&args[0], &args[2])
+            }
+            Command::GetSet => {
+                args.exact_len(2)?;
+                options.get = true;
+                (&args[0], &args[1])
+            }
+            _ => bail!("not a SET command: {command}"),
+        };
+        Ok(SetCommand {
+            command,
+            key: arg_str(key)?,
+            value,
+            options,
+        })
+    }
+
+    /// Run the command, as Redis' `setGenericCommand`. Returns the old
+    /// value, if `GET` asked for it and there was one, and what was done.
+    /// With `delete_expired`, as on a leader, an expiry already past
+    /// deletes the key rather than storing it; a replica and the AOF load
+    /// store it, and the leader's `DEL` follows.
+    fn run(
+        &self,
+        store: &Store,
+        delete_expired: bool,
+        lenient: bool,
+    ) -> Result<(Option<Arc<[u8]>>, SetOutcome)> {
+        let name = self.command.to_string().to_ascii_lowercase();
+        let now_ms = store.now_ms();
+        let expiry = self.options.expiry(&name, lenient, now_ms)?;
+        // One lookup decides the command, so the key cannot expire
+        // between a condition that found it and the write.
+        let current = store.current(self.key);
+        let old = match &current {
+            Current::String(value) if self.options.get => Some(Arc::clone(value)),
+            Current::Other if self.options.get => bail!(RedisError::WrongType),
+            _ => None,
+        };
+        let found = !matches!(current, Current::Missing);
+        let aborted = match self.options.condition {
+            Some(Condition::Nx) => found,
+            Some(Condition::Xx | Condition::IfEq(_) | Condition::IfDeq(_)) => !found,
+            _ => false,
+        };
+        if aborted {
+            return Ok((old, SetOutcome::Aborted));
+        }
+        if let Some(condition) = self.options.condition.filter(|c| c.on_value() && found) {
+            let holds = match &current {
+                Current::String(value) => condition.holds(value)?,
+                Current::Other => bail!(RedisError::WrongType),
+                Current::Missing => false,
+            };
+            if !holds {
+                return Ok((old, SetOutcome::Aborted));
+            }
+        }
+        let now = UNIX_EPOCH + Duration::from_millis(now_ms);
+        if expiry.is_some_and(|at| delete_expired && at <= now) {
+            let deleted = found && store.del(&[self.key]) > 0;
+            return Ok((old, SetOutcome::Expired { deleted }));
+        }
+        let ttl = match expiry {
+            Some(at) => Ttl::At(at),
+            None if self.options.keep_ttl => Ttl::Keep,
+            None => Ttl::Clear,
+        };
+        store.store_string(self.key, self.value.into(), ttl);
+        Ok((old, SetOutcome::Stored(expiry)))
+    }
+
+    /// Apply the command from the AOF or the leader.
+    pub(super) fn replay(&self, store: &Store) -> Result<()> {
+        self.run(store, false, true).map(drop)
+    }
+
+    /// What a leader propagates for an outcome, as Redis rewrites it.
+    fn propagate(&self, request: &Request, outcome: &SetOutcome) -> Propagate {
+        match outcome {
+            SetOutcome::Aborted | SetOutcome::Expired { deleted: false } => Propagate::Nothing,
+            SetOutcome::Expired { deleted: true } => Propagate::Frame(del_key_frame(self.key)),
+            // A relative time would restart when replayed. A `SET` with
+            // `PXAT` goes as received, `GET` and all.
+            SetOutcome::Stored(Some(at)) => {
+                if self.command == Command::Set
+                    && matches!(self.options.expire, Some((ExpireKind::PxAt, _)))
+                {
+                    Propagate::AsReceived
+                } else {
+                    // Redis rewrites a `SET` of five words in place, so it
+                    // keeps the name as sent, and builds any other anew.
+                    let name = if self.command == Command::Set && request.args().len() == 4 {
+                        request.name()
+                    } else {
+                        b"SET"
+                    };
+                    Propagate::Frame(set_pxat_frame(name, self.key.as_bytes(), self.value, *at))
+                }
+            }
+            SetOutcome::Stored(None) if self.command == Command::GetSet => {
+                Propagate::Frame(frame([&b"SET"[..], self.key.as_bytes(), self.value]))
+            }
+            SetOutcome::Stored(None) if self.command == Command::Set && self.options.get => {
+                // Without its `GET`s, which replicas have no reply to send.
+                Propagate::Frame(without_get(request))
+            }
+            SetOutcome::Stored(None) => Propagate::AsReceived,
+        }
+    }
+}
+
+/// `SET`'s request without the `GET` options. A value given to another
+/// option stays, even if it reads `GET`.
+fn without_get(request: &Request) -> Vec<u8> {
+    let args = request.args();
+    let mut kept: Vec<&[u8]> = vec![request.name(), &args[0], &args[1]];
+    let mut i = 2;
+    while i < args.len() {
+        let word = &args[i];
+        if is_option(word, b"get") {
+            i += 1;
+            continue;
+        }
+        kept.push(word);
+        let takes_value = ["ex", "px", "exat", "pxat", "ifeq", "ifne", "ifdeq", "ifdne"]
+            .iter()
+            .any(|name| is_option(word, name.as_bytes()));
+        if takes_value {
+            if let Some(value) = args.get(i + 1) {
+                kept.push(value);
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    frame(kept)
+}
+
+/// `MSETEX numkeys key value [key value ...] [NX | XX]
+/// [EX seconds | PX milliseconds | EXAT unix-time-seconds |
+/// PXAT unix-time-milliseconds | KEEPTTL]`.
+pub(super) struct MSetEx<'a> {
+    pairs: Vec<(&'a str, &'a [u8])>,
+    options: StringOptions<'a>,
+    /// The words up to the options: the count and the pairs.
+    head: &'a [Bytes],
+}
+
+impl<'a> MSetEx<'a> {
+    pub(super) fn parse(args: &'a [Bytes], lenient: bool) -> Result<Self> {
+        let count = args.first().ok_or(RedisError::InvalidArgument)?;
+        let count = std::str::from_utf8(count)
+            .ok()
+            .and_then(string2ll)
+            .filter(|n| (1..=i64::from(i32::MAX)).contains(n))
+            .ok_or_else(|| anyhow!("ERR invalid numkeys value"))?;
+        let words = usize::try_from(count)? * 2;
+        if words + 1 > args.len() {
+            bail!("ERR wrong number of key-value pairs");
+        }
+        let options = StringOptions::parse(&args[words + 1..], OptionsFor::MSetEx, lenient)?;
+        let pairs = args[1..=words]
+            .chunks(2)
+            .map(|pair| Ok((arg_str(&pair[0])?, &pair[1][..])))
+            .collect::<Result<_>>()?;
+        Ok(MSetEx {
+            pairs,
+            options,
+            head: &args[..=words],
+        })
+    }
+
+    /// Run the command, as Redis' `msetexCommand`. Returns what was done to
+    /// the keys' time to live, or `None` if `NX` or `XX` failed for any
+    /// key, so none was set.
+    fn run(&self, store: &Store, lenient: bool) -> Result<Option<Ttl>> {
+        let expiry = self.options.expiry("msetex", lenient, store.now_ms())?;
+        let wanted = match self.options.condition {
+            Some(Condition::Nx) => Some(false),
+            Some(Condition::Xx) => Some(true),
+            _ => None,
+        };
+        if !look_up(store, self.pairs.iter().map(|&(key, _)| key), wanted) {
+            return Ok(None);
+        }
+        // As Redis, an expiry already past is set, not refused.
+        let ttl = match expiry {
+            Some(at) => Ttl::At(at),
+            None if self.options.keep_ttl => Ttl::Keep,
+            None => Ttl::Clear,
+        };
+        for &(key, value) in &self.pairs {
+            store.store_string(key, value.into(), ttl);
+        }
+        Ok(Some(ttl))
+    }
+
+    pub(super) fn replay(&self, store: &Store) -> Result<()> {
+        self.run(store, true).map(drop)
+    }
+
+    /// What a leader propagates once the keys are set: a relative expiry
+    /// as `PXAT`, after the condition, and the other options dropped.
+    fn propagate(&self, request: &Request, ttl: Ttl) -> Propagate {
+        let relative = self.options.expire.is_some_and(|(kind, _)| kind.relative());
+        let Ttl::At(at) = ttl else {
+            return Propagate::AsReceived;
+        };
+        if !relative {
+            return Propagate::AsReceived;
+        }
+        let ms = unix_ms(at);
+        let condition: &[&[u8]] = match self.options.condition {
+            Some(Condition::Nx) => &[b"NX"],
+            Some(Condition::Xx) => &[b"XX"],
+            _ => &[],
+        };
+        let parts = std::iter::once(request.name())
+            .chain(self.head.iter().map(|word| &word[..]))
+            .chain(condition.iter().copied())
+            .chain([&b"PXAT"[..], ms.as_bytes()]);
+        Propagate::Frame(frame(parts))
+    }
+}
+
+/// The key/value pairs of `MSET` or `MSETNX`.
+fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&str, &[u8])>> {
+    // An odd number of words, counting the name, as Redis checks.
+    if args.is_empty() || args.len() % 2 == 1 {
+        bail!(RedisError::InvalidArgument);
+    }
+    args.chunks(2)
+        .map(|pair| Ok((arg_str(&pair[0])?, &pair[1][..])))
+        .collect()
+}
+
+/// Look up each of `keys` for a write, before any is written, so a key
+/// named twice is not expired by the value written for it first. With
+/// `exists`, as for `NX` or `XX`, whether every key exists (or none does);
+/// as Redis, the lookups stop at the first key that does not.
+fn look_up<'a>(
+    store: &Store,
+    mut keys: impl Iterator<Item = &'a str>,
+    exists: Option<bool>,
+) -> bool {
+    keys.all(|key| {
+        let found = !matches!(store.current(key), Current::Missing);
+        exists.is_none_or(|exists| found == exists)
+    })
+}
+
+/// `MSET key value [key value ...]`, or with `nx`, `MSETNX`, which sets
+/// nothing if any key exists. Returns whether the keys were set.
+pub(super) fn mset(store: &Store, args: &[Bytes], nx: bool) -> Result<bool> {
+    let pairs = mset_pairs(args)?;
+    if !look_up(
+        store,
+        pairs.iter().map(|&(key, _)| key),
+        nx.then_some(false),
+    ) {
+        return Ok(false);
+    }
+    for (key, value) in pairs {
+        store.store_string(key, value.into(), Ttl::Clear);
+    }
+    Ok(true)
+}
+
+/// `INCR`, `DECR`, `INCRBY` or `DECRBY`: the new value. With `lenient`,
+/// for replay, the value is read as older versions read it (see
+/// [`Store::replay_incr_by`]).
+pub(super) fn incr_decr(
+    store: &Store,
+    command: Command,
+    args: &[Bytes],
+    lenient: bool,
+) -> Result<i64> {
+    let key = args.bulk(0)?;
+    let delta = match command {
+        Command::Incr => 1,
+        Command::Decr => -1,
+        Command::IncrBy => integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)?,
+        Command::DecrBy => {
+            let n = integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)?;
+            n.checked_neg()
+                .ok_or_else(|| anyhow!("ERR decrement would overflow"))?
+        }
+        _ => bail!("not an INCR command: {command}"),
+    };
+    if lenient {
+        store.replay_incr_by(key, delta)
+    } else {
+        store.incr_by(key, delta)
+    }
+}
+
+/// `SETRANGE key offset value`: the new length, and whether it wrote.
+pub(super) fn set_range(
+    store: &Store,
+    args: &[Bytes],
+    max_len: Option<usize>,
+) -> Result<(i64, bool)> {
+    // Replay reaches here without the arity check clients get.
+    args.exact_len(3)?;
+    let key = args.bulk(0)?;
+    let offset = integer_arg(&args[1])?;
+    let offset = usize::try_from(offset).map_err(|_| anyhow!("ERR offset is out of range"))?;
+    let bytes = &args[2];
+    let len = store.set_range(key, offset, bytes, max_len)?;
+    Ok((i64::try_from(len)?, !bytes.is_empty()))
+}
+
+/// `DELEX key [IFEQ value | IFNE value | IFDEQ digest | IFDNE digest]`:
+/// whether the key was deleted.
+pub(super) fn delex(store: &Store, args: &[Bytes]) -> Result<bool> {
+    let key = args.bulk(0)?;
+    if args.len() == 1 {
+        return Ok(store.del(&[key]) > 0);
+    }
+    if args.len() != 3 {
+        bail!(RedisError::InvalidArgument);
+    }
+    let current = match store.get_string(key) {
+        Ok(Some(current)) => current,
+        Ok(None) => return Ok(false),
+        Err(_) => bail!("ERR Key should be of string type if conditions are specified"),
+    };
+    let (word, value) = (&args[1], &args[2][..]);
+    let condition = if is_option(word, b"ifeq") {
+        Condition::IfEq(value)
+    } else if is_option(word, b"ifne") {
+        Condition::IfNe(value)
+    } else if is_option(word, b"ifdeq") {
+        Condition::IfDeq(value)
+    } else if is_option(word, b"ifdne") {
+        Condition::IfDne(value)
+    } else {
+        bail!("ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE");
+    };
+    Ok(condition.holds(&current)? && store.del(&[key]) > 0)
+}
+
+/// The part of `value` from `start` to `end`, both included, counted from
+/// its end if negative, as Redis' `getrangeCommand`.
+fn substring(value: &[u8], start: i64, end: i64) -> &[u8] {
+    let len = i64::try_from(value.len()).unwrap_or(i64::MAX);
+    if start < 0 && end < 0 && start > end {
+        return &[];
+    }
+    let start = if start < 0 { start + len } else { start }.max(0);
+    let end = if end < 0 { end + len } else { end }.max(0).min(len - 1);
+    if start > end || len == 0 {
+        return &[];
+    }
+    // Both are within the value now.
+    let (start, end) = (
+        usize::try_from(start).unwrap_or(0),
+        usize::try_from(end).unwrap_or(0),
+    );
+    &value[start..=end]
+}
+
+/// A stored string as a reply, or a null reply if missing.
+fn bulk_or_null(value: Option<Arc<[u8]>>) -> Response {
+    match value {
+        Some(value) => Response::Bulk(value),
+        None => Value::Null.into(),
+    }
+}
+
+impl Server {
+    /// The longest string a client's write may make, as Redis'
+    /// `proto-max-bulk-len`.
+    fn max_string_len(&self) -> usize {
+        self.config.input_limits.max_bulk_len
+    }
+
+    /// Run a string command.
+    pub(super) fn handle_string_command(
+        &self,
+        command: Command,
+        request: &Request,
+    ) -> Result<(Response, Propagate)> {
+        let args = request.args();
+        let store = self.store();
+        match command {
+            Command::Set | Command::SetNx | Command::SetEx | Command::PSetEx | Command::GetSet => {
+                self.handle_set(command, request)
+            }
+            Command::MSet | Command::MSetNx => {
+                let nx = command == Command::MSetNx;
+                mset(store, args, nx).map(|set| match (nx, set) {
+                    (false, _) => (Response::Static(b"+OK\r\n"), Propagate::AsReceived),
+                    (true, true) => (Value::Integer(1).into(), Propagate::AsReceived),
+                    (true, false) => (Value::Integer(0).into(), Propagate::Nothing),
+                })
+            }
+            Command::MSetEx => MSetEx::parse(args, false).and_then(|msetex| {
+                Ok(match msetex.run(store, false)? {
+                    Some(ttl) => (Value::Integer(1).into(), msetex.propagate(request, ttl)),
+                    None => (Value::Integer(0).into(), Propagate::Nothing),
+                })
+            }),
+            Command::Incr | Command::Decr | Command::IncrBy | Command::DecrBy => {
+                incr_decr(store, command, args, false)
+                    .map(|n| (Value::Integer(n).into(), Propagate::AsReceived))
+            }
+            Command::Append => args.bulk(0).and_then(|key| {
+                let len = store.append(key, &args[1], Some(self.max_string_len()))?;
+                Ok((
+                    Value::Integer(i64::try_from(len)?).into(),
+                    Propagate::AsReceived,
+                ))
+            }),
+            Command::SetRange => {
+                set_range(store, args, Some(self.max_string_len())).map(|(len, wrote)| {
+                    let propagate = if wrote {
+                        Propagate::AsReceived
+                    } else {
+                        Propagate::Nothing
+                    };
+                    (Value::Integer(len).into(), propagate)
+                })
+            }
+            Command::GetDel => args.bulk(0).and_then(|key| {
+                let value = store.get_string(key)?;
+                let propagate = if value.is_some() && store.del(&[key]) > 0 {
+                    Propagate::Frame(del_key_frame(key))
+                } else {
+                    Propagate::Nothing
+                };
+                Ok((bulk_or_null(value), propagate))
+            }),
+            Command::DelEx => delex(store, args).map(|deleted| {
+                let propagate = match (deleted, args.len()) {
+                    (false, _) => Propagate::Nothing,
+                    // Without a condition, it runs as `DEL`, sent as is.
+                    (true, 1) => Propagate::AsReceived,
+                    (true, _) => Propagate::Frame(del_key_frame(arg_str(&args[0]).unwrap_or(""))),
+                };
+                (Value::Integer(i64::from(deleted)).into(), propagate)
+            }),
+            Command::Digest => args.bulk(0).and_then(|key| {
+                let value = store.get_string(key)?;
+                let reply = match value {
+                    Some(value) => Value::Bulk(digest(&value)),
+                    None => Value::Null,
+                };
+                Ok((reply.into(), Propagate::Nothing))
+            }),
+            Command::GetRange | Command::SubStr => self
+                .handle_getrange(args)
+                .map(|reply| (reply, Propagate::Nothing)),
+            Command::MGet => args
+                .iter()
+                .map(|key| {
+                    let key = arg_str(key)?;
+                    // Any other type reads as missing.
+                    Ok(match store.get_string(key) {
+                        Ok(Some(value)) => Value::BufBulk(value.to_vec()),
+                        _ => Value::Null,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(|values| (Value::Array(values).into(), Propagate::Nothing)),
+            Command::StrLen => args.bulk(0).and_then(|key| {
+                let len = store.with_string(key, |value| value.map_or(0, |v| v.len()))?;
+                Ok((
+                    Value::Integer(i64::try_from(len)?).into(),
+                    Propagate::Nothing,
+                ))
+            }),
+            _ => bail!("not a string command: {command}"),
+        }
+    }
+
+    /// `SET`, `SETNX`, `SETEX`, `PSETEX` or `GETSET`.
+    fn handle_set(&self, command: Command, request: &Request) -> Result<(Response, Propagate)> {
+        let set = SetCommand::parse(command, request.args(), false)?;
+        let leader = self.config.role == ReplicaType::Leader;
+        let (old, outcome) = set.run(self.store(), leader, false)?;
+        let propagate = set.propagate(request, &outcome);
+        // With `GET`, the old value is the only reply, whatever was done.
+        let reply = match (command, &outcome) {
+            _ if set.options.get => bulk_or_null(old),
+            (Command::SetNx, SetOutcome::Aborted) => Value::Integer(0).into(),
+            (Command::SetNx, _) => Value::Integer(1).into(),
+            (_, SetOutcome::Aborted) => Value::Null.into(),
+            _ => Response::Static(b"+OK\r\n"),
+        };
+        Ok((reply, propagate))
+    }
+
+    /// `GETRANGE key start end`, or the deprecated `SUBSTR`.
+    fn handle_getrange(&self, args: &[Bytes]) -> Result<Response> {
+        let key = args.bulk(0)?;
+        let start = integer_arg(&args[1])?;
+        let end = integer_arg(&args[2])?;
+        let part = self.store().with_string(key, |value| {
+            value.map(|value| substring(value, start, end).to_vec())
+        })?;
+        Ok(Value::BufBulk(part.unwrap_or_default()).into())
+    }
+}
+
+/// Apply a string write from the AOF or the leader, in the forms a leader
+/// propagates. Returns `None` for any other command.
+pub(super) fn replay_string_write(
+    store: &Store,
+    command: Command,
+    args: &[Bytes],
+) -> Option<Result<()>> {
+    let result = match command {
+        Command::Set | Command::SetNx | Command::SetEx | Command::PSetEx | Command::GetSet => {
+            SetCommand::parse(command, args, true).and_then(|set| set.replay(store))
+        }
+        Command::MSet | Command::MSetNx => mset(store, args, command == Command::MSetNx).map(drop),
+        Command::MSetEx => MSetEx::parse(args, true).and_then(|msetex| msetex.replay(store)),
+        Command::Incr | Command::Decr | Command::IncrBy | Command::DecrBy => {
+            incr_decr(store, command, args, true).map(drop)
+        }
+        Command::Append => args
+            .bulk(0)
+            .and_then(|key| {
+                store.append(key, args.get(1).ok_or(RedisError::InvalidArgument)?, None)
+            })
+            .map(drop),
+        Command::SetRange => set_range(store, args, None).map(drop),
+        Command::GetDel => args.bulk(0).map(|key| {
+            store.del(&[key]);
+        }),
+        Command::DelEx => delex(store, args).map(drop),
+        _ => return None,
+    };
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::request::split_requests;
+    use super::*;
+
+    fn now() -> u64 {
+        Store::clock_ms().get()
+    }
+
+    fn words(parts: &[&'static str]) -> Vec<Bytes> {
+        parts
+            .iter()
+            .map(|part| Bytes::from_static(part.as_bytes()))
+            .collect()
+    }
+
+    fn parse(parts: &[&'static str]) -> Result<StringOptions<'static>> {
+        let words = Box::leak(words(parts).into_boxed_slice());
+        StringOptions::parse(words, OptionsFor::Set, false)
+    }
+
+    #[test]
+    fn options_parse_as_redis() {
+        let options = parse(&["nx", "GET", "ex", "10"]).unwrap();
+        assert_eq!(options.condition, Some(Condition::Nx));
+        assert!(options.get);
+        assert_eq!(options.expire, Some((ExpireKind::Ex, &b"10"[..])));
+        // The same option may repeat; the last counts.
+        let options = parse(&["EX", "1", "EX", "2", "IFEQ", "a", "IFEQ", "b"]).unwrap();
+        assert_eq!(options.expire, Some((ExpireKind::Ex, &b"2"[..])));
+        assert_eq!(options.condition, Some(Condition::IfEq(b"b")));
+        // Options that exclude each other, or lack their value, do not.
+        for bad in [
+            &["NX", "XX"][..],
+            &["EX", "1", "PX", "2"],
+            &["KEEPTTL", "EX", "1"],
+            &["PXAT", "1", "KEEPTTL"],
+            &["IFEQ", "a", "IFNE", "b"],
+            &["NX", "IFDEQ", "0123456789abcdef"],
+            &["EX"],
+            &["IFEQ"],
+            &["foo"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        // A NUL ends an option's name, as `strcasecmp` reads it.
+        assert_eq!(parse(&["nx\0junk"]).unwrap().condition, Some(Condition::Nx));
+    }
+
+    #[test]
+    fn msetex_takes_no_get_or_value_conditions() {
+        for bad in [&["GET"][..], &["IFEQ", "a"]] {
+            let words = words(bad);
+            assert!(StringOptions::parse(&words, OptionsFor::MSetEx, false).is_err());
+        }
+        let words = words(&["XX", "KEEPTTL"]);
+        let options = StringOptions::parse(&words, OptionsFor::MSetEx, false).unwrap();
+        assert_eq!(options.condition, Some(Condition::Xx));
+        assert!(options.keep_ttl);
+    }
+
+    #[test]
+    fn lenient_parse_stops_after_the_first_option() {
+        let words = words(&["PX", "100", "junk", "more"]);
+        let options = StringOptions::parse(&words, OptionsFor::Set, true).unwrap();
+        assert_eq!(options.expire, Some((ExpireKind::Px, &b"100"[..])));
+        let words = super::tests::words(&["junk"]);
+        assert!(StringOptions::parse(&words, OptionsFor::Set, true).is_err());
+    }
+
+    #[test]
+    fn expire_times_are_checked_as_redis_does() {
+        let error = |kind, word: &str| {
+            expire_time(kind, word.as_bytes(), "set", false, now())
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            error(ExpireKind::Ex, "0"),
+            "ERR invalid expire time in 'set' command"
+        );
+        assert_eq!(
+            error(ExpireKind::Px, "-1"),
+            "ERR invalid expire time in 'set' command"
+        );
+        assert_eq!(
+            error(ExpireKind::Ex, "9223372036854776"),
+            "ERR invalid expire time in 'set' command"
+        );
+        // Fits once multiplied, but not once now is added.
+        assert_eq!(
+            error(ExpireKind::Ex, "9223372036854775"),
+            "ERR invalid expire time in 'set' command"
+        );
+        assert_eq!(
+            error(ExpireKind::Ex, "+5"),
+            "ERR value is not an integer or out of range"
+        );
+        assert_eq!(
+            error(ExpireKind::Ex, "1.5"),
+            "ERR value is not an integer or out of range"
+        );
+        let at = expire_time(ExpireKind::ExAt, b"10", "set", false, now()).unwrap();
+        assert_eq!(at, UNIX_EPOCH + Duration::from_secs(10));
+        let at = expire_time(ExpireKind::PxAt, b"10", "set", false, now()).unwrap();
+        assert_eq!(at, UNIX_EPOCH + Duration::from_millis(10));
+        // Older versions relayed what `str::parse` takes.
+        assert!(expire_time(ExpireKind::PxAt, b"+10", "set", true, now()).is_ok());
+    }
+
+    #[test]
+    fn digests_are_xxh3_in_hex() {
+        // As Redis 8.12 replies to `SET k v` then `DIGEST k`.
+        assert_eq!(digest(b"v"), "f7042be43fb80714");
+        assert_eq!(digest(b"").len(), DIGEST_HEX_LENGTH);
+        assert!(Condition::IfDeq(b"F7042BE43FB80714").holds(b"v").unwrap());
+        assert!(!Condition::IfDne(b"f7042be43fb80714").holds(b"v").unwrap());
+        assert_eq!(
+            Condition::IfDeq(b"abc")
+                .holds(b"v")
+                .unwrap_err()
+                .to_string(),
+            "ERR must be exactly 16 hexadecimal characters"
+        );
+    }
+
+    #[test]
+    fn substring_counts_from_either_end() {
+        let value = b"Hello World";
+        assert_eq!(substring(value, 0, 4), b"Hello");
+        assert_eq!(substring(value, -5, -1), b"World");
+        assert_eq!(substring(value, -1, -5), b"");
+        assert_eq!(substring(value, 5, 3), b"");
+        assert_eq!(substring(value, 0, -100), b"H");
+        assert_eq!(substring(value, -100, 100), value);
+        assert_eq!(substring(b"", 0, -1), b"");
+        assert_eq!(substring(value, i64::MIN, i64::MAX), value);
+    }
+
+    #[test]
+    fn without_get_keeps_option_values() {
+        let raw = frame(["set", "k", "v", "GET", "IFEQ", "get", "get"].map(str::as_bytes));
+        let mut requests = Vec::new();
+        split_requests(&mut bytes::BytesMut::from(&raw[..]), &mut requests).unwrap();
+        let request = requests.pop().unwrap();
+        assert_eq!(
+            without_get(&request),
+            frame([&b"set"[..], b"k", b"v", b"IFEQ", b"get"])
+        );
+    }
+
+    /// Relative expiries count from the command time, not the clock.
+    #[test]
+    fn relative_expiries_count_from_the_command_time() {
+        let store = Store::default();
+        let at = 1_000_000;
+        store.set_command_time(std::num::NonZeroU64::new(at));
+        let args = words(&["k", "v", "EX", "100"]);
+        let set = SetCommand::parse(Command::Set, &args, false).unwrap();
+        set.run(&store, true, false).unwrap();
+        assert_eq!(store.expiry("k"), Some(Some(at + 100_000)));
+        let args = words(&["1", "m", "v", "PX", "500"]);
+        let msetex = MSetEx::parse(&args, false).unwrap();
+        msetex.run(&store, false).unwrap();
+        assert_eq!(store.expiry("m"), Some(Some(at + 500)));
+        store.set_command_time(None);
+    }
+
+    /// Replay skips the arity check, so a short write is an error, not a
+    /// panic.
+    #[test]
+    fn replay_refuses_short_writes() {
+        let store = Store::default();
+        for command in [
+            Command::Set,
+            Command::SetNx,
+            Command::SetEx,
+            Command::PSetEx,
+            Command::GetSet,
+            Command::MSet,
+            Command::MSetNx,
+            Command::MSetEx,
+            Command::Incr,
+            Command::Decr,
+            Command::IncrBy,
+            Command::DecrBy,
+            Command::Append,
+            Command::SetRange,
+            Command::GetDel,
+            Command::DelEx,
+        ] {
+            // Some of these are whole writes, so only check none panics.
+            for args in [&[][..], &["k"], &["k", "1"]] {
+                assert!(replay_string_write(&store, command, &words(args)).is_some());
+            }
+        }
+        for (command, args) in [
+            (Command::SetRange, &["k", "1"][..]),
+            (Command::MSet, &[]),
+            (Command::MSetNx, &[]),
+            (Command::MSet, &["k"]),
+        ] {
+            let result = replay_string_write(&store, command, &words(args)).unwrap();
+            assert!(result.is_err(), "{command} {args:?}");
+        }
+    }
+}

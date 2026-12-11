@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{bulk, err, int, ok, simple, Client, Value};
+use common::{array, bulk, err, int, ok, simple, Client, Value};
 
 use redis_rs::{AofSink, AofWriter, AppendFsync};
 
@@ -519,6 +519,32 @@ async fn always_replies_misconf_to_a_duplicate_of_a_failed_xadd() {
     client
         .expect_raw(format!("-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"))
         .await;
+    client.finish().await;
+}
+
+/// With `always`, a `SET ... GET` that writes nothing still replies with
+/// the value it read, so when the write before it cannot be written, it
+/// gets the error too, as a `GET` would.
+#[tokio::test]
+async fn always_replies_misconf_to_a_set_get_that_wrote_nothing() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(client.call(&["PING"]).await, simple("PONG"));
+    sink.allow(0);
+    // Inside EXEC, so both run before the flush whatever reads the
+    // server's socket takes.
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["SET", "a", "1"]).await, simple("QUEUED"));
+    assert_eq!(
+        client.call(&["SET", "a", "ignored", "NX", "GET"]).await,
+        simple("QUEUED")
+    );
+    assert_eq!(
+        client.call(&["EXEC"]).await,
+        array(vec![err(MISCONF), err(MISCONF)])
+    );
     client.finish().await;
 }
 

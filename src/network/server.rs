@@ -7,7 +7,6 @@ use std::{
     str::FromStr,
     sync::{atomic::Ordering, Arc},
     task::Poll,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
@@ -49,6 +48,8 @@ use super::sort::handle_sort;
 mod connection_commands;
 
 use connection_commands::{allowed_when_subscribed, full_name, ReplyMode};
+
+mod strings;
 
 /// How often a replica waiting for its snapshot is sent a newline, as
 /// Redis' replication cron does while it prepares one. More often under a
@@ -808,7 +809,6 @@ impl Server {
                 Command::GeoSearch => self.handle_geosearch(args)?.into(),
                 Command::Get => self.handle_get(args)?,
                 Command::Hello => self.handle_hello(args)?.into(),
-                Command::Incr => self.handle_incr(args)?.into(),
                 Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
                 Command::LLen => self.handle_llen(args)?.into(),
@@ -897,28 +897,36 @@ impl Server {
                     self.handle_select(args)?;
                     Response::Static(b"+OK\r\n")
                 }
-                Command::Set => {
-                    let now = self.store().now_ms();
-                    let (key, value, expiry) = set_args(args, false, now)?;
-                    match expiry {
-                        // As in Redis, a leader deletes the key instead,
-                        // sending the `DEL` only if the key existed. A
-                        // replica and the AOF load store it as given.
-                        Some(expiry)
-                            if expiry <= UNIX_EPOCH + Duration::from_millis(now)
-                                && self.config.role == ReplicaType::Leader =>
-                        {
-                            let removed = self.store().del(&[key]) > 0;
-                            propagate = removed.then(|| Cow::Owned(del_frame([&key.to_owned()])));
-                        }
-                        Some(expiry) => {
-                            self.store().set(key, value.into(), Some(expiry));
-                            // A relative TTL would restart when replayed.
-                            propagate = Some(Cow::Owned(set_pxat_frame(args, expiry)));
-                        }
-                        None => self.store().set(key, value.into(), None),
+                Command::Append
+                | Command::Decr
+                | Command::DecrBy
+                | Command::DelEx
+                | Command::Digest
+                | Command::GetDel
+                | Command::GetRange
+                | Command::GetSet
+                | Command::Incr
+                | Command::IncrBy
+                | Command::MGet
+                | Command::MSet
+                | Command::MSetEx
+                | Command::MSetNx
+                | Command::PSetEx
+                | Command::Set
+                | Command::SetEx
+                | Command::SetNx
+                | Command::SetRange
+                | Command::StrLen
+                | Command::SubStr => {
+                    let (reply, sent) = self.handle_string_command(command, request)?;
+                    propagate = sent.resolve(propagate.take());
+                    // A write that changed nothing still replies with what
+                    // it read, such as `SET ... NX GET`, so with
+                    // `appendfsync always` it waits for the AOF as a read.
+                    if propagate.is_none() && self.aof_always().is_some() {
+                        self.await_logged_writes();
                     }
-                    Response::Static(b"+OK\r\n")
+                    reply
                 }
                 Command::Sort | Command::SortRo => {
                     let sorted = handle_sort(self.store(), args, command == Command::SortRo)?;
@@ -2382,91 +2390,6 @@ impl Drop for RestoreTime<'_> {
     }
 }
 
-/// The key, value and expiry of `SET key value [PX milliseconds | PXAT
-/// unix-time-milliseconds]`. With `replay`, reading stops without an error
-/// at anything after the first option that does not continue it, as older
-/// versions read no further and so logged and relayed such a `SET`. A
-/// relative time counts from `now_ms`, in Unix milliseconds.
-fn set_args(
-    args: &[Bytes],
-    replay: bool,
-    now_ms: u64,
-) -> Result<(&str, &[u8], Option<SystemTime>)> {
-    args.min_len(2)?;
-    let key = args.bulk(0)?;
-    let value: &[u8] = &args[1];
-
-    // As in Redis, every option is read before the expiry is: a repeated
-    // `PX` or `PXAT` replaces the one before, which a Redis leader relays
-    // as sent, and mixing them is an error.
-    let mut option = None;
-    for pair in args[2..].chunks(2) {
-        let absolute = if pair[0].eq_ignore_ascii_case(b"px") {
-            Some(false)
-        } else if pair[0].eq_ignore_ascii_case(b"pxat") {
-            Some(true)
-        } else {
-            None
-        };
-        match (absolute, pair.get(1), option) {
-            (Some(absolute), Some(value), None) => option = Some((absolute, value)),
-            (Some(absolute), Some(value), Some((before, _))) if before == absolute => {
-                option = Some((absolute, value));
-            }
-            _ if replay && option.is_some() => break,
-            _ => bail!(RedisError::SyntaxError),
-        }
-    }
-
-    let expiry = match option {
-        Some((absolute, value)) => {
-            let start = if absolute {
-                UNIX_EPOCH
-            } else {
-                UNIX_EPOCH + Duration::from_millis(now_ms)
-            };
-            let ms = arg_str(value)?
-                .parse::<i64>()
-                .map_err(|_| RedisError::InvalidInteger)?;
-            // The absolute time must fit `PXAT`, as replicas parse it.
-            let expiry = u64::try_from(ms)
-                .ok()
-                .filter(|&ms| ms > 0)
-                .and_then(|ms| start.checked_add(Duration::from_millis(ms)))
-                .filter(|expiry| {
-                    expiry
-                        .duration_since(UNIX_EPOCH)
-                        .is_ok_and(|since| i64::try_from(since.as_millis()).is_ok())
-                });
-            match expiry {
-                Some(expiry) => Some(expiry),
-                None => bail!("ERR invalid expire time in 'set' command"),
-            }
-        }
-        None => None,
-    };
-    Ok((key, value, expiry))
-}
-
-/// `SET key value PXAT unix-time-milliseconds`, RESP-encoded.
-fn set_pxat_frame(args: &[Bytes], expiry: SystemTime) -> Vec<u8> {
-    let ms = expiry
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let parts = [
-        b"SET",
-        &args[0][..],
-        &args[1][..],
-        b"PXAT",
-        ms.to_string().as_bytes(),
-    ]
-    .map(|part| Value::BufBulk(part.to_vec()));
-    let mut frame = Vec::new();
-    encode_into(&Value::Array(parts.into()), &mut frame);
-    frame
-}
-
 /// `DEL key [key ...]`, RESP-encoded.
 fn del_frame<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
     let parts = std::iter::once("DEL")
@@ -2694,15 +2617,6 @@ pub(crate) trait StoreCommands {
         Ok(Value::String("OK".into()))
     }
 
-    /// `SET key value [PX milliseconds | PXAT unix-time-milliseconds]`,
-    /// as a replica or the AOF load applies it: an expiry already past is
-    /// stored too, and the leader's `DEL` follows (see [`set_args`]).
-    fn handle_set(&self, args: &[Bytes]) -> Result<()> {
-        let (key, value, expiry) = set_args(args, true, self.store().now_ms())?;
-        self.store().set(key, value.into(), expiry);
-        Ok(())
-    }
-
     // RENAME key newkey, or with `nx` RENAMENX key newkey. The reply, and
     // whether the key moved, which only then is propagated.
     fn handle_rename(&self, args: &[Bytes], nx: bool) -> Result<(Value, bool)> {
@@ -2879,13 +2793,6 @@ pub(crate) trait StoreCommands {
             rewritten_frame(b"XTRIM", args, &replace)
         });
         Ok((Value::Integer(i64::try_from(trimmed.deleted)?), frame))
-    }
-
-    // INCR key
-    fn handle_incr(&self, args: &[Bytes]) -> Result<Value> {
-        let key = args.bulk(0)?;
-        let value = self.store().incr(key)?;
-        Ok(Value::Integer(value))
     }
 
     // RPUSH key element [element ...]
@@ -3084,12 +2991,6 @@ pub(crate) trait StoreCommands {
 
     fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
         match command {
-            Command::Set => {
-                self.handle_set(args)?;
-            }
-            Command::Incr => {
-                self.handle_incr(args)?;
-            }
             Command::LPush => {
                 self.handle_lpush(args)?;
             }
@@ -3164,7 +3065,10 @@ pub(crate) trait StoreCommands {
             // As Redis' AOF load and master client run it.
             Command::Select => self.handle_select(args)?,
             Command::SwapDb => self.handle_swapdb(args)?,
-            _ => bail!("not a write command: {command}"),
+            command => match strings::replay_string_write(self.store(), command, args) {
+                Some(result) => result?,
+                None => bail!("not a write command: {command}"),
+            },
         }
         Ok(())
     }

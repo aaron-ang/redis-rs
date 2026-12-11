@@ -11,6 +11,7 @@ mod sort;
 mod sorted_set;
 mod store_access;
 mod stream;
+mod string;
 
 pub use databases::{Databases, DEFAULT_DATABASES};
 pub use db::{
@@ -22,3 +23,4 @@ pub use stream::{
     parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XReadLimits,
 };
 pub(crate) use stream::{string2ll, until_nul};
+pub use string::{Current, Ttl};
