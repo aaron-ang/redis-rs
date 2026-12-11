@@ -1135,7 +1135,7 @@ impl Server {
         Ok(Value::Integer(i64::try_from(found).unwrap_or(i64::MAX)))
     }
 
-    fn handle_info(&self, args: &[Bytes]) -> Result<Value> {
+    fn handle_info(&mut self, args: &[Bytes]) -> Result<Value> {
         // Like Redis, a replica reports right after its role whether its
         // link to the leader is up.
         let link = match self.config.role {
@@ -1190,9 +1190,13 @@ impl Server {
             return Ok(Value::Bulk(value));
         }
         // Key counts are a read: with `appendfsync always`, refused as
-        // reads are while the AOF holds back writes, which they would show.
-        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
-            bail!(e);
+        // reads are while the AOF holds back writes, which they would show,
+        // and held, as reads are, until the writes appended so far land.
+        if let Some(aof) = self.aof_always() {
+            if let Some(e) = aof.unwritten_error() {
+                bail!(e);
+            }
+            self.await_logged_writes();
         }
         let mut value = value + "\r\n\r\n# Keyspace";
         for (db, keys, expires) in self.config.dbs.keyspace() {

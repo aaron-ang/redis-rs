@@ -974,6 +974,30 @@ async fn always_shows_no_client_a_write_the_aof_lacks() {
     reader.finish().await;
 }
 
+/// With `always`, `INFO keyspace` pipelined after a write whose flush fails
+/// gets the error, as a read would: its key counts would show the write.
+#[tokio::test]
+async fn always_holds_info_keyspace_behind_a_failed_write_in_its_batch() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
+    sink.allow(0);
+    client
+        .send_many(&[&["SET", "b", "1"], &["INFO", "keyspace"], &["PING"]])
+        .await;
+    client
+        .expect_raw(format!("-{MISCONF}\r\n-{MISCONF}\r\n+PONG\r\n"))
+        .await;
+    // Sections without key counts still answer.
+    assert!(matches!(
+        client.call(&["INFO", "replication"]).await,
+        Value::Bulk(_)
+    ));
+    client.finish().await;
+}
+
 /// With `always`, a replica gets no write its leader's AOF could not take,
 /// as Redis writes the AOF before it writes to replicas, until a retry
 /// writes it.
