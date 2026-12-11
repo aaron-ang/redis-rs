@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::fs;
 
 use tempfile::tempdir;
@@ -416,4 +417,107 @@ fn replay_applies_a_del() {
         .unwrap();
     let store = dbs.db(0);
     assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
+}
+
+/// Write `files` and a manifest naming them, in order, as `type i` files,
+/// after the lines in `before`, then set up the AOF, returning the names
+/// of the commands read.
+fn setup_with_incrs(
+    before: &str,
+    files: &[(&str, &[u8])],
+) -> (tempfile::TempDir, anyhow::Result<Vec<Vec<u8>>>) {
+    let tmp = tempdir().unwrap();
+    let aof_dir = tmp.path().join("appendonlydir");
+    fs::create_dir_all(&aof_dir).unwrap();
+    let mut manifest = before.to_owned();
+    for (seq, (name, contents)) in (1..).zip(files) {
+        fs::write(aof_dir.join(name), contents).unwrap();
+        writeln!(manifest, "file {name} seq {seq} type i").unwrap();
+    }
+    fs::write(aof_dir.join("appendonly.aof.manifest"), manifest).unwrap();
+    let setup = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    );
+    let names = setup.map(|(_, commands)| {
+        commands
+            .iter()
+            .map(|command| command.name().to_vec())
+            .collect()
+    });
+    (tmp, names)
+}
+
+/// A manifest a rewrite left naming several incr files is replayed in
+/// order, skipping the history files Redis keeps until it deletes them,
+/// and writes go to the last.
+#[test]
+fn setup_replays_every_incr_file_in_order() {
+    let set = |v: &str| format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\n{v}\r\n").into_bytes();
+    let (tmp, names) = setup_with_incrs(
+        "file appendonly.aof.0.incr.aof seq 0 type h\n",
+        &[
+            ("appendonly.aof.1.incr.aof", &set("1")),
+            ("appendonly.aof.2.incr.aof", &set("2")),
+        ],
+    );
+    assert_eq!(names.unwrap(), [b"SET".to_vec(), b"SET".to_vec()]);
+    let (writer, commands) = AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No,
+    )
+    .unwrap();
+    assert_eq!(commands[0].args()[1], "1");
+    assert_eq!(commands[1].args()[1], "2");
+    writer.append(&set("3"));
+    drop(writer);
+    let last = fs::read(tmp.path().join("appendonlydir/appendonly.aof.2.incr.aof")).unwrap();
+    assert_eq!(last, [set("2"), set("3")].concat());
+}
+
+/// Writes moved on from every incr file but the last, so a torn command
+/// in one of them, or one missing, means lost writes.
+#[test]
+fn setup_errors_on_a_torn_or_missing_incr_file_before_the_last() {
+    let torn: &[u8] = b"*1\r\n$4\r\nPI";
+    let ping: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+    let (_tmp, names) = setup_with_incrs(
+        "",
+        &[
+            ("appendonly.aof.1.incr.aof", torn),
+            ("appendonly.aof.2.incr.aof", ping),
+        ],
+    );
+    assert!(names.is_err());
+
+    let (tmp, names) = setup_with_incrs(
+        "",
+        &[
+            ("appendonly.aof.1.incr.aof", ping),
+            ("appendonly.aof.2.incr.aof", ping),
+        ],
+    );
+    assert!(names.is_ok());
+    fs::remove_file(tmp.path().join("appendonlydir/appendonly.aof.1.incr.aof")).unwrap();
+    assert!(AofWriter::setup(
+        tmp.path(),
+        "appendonlydir",
+        "appendonly.aof",
+        AppendFsync::No
+    )
+    .is_err());
+
+    // The last may be torn: its tail is cut.
+    let (_tmp, names) = setup_with_incrs(
+        "",
+        &[
+            ("appendonly.aof.1.incr.aof", ping),
+            ("appendonly.aof.2.incr.aof", torn),
+        ],
+    );
+    assert_eq!(names.unwrap(), [b"PING".to_vec()]);
 }

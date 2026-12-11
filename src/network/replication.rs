@@ -921,6 +921,16 @@ impl ReplicationHub {
         })
     }
 
+    /// Whether a snapshot for replicas is being encoded, as Redis' RDB
+    /// child for a full resync, which an AOF rewrite waits for.
+    #[must_use]
+    pub fn saving(&self) -> bool {
+        self.pending
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.joinable().is_some())
+    }
+
     #[must_use]
     pub fn rdb_saves(&self) -> usize {
         self.rdb_saves.get()

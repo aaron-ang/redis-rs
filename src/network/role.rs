@@ -95,6 +95,11 @@ impl Role {
         *self.psync_replid.borrow_mut() = replid;
     }
 
+    /// Whether the AOF still holds a dataset a full resync replaced.
+    pub(super) fn aof_stale(&self) -> bool {
+        self.aof_stale.get()
+    }
+
     pub(super) fn set_aof_stale(&self, stale: bool) {
         self.aof_stale.set(stale);
     }
