@@ -30,6 +30,7 @@ use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 use super::args::{arg_str, check_arity, is_option, name_arity_error, parse_score, Args};
 use super::command::handle_command;
 use super::connection::{ClientState, Connection};
+use super::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use super::io_threads::{clock, ClientConn, IoThreads};
 use super::pubsub::{Event, Subscriber};
 use super::replication::{ReplicaType, ReplicationHub, SharedSnapshot};
@@ -559,7 +560,7 @@ impl Server {
                 Command::Cmd => handle_command(args)?.into(),
                 Command::Config => self.handle_config(args)?.into(),
                 Command::DbSize => self.handle_db_size().into(),
-                Command::Del => {
+                Command::Del | Command::Unlink => {
                     let reply = self.handle_del(args)?;
                     // As in Redis, a write that changed nothing is not propagated.
                     if matches!(reply, Value::Integer(0)) {
@@ -569,7 +570,33 @@ impl Server {
                 }
                 Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
                 Command::Echo => handle_echo(args)?.into(),
-                Command::Exists => self.handle_exists(args)?.into(),
+                Command::Exists | Command::Touch => self.handle_exists(args)?.into(),
+                Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {
+                    // As Redis' `checkAlreadyExpired`, only a leader
+                    // deletes a key whose time has passed.
+                    let delete_past = self.config.role == ReplicaType::Leader;
+                    match expire(self.store(), command, args, delete_past)? {
+                        ExpireOutcome::Unchanged => {
+                            propagate = None;
+                            Value::Integer(0).into()
+                        }
+                        ExpireOutcome::Deleted => {
+                            let key = args.bulk(0)?.to_owned();
+                            propagate = Some(Cow::Owned(del_frame([&key])));
+                            Value::Integer(1).into()
+                        }
+                        ExpireOutcome::Set(when) => {
+                            // A relative time would restart when replayed.
+                            if command != Command::PExpireAt {
+                                propagate = Some(Cow::Owned(pexpireat_frame(args, when)));
+                            }
+                            Value::Integer(1).into()
+                        }
+                    }
+                }
+                Command::ExpireTime => {
+                    Value::Integer(ttl(self.store(), args.bulk(0)?, false, true)).into()
+                }
                 Command::FlushAll => self.handle_flushall(args)?.into(),
                 Command::GeoAdd => {
                     let (reply, frame) = self.handle_geoadd(args, false)?;
@@ -603,9 +630,27 @@ impl Server {
                 Command::LPush => self.handle_lpush(args)?.into(),
                 Command::LRange => self.handle_lrange(args)?.into(),
                 Command::Multi => self.handle_multi().into(),
+                Command::Persist => {
+                    let removed = self.store().persist(args.bulk(0)?);
+                    if !removed {
+                        propagate = None;
+                    }
+                    Value::Integer(removed.into()).into()
+                }
+                Command::PExpireTime => {
+                    Value::Integer(ttl(self.store(), args.bulk(0)?, true, true)).into()
+                }
                 Command::Ping => self.handle_ping(args)?.into(),
                 Command::Publish => self.handle_publish(args)?.into(),
                 Command::PSync => self.handle_psync(args)?,
+                Command::PTtl => {
+                    Value::Integer(ttl(self.store(), args.bulk(0)?, true, false)).into()
+                }
+                Command::RandomKey => self
+                    .store()
+                    .random_key()
+                    .map_or(Value::Null, Value::Bulk)
+                    .into(),
                 Command::ReplConf => Value::String("OK".into()).into(),
                 Command::RPush => self.handle_rpush(args)?.into(),
                 Command::Select => handle_select(args)?.into(),
@@ -632,6 +677,9 @@ impl Server {
                     Response::Static(b"+OK\r\n")
                 }
                 Command::Subscribe => self.handle_subscribe(args)?,
+                Command::Ttl => {
+                    Value::Integer(ttl(self.store(), args.bulk(0)?, false, false)).into()
+                }
                 Command::Type => self.handle_type(args)?.into(),
                 Command::Unsubscribe => self.handle_unsubscribe(args)?,
                 Command::Unwatch => self.handle_unwatch().into(),
@@ -2417,8 +2465,15 @@ pub(crate) trait StoreCommands {
             Command::GeoAdd => {
                 self.handle_geoadd(args, true)?;
             }
-            Command::Del => {
+            Command::Del | Command::Unlink => {
                 self.handle_del(args)?;
+            }
+            // A time that has passed is stored, for the leader's `DEL`.
+            Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {
+                expire(self.store(), command, args, false)?;
+            }
+            Command::Persist => {
+                self.store().persist(args.bulk(0)?);
             }
             // Honour a propagated ASYNC, so a replica does not stall either.
             Command::FlushAll => {

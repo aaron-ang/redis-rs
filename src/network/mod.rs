@@ -2,6 +2,7 @@ mod aof;
 pub(crate) mod args;
 mod command;
 mod connection;
+mod expire;
 mod follower;
 mod io_threads;
 mod output_limit;
