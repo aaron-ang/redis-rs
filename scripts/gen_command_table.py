@@ -252,6 +252,8 @@ def key_spec(spec):
             "BeginSearch::Keyword",
             [("keyword", lit(s["keyword"])), ("startfrom", num(s["startfrom"]))],
         )
+    elif begin["type"] == "unknown":
+        bs = Atom("BeginSearch::Unknown")
     else:
         raise RuntimeError(f"begin_search {begin['type']} needs a BeginSearch variant")
     find = spec["find_keys"]
@@ -261,6 +263,8 @@ def key_spec(spec):
             "FindKeys::Range",
             [(k, num(s[k])) for k in ("lastkey", "keystep", "limit")],
         )
+    elif find["type"] == "unknown":
+        fk = Atom("FindKeys::Unknown")
     else:
         raise RuntimeError(f"find_keys {find['type']} needs a FindKeys variant")
     return struct(

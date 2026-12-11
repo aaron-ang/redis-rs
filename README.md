@@ -53,6 +53,14 @@ One GET at a time per connection.
 - `CONFIG GET`: Retrieves configuration parameters.
 - `COMMAND`: Returns details about all Redis commands.
 
+## Serialization, Migration and Sorting
+
+- `DUMP`: Serializes a key's value in Redis' format, which Redis can restore.
+- `RESTORE`: Creates a key from a `DUMP` payload, including one from Redis. A stream keeps its entries and last ID, but not the entries-added count or the maximal deleted ID, which redis-rs does not track.
+- `MIGRATE`: Moves or copies keys to another instance. It sends `AUTH` and `AUTH2` passwords in cleartext, as redis-rs has no TLS, so use it only over a trusted network or an encrypted tunnel.
+- `SORT`: Sorts a list or sorted set, optionally storing the result.
+- `SORT_RO`: Read-only variant of `SORT`.
+
 ## Transactions
 
 - `MULTI`: Marks the start of a transaction block.

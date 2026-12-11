@@ -10,13 +10,16 @@ use std::io::Write;
 
 use anyhow::{Context, Result};
 
+use super::crc64::crc64;
 use super::{
-    AUX, EOF, EXPIRETIME_MS, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS, TYPE_LIST,
-    TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING, TYPE_ZSET_2,
+    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, RDB_VERSION, REPL_STREAM_DB, SELECTDB,
+    STREAM_ITEM_SAMEFIELDS, TYPE_LIST, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING,
+    TYPE_ZSET_2,
 };
 use crate::data::idmp::Idmp;
 use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
+use crate::data::string2ll;
 use crate::data::{Entry, Value};
 
 /// Version 11 is the newest that every type written here belongs to, but
@@ -99,27 +102,48 @@ fn write_entry(w: &mut impl Write, key: &str, entry: &Entry) -> Result<()> {
         w.write_all(&[EXPIRETIME_MS])?;
         w.write_all(&ms.to_le_bytes())?;
     }
-    let value_type = match &entry.value {
+    w.write_all(&[value_type(&entry.value)])?;
+    write_string(w, key.as_bytes())?;
+    write_value(w, &entry.value)
+}
+
+/// `value` as `DUMP` serializes it, as Redis' `createDumpPayload`: its
+/// type and its encoding as in a snapshot, then the RDB version of the
+/// Redis this follows, and the CRC-64 of all that, both little-endian.
+pub(in crate::data) fn dump(value: &Value) -> Result<Vec<u8>> {
+    let mut payload = vec![value_type(value)];
+    write_value(&mut payload, value)?;
+    payload.extend_from_slice(&RDB_VERSION.to_le_bytes());
+    let crc = crc64(&payload);
+    payload.extend_from_slice(&crc.to_le_bytes());
+    Ok(payload)
+}
+
+/// The RDB type byte `value` is written with.
+fn value_type(value: &Value) -> u8 {
+    match value {
         Value::String(_) => TYPE_STRING,
         Value::List(_) => TYPE_LIST,
         Value::SortedSet(_) => TYPE_ZSET_2,
         Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
         Value::Stream(_) => TYPE_STREAM_LISTPACKS,
-    };
-    w.write_all(&[value_type])?;
-    write_string(w, key.as_bytes())?;
-    match &entry.value {
-        Value::String(s) => write_string(w, s)?,
+    }
+}
+
+/// `value` in the encoding its [`value_type`] names.
+fn write_value(w: &mut impl Write, value: &Value) -> Result<()> {
+    match value {
+        Value::String(s) => write_string(w, s),
         Value::List(list) => {
             write_len(w, list.len())?;
             for item in list.iter() {
                 write_string(w, item.as_bytes())?;
             }
+            Ok(())
         }
-        Value::SortedSet(set) => write_sorted_set(w, set)?,
-        Value::Stream(stream) => write_stream(w, stream)?,
+        Value::SortedSet(set) => write_sorted_set(w, set),
+        Value::Stream(stream) => write_stream(w, stream),
     }
-    Ok(())
 }
 
 fn write_len(w: &mut impl Write, len: usize) -> Result<()> {
@@ -143,7 +167,29 @@ fn write_u64(w: &mut impl Write, len: u64) -> Result<()> {
     Ok(())
 }
 
+/// A string, as an integer if it is one Redis would store that way, as
+/// `rdbSaveRawString` does: up to 11 bytes, the canonical decimal form of a
+/// number that fits in 32 bits.
 fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    if bytes.len() <= 11 {
+        if let Some(n) = std::str::from_utf8(bytes).ok().and_then(string2ll) {
+            if let Ok(n) = i8::try_from(n) {
+                w.write_all(&[ENC_INT8])?;
+                w.write_all(&n.to_le_bytes())?;
+                return Ok(());
+            }
+            if let Ok(n) = i16::try_from(n) {
+                w.write_all(&[ENC_INT16])?;
+                w.write_all(&n.to_le_bytes())?;
+                return Ok(());
+            }
+            if let Ok(n) = i32::try_from(n) {
+                w.write_all(&[ENC_INT32])?;
+                w.write_all(&n.to_le_bytes())?;
+                return Ok(());
+            }
+        }
+    }
     write_len(w, bytes.len())?;
     w.write_all(bytes)?;
     Ok(())
@@ -433,6 +479,43 @@ mod tests {
             assert_eq!(loaded_db, stream_db);
             assert_eq!(loaded[&0].len(), 1);
         }
+    }
+
+    /// A `DUMP` payload carries Redis' footer, and strings that read as
+    /// integers are written as Redis writes them.
+    #[test]
+    fn dump_writes_redis_payloads_and_restores_them() {
+        use super::super::{check_dump, restore};
+
+        let int = dump(&Value::String(b"-129"[..].into())).unwrap();
+        assert_eq!(int[..4], [0, ENC_INT16, 0x7f, 0xff]);
+        // Not canonical, so kept as text.
+        let text = dump(&Value::String(b"012"[..].into())).unwrap();
+        assert_eq!(text[..5], [0, 3, b'0', b'1', b'2']);
+        for payload in [&int, &text] {
+            check_dump(payload).unwrap();
+        }
+        let Value::String(value) = restore(&int).unwrap() else {
+            panic!("not a string");
+        };
+        assert_eq!(&value[..], b"-129");
+
+        let list: ListRecord = ["a", "b"].iter().map(|s| (*s).to_owned()).collect();
+        let payload = dump(&Value::List(Arc::new(list))).unwrap();
+        let Value::List(list) = restore(&payload).unwrap() else {
+            panic!("not a list");
+        };
+        assert!(list.iter().eq(["a", "b"].iter()));
+
+        let mut bad = payload.clone();
+        bad[0] ^= 1;
+        assert!(check_dump(&bad).is_err());
+        assert!(check_dump(&payload[..9]).is_err());
+        // A newer RDB version is refused.
+        let mut newer = payload.clone();
+        let at = newer.len() - 10;
+        newer[at] = 0xff;
+        assert!(check_dump(&newer).is_err());
     }
 
     #[test]

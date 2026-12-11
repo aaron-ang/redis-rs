@@ -1,11 +1,13 @@
 mod databases;
 mod db;
+mod dump;
 pub(crate) mod idmp;
 mod lazy_free;
 mod list;
 mod rank_tree;
 mod rdb;
 mod shard_map;
+mod sort;
 mod sorted_set;
 mod store_access;
 mod stream;
@@ -14,6 +16,7 @@ pub use databases::{Databases, DEFAULT_DATABASES};
 pub use db::{
     BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady, Value, XAdded,
 };
+pub use dump::{check_dump, load_dump};
 pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
 pub use stream::{
     parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XReadLimits,
