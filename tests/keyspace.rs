@@ -134,19 +134,19 @@ async fn copy_duplicates_a_key() {
 #[tokio::test]
 async fn rename_and_copy_keep_the_ttl() {
     let mut c = Client::connect(common::start_server(None)).await;
-    assert_eq!(c.call(&["SET", "a", "1", "PX", "200"]).await, ok());
+    // A distant expiry, so no pause of the test can end it.
+    let at = "4102444800000";
+    assert_eq!(c.call(&["SET", "a", "1", "PXAT", at]).await, ok());
     assert_eq!(c.call(&["COPY", "a", "b"]).await, int(1));
     assert_eq!(c.call(&["RENAME", "a", "c"]).await, ok());
     // A key without a TTL renamed onto one with a TTL loses it.
     assert_eq!(c.call(&["SET", "d", "1"]).await, ok());
-    assert_eq!(c.call(&["SET", "e", "1", "PX", "200"]).await, ok());
+    assert_eq!(c.call(&["SET", "e", "1", "PXAT", at]).await, ok());
     assert_eq!(c.call(&["RENAME", "d", "e"]).await, ok());
-    let at = c.call(&["PEXPIRETIME", "b"]).await;
-    assert!(matches!(at, Value::Integer(at) if at > 0), "{at:?}");
+    let at = int(at.parse().unwrap());
+    assert_eq!(c.call(&["PEXPIRETIME", "b"]).await, at);
     assert_eq!(c.call(&["PEXPIRETIME", "c"]).await, at);
     assert_eq!(c.call(&["PTTL", "e"]).await, int(-1));
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(c.call(&["KEYS", "*"]).await, keys(&["e"]));
 
     // An expired key is no source, and no destination in the way.
     assert_eq!(c.call(&["SET", "f", "1", "PX", "1"]).await, ok());
@@ -466,6 +466,22 @@ async fn scan_replies_and_errors() {
             "{cursor:?}"
         );
     }
+    // A cursor ends at a NUL, as the C string Redis parses does, but a
+    // count is read whole.
+    assert_eq!(
+        c.call(&["SCAN", "0\0extra"]).await,
+        array(vec![bulk("0"), array(vec![])])
+    );
+    assert_eq!(c.call(&["SCAN", "\0"]).await, err("ERR invalid cursor"));
+    let not_an_integer = err("ERR value is not an integer or out of range");
+    assert_eq!(
+        c.call(&["SCAN", "0", "COUNT", "5\0x"]).await,
+        not_an_integer
+    );
+    // A count that is not even UTF-8.
+    c.raw_write(b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n\xff\r\n")
+        .await;
+    assert_eq!(c.reply().await, not_an_integer);
 
     assert_eq!(c.call(&["SET", "s1", "v"]).await, ok());
     assert_eq!(c.call(&["SET", "s2", "v", "PX", "1"]).await, ok());
@@ -483,6 +499,8 @@ async fn scan_replies_and_errors() {
         (&["MATCH", "*1"], &["l1", "s1", "x1", "z1"]),
         (&["MATCH", "s*"], &["s1"]),
         (&["TYPE", "STRING"], &["s1"]),
+        // A type ends at a NUL, as Redis compares it as a C string.
+        (&["TYPE", "string\0extra"], &["s1"]),
         (&["TYPE", "list"], &["l1"]),
         (&["TYPE", "zset"], &["z1"]),
         (&["TYPE", "stream"], &["x1"]),

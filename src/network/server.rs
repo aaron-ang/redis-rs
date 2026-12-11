@@ -703,7 +703,14 @@ impl Server {
         // With `appendfsync always`, a read is refused while the AOF is
         // failing with frames it holds back, without retrying it: reads do
         // no AOF I/O while it fails.
-        let aof_read = self.aof_always().is_some() && command.spec().has_flag("readonly");
+        // A container command reads as its subcommand does: `OBJECT
+        // ENCODING` is a read, `OBJECT HELP` is not.
+        let spec = command.spec();
+        let spec = args
+            .first()
+            .and_then(|name| spec.subcommand(name))
+            .unwrap_or(spec);
+        let aof_read = self.aof_always().is_some() && spec.has_flag("readonly");
         if aof_read {
             if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
                 bail!(e);
@@ -1459,7 +1466,9 @@ impl Server {
             let value = args.get(i + 1);
             match value {
                 Some(value) if is_option(option, b"count") => {
-                    let n = crate::data::string2ll(arg_str(value)?)
+                    let n = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(crate::data::string2ll)
                         .ok_or(RedisError::InvalidInteger)?;
                     count = usize::try_from(n)
                         .ok()
@@ -1470,10 +1479,12 @@ impl Server {
                 Some(value) if is_option(option, b"match") => {
                     pattern = (&value[..] != b"*").then_some(&value[..]);
                 }
-                // An unknown type matches no key, as in Redis, nor does
-                // one that is not even UTF-8.
+                // Read up to a NUL, as Redis compares it as a C string. An
+                // unknown type matches no key, as in Redis, nor does one
+                // that is not even UTF-8.
                 Some(value) if is_option(option, b"type") => {
-                    type_ = Some(String::from_utf8_lossy(value).to_ascii_lowercase());
+                    let name = bytes_until_nul(value);
+                    type_ = Some(String::from_utf8_lossy(name).to_ascii_lowercase());
                 }
                 _ if is_option(option, b"novalues") => {
                     bail!("ERR NOVALUES option can only be used in HSCAN")
@@ -2505,7 +2516,8 @@ fn leading_options<const N: usize>(
 /// negative, or else what C's `strtoull` reads from the whole of `arg`,
 /// which allows leading spaces and a sign, a minus wrapping around.
 fn parse_cursor(arg: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(arg).ok()?;
+    // As C strings, which Redis parses, end at a NUL.
+    let text = std::str::from_utf8(bytes_until_nul(arg)).ok()?;
     if let Some(n) = crate::data::string2ll(text) {
         return u64::try_from(n).ok();
     }
@@ -2520,6 +2532,14 @@ fn parse_cursor(arg: &[u8]) -> Option<u64> {
     }
     let n = digits.parse::<u64>().ok()?;
     Some(if negative { n.wrapping_neg() } else { n })
+}
+
+/// `bytes` up to its first NUL, as a C string reads it.
+fn bytes_until_nul(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(bytes, |end| &bytes[..end])
 }
 
 /// `OBJECT HELP`'s reply, as Redis words it.
