@@ -97,7 +97,10 @@ impl Databases {
 
     /// Replace every database with those of an RDB file, as a replica does
     /// on a full resync; a database the file lacks is emptied. Returns the
-    /// database the leader's stream is in after it, if the file says.
+    /// database the leader's stream is in after it, if the file says and
+    /// this server has it. A file can name a database past the last one
+    /// while holding no keys there; as Redis' replica fails to select it
+    /// and stays where it was, that stream database is ignored.
     ///
     /// # Errors
     /// Returns an error if the RDB cannot be parsed, or holds a database
@@ -106,7 +109,10 @@ impl Databases {
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let (dbs, stream_db) = rdb::load_dbs(rdb)?;
         self.replace(dbs)?;
-        Ok(stream_db)
+        if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
+            eprintln!("Snapshot stream is in database {db}, past the last one: ignored");
+        }
+        Ok(stream_db.filter(|&db| db < self.len()))
     }
 
     fn replace(&self, mut loaded: rdb::Databases) -> Result<()> {
@@ -282,6 +288,21 @@ mod tests {
         fewer.db(0).set("kept", b"x".as_slice().into(), None);
         assert!(fewer.load_rdb(&rdb).is_err());
         assert_eq!(fewer.db(0).keys(b"*"), ["kept"]);
+    }
+
+    #[test]
+    fn a_stream_database_past_the_last_is_ignored() {
+        let dbs = Databases::new(4);
+        dbs.db(0).set("a", b"0".as_slice().into(), None);
+        let rdb = dbs
+            .snapshot()
+            .in_stream_db(3)
+            .into_rdb(&AtomicBool::new(false))
+            .unwrap();
+
+        let fewer = Databases::new(2);
+        assert_eq!(fewer.load_rdb(&rdb).unwrap(), None);
+        assert_eq!(fewer.db(0).keys(b"*"), ["a"]);
     }
 
     #[test]

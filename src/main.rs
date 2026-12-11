@@ -183,11 +183,17 @@ async fn run() -> Result<()> {
 }
 
 fn setup_config(args: Args) -> Result<Config> {
-    let dbs = Databases::from_path(
-        args.dir.as_deref(),
-        args.dbfilename.as_deref(),
-        args.databases,
-    )?;
+    // As in Redis, with the AOF on, it alone holds the dataset: `run`
+    // loads it, and the RDB file is not read.
+    let dbs = if args.appendonly == Some(true) {
+        Rc::new(Databases::new(args.databases))
+    } else {
+        Databases::from_path(
+            args.dir.as_deref(),
+            args.dbfilename.as_deref(),
+            args.databases,
+        )?
+    };
     let role = determine_role(&args);
 
     let defaults = InputLimits::default();

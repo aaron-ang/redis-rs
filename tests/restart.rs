@@ -86,6 +86,25 @@ async fn ping(conn: &mut TcpStream) -> bool {
         && &reply == b"+PONG\r\n"
 }
 
+/// As in Redis, with the AOF on, the RDB file is not read: one holding a
+/// database this server lacks does not stop it, and its keys stay out.
+#[tokio::test]
+async fn the_rdb_file_is_not_read_with_the_aof_on() {
+    let dir = tempfile::tempdir().unwrap();
+    // Header, `SELECTDB 1`, the string `k` = `v`, EOF and an unverified
+    // checksum.
+    let mut rdb = b"REDIS0012\xfe\x01\x00\x01k\x01v\xff".to_vec();
+    rdb.extend([0; 8]);
+    std::fs::write(dir.path().join("dump.rdb"), rdb).unwrap();
+
+    let (_server, mut conn) = start_with(
+        dir.path(),
+        &["--dbfilename", "dump.rdb", "--databases", "1"],
+    )
+    .await;
+    assert_eq!(conn.call(&["DBSIZE"]).await, int(0));
+}
+
 /// A write that finds a key expired must give the same result after a
 /// restart, even though the replayed `SET` has its own idea of expiry.
 #[tokio::test]

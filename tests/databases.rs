@@ -60,6 +60,15 @@ async fn fake_replica(port: u16) -> Client {
         ])
         .await;
     replica.read_until(b"FULLRESYNC").await;
+    replica.read_until(b"\r\n").await;
+    // The snapshot, `$<len>\r\n` and as many bytes, with no trailing CRLF,
+    // after any `\n` keepalives sent while it was encoded.
+    let header = replica.read_until(b"\r\n").await;
+    let header = std::str::from_utf8(&header)
+        .unwrap()
+        .trim_start_matches('\n');
+    let len = header[1..header.len() - 2].parse().unwrap();
+    replica.read_exact(len).await;
     replica
 }
 
@@ -118,6 +127,10 @@ async fn each_database_has_its_own_keys() {
         info.contains("# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\ndb1:keys=2,expires=0,avg_ttl=0,subexpiry=0"),
         "{info}"
     );
+    let Value::Bulk(info) = other.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    assert!(!info.contains("Keyspace"), "{info}");
     client.finish().await;
     other.finish().await;
 }
@@ -349,7 +362,7 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
     assert_eq!(client.call(&["SELECT", "0"]).await, ok());
     assert_eq!(client.call(&["SET", "c", "0"]).await, ok());
     replica
-        .read_until(&frames(&[
+        .expect_raw(frames(&[
             &["SELECT", "0"],
             &["SET", "a", "0"],
             &["SELECT", "1"],
@@ -376,17 +389,22 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
     assert_eq!(client.call(&["SET", "e", "0"]).await, ok());
     assert_eq!(client.call(&["MOVE", "e", "1"]).await, int(1));
     replica
-        .read_until(&frames(&[
+        .expect_raw(frames(&[
             &["RPUSH", "m", "x"],
             &["MOVE", "m", "1"],
             &["SELECT", "1"],
             &["LPOP", "m"],
         ]))
         .await;
-    // The SET's absolute expiry is not known here.
-    replica.read_until(b"PXAT").await;
+    // The SET's absolute expiry is not known here: only its length line
+    // and digits are read without a check.
     replica
-        .read_until(&frames(&[
+        .expect_raw(b"*5\r\n$3\r\nSET\r\n$1\r\ne\r\n$1\r\n1\r\n$4\r\nPXAT\r\n")
+        .await;
+    replica.read_until(b"\r\n").await;
+    replica.read_until(b"\r\n").await;
+    replica
+        .expect_raw(frames(&[
             &["SELECT", "0"],
             &["SET", "e", "0"],
             &["SELECT", "1"],
@@ -409,7 +427,7 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
         .await;
     client.replies(5).await;
     replica
-        .read_until(&frames(&[
+        .expect_raw(frames(&[
             &["MULTI"],
             &["SET", "d", "0"],
             &["SELECT", "3"],
