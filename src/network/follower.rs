@@ -315,24 +315,20 @@ impl Follower {
         // Logged by name only, as Redis does: the arguments may hold data.
         let name = String::from_utf8_lossy(request.name());
         let command = server::extract_command(request);
-        // Checked before queueing, as Redis' `processCommand` does: every
-        // command inside a block, and the transaction commands anywhere.
-        // Inside a block, `PSYNC` is refused too, as Redis refuses its
-        // `no-multi` commands. Redis queues a master's `SUBSCRIBE`.
+        // Checked before it runs or is queued, as Redis' `processCommand`
+        // checks every command, its master client's too: one with the wrong
+        // number of arguments is neither applied nor logged. Inside a block,
+        // `PSYNC` is refused too, as Redis refuses its `no-multi` commands.
+        // Redis queues a master's `SUBSCRIBE`.
         let rejected = match &command {
-            Ok(command @ (Command::Multi | Command::Exec | Command::Discard)) => {
-                check_arity(*command, request.args()).err()
-            }
-            Ok(Command::PSync) if self.transaction.is_some() => Some(anyhow::anyhow!(
-                "ERR Command not allowed inside a transaction"
-            )),
-            Ok(command) if self.transaction.is_some() => {
-                check_arity(*command, request.args()).err()
-            }
-            _ => None,
+            Ok(command) => check_arity(*command, request.args()).err().or_else(|| {
+                (*command == Command::PSync && self.transaction.is_some())
+                    .then(|| anyhow::anyhow!("ERR Command not allowed inside a transaction"))
+            }),
+            Err(_) => None,
         };
         if let Some(e) = rejected {
-            eprintln!("Error queueing {name} from the leader: {e}");
+            eprintln!("Refused {name} from the leader: {e}");
             // As Redis' `execCommandAbort` shows it.
             if matches!(command, Ok(Command::Exec)) {
                 self.feed_monitors(Command::Exec, request);
@@ -400,11 +396,7 @@ impl Follower {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
                 woke = self.dbs.end_leader_command();
-                // Hidden with the wrong arity, which Redis refuses before
-                // it runs (see `apply` for the rest).
-                runs = check_arity(command, request.args())
-                    .is_ok()
-                    .then_some(command);
+                runs = Some(command);
             }
             (Err(_), transaction) => {
                 eprintln!("Unknown command {name} from the leader");

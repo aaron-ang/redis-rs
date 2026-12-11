@@ -2378,3 +2378,45 @@ async fn a_quicklist_reaches_a_replica_as_a_quicklist() {
     assert_eq!(replica.call(&["OBJECT", "ENCODING", "l"]).await, quicklist);
     leader.finish().await;
 }
+
+/// A command from the leader with the wrong number of arguments is refused
+/// before it runs, as Redis' `processCommand` refuses its master client's:
+/// neither applied, nor logged to the replica's AOF. It is still passed on
+/// to the replica's own replicas, as Redis passes on its master's stream.
+#[tokio::test]
+async fn a_replica_neither_applies_nor_logs_a_command_of_the_wrong_arity() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let replica_port = common::start_server_with_aof_dir(
+        Some(leader.local_addr().unwrap().port()),
+        dir.path().to_owned(),
+        AppendFsync::Always,
+    );
+    let synced = timeout(Duration::from_secs(5), full_resync(&leader, &[])).await;
+    let mut conn = synced.expect("the replica syncs");
+    let mut sub = fake_replica(replica_port).await;
+
+    let mut stream = encode(&["INCR", "n", "extra"]);
+    stream.extend(encode(&["SET", "lone"]));
+    stream.extend(encode(&["SET", "applied-marker", "1"]));
+    stream.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.raw_write(&stream).await;
+    // Past the GETACK `full_resync` sent, and up to this one. With
+    // `appendfsync always`, the AOF is written before the ACK goes out.
+    let offset = 100 + stream.len();
+    conn.read_until(&common::ack(&offset.to_string())).await;
+    sub.read_until(&stream).await;
+
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(replica.call(&["GET", "applied-marker"]).await, bulk("1"));
+    assert_eq!(replica.call(&["GET", "n"]).await, Value::Null);
+    let mut logged = Vec::new();
+    for file in std::fs::read_dir(dir.path().join("appendonlydir")).unwrap() {
+        logged.extend(std::fs::read(file.unwrap().path()).unwrap());
+    }
+    let has = |needle: &[u8]| logged.windows(needle.len()).any(|w| w == needle);
+    assert!(has(b"applied-marker"));
+    assert!(!has(b"extra"));
+    assert!(!has(b"lone"));
+    replica.finish().await;
+}
