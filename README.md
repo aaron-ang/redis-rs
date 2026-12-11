@@ -131,6 +131,7 @@ One GET at a time per connection.
 - `REPLCONF`: Configures replication parameters.
 - `PSYNC`: Initiates partial or full resynchronization with a replica.
 - `WAIT`: Blocks until write commands are acknowledged by replicas.
+- `WAITAOF`: Blocks until write commands are fsynced to the local AOF and to the AOFs of replicas.
 
 ## Architecture
 

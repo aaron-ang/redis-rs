@@ -213,6 +213,22 @@ fn a_flush_owes_only_the_frames_up_to_its_mark() {
     assert_eq!(sink.syncs(), 2);
 }
 
+/// With `always`, `WAITAOF` counts a write only once its fsync succeeds,
+/// even when the write and a `WAITAOF` arrive in one batch.
+#[tokio::test]
+async fn waitaof_counts_a_write_only_once_it_is_fsynced() {
+    let sink = FlakySink::new();
+    let mut c = Client::connect(start(&sink, AppendFsync::Always)).await;
+    let counts = |local| common::array(vec![int(local), int(0)]);
+    sink.fail_sync(true);
+    assert_eq!(c.call(&["SET", "k", "v"]).await, err(MISCONF));
+    assert_eq!(c.call(&["WAITAOF", "1", "0", "100"]).await, counts(0));
+    sink.fail_sync(false);
+    c.send_many(&[&["SET", "k", "w"], &["WAITAOF", "1", "0", "0"]])
+        .await;
+    assert_eq!(c.replies(2).await, vec![ok(), counts(1)]);
+}
+
 #[tokio::test]
 async fn reads_do_no_aof_io_while_it_fails() {
     let sink = FlakySink::new();

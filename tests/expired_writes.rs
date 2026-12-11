@@ -102,8 +102,7 @@ async fn resync(leader: &TcpListener, rdb: &[u8], stream: &[u8]) -> Client {
     conn.raw_write(&burst).await;
     // Unprompted ACKs may arrive around it, with other offsets.
     let offset = (100 + stream.len()).to_string();
-    conn.read_until(&encode(&["REPLCONF", "ACK", &offset]))
-        .await;
+    conn.read_until(&common::ack(&offset)).await;
     conn
 }
 
@@ -194,8 +193,7 @@ async fn a_replica_applies_leader_writes_to_expired_keys() {
     let offset = (100 + getack.len() + stream.len()).to_string();
     stream.extend(&getack);
     conn.raw_write(&stream).await;
-    conn.read_until(&encode(&["REPLCONF", "ACK", &offset]))
-        .await;
+    conn.read_until(&common::ack(&offset)).await;
 
     // Still hidden from clients, and still there until the leader's `DEL`.
     assert_eq!(replica.call(&["GET", "n"]).await, Value::Null);
