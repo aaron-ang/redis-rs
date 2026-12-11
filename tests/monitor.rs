@@ -43,6 +43,25 @@ async fn next_line(monitor: &mut Client) -> String {
     rest.to_owned()
 }
 
+/// Wait until the client with ID `id` has run `command` last, as
+/// `CLIENT LIST`, which no monitor is shown, tells `client`.
+async fn last_command_is(client: &mut Client, id: i64, command: &str) {
+    let field = format!(" cmd={command} ");
+    for _ in 0..1000 {
+        let Value::Bulk(line) = client
+            .call(&["CLIENT", "LIST", "ID", &id.to_string()])
+            .await
+        else {
+            panic!("CLIENT LIST did not reply with a bulk string");
+        };
+        if line.contains(&field) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("client {id} never ran {command}");
+}
+
 #[tokio::test]
 async fn a_monitor_sees_each_command_quoted_with_its_database_and_client() {
     let port = common::start_server(None);
@@ -357,10 +376,14 @@ async fn client_reply_off_and_skip_drop_monitor_lines_too() {
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
+    let id = monitor.id().await;
+    next_line(&mut monitor).await;
     let mut client = Client::connect(port).await;
     let client_addr = addr(&mut client).await;
     next_line(&mut monitor).await;
     monitor.send(&["CLIENT", "REPLY", "OFF"]).await;
+    // Without a reply to wait for, as seen by the other client.
+    last_command_is(&mut client, id, "client|reply").await;
     assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
     // Lines dropped while replies are off would come before this reply.
     assert_eq!(monitor.call(&["CLIENT", "REPLY", "ON"]).await, ok());
@@ -454,5 +477,49 @@ async fn reset_ends_both_monitoring_and_subscriptions() {
         panic!("CLIENT INFO did not reply with a bulk string");
     };
     assert!(info.contains(" flags=N "), "{info}");
+    monitor.finish().await;
+}
+
+#[tokio::test]
+async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
+    // Past the pubsub hard limit of 32 MiB that `SUBSCRIBE` applies.
+    let value = "x".repeat(33 << 20);
+    let port = common::start_server(None);
+    let mut monitor = monitor(port).await;
+    let from = addr(&mut monitor).await;
+    next_line(&mut monitor).await;
+    // `WAIT` with no replica waits out its timeout, which gives the reads
+    // below time to take what was written before it, so that with I/O
+    // threads too, only what was held could still count.
+    monitor
+        .send_many(&[
+            &["ECHO", &value],
+            &["WAIT", "1", "2000"],
+            &["SUBSCRIBE", "ch"],
+        ])
+        .await;
+    // Read by length, and compared without printing such a long value.
+    let reply = format!("${}\r\n{value}\r\n", value.len());
+    assert!(monitor.read_exact(reply.len()).await == reply.as_bytes());
+    // After the time, of a fixed width.
+    let line = format!(" [0 {from}] \"ECHO\" \"{value}\"\r\n");
+    let got = monitor
+        .read_exact("+1796974345.801727".len() + line.len())
+        .await;
+    assert!(got.ends_with(line.as_bytes()));
+    assert_eq!(monitor.reply().await, int(0));
+    assert_eq!(
+        next_line(&mut monitor).await,
+        format!("[0 {from}] \"WAIT\" \"1\" \"2000\"")
+    );
+    assert_eq!(
+        monitor.reply().await,
+        array(vec![bulk("subscribe"), bulk("ch"), int(1)])
+    );
+    assert_eq!(
+        next_line(&mut monitor).await,
+        format!("[0 {from}] \"SUBSCRIBE\" \"ch\"")
+    );
+    assert_eq!(monitor.call(&["RESET"]).await, simple("RESET"));
     monitor.finish().await;
 }

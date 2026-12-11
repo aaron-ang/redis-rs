@@ -126,7 +126,8 @@ impl Server {
 
 /// The line a monitor shows for a command: when it ran, the database and
 /// client, and each argument quoted, with those at the indexes in
-/// `redacted` (0 for the name) hidden. A simple string, as Redis sends it.
+/// `redacted` (0 for the name, in ascending order) hidden. A simple
+/// string, as Redis sends it.
 fn monitor_line(
     now: SystemTime,
     db: usize,
@@ -143,9 +144,12 @@ fn monitor_line(
     )
     .into_bytes();
     let words = std::iter::once(name).chain(args.iter().map(|arg| &arg[..]));
+    // A cursor, as `redacted` is in ascending order and may be as long as
+    // the request.
+    let mut hidden = redacted.iter().peekable();
     for (i, word) in words.enumerate() {
         line.push(b' ');
-        let word = if redacted.contains(&i) {
+        let word = if hidden.next_if_eq(&&i).is_some() {
             REDACTED
         } else {
             word
@@ -174,8 +178,8 @@ fn push_repr(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
 }
 
-/// The indexes, counting the name as 0, of the arguments a monitor must
-/// not see, as Redis' commands redact them with
+/// The indexes, in ascending order and counting the name as 0, of the
+/// arguments a monitor must not see, as Redis' commands redact them with
 /// `redactClientCommandArgument`: passwords. Each as far as the command
 /// parses its arguments before it fails, as Redis does. Those of
 /// administrative commands, which no monitor sees, are not found.

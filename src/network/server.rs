@@ -449,6 +449,11 @@ impl Server {
             self.release_replies(out);
             self.client.replied(out.len());
             self.conn.write_reply(out).await?;
+            // The monitor lines held among those replies no longer count
+            // toward its output limit, as at the end of a batch.
+            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+                output.replies_written();
+            }
         }
         // A pause may have started while those were written.
         let paused = self.paused(known, request);
