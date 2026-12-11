@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::io::{Read as _, Write as _};
 use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -52,38 +53,108 @@ async fn start(dir: &Path) -> (Server, Client) {
 
 /// Start the binary with an AOF in `dir` and `args`, and connect to it.
 async fn start_with(dir: &Path, args: &[&str]) -> (Server, Client) {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+    // Another process can bind the port between `free_port` finding it
+    // and the server binding it; the server then exits, and is started
+    // again on another port.
+    for _ in 0..5 {
+        if let Some(started) = try_start(free_port(), dir, args).await {
+            return started;
+        }
+    }
+    panic!("every port tried was taken before the server could bind it");
+}
+
+/// Start the binary on `port` and connect to it, or `None` if another
+/// process holds the port.
+async fn try_start(port: u16, dir: &Path, args: &[&str]) -> Option<(Server, Client)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
         .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
         .arg(dir)
         .args(args)
         .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut server = Server(child);
-    for _ in 0..100 {
-        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
-        // A connect made before the server listens can reach something
-        // else, such as the socket itself, so only a PONG proves it is ours.
-        if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", port)).await {
-            if ping(&mut conn).await {
-                return (server, conn.into());
+    // Read from the start, so a server that writes much while it loads
+    // never stalls on a full pipe, and shown with the test's output.
+    let mut pipe = child.stderr.take().unwrap();
+    let drain = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break seen,
+                Ok(n) => {
+                    let _ = std::io::stderr().write_all(&chunk[..n]);
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break seen,
             }
+        }
+    });
+    let mut server = Server(child);
+    // Only a server with this test's directory is this test's: another
+    // process on the port can answer `PING` too.
+    let dir_reply = encode(&["dir", &dir.to_string_lossy()]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", port)).await {
+            if probe(&mut conn, b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n", deadline).await
+                && probe(
+                    &mut conn,
+                    &encode(&["CONFIG", "GET", "dir"]),
+                    &dir_reply,
+                    deadline,
+                )
+                .await
+            {
+                return Some((server, conn.into()));
+            }
+        }
+        if server.0.try_wait().unwrap().is_some() {
+            let stderr = String::from_utf8_lossy(&drain.join().unwrap()).into_owned();
+            assert!(
+                stderr.contains("Address already in use"),
+                "server exited: {stderr}"
+            );
+            return None;
         }
         sleep(Duration::from_millis(20)).await;
     }
     panic!("server never answered on {port}");
 }
 
-/// Whether `conn` answers `PING` with `PONG`.
-async fn ping(conn: &mut TcpStream) -> bool {
-    let mut reply = [0; 7];
-    conn.write_all(b"*1\r\n$4\r\nPING\r\n").await.is_ok()
-        && matches!(
-            timeout(Duration::from_secs(5), conn.read_exact(&mut reply)).await,
-            Ok(Ok(_))
-        )
-        && &reply == b"+PONG\r\n"
+/// A server whose port another process holds gives up, rather than the
+/// test talking to that process.
+#[tokio::test]
+async fn a_server_whose_port_is_taken_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = taken.local_addr().unwrap().port();
+    // It answers `PING` as a server would, then hangs up.
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = taken.accept().await {
+            let mut request = [0; 64];
+            let _ = conn.read(&mut request).await;
+            let _ = conn.write_all(b"+PONG\r\n").await;
+        }
+    });
+    assert!(try_start(port, dir.path(), &[]).await.is_none());
+}
+
+/// Whether `conn` answers `request` with exactly `reply` before `deadline`.
+async fn probe(
+    conn: &mut TcpStream,
+    request: &[u8],
+    reply: &[u8],
+    deadline: std::time::Instant,
+) -> bool {
+    let mut got = vec![0; reply.len()];
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    conn.write_all(request).await.is_ok()
+        && matches!(timeout(left, conn.read_exact(&mut got)).await, Ok(Ok(_)))
+        && got == reply
 }
 
 /// As in Redis, with the AOF on, the RDB file is not read: one holding a
