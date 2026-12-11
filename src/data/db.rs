@@ -1006,10 +1006,11 @@ impl Store {
                 .entry(key.to_owned())
                 .or_default()
                 .held += 1;
-            served.push((waiter, value, expiry, pop));
+            // Taken at the pop: a later pop may find the list expired and
+            // drop it, which makes this one final too.
+            served.push((waiter, value, expiry, pop, self.changes.get()));
         }
-        let changes = self.changes.get();
-        for (waiter, value, expiry, pop) in served.into_iter().rev() {
+        for (waiter, value, expiry, pop, changes) in served.into_iter().rev() {
             let served = Served {
                 key: key.to_owned(),
                 expiry,
