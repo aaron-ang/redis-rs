@@ -159,6 +159,30 @@ pub fn start_replica_with_input_limits(leader_port: u16, limits: InputLimits) ->
     })
 }
 
+/// Start a server, a replica of the server on `leader_port` if given,
+/// that saves its RDB file to `dir`.
+pub fn start_server_in(leader_port: Option<u16>, dir: PathBuf) -> u16 {
+    start(leader_port, move |config| config.dir = dir)
+}
+
+/// Start a leader with the dataset of the RDB file in `dir`, as the binary
+/// loads it at startup, and saving to it.
+pub fn start_server_from_rdb(dir: PathBuf) -> u16 {
+    start(None, move |config| {
+        config.dbs = Databases::from_path(Some(&dir), Some("dump.rdb"), 16, true).unwrap();
+        config.dir = dir;
+    })
+}
+
+/// Start a server, a replica of the server on `leader_port` if given,
+/// letting `setup` change its config on the server's thread.
+pub fn start_server_with(
+    leader_port: Option<u16>,
+    setup: impl FnOnce(&mut Config) + Send + 'static,
+) -> u16 {
+    start(leader_port, setup)
+}
+
 /// Start a server, letting `setup` change its config on the server's thread.
 fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();

@@ -41,8 +41,12 @@ impl Store {
     /// not be empty, with no expiry. As any new list, it wakes the clients
     /// blocked on the key.
     pub fn sort_store(&self, key: &str, elements: Vec<String>) {
+        let stored = elements.len();
         let list: ListRecord = elements.into_iter().collect();
         self.restore(key, Value::List(Arc::new(list)), None, None);
+        // A change for each element stored, as Redis counts, the first
+        // counted by `restore`.
+        self.dirtied(stored.saturating_sub(1));
     }
 }
 

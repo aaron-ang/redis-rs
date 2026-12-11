@@ -895,6 +895,19 @@ impl AofWriter {
         self.flush_to(self.appended())
     }
 
+    /// Write every buffered byte and fsync the file, whatever the fsync
+    /// policy, as Redis does before it exits.
+    ///
+    /// # Errors
+    /// Returns an error if the bytes cannot be written or fsynced.
+    pub fn flush_and_sync(&self) -> Result<(), RedisError> {
+        self.write_pending()?;
+        self.file
+            .borrow_mut()
+            .sync_data()
+            .map_err(|e| RedisError::AofWrite(e.to_string()))
+    }
+
     /// Make the first `mark` frames written, and fsynced when configured,
     /// writing every buffered byte if they are not yet. Call it before
     /// sending the replies of the commands that appended them. With

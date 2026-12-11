@@ -261,6 +261,22 @@ impl Databases {
     /// [`Store::swap_with`]).
     pub fn swap(&self, a: usize, b: usize) {
         self.db(a).swap_with(self.db(b));
+        // One change, even swapping a database with itself, as in Redis.
+        self.db(a).dirtied(1);
+    }
+
+    /// Changes to the keyspace since the last save, Redis'
+    /// `rdb_changes_since_last_save` (see [`Store::dirtied`]).
+    #[must_use]
+    pub fn dirty(&self) -> u64 {
+        self.shared.dirty.get()
+    }
+
+    /// A save of the dataset as it was after `saved` changes ended: only
+    /// changes made since count, as Redis subtracts `dirty_before_bgsave`.
+    pub fn saved(&self, saved: u64) {
+        let dirty = &self.shared.dirty;
+        dirty.set(dirty.get().saturating_sub(saved));
     }
 
     /// For each database holding keys, its index, its number of keys, and

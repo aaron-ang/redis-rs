@@ -19,8 +19,10 @@ use super::block::Block;
 use super::connection::Connection;
 use super::failover;
 use super::io_threads::clock;
+use super::persistence::Persistence;
 use super::replication::{silence, ReplicationHub};
 use super::request::Request;
+use super::role::LinkState;
 use super::role::{LeaderLink, Role};
 use super::server::{self, StoreCommands};
 
@@ -61,6 +63,8 @@ pub struct Follower {
     hub: Rc<ReplicationHub>,
     /// Where the commands from the leader are logged, with `appendonly`.
     aof: Option<Rc<AofWriter>>,
+    /// This server's RDB saves, for a full resync to stop the one under way.
+    persistence: Rc<Persistence>,
     /// The leader's open `MULTI` block, queued until its `EXEC`.
     transaction: Option<Transaction>,
     /// While a block's `EXEC` runs, the writes it logs, for the AOF once
@@ -124,6 +128,7 @@ impl Follower {
             role: Rc::clone(&config.role),
             hub: Rc::clone(&config.replication),
             aof: config.aof.clone(),
+            persistence: Rc::clone(&config.persistence),
             transaction: None,
             exec_log: None,
             unwritten_from: Cell::new(owed.then_some(0)),
@@ -146,6 +151,7 @@ impl Follower {
                 },
             }
             self.link.up.set(false);
+            self.link.state.set(LinkState::Connect);
             time::sleep(RECONNECT_DELAY).await;
         }
     }
@@ -173,6 +179,7 @@ impl Follower {
         }
         let limit = self.timeout;
         let (host, port) = &self.leader_addr;
+        self.link.state.set(LinkState::Connecting);
         let stream = time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
             .await
             .context("Timed out connecting to the leader")?
@@ -182,6 +189,7 @@ impl Follower {
             .context("Reading the leader's address")?
             .to_string();
         let mut leader = Connection::new(stream);
+        self.link.state.set(LinkState::Handshake);
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
         let heard = Arc::clone(&self.link.heard);
@@ -216,10 +224,12 @@ impl Follower {
         // restarts, as Redis' is while its rewrite runs: this server's own
         // replicas may sync from it meanwhile.
         self.link.up.set(true);
+        self.link.state.set(LinkState::Connected);
         let result = self.stream(&mut leader, &mut restart).await;
         if let Some((replid, files)) = restart {
             // The link is gone, though the restart may take a while yet.
             self.link.up.set(false);
+            self.link.state.set(LinkState::Connect);
             // The new AOF holds the snapshot and every command applied
             // since, as the dataset does, so the restart still ends, and the
             // next sync may continue from here.
@@ -579,7 +589,11 @@ impl Follower {
                 // From here the data and the AOF no longer match the old
                 // stream, so a failure must lead to another full resync.
                 self.role.set_psync_replid(None);
+                self.link.state.set(LinkState::Sync);
                 let rdb = leader.read_rdb().await?;
+                // As Redis' `readSyncBulkPayload`: a save under way would
+                // replace the file with the dataset about to go.
+                self.persistence.kill_bgsave();
                 // This server's own replicas could not continue onto the
                 // new dataset, so they must resync too.
                 self.hub.attach_to_new_leader();
@@ -821,12 +835,17 @@ struct LinkDownOnDrop(Rc<LeaderLink>);
 impl Drop for LinkDownOnDrop {
     fn drop(&mut self) {
         self.0.up.set(false);
+        self.0.state.set(LinkState::Connect);
     }
 }
 
 impl StoreCommands for Follower {
     fn dbs(&self) -> &Databases {
         &self.dbs
+    }
+
+    fn flushed_all(&self) {
+        self.persistence.kill_bgsave();
     }
 
     /// The database the leader's stream is in.

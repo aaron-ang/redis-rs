@@ -59,6 +59,7 @@ use super::slowlog::Logged;
 use super::sort::handle_sort;
 
 mod connection_commands;
+mod server_commands;
 
 use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
 
@@ -303,7 +304,8 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Accept connections until the listener fails, running every command on
+/// Accept connections until the listener fails, or a `SHUTDOWN` succeeds,
+/// running every command on
 /// this thread. With `io_threads` above 1, sockets are read and written by
 /// `io_threads - 1` extra threads, as in Redis. Must run inside a
 /// [`tokio::task::LocalSet`], on the runtime from [`command_runtime`](super::command_runtime).
@@ -357,14 +359,17 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
         .abort_handle(),
     );
     // As Redis' serverCron at its default `hz`: the clock keys are stamped
-    // with when looked up, for `OBJECT IDLETIME`. The databases share it.
-    let dbs = Rc::clone(&config.dbs);
-    let _lru_clock = AbortOnDrop(
+    // with when looked up, for `OBJECT IDLETIME`, which the databases
+    // share, and a scheduled `BGSAVE` starts once it can.
+    let cron = config.clone();
+    let _cron = AbortOnDrop(
         tokio::task::spawn_local(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
             loop {
                 ticks.tick().await;
-                dbs.db(0).update_lru_clock();
+                cron.dbs.db(0).update_lru_clock();
+                let persistence = Rc::clone(&cron.persistence);
+                persistence.start_scheduled(&cron);
             }
         })
         .abort_handle(),
@@ -376,8 +381,13 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     let _ping_replicas = AbortOnDrop(
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
     );
+    let shutdown = Rc::clone(&config.shutdown);
     loop {
-        let (stream, addr) = listener.accept().await?;
+        let (stream, addr) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            // A `SHUTDOWN` succeeded: the server is done.
+            () = shutdown.exited() => return Ok(()),
+        };
         println!("Accepted new connection from {addr}");
         let peer = Peer {
             addr: addr.to_string(),
@@ -624,6 +634,11 @@ impl Server {
                 self.start_request(known, request, unrun);
                 unrun -= request.raw().len();
                 if !self.wait_to_run(known, request, &mut out).await? {
+                    return Ok(());
+                }
+                // Once a `SHUTDOWN` has saved, nothing else runs, as Redis
+                // exits at once.
+                if self.config.shutdown.exiting() {
                     return Ok(());
                 }
                 self.log.logged = false;
@@ -998,6 +1013,7 @@ impl Server {
             Ok(match command {
                 Command::Acl => self.handle_acl(args)?.into(),
                 Command::Auth => self.handle_auth(args)?.into(),
+                Command::BgSave => self.handle_bgsave(args)?.into(),
                 Command::BLPop => {
                     let (popped, served) = self.handle_blpop(args).await?;
                     // As in Redis, replicas see the pop that happened, or
@@ -1071,7 +1087,13 @@ impl Server {
                     failover_command(&self.config, args)?;
                     Response::Static(b"+OK\r\n")
                 }
-                Command::FlushAll => self.handle_flushall(args)?.into(),
+                Command::FlushAll => {
+                    let reply = self.handle_flushall(args)?;
+                    // As in Redis, a save under way would not hold the
+                    // dataset now.
+                    self.config.persistence.kill_bgsave();
+                    reply.into()
+                }
                 Command::FlushDb => self.handle_flushdb(args)?.into(),
                 Command::GeoAdd => {
                     let (reply, frame) = self.handle_geoadd(args, false)?;
@@ -1085,6 +1107,7 @@ impl Server {
                 Command::Hello => self.handle_hello(args)?.into(),
                 Command::Info => self.handle_info(args)?.into(),
                 Command::Keys => self.handle_keys(args)?.into(),
+                Command::LastSave => self.handle_lastsave().into(),
                 Command::Latency => self
                     .config
                     .latency
@@ -1178,7 +1201,9 @@ impl Server {
                     }
                     Response::Static(b"+OK\r\n")
                 }
+                Command::Role => self.handle_role()?.into(),
                 Command::RPush => self.handle_rpush(args)?.into(),
+                Command::Save => self.handle_save()?,
                 Command::Scan => self.handle_scan(args)?.into(),
                 Command::Select => {
                     self.handle_select(args)?;
@@ -1219,6 +1244,7 @@ impl Server {
                     }
                     reply
                 }
+                Command::Shutdown => self.handle_shutdown(args).await?,
                 Command::Sort | Command::SortRo => {
                     let sorted = handle_sort(self.store(), args, command == Command::SortRo)?;
                     // Only a `STORE` that changed something is replayed.
@@ -1232,6 +1258,7 @@ impl Server {
                     self.handle_swapdb(args)?;
                     Response::Static(b"+OK\r\n")
                 }
+                Command::Time => self.handle_time().into(),
                 Command::Ttl => {
                     Value::Integer(ttl(self.store(), args.bulk(0)?, false, false)).into()
                 }
@@ -1464,6 +1491,8 @@ impl Server {
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
                 self.ran = exec_ran;
+                // A `BGSAVE` in the block was scheduled, to start now.
+                self.config.persistence.start_scheduled(&self.config);
                 // As Redis sends what a `SUBSCRIBE` in it let in after the
                 // reply.
                 let mut messages = std::mem::take(&mut self.exec_messages);
@@ -1674,7 +1703,7 @@ impl Server {
              second_repl_offset:{second_offset}\r\n\
              repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\n\
              repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n\
-             connected_slaves:{}\r\nrdb_saves:{}{}",
+             connected_slaves:{}\r\n{}rdb_saves:{}{}",
             role.kind(),
             role.failover.state(),
             hub.replid(),
@@ -1684,6 +1713,7 @@ impl Server {
             backlog.first_byte_offset,
             backlog.histlen,
             hub.num_replicas(),
+            self.config.persistence.info(&self.config.dbs),
             hub.rdb_saves(),
             rewrite::info(&self.config),
         );
@@ -2467,7 +2497,7 @@ impl Server {
             return Ok(Value::Integer(count(hub)));
         }
 
-        hub.publish(b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
+        hub.request_acks();
         let enough = async {
             while hub.num_acked(target) < num_replicas {
                 hub.ack_received().await;
@@ -3300,6 +3330,11 @@ pub(crate) trait StoreCommands {
     /// Make database `db` the one commands run in.
     fn select(&self, db: usize);
 
+    /// After a `FLUSHALL` applied from the leader's stream, as Redis'
+    /// `flushAllDataAndResetRDB`, stop a save under way. Nothing to do
+    /// by default, as while the AOF loads.
+    fn flushed_all(&self) {}
+
     /// The database commands run in.
     fn store(&self) -> &Store {
         self.dbs().db(self.db_index())
@@ -3801,6 +3836,7 @@ pub(crate) trait StoreCommands {
             // Honour a propagated ASYNC, so a replica does not stall either.
             Command::FlushAll => {
                 self.handle_flushall(args)?;
+                self.flushed_all();
             }
             Command::FlushDb => {
                 self.handle_flushdb(args)?;

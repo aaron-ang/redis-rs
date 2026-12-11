@@ -25,6 +25,37 @@ pub struct LeaderLink {
     /// The [`clock`](super::io_threads::clock) time bytes last arrived
     /// over it, for `master_last_io_seconds_ago`.
     pub heard: Arc<AtomicU64>,
+    /// Where the link is, for `ROLE`.
+    pub state: Cell<LinkState>,
+}
+
+/// Where a replica's link to its leader is, as Redis' `repl_state` shows
+/// in `ROLE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    /// Waiting to connect.
+    #[default]
+    Connect,
+    Connecting,
+    /// Connected, in the handshake before `PSYNC`.
+    Handshake,
+    /// Receiving the leader's snapshot.
+    Sync,
+    Connected,
+}
+
+impl LinkState {
+    /// The state as `ROLE` names it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            LinkState::Connect => "connect",
+            LinkState::Connecting => "connecting",
+            LinkState::Handshake => "handshake",
+            LinkState::Sync => "sync",
+            LinkState::Connected => "connected",
+        }
+    }
 }
 
 /// The leader a replica follows, and the task that follows it.

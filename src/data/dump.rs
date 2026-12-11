@@ -74,6 +74,7 @@ impl Store {
         if let Some(old) = old {
             self.free_value(old.value);
         }
+        self.dirtied(1);
         if idmp {
             self.idmp_keys.borrow_mut().insert(Key::from(key));
         }
