@@ -4,7 +4,7 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     str::FromStr,
     sync::{
@@ -1381,7 +1381,14 @@ fn read_manifest(manifest_path: &Path) -> Result<Manifest> {
         if seq == 0 {
             bail!("invalid AOF manifest line: {line}")
         }
-        if name.contains(['/', '\\']) || name == "." || name == ".." {
+        // A single plain component, so joining it onto the directory stays
+        // inside it on every platform, as a Windows drive prefix would not.
+        let mut parts = Path::new(name).components();
+        let plain = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(part)), None) if part == name
+        );
+        if !plain || name.contains(['/', '\\']) {
             bail!("an AOF manifest file name can't be a path, just a file name: {line}")
         }
         if !names.insert(name) {
@@ -1856,6 +1863,21 @@ mod tests {
         .unwrap();
         let snapshot = Databases::default().snapshot();
         assert!(rewrite_without_aof(dir.path(), "appendonlydir", "a.aof", snapshot).is_err());
+    }
+
+    /// A name with a drive prefix would join onto another directory.
+    #[cfg(windows)]
+    #[test]
+    fn setup_errors_on_a_manifest_name_with_a_drive_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let aof_dir = dir.path().join("appendonlydir");
+        fs::create_dir_all(&aof_dir).unwrap();
+        fs::write(
+            aof_dir.join("a.aof.manifest"),
+            "file C:a.aof.1.incr.aof seq 1 type i\n",
+        )
+        .unwrap();
+        assert!(AofWriter::setup(dir.path(), "appendonlydir", "a.aof", AppendFsync::No).is_err());
     }
 
     /// A cancelled rewrite names nothing and leaves no base behind: the
