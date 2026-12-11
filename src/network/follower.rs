@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::data::{ExpiryMode, Store};
 use crate::types::Command;
 
-use super::aof::AofWriter;
+use super::aof::{AofWriter, AppendFsync};
 use super::args::check_arity;
 use super::connection::Connection;
 use super::io_threads::clock;
@@ -383,9 +383,11 @@ impl Follower {
     /// on the leader does not count this replica for a write its disk may
     /// never hold. A Redis replica exits instead, so it never acknowledges
     /// one either. With the other policies, the applied offset goes out
-    /// regardless, as a Redis replica's does.
+    /// regardless, as a Redis replica's does, without waiting on the disk.
     async fn ack(&self, leader: &mut Connection) -> Result<()> {
-        self.flush_aof();
+        if self.aof_always().is_some() {
+            self.flush_aof();
+        }
         let offset = self
             .unwritten_from
             .get()
@@ -599,13 +601,26 @@ impl Follower {
         }
     }
 
-    /// Before appending a command to the AOF: unless bytes are already
-    /// owed, the command, which is not relayed yet, starts at the hub's
-    /// offset, so no acknowledgement passes it until it is written.
+    /// Before appending a command to the AOF with `appendfsync always`:
+    /// unless earlier bytes are still owed, the command, which is not
+    /// relayed yet, starts at the hub's offset, so no acknowledgement
+    /// passes it until it is written. Bytes another flush wrote, such as a
+    /// client's read or the retry timer, are owed no longer.
     fn note_unwritten(&self) {
-        if self.unwritten_from.get().is_none() {
+        let Some(aof) = self.aof_always() else {
+            return;
+        };
+        if self.unwritten_from.get().is_none() || aof.is_written(aof.appended()) {
             self.unwritten_from.set(Some(self.hub.offset()));
         }
+    }
+
+    /// The AOF, if it is fsynced always: the only policy under which
+    /// acknowledgements wait for it.
+    fn aof_always(&self) -> Option<&AofWriter> {
+        self.aof
+            .as_deref()
+            .filter(|aof| aof.fsync() == AppendFsync::Always)
     }
 
     /// Write the batch's commands to the AOF, fsynced as `appendfsync`
