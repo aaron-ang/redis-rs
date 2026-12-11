@@ -598,3 +598,82 @@ async fn a_replica_promoted_with_a_stale_aof_counts_no_write_until_it_restarts()
     assert_eq!(loaded.call(&["GET", "new"]).await, bulk("2"));
     assert_eq!(loaded.call(&["GET", "promoted"]).await, bulk("4"));
 }
+
+/// A server whose AOF rewrites wait for `rewrite_hold` and whose
+/// `BGSAVE`s wait for `save_hold`, saving into `dir`.
+fn start_with_both_held(
+    dir: &Path,
+    rewrite_hold: Arc<Mutex<()>>,
+    save_hold: Arc<Mutex<()>>,
+) -> u16 {
+    let dir = dir.to_owned();
+    common::start_server_with_config(move |config| {
+        let (aof, _) =
+            AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof = Some(Rc::new(aof.with_restart_held(rewrite_hold)));
+        config.persistence.hold_saves(save_hold);
+        config.dir = dir;
+    })
+}
+
+/// As Redis' rewrite waits for its RDB child, one asked for while a
+/// `BGSAVE` runs is scheduled and starts once the save is done.
+#[tokio::test]
+// The lock is what holds up the save, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn bgrewriteaof_is_scheduled_while_a_bgsave_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let saves = Arc::new(Mutex::new(()));
+    let save_held = saves.lock().unwrap();
+    let port = start_with_both_held(dir.path(), Arc::default(), Arc::clone(&saves));
+    let mut conn = Client::connect(port).await;
+
+    assert_eq!(
+        conn.call(&["BGSAVE"]).await,
+        simple("Background saving started")
+    );
+    assert_eq!(conn.call(&["BGREWRITEAOF"]).await, simple(SCHEDULED));
+    assert_eq!(info_field(&mut conn, "aof_rewrite_scheduled").await, "1");
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(info_field(&mut conn, "aof_rewrites").await, "0");
+
+    drop(save_held);
+    wait_for_rewrites(&mut conn, 1).await;
+    assert_eq!(info_field(&mut conn, "aof_rewrite_scheduled").await, "0");
+    assert_eq!(info_field(&mut conn, "rdb_last_bgsave_status").await, "ok");
+}
+
+/// As in Redis, a `BGSAVE` while the AOF is rewritten is refused unless
+/// scheduled, and a scheduled one starts once the rewrite is done.
+#[tokio::test]
+// The lock is what holds up the rewrite, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn bgsave_waits_for_a_running_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let rewrites = Arc::new(Mutex::new(()));
+    let rewrite_held = rewrites.lock().unwrap();
+    let port = start_with_both_held(dir.path(), Arc::clone(&rewrites), Arc::default());
+    let mut conn = Client::connect(port).await;
+
+    assert_eq!(conn.call(&["BGREWRITEAOF"]).await, simple(STARTED));
+    assert_eq!(
+        conn.call(&["BGSAVE"]).await,
+        err(
+            "ERR Another child process is active (AOF?): can't BGSAVE right now. \
+             Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible."
+        )
+    );
+    assert_eq!(
+        conn.call(&["BGSAVE", "SCHEDULE"]).await,
+        simple("Background saving scheduled")
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(info_field(&mut conn, "rdb_bgsave_in_progress").await, "0");
+    assert_eq!(info_field(&mut conn, "rdb_saves").await, "0");
+
+    drop(rewrite_held);
+    wait_for_rewrites(&mut conn, 1).await;
+    wait_for_info(&mut conn, "rdb_saves", "1").await;
+    wait_for_info(&mut conn, "rdb_bgsave_in_progress", "0").await;
+    assert!(dir.path().join("dump.rdb").exists());
+}

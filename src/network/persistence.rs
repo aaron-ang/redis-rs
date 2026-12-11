@@ -276,10 +276,11 @@ impl Persistence {
         if config.shutdown.exiting() {
             return;
         }
-        let restarting = config.aof.as_ref().is_some_and(|aof| aof.restarting());
+        // Nor while an AOF rewrite runs, as Redis waits for its AOF child.
+        let rewriting = super::rewrite::in_progress(config);
         let retry =
             self.last_bgsave_ok.get() || unix_secs() - self.last_try.get() > BGSAVE_RETRY_DELAY;
-        if self.scheduled.get() && !self.bgsave_in_progress() && !restarting && retry {
+        if self.scheduled.get() && !self.bgsave_in_progress() && !rewriting && retry {
             self.start_bgsave(config);
         }
     }
@@ -461,6 +462,11 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
                 bail!("Writing initial AOF, can't exit");
             }
             eprintln!("Writing initial AOF. Exit anyway.");
+        }
+        // The AOF holds the dataset without it, as Redis kills its AOF
+        // child here.
+        if aof.cancel_rewrite() {
+            eprintln!("There is a child rewriting the AOF. Killing it!");
         }
         if let Err(e) = aof.flush_and_sync() {
             eprintln!("Failed to fsync the AOF file: {e}");

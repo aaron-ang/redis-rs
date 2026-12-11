@@ -41,13 +41,12 @@ impl Server {
             _ => bail!(RedisError::SyntaxError),
         };
         let persistence = &self.config.persistence;
-        // A replica's AOF restart, the only other background write here,
-        // stands for Redis' AOF child.
-        let restarting = self.config.aof.as_ref().is_some_and(|aof| aof.restarting());
         if persistence.bgsave_in_progress() {
             bail!(IN_PROGRESS);
         }
-        if restarting || self.in_exec {
+        // An AOF rewrite, or a replica's AOF restart, stands for Redis' AOF
+        // child.
+        if crate::network::rewrite::in_progress(&self.config) || self.in_exec {
             if schedule || self.in_exec {
                 persistence.schedule();
                 return Ok(Value::String("Background saving scheduled".into()));

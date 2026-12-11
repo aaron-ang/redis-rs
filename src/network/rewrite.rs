@@ -135,16 +135,20 @@ impl Rewrites {
 }
 
 /// Whether a rewrite runs: one started here, or a replica's restart of
-/// its AOF after a full resync, which is one in Redis.
-fn in_progress(config: &Config) -> bool {
+/// its AOF after a full resync, which is one in Redis. Either stands for
+/// Redis' AOF child, which a `BGSAVE` waits for.
+pub(super) fn in_progress(config: &Config) -> bool {
     config.aof_rewrites.running() || config.aof.as_ref().is_some_and(|aof| aof.restarting())
 }
 
 /// Whether a rewrite must wait: while a snapshot for replicas is encoded,
-/// as Redis waits for its RDB child, or while the AOF holds a dataset a
-/// full resync replaced, which only a restart from the new one replaces.
+/// or a `BGSAVE` runs, as Redis waits for its RDB child, or while the AOF
+/// holds a dataset a full resync replaced, which only a restart from the
+/// new one replaces.
 fn must_wait(config: &Config) -> bool {
-    config.replication.saving() || config.role.aof_stale()
+    config.replication.saving()
+        || config.persistence.bgsave_in_progress()
+        || config.role.aof_stale()
 }
 
 /// `BGREWRITEAOF`, as Redis' `bgrewriteaofCommand`, returning its reply.
