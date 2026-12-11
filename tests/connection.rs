@@ -298,15 +298,42 @@ async fn a_pause_keeps_expired_keys_but_hides_them() {
     let port = common::start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "v", "PX", "100"]).await, ok());
+    assert_eq!(c.call(&["SELECT", "1"]).await, ok());
+    assert_eq!(c.call(&["SET", "k", "v", "PX", "100"]).await, ok());
     assert_eq!(c.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await, ok());
     sleep(Duration::from_millis(200)).await;
-    assert_eq!(c.call(&["GET", "k"]).await, Value::Null);
-    assert_eq!(c.call(&["EXISTS", "k"]).await, int(0));
-    // As in Redis, the key is not deleted while writes are paused.
-    assert_eq!(c.call(&["DBSIZE"]).await, int(1));
+    // As in Redis, no key is deleted while writes are paused, in any
+    // database.
+    for db in ["0", "1"] {
+        assert_eq!(c.call(&["SELECT", db]).await, ok());
+        assert_eq!(c.call(&["GET", "k"]).await, Value::Null);
+        assert_eq!(c.call(&["EXISTS", "k"]).await, int(0));
+        assert_eq!(c.call(&["DBSIZE"]).await, int(1));
+    }
     assert_eq!(c.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    for db in ["0", "1"] {
+        assert_eq!(c.call(&["SELECT", db]).await, ok());
+        assert_eq!(c.call(&["GET", "k"]).await, Value::Null);
+        assert_eq!(c.call(&["DBSIZE"]).await, int(0));
+    }
+}
+
+/// The database `SELECT` chose shows in `CLIENT INFO` and `CLIENT LIST`,
+/// and `RESET` goes back to database 0.
+#[tokio::test]
+async fn select_shows_in_client_fields_and_reset_returns_to_db_0() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "k", "zero"]).await, ok());
+    assert_eq!(c.call(&["SELECT", "3"]).await, ok());
+    assert_eq!(field(&info(&mut c).await, "db"), "3");
+    let me = id_of(&mut c).await;
+    let list = text(c.call(&["CLIENT", "LIST", "ID", &me]).await);
+    assert_eq!(field(&list, "db"), "3");
     assert_eq!(c.call(&["GET", "k"]).await, Value::Null);
-    assert_eq!(c.call(&["DBSIZE"]).await, int(0));
+    assert_eq!(c.call(&["RESET"]).await, simple("RESET"));
+    assert_eq!(field(&info(&mut c).await, "db"), "0");
+    assert_eq!(c.call(&["GET", "k"]).await, bulk("zero"));
 }
 
 #[tokio::test]

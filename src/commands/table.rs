@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 67] = [
+pub(super) static COMMANDS: [CommandSpec; 70] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -2271,6 +2271,57 @@ pub(super) static COMMANDS: [CommandSpec; 67] = [
         },
     },
     CommandSpec {
+        name: "flushdb",
+        arity: -1,
+        flags: &["write"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["keyspace", "write", "slow", "dangerous"],
+        tips: &["request_policy:all_shards", "response_policy:all_succeeded"],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Remove all keys from the current database."),
+            since: Some("1.0.0"),
+            group: "server",
+            complexity: Some("O(N) where N is the number of keys in the selected database"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[
+                ("4.0.0", "Added the `ASYNC` flushing mode modifier."),
+                ("6.2.0", "Added the `SYNC` flushing mode modifier."),
+            ]),
+            arguments: Some(&[
+                Arg {
+                    name: "flush-type",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "async",
+                            kind: "pure-token",
+                            display_text: Some("async"),
+                            token: Some("ASYNC"),
+                            since: Some("4.0.0"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "sync",
+                            kind: "pure-token",
+                            display_text: Some("sync"),
+                            token: Some("SYNC"),
+                            since: Some("6.2.0"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "geoadd",
         arity: -5,
         flags: &["write", "denyoom"],
@@ -3118,6 +3169,45 @@ pub(super) static COMMANDS: [CommandSpec; 67] = [
         },
     },
     CommandSpec {
+        name: "move",
+        arity: 3,
+        flags: &["write", "fast"],
+        first_key: 1,
+        last_key: 1,
+        key_step: 1,
+        acl_categories: &["keyspace", "write", "fast"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["RW", "access", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Moves a key to another database."),
+            since: Some("1.0.0"),
+            group: "generic",
+            complexity: Some("O(1)"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg {
+                    name: "key",
+                    kind: "key",
+                    display_text: Some("key"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg { name: "db", kind: "integer", display_text: Some("db"), ..Arg::NONE },
+            ]),
+        },
+    },
+    CommandSpec {
         name: "multi",
         arity: 1,
         flags: &["noscript", "loading", "stale", "fast", "allow_busy"],
@@ -3851,6 +3941,32 @@ pub(super) static COMMANDS: [CommandSpec; 67] = [
                     flags: &["multiple"],
                     ..Arg::NONE
                 },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "swapdb",
+        arity: 3,
+        flags: &["write", "fast"],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["keyspace", "write", "fast", "dangerous"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Swaps two Redis databases."),
+            since: Some("4.0.0"),
+            group: "server",
+            complexity: Some("O(N) where N is the count of clients watching or blocking on keys from both databases."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: Some(&[
+                Arg { name: "index1", kind: "integer", display_text: Some("index1"), ..Arg::NONE },
+                Arg { name: "index2", kind: "integer", display_text: Some("index2"), ..Arg::NONE },
             ]),
         },
     },

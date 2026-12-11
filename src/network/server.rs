@@ -142,8 +142,6 @@ pub struct Server {
     conn: ClientConn,
     mode: ClientMode,
     authenticated: bool,
-    /// The database this client selected.
-    db: Cell<usize>,
     /// The keys this client watches, each with its database.
     watched_keys: Vec<(usize, String)>,
     dirty: Rc<Cell<bool>>,
@@ -290,7 +288,6 @@ impl Server {
             conn,
             mode: ClientMode::Normal,
             authenticated,
-            db: Cell::new(0),
             watched_keys: Vec::new(),
             dirty: Rc::clone(&client.dirty),
             response_buf: Reply::default(),
@@ -962,7 +959,7 @@ impl Server {
         if self.hung_up && frame.is_none() {
             return;
         }
-        let db = self.db.get();
+        let db = self.db_index();
         self.log
             .propagate(&self.config, frame.map(|frame| (db, frame)));
     }
@@ -1667,7 +1664,7 @@ impl Server {
     fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
         for key in args.bulks_from(0)? {
             self.store().add_watcher(key, Rc::clone(&self.dirty));
-            self.watched_keys.push((self.db.get(), key.to_string()));
+            self.watched_keys.push((self.db_index(), key.to_string()));
         }
         Ok(Value::String("OK".into()))
     }
@@ -1682,7 +1679,7 @@ impl Server {
         }
         let (keys, timeout) = blpop_args(args)?;
         let dbs = Rc::clone(&self.config.dbs);
-        let store = dbs.db(self.db.get());
+        let store = dbs.db(self.db_index());
         // Send the `DEL`s for keys found expired before each wait.
         let client = Rc::clone(&self.client);
         let waiter = Box::new(Waiter {
@@ -1896,7 +1893,7 @@ impl Server {
             .collect::<Result<_>>()?;
 
         let dbs = Rc::clone(&self.config.dbs);
-        let store = dbs.db(self.db.get());
+        let store = dbs.db(self.db_index());
         // Send the `DEL`s for streams found expired before each wait.
         let client = Rc::clone(&self.client);
         let read = store.read_streams_blocking(
@@ -2893,12 +2890,14 @@ impl StoreCommands for Server {
         &self.config.dbs
     }
 
+    /// The database the client selected, kept in its registry entry so
+    /// `CLIENT LIST` and `CLIENT INFO` show it.
     fn db_index(&self) -> usize {
-        self.db.get()
+        self.client.db()
     }
 
     fn select(&self, db: usize) {
-        self.db.set(db);
+        self.client.set_db(db);
     }
 }
 

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use resp::Value;
 use tokio::time::{Duration, Instant};
 
-use super::{extract_command, unless_closed, ClientMode, Response, Server};
+use super::{extract_command, unless_closed, ClientMode, Response, Server, StoreCommands};
 use crate::data::string2ll;
 use crate::network::args::{check_arity, is_option};
 use crate::network::clients::{
@@ -432,7 +432,7 @@ impl Server {
     pub(super) fn handle_reset(&mut self) -> Response {
         let client = Rc::clone(&self.client);
         *client.tracking_mut() = Tracking::default();
-        client.set_db(0);
+        self.select(0);
         let messages = match &self.mode {
             ClientMode::Subscribed { subscriber } => subscriber.take_all(),
             _ => Vec::new(),

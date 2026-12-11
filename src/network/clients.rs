@@ -203,7 +203,8 @@ impl Client {
         self.db.get()
     }
 
-    /// The hook for `SELECT` and `RESET`.
+    /// Select database `db`, as `SELECT` and `RESET` do
+    /// through the server's `StoreCommands::select`.
     pub fn set_db(&self, db: usize) {
         self.db.set(db);
     }
