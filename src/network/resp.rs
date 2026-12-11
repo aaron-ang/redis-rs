@@ -13,6 +13,23 @@ pub fn encode_bulk_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n");
 }
 
+/// The length of a `*<len>\r\n` or `$<len>\r\n` line.
+pub fn header_len(len: usize) -> usize {
+    3 + itoa::Buffer::new().format(len).len()
+}
+
+/// The length of `value` encoded, without encoding it.
+pub fn encoded_len(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::NullArray => 5,
+        Value::String(s) | Value::Error(s) => 3 + s.len(),
+        Value::Integer(i) => 3 + itoa::Buffer::new().format(*i).len(),
+        Value::Bulk(s) => header_len(s.len()) + s.len() + 2,
+        Value::BufBulk(v) => header_len(v.len()) + v.len() + 2,
+        Value::Array(a) => header_len(a.len()) + a.iter().map(encoded_len).sum::<usize>(),
+    }
+}
+
 pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Null => out.extend_from_slice(b"$-1\r\n"),
@@ -117,6 +134,29 @@ fn parse_digits(digits: &[u8], max_digits: usize, canonical: bool) -> Result<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_len_is_the_length_encode_into_writes() {
+        let values = [
+            Value::Null,
+            Value::NullArray,
+            Value::String("OK".into()),
+            Value::Error("ERR x".into()),
+            Value::Integer(-1234),
+            Value::Bulk("x".repeat(10)),
+            Value::BufBulk(vec![b'y'; 100]),
+            Value::Array(vec![
+                Value::Integer(7),
+                Value::Array(vec![Value::Null]),
+                Value::Bulk(String::new()),
+            ]),
+        ];
+        for value in values {
+            let mut out = Vec::new();
+            encode_into(&value, &mut out);
+            assert_eq!(encoded_len(&value), out.len(), "{value:?}");
+        }
+    }
 
     #[test]
     fn find_crlf_skips_lone_cr() {
