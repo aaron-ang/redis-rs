@@ -390,6 +390,43 @@ async fn exec_is_discarded_when_the_aof_fails_after_queuing() {
     other.finish().await;
 }
 
+/// As Redis refuses a write for the disk before it checks the client's
+/// mode or a pause: a subscribed client's write gets `MISCONF`, and so
+/// does an `EXEC` whose queued commands write, at once, during a write
+/// pause.
+#[tokio::test]
+async fn misconf_comes_before_subscribed_mode_and_pauses() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::No);
+    let mut client = Client::connect(port).await;
+    let mut other = Client::connect(port).await;
+    let mut subscriber = Client::connect(port).await;
+    let reply = subscriber.call(&["SUBSCRIBE", "ch"]).await;
+    assert_eq!(reply, array(vec![bulk("subscribe"), bulk("ch"), int(1)]));
+
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["SET", "a", "1"]).await, simple("QUEUED"));
+    sink.allow(0);
+    assert_eq!(other.call(&["SET", "b", "2"]).await, ok());
+    assert_eq!(subscriber.call(&["SET", "k", "v"]).await, err(MISCONF));
+    assert_eq!(
+        other.call(&["CLIENT", "PAUSE", "100000", "WRITE"]).await,
+        ok()
+    );
+    // Within the reply timeout, far shorter than the pause.
+    assert_eq!(
+        client.call(&["EXEC"]).await,
+        err(&format!(
+            "EXECABORT Transaction discarded because of: {MISCONF}"
+        ))
+    );
+    assert_eq!(other.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    subscriber.call(&["UNSUBSCRIBE"]).await;
+    subscriber.finish().await;
+    client.finish().await;
+    other.finish().await;
+}
+
 #[tokio::test]
 async fn buffered_writes_land_without_another_command() {
     let sink = FlakySink::new();
