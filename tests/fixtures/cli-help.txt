@@ -89,6 +89,10 @@ Options:
           How hard the active expire cycle works to drop expired keys, as Redis' `active-expire-effort`: from 1 to 10
       --notify-keyspace-events <NOTIFY_KEYSPACE_EVENTS>
           The keyspace notifications to publish, as Redis' `notify-keyspace-events`: a class character for each, such as `KEA`
+      --aclfile <ACLFILE>
+          The ACL file users are loaded from at startup, and that `ACL LOAD` and `ACL SAVE` use, relative to `dir` unless absolute, as Redis' `aclfile`
+      --user <NAME RULES>
+          A user, by name, with its ACL rules, such as `alice on >secret ~app:* +@read`, as Redis' `user` directive; given once for each user
   -h, --help
           Print help
   -V, --version
