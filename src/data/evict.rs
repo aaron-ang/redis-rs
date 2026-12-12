@@ -1,0 +1,812 @@
+//! What eviction needs from the keyspace, as Redis' `evict.c` has it: the
+//! clock each key keeps for its policy (when it was last read, how often
+//! it is read, or when it was last written), and the choice of the key to
+//! evict next, from a pool of the best candidates of a few keys sampled
+//! from each database.
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use super::databases::Databases;
+use super::db::{snapshots_alive, Entry, Key, Store, Value};
+use super::memory::entry_size;
+
+/// The eviction policies `maxmemory-policy` names, in the order Redis
+/// lists them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    VolatileLru,
+    VolatileLfu,
+    VolatileRandom,
+    VolatileTtl,
+    VolatileLrm,
+    AllkeysLru,
+    AllkeysLfu,
+    AllkeysRandom,
+    AllkeysLrm,
+    #[default]
+    NoEviction,
+}
+
+impl Policy {
+    /// Every policy, in the order Redis lists them.
+    pub const ALL: [Policy; 10] = [
+        Policy::VolatileLru,
+        Policy::VolatileLfu,
+        Policy::VolatileRandom,
+        Policy::VolatileTtl,
+        Policy::VolatileLrm,
+        Policy::AllkeysLru,
+        Policy::AllkeysLfu,
+        Policy::AllkeysRandom,
+        Policy::AllkeysLrm,
+        Policy::NoEviction,
+    ];
+
+    /// The names of [`Policy::ALL`], in order, as `CONFIG GET` shows them.
+    pub const NAMES: [&'static str; 10] = [
+        "volatile-lru",
+        "volatile-lfu",
+        "volatile-random",
+        "volatile-ttl",
+        "volatile-lrm",
+        "allkeys-lru",
+        "allkeys-lfu",
+        "allkeys-random",
+        "allkeys-lrm",
+        "noeviction",
+    ];
+
+    /// Its name, as `CONFIG GET` shows it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    /// The policy named `name`, in any case, as Redis matches it.
+    #[must_use]
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|policy| policy.name().as_bytes().eq_ignore_ascii_case(name))
+    }
+
+    /// Whether it evicts any key, rather than only keys with an expiry.
+    fn allkeys(self) -> bool {
+        matches!(
+            self,
+            Policy::AllkeysLru | Policy::AllkeysLfu | Policy::AllkeysRandom | Policy::AllkeysLrm
+        )
+    }
+
+    /// Whether keys count their reads, as Redis' `MAXMEMORY_FLAG_LFU`.
+    #[must_use]
+    pub fn is_lfu(self) -> bool {
+        matches!(self, Policy::VolatileLfu | Policy::AllkeysLfu)
+    }
+
+    /// Whether keys keep the time of their last write, not their last
+    /// read, as Redis' `MAXMEMORY_FLAG_LRM`.
+    fn is_lrm(self) -> bool {
+        matches!(self, Policy::VolatileLrm | Policy::AllkeysLrm)
+    }
+
+    /// Whether it picks a random key rather than the best of a sample.
+    fn is_random(self) -> bool {
+        matches!(self, Policy::VolatileRandom | Policy::AllkeysRandom)
+    }
+}
+
+/// A new key's access count under an LFU policy, so it is not evicted
+/// before it has had the chance to be read (`LFU_INIT_VAL`).
+const LFU_INIT_VAL: u8 = 5;
+
+/// The keys the pool holds (`EVPOOL_SIZE`).
+const POOL_SIZE: usize = 16;
+
+/// How each key's clock is kept, which every database of a server shares.
+pub(super) struct KeyClock {
+    pub(super) policy: Cell<Policy>,
+    /// `lfu-log-factor`: how much rarer each further count is.
+    pub(super) lfu_log_factor: Cell<u32>,
+    /// `lfu-decay-time`: the minutes after which a count drops by one, or 0
+    /// for never.
+    pub(super) lfu_decay_time: Cell<u32>,
+    /// State of the generator the LFU counts are drawn with.
+    rng: Cell<u64>,
+}
+
+impl Default for KeyClock {
+    fn default() -> Self {
+        use std::hash::BuildHasher;
+        let seed = std::hash::RandomState::new().hash_one(0u8) | 1;
+        Self {
+            policy: Cell::default(),
+            lfu_log_factor: Cell::new(10),
+            lfu_decay_time: Cell::new(1),
+            rng: Cell::new(seed),
+        }
+    }
+}
+
+impl KeyClock {
+    /// A number from xorshift64*, for sampling and the LFU counts.
+    pub(super) fn random(&self) -> u64 {
+        let mut x = self.rng.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng.set(x);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A number in `[0, 1)`, as Redis' `rand()/RAND_MAX`.
+    #[allow(clippy::cast_precision_loss)]
+    fn unit(&self) -> f64 {
+        (self.random() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+impl Store {
+    fn clock(&self) -> &KeyClock {
+        &self.shared.key_clock
+    }
+
+    /// The current time in minutes, in 16 bits, as an LFU key keeps the
+    /// time it was last read (`LFUGetTimeInMinutes`).
+    fn lfu_minutes(&self) -> u32 {
+        // The LRU clock is refreshed with the seconds it is cut from.
+        let _ = self.lru_clock();
+        u32::try_from((self.shared.unix_secs.get() / 60) & 0xFFFF).unwrap_or(0)
+    }
+
+    /// The count an LFU `lru` field holds, less one for each
+    /// `lfu-decay-time` that passed since its key was last read
+    /// (`LFUDecrAndReturn`).
+    fn lfu_decayed(&self, lru: u32) -> u8 {
+        let then = lru >> 8;
+        let counter = u8::try_from(lru & 0xFF).unwrap_or(u8::MAX);
+        let now = self.lfu_minutes();
+        let elapsed = if now >= then {
+            now - then
+        } else {
+            0xFFFF - then + now
+        };
+        let decay = self.clock().lfu_decay_time.get();
+        let periods = elapsed.checked_div(decay).unwrap_or(0);
+        counter.saturating_sub(u8::try_from(periods).unwrap_or(u8::MAX))
+    }
+
+    /// An LFU `lru` field for a key read now that held `lru`: decayed, then
+    /// counted up with a chance that falls as the count grows, as Redis'
+    /// `updateLFU` with `LFULogIncr`.
+    fn lfu_read(&self, lru: u32) -> u32 {
+        let mut counter = self.lfu_decayed(lru);
+        if counter < u8::MAX {
+            let base = f64::from(counter.saturating_sub(LFU_INIT_VAL));
+            let factor = f64::from(self.clock().lfu_log_factor.get());
+            if self.clock().unit() < 1.0 / (base * factor + 1.0) {
+                counter += 1;
+            }
+        }
+        self.lfu_minutes() << 8 | u32::from(counter)
+    }
+
+    /// Record a lookup of `entry`, as Redis' `lookupKey` does: the time
+    /// under an LRU policy, a read counted under an LFU one, and nothing
+    /// under an LRM one, which records writes.
+    pub(super) fn accessed(&self, entry: &Entry) {
+        let policy = self.clock().policy.get();
+        if policy.is_lfu() {
+            entry.touch(self.lfu_read(entry.lru()));
+        } else if !policy.is_lrm() {
+            entry.touch(self.lru_clock());
+        }
+    }
+
+    /// Stamp a new key's clock, as Redis' `initObjectLRUOrLFU`: now, or a
+    /// first count under an LFU policy.
+    pub(super) fn stamp_new(&self, entry: &Entry) {
+        if self.clock().policy.get().is_lfu() {
+            entry.touch(self.lfu_minutes() << 8 | u32::from(LFU_INIT_VAL));
+        } else {
+            entry.touch(self.lru_clock());
+        }
+    }
+
+    /// Stamp `entry`, about to replace the value at a key the write has
+    /// already looked up, as Redis' `dbSetValue` does: it keeps the old
+    /// clock as it is, so under an LFU policy the count carries over and
+    /// the lookup was the one access. `old_lru` gives the clock of the key
+    /// replaced, if any. It is read only under an LFU policy, to spare
+    /// other writes a lookup: under any other, the lookup has just set the
+    /// clock to now, or an LRM policy sets it once the write is done.
+    pub(super) fn stamp_replacing(&self, entry: &Entry, old_lru: impl FnOnce() -> Option<u32>) {
+        if self.clock().policy.get().is_lfu() {
+            if let Some(lru) = old_lru() {
+                entry.touch(lru);
+                return;
+            }
+        }
+        self.stamp_new(entry);
+    }
+
+    /// Record a write to `key` under an LRM policy, as Redis'
+    /// `keyModified` does.
+    pub(super) fn modified(&self, key: &str) {
+        if self.clock().policy.get().is_lrm() {
+            if let Some(entry) = self.entries.borrow().get(key) {
+                entry.touch(self.lru_clock());
+            }
+        }
+    }
+
+    /// Set the clock a key restored or loaded with an `IDLETIME` or `FREQ`
+    /// keeps, as Redis' `objectSetLRUOrLFU`: a frequency counts only under
+    /// an LFU policy, an idle time only under another. Returns whether
+    /// either was set.
+    pub(super) fn set_lru_or_lfu(
+        &self,
+        entry: &Entry,
+        freq: Option<u8>,
+        idle: Option<i64>,
+    ) -> bool {
+        if self.clock().policy.get().is_lfu() {
+            if let Some(freq) = freq {
+                entry.touch(self.lfu_minutes() << 8 | u32::from(freq));
+                return true;
+            }
+        } else if let Some(idle) = idle {
+            // An access before the clock last wrapped is stored past
+            // `LRU_CLOCK_MAX`'s wrap, as Redis does, and its 24-bit field
+            // keeps the low bits of anything further back.
+            let mut at = i64::from(self.lru_clock()) - idle;
+            if at < 0 {
+                at += i64::from(Store::LRU_CLOCK_MAX);
+            }
+            entry.touch(u32::try_from(at.rem_euclid(1 << 24)).unwrap_or(0));
+            return true;
+        }
+        false
+    }
+
+    /// `OBJECT FREQ`: the decayed access count of `key`, `None` if it is
+    /// absent or has expired, or `Err(())` if no LFU policy is set, so no
+    /// count is kept. Not an access.
+    ///
+    /// # Errors
+    ///
+    /// `Err(())` when the policy is not an LFU one.
+    #[allow(clippy::result_unit_err)]
+    pub fn object_freq(&self, key: &str) -> Result<Option<u8>, ()> {
+        let Some(entry) = self.live_untouched(key) else {
+            return Ok(None);
+        };
+        if !self.clock().policy.get().is_lfu() {
+            return Err(());
+        }
+        Ok(Some(self.lfu_decayed(entry.lru())))
+    }
+
+    /// Whether an LFU policy is set, under which `OBJECT IDLETIME` is
+    /// refused, as keys keep no idle time.
+    #[must_use]
+    pub fn lfu_policy(&self) -> bool {
+        self.clock().policy.get().is_lfu()
+    }
+
+    /// How good a candidate for eviction `entry` is under `policy`: the
+    /// higher the better, as Redis' pool scores its idle time, inverse
+    /// frequency or nearness of expiry.
+    fn eviction_score(&self, policy: Policy, entry: &Entry) -> u64 {
+        if policy.is_lfu() {
+            255 - u64::from(self.lfu_decayed(entry.lru()))
+        } else if policy == Policy::VolatileTtl {
+            u64::MAX - entry.expiry.map_or(u64::MAX, std::num::NonZeroU64::get)
+        } else {
+            self.idle_seconds(entry) * 1000
+        }
+    }
+
+    /// Remove `key` as evicted, as Redis' `deleteEvictedKeyAndPropagate`:
+    /// its watchers see it gone and an element popped from it for a waiter
+    /// stays popped. Its value is freed now, or in the background if
+    /// `lazy` and large. `None` if it is absent. The caller propagates its
+    /// deletion.
+    pub fn evict(&self, key: &str, lazy: bool) -> Option<EvictedKey> {
+        let entry = self.entries.borrow_mut().remove(key)?;
+        self.changes.set(self.changes.get() + 1);
+        self.list_replaced(key);
+        self.touch_watchers(key, true);
+        // A value another key shares, as `COPY` leaves it, frees nothing,
+        // nor does one a snapshot holds until the snapshot is done. Only
+        // the latter is kept track of: the former stays in the keyspace.
+        let shared = is_shared(&entry.value);
+        let held = shared && snapshots_alive();
+        // Measuring a value walks it, so only one that the allocator will
+        // not see freed at once is measured.
+        let size = if (lazy && !shared) || held {
+            entry_size(key, &entry, 5)
+        } else {
+            0
+        };
+        if lazy {
+            self.free_value(entry.value);
+        } else {
+            drop(entry);
+        }
+        Some(EvictedKey { size, held })
+    }
+
+    /// Walk from a random place the keys `policy` may evict: every key,
+    /// or the index of those with an expiry, until `visit` returns false.
+    /// A key the index still holds after it lost its expiry is passed
+    /// with `None`, and dropped from the index.
+    fn walk_candidates(&self, policy: Policy, mut visit: impl FnMut(&Key, Option<&Entry>) -> bool) {
+        let random = self.clock().random();
+        if policy.allkeys() {
+            let entries = self.entries.borrow();
+            entries.walk_from(random, |key, entry| visit(key, Some(entry)));
+        } else {
+            let mut entries = self.entries.borrow_mut();
+            entries.walk_volatile_from(random, visit);
+        }
+    }
+
+    /// Whether `policy` has no key to take here.
+    fn without_candidates(&self, policy: Policy) -> bool {
+        let entries = self.entries.borrow();
+        entries.len() == 0 || (!policy.allkeys() && entries.volatile_len() == 0)
+    }
+
+    /// Visit up to `samples` keys that `policy` may evict from a random
+    /// place, as Redis' `evictionPoolPopulate` samples them, adding each to
+    /// `pool` if it beats one there. The walk stops after `cap` keys if
+    /// given, as Redis' `dictGetSomeKeys` gives up on a sparse table, as
+    /// the index of keys with an expiry may be with keys that lost it.
+    /// Returns how many it took.
+    fn sample_into(
+        &self,
+        policy: Policy,
+        samples: usize,
+        cap: Option<usize>,
+        pool: &mut EvictionPool,
+    ) -> usize {
+        let mut taken = 0;
+        let mut visited = 0;
+        self.walk_candidates(policy, |key, entry| {
+            visited += 1;
+            if let Some(entry) = entry {
+                taken += 1;
+                pool.insert(self.eviction_score(policy, entry), key, self.index());
+            }
+            taken < samples && cap.is_none_or(|cap| visited < cap)
+        });
+        taken
+    }
+
+    /// A key at random that `policy` may evict, walking at most `cap` keys
+    /// if given.
+    fn random_victim(&self, policy: Policy, cap: Option<usize>) -> Option<Key> {
+        let mut found = None;
+        let mut visited = 0;
+        self.walk_candidates(policy, |key, entry| {
+            visited += 1;
+            if entry.is_some() {
+                found = Some(key.clone());
+            }
+            found.is_none() && cap.is_none_or(|cap| visited < cap)
+        });
+        found
+    }
+
+    /// Whether `key` is still one `policy` may evict.
+    fn evictable(&self, policy: Policy, key: &str) -> bool {
+        self.entries
+            .borrow()
+            .get(key)
+            .is_some_and(|entry| policy.allkeys() || entry.expiry.is_some())
+    }
+}
+
+/// What evicting a key freed.
+pub struct EvictedKey {
+    /// The bytes `MEMORY USAGE` counts for it if it is freed in the
+    /// background or held by a snapshot, so the allocator does not see it
+    /// freed now; else 0, and what the allocator saw freed is all it freed.
+    pub size: usize,
+    /// Whether a snapshot being written may still hold its value, so it is
+    /// not freed until the snapshot is done.
+    pub held: bool,
+}
+
+/// Whether something besides the key holds `value`: a snapshot, or
+/// another key that `COPY` made.
+fn is_shared(value: &Value) -> bool {
+    match value {
+        Value::String(v) => Arc::strong_count(v) > 1,
+        Value::Stream(v) => Arc::strong_count(v) > 1,
+        Value::List(v) => Arc::strong_count(v) > 1,
+        Value::SortedSet(v) => Arc::strong_count(v) > 1,
+    }
+}
+
+/// How many keys a walk for keys with an expiry visits for each key it
+/// is to sample before it gives up on a database, as Redis'
+/// `dictGetSomeKeys` takes ten steps for each key asked for.
+const WALK_PER_SAMPLE: usize = 10;
+
+/// A key the pool holds, with its score.
+struct Candidate {
+    score: u64,
+    key: Key,
+    db: usize,
+}
+
+/// The best candidates for eviction found so far, kept across evictions
+/// as Redis keeps its `EvictionPoolLRU`, ordered from the worst to the
+/// best. A key may be gone by the time it is picked; it is skipped then.
+#[derive(Default)]
+pub struct EvictionPool {
+    slots: [Option<Candidate>; POOL_SIZE],
+    /// The database a random policy tries first next.
+    next_db: usize,
+}
+
+impl EvictionPool {
+    /// Add `key` with `score` in its place, as Redis'
+    /// `evictionPoolPopulate` does: into a free slot, or over the worst
+    /// candidate if it beats it.
+    fn insert(&mut self, score: u64, key: &Key, db: usize) {
+        let slots = &mut self.slots;
+        // The first slot that is free or holds a better candidate.
+        let mut k = slots
+            .iter()
+            .position(|slot| slot.as_ref().is_none_or(|c| c.score >= score))
+            .unwrap_or(POOL_SIZE);
+        if k == 0 && slots[POOL_SIZE - 1].is_some() {
+            return;
+        }
+        if k < POOL_SIZE && slots[k].is_none() {
+            // A free slot, in order.
+        } else if slots[POOL_SIZE - 1].is_none() {
+            // Room on the right: shift the better ones up.
+            slots[k..].rotate_right(1);
+        } else {
+            // Full: drop the worst, shifting the worse ones down.
+            k -= 1;
+            slots[..=k].rotate_left(1);
+        }
+        slots[k] = Some(Candidate {
+            score,
+            key: key.clone(),
+            db,
+        });
+    }
+
+    /// Empty the pool, as when the policy changes.
+    pub fn clear(&mut self) {
+        self.slots = Default::default();
+    }
+}
+
+impl Databases {
+    /// The policy keys are kept and evicted by.
+    #[must_use]
+    pub fn policy(&self) -> Policy {
+        self.shared.key_clock.policy.get()
+    }
+
+    pub fn set_policy(&self, policy: Policy) {
+        self.shared.key_clock.policy.set(policy);
+    }
+
+    #[must_use]
+    pub fn lfu_log_factor(&self) -> u32 {
+        self.shared.key_clock.lfu_log_factor.get()
+    }
+
+    pub fn set_lfu_log_factor(&self, factor: u32) {
+        self.shared.key_clock.lfu_log_factor.set(factor);
+    }
+
+    #[must_use]
+    pub fn lfu_decay_time(&self) -> u32 {
+        self.shared.key_clock.lfu_decay_time.get()
+    }
+
+    pub fn set_lfu_decay_time(&self, minutes: u32) {
+        self.shared.key_clock.lfu_decay_time.set(minutes);
+    }
+
+    /// How many values the background has yet to free.
+    #[must_use]
+    pub fn lazy_free_pending(&self) -> usize {
+        self.shared.lazy_free.pending()
+    }
+
+    /// The next key to evict under the current policy, sampling
+    /// `samples` keys from each database, and its database, as Redis'
+    /// `performEvictions` picks it; `None` if the policy evicts nothing or
+    /// no key qualifies.
+    pub fn pick_victim(&self, pool: &mut EvictionPool, samples: usize) -> Option<(usize, Key)> {
+        let policy = self.policy();
+        if policy == Policy::NoEviction {
+            return None;
+        }
+        let cap = samples.saturating_mul(WALK_PER_SAMPLE);
+        if policy.is_random() {
+            return self
+                .random_victim(policy, pool, Some(cap))
+                .or_else(|| self.random_victim(policy, pool, None));
+        }
+        loop {
+            // A first pass gives up on each database after a few keys, a
+            // second, if that found none, walks until it finds some.
+            let mut found = 0;
+            for cap in [Some(cap), None] {
+                for db in self.iter() {
+                    if !db.without_candidates(policy) {
+                        found += db.sample_into(policy, samples, cap, pool);
+                    }
+                }
+                if found > 0 || policy.allkeys() {
+                    break;
+                }
+            }
+            if found == 0 {
+                return None;
+            }
+            // From the best candidate to the worst, the first still there.
+            for k in (0..POOL_SIZE).rev() {
+                let Some(candidate) = pool.slots[k].take() else {
+                    continue;
+                };
+                if self.db(candidate.db).evictable(policy, &candidate.key) {
+                    return Some((candidate.db, candidate.key));
+                }
+            }
+        }
+    }
+
+    /// A random key for a random policy, trying each database in turn from
+    /// the one after the last tried, as Redis' `next_db` does, walking at
+    /// most `cap` keys of each if given.
+    fn random_victim(
+        &self,
+        policy: Policy,
+        pool: &mut EvictionPool,
+        cap: Option<usize>,
+    ) -> Option<(usize, Key)> {
+        for _ in 0..self.len() {
+            pool.next_db = (pool.next_db + 1) % self.len();
+            let index = pool.next_db;
+            let db = self.db(index);
+            if db.without_candidates(policy) {
+                continue;
+            }
+            if let Some(key) = db.random_victim(policy, cap) {
+                return Some((index, key));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    fn set(dbs: &Databases, db: usize, key: &str, ttl: Option<u64>) {
+        let expiry = ttl.map(|secs| SystemTime::now() + Duration::from_secs(secs));
+        dbs.db(db).set(key, Arc::from(&b"v"[..]), expiry);
+    }
+
+    /// Evict until nothing is left, returning the keys in the order taken.
+    fn evict_all(dbs: &Databases, samples: usize) -> Vec<String> {
+        let mut pool = EvictionPool::default();
+        let mut order = Vec::new();
+        while let Some((db, key)) = dbs.pick_victim(&mut pool, samples) {
+            dbs.db(db).evict(&key, false).unwrap();
+            order.push(key.to_string());
+        }
+        order
+    }
+
+    #[test]
+    fn names_round_trip_without_regard_to_case() {
+        for (n, policy) in Policy::ALL.into_iter().enumerate() {
+            assert_eq!(policy as usize, n);
+            let upper = policy.name().to_ascii_uppercase();
+            assert_eq!(Policy::from_name(upper.as_bytes()), Some(policy));
+        }
+        assert_eq!(Policy::from_name(b"lru"), None);
+        assert_eq!(Policy::default(), Policy::NoEviction);
+    }
+
+    #[test]
+    fn noeviction_picks_nothing() {
+        let dbs = Databases::new(1);
+        set(&dbs, 0, "a", None);
+        assert!(dbs.pick_victim(&mut EvictionPool::default(), 5).is_none());
+    }
+
+    /// A volatile policy evicts only keys with an expiry, in any database,
+    /// and stops once none is left.
+    #[test]
+    fn volatile_policies_take_only_keys_with_an_expiry() {
+        for policy in [
+            Policy::VolatileLru,
+            Policy::VolatileLfu,
+            Policy::VolatileRandom,
+            Policy::VolatileTtl,
+            Policy::VolatileLrm,
+        ] {
+            let dbs = Databases::new(3);
+            dbs.set_policy(policy);
+            // So few keys have an expiry that a walk that gives up after a
+            // few keys mostly finds none, and the full walk must.
+            for n in 0..2000 {
+                set(&dbs, n % 3, &format!("keep:{n}"), None);
+            }
+            for n in 0..10 {
+                set(&dbs, 2, &format!("ttl:{n}"), Some(100));
+            }
+            let mut evicted = evict_all(&dbs, 5);
+            evicted.sort();
+            let expected: Vec<String> = (0..10).map(|n| format!("ttl:{n}")).collect();
+            let mut expected = expected;
+            expected.sort();
+            assert_eq!(evicted, expected, "{policy:?}");
+            assert_eq!(dbs.iter().map(Store::db_size).sum::<usize>(), 2000);
+        }
+    }
+
+    /// A value a snapshot still holds is not freed by its eviction, so it
+    /// counts as measured and is kept track of while the snapshot lives.
+    #[test]
+    fn a_value_a_snapshot_holds_is_kept_track_of() {
+        let dbs = Databases::new(1);
+        let store = dbs.db(0);
+        store.set("k", Arc::from(vec![b'v'; 1000]), None);
+        let snapshot = dbs.snapshot();
+        assert!(snapshots_alive());
+        let evicted = store.evict("k", false).unwrap();
+        assert!(evicted.size > 1000);
+        assert!(evicted.held);
+        drop(snapshot);
+    }
+
+    #[test]
+    fn allkeys_policies_take_every_key() {
+        for policy in [
+            Policy::AllkeysLru,
+            Policy::AllkeysLfu,
+            Policy::AllkeysRandom,
+            Policy::AllkeysLrm,
+        ] {
+            let dbs = Databases::new(2);
+            dbs.set_policy(policy);
+            for n in 0..300 {
+                set(&dbs, n % 2, &format!("k:{n}"), (n % 3 == 0).then_some(100));
+            }
+            assert_eq!(evict_all(&dbs, 5).len(), 300, "{policy:?}");
+        }
+    }
+
+    /// With every key sampled, the pool picks exactly by its score: the
+    /// longest idle, the least read, the soonest to expire.
+    #[test]
+    fn pooled_policies_pick_the_best_candidate() {
+        let dbs = Databases::new(1);
+        let store = dbs.db(0);
+        dbs.set_policy(Policy::AllkeysLru);
+        for n in 0..10u32 {
+            set(&dbs, 0, &format!("k{n}"), Some(100 + u64::from(n)));
+            let lru = store.lru_clock().wrapping_sub(n * 10) & Store::LRU_CLOCK_MAX;
+            store.entries.borrow()[format!("k{n}").as_str()].touch(lru);
+        }
+        let mut pool = EvictionPool::default();
+        assert_eq!(dbs.pick_victim(&mut pool, 64).unwrap().1, "k9");
+
+        dbs.set_policy(Policy::VolatileTtl);
+        pool.clear();
+        assert_eq!(dbs.pick_victim(&mut pool, 64).unwrap().1, "k0");
+
+        dbs.set_policy(Policy::AllkeysLfu);
+        pool.clear();
+        let minutes = store.lfu_minutes();
+        for n in 0..10u32 {
+            store.entries.borrow()[format!("k{n}").as_str()].touch(minutes << 8 | (50 - n));
+        }
+        assert_eq!(dbs.pick_victim(&mut pool, 64).unwrap().1, "k9");
+    }
+
+    /// Under an LFU policy a new key starts at 5, reads count it up, and
+    /// a count decays by one for each `lfu-decay-time` without a read.
+    #[test]
+    fn lfu_counts_reads_and_decays() {
+        let dbs = Databases::new(1);
+        let store = dbs.db(0);
+        dbs.set_policy(Policy::AllkeysLfu);
+        set(&dbs, 0, "k", None);
+        assert_eq!(store.object_freq("k"), Ok(Some(5)));
+        // With a factor of 0 every read counts.
+        dbs.set_lfu_log_factor(0);
+        for _ in 0..10 {
+            assert!(store.with_string("k", |v| v.is_some()).unwrap());
+        }
+        assert_eq!(store.object_freq("k"), Ok(Some(15)));
+        // Three minutes ago, at the default decay of a minute.
+        let minutes = store.lfu_minutes();
+        let then = (minutes + 0x1_0000 - 3) & 0xFFFF;
+        store.entries.borrow()["k"].touch(then << 8 | 15);
+        assert_eq!(store.object_freq("k"), Ok(Some(12)));
+        dbs.set_lfu_decay_time(0);
+        assert_eq!(store.object_freq("k"), Ok(Some(15)));
+        // Another policy keeps no count.
+        dbs.set_policy(Policy::AllkeysLru);
+        assert_eq!(store.object_freq("k"), Err(()));
+        assert_eq!(store.object_freq("missing"), Ok(None));
+    }
+
+    /// Under an LRM policy a read leaves the clock alone and a write sets
+    /// it.
+    #[test]
+    fn lrm_counts_writes_not_reads() {
+        let dbs = Databases::new(1);
+        let store = dbs.db(0);
+        dbs.set_policy(Policy::AllkeysLrm);
+        store.rpush("l", &["a"]).unwrap();
+        let earlier = store.lru_clock().wrapping_sub(50) & Store::LRU_CLOCK_MAX;
+        store.entries.borrow()["l"].touch(earlier);
+        assert_eq!(store.lrange("l", 0, -1).unwrap().len(), 1);
+        assert_eq!(store.object_idletime("l"), Some(50));
+        store.rpush("l", &["b"]).unwrap();
+        assert_eq!(store.object_idletime("l"), Some(0));
+    }
+
+    /// A volatile policy samples the index of keys with an expiry, and
+    /// skips and drops a key the index still holds after it lost its
+    /// expiry.
+    #[test]
+    fn volatile_policies_skip_a_key_that_lost_its_expiry() {
+        for policy in [Policy::VolatileLru, Policy::VolatileRandom] {
+            let dbs = Databases::new(1);
+            dbs.set_policy(policy);
+            set(&dbs, 0, "a", None);
+            let mut pool = EvictionPool::default();
+            assert!(dbs.pick_victim(&mut pool, 5).is_none());
+            set(&dbs, 0, "b", Some(100));
+            assert_eq!(dbs.pick_victim(&mut pool, 5).unwrap().1, "b");
+            assert!(dbs.db(0).persist("b"));
+            assert_eq!(dbs.db(0).entries.borrow().volatile_len(), 1);
+            assert!(dbs.pick_victim(&mut pool, 5).is_none(), "{policy:?}");
+            // The walk dropped it, so the next finds the index empty.
+            assert_eq!(dbs.db(0).entries.borrow().volatile_len(), 0);
+        }
+    }
+
+    /// The pool keeps the best candidates in order, dropping the worst
+    /// once full.
+    #[test]
+    fn the_pool_keeps_the_best_in_order() {
+        let mut pool = EvictionPool::default();
+        for score in [
+            5u64, 1, 9, 3, 7, 20, 0, 15, 11, 2, 8, 6, 4, 13, 12, 10, 14, 30,
+        ] {
+            pool.insert(score, &Key::from(score.to_string()), 0);
+        }
+        let scores: Vec<u64> = pool.slots.iter().flatten().map(|c| c.score).collect();
+        assert_eq!(
+            scores,
+            [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 30]
+        );
+        // One worse than all is not taken.
+        pool.insert(1, &Key::from("worse"), 0);
+        assert_eq!(pool.slots[0].as_ref().unwrap().score, 2);
+    }
+}

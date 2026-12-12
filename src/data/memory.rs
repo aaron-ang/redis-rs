@@ -50,18 +50,7 @@ impl Store {
     /// counts their allocations as it makes them, ignores it.
     pub fn memory_usage(&self, key: &str, samples: usize) -> Option<usize> {
         let entry = self.live_untouched(key)?;
-        let expiry = if entry.expiry.is_some() || key.len() >= KEY_WITH_EXPIRY_ROOM {
-            EXPIRY
-        } else {
-            0
-        };
-        let object = OBJECT_HEADER + sds_size(key.len());
-        Some(match &entry.value {
-            Value::String(value) => string_size(&entry, key, value.len(), object + expiry),
-            Value::List(list) => object + expiry + list.alloc_size(),
-            Value::SortedSet(set) => object + expiry + set.alloc_size(samples),
-            Value::Stream(stream) => object + expiry + stream.alloc_size(samples),
-        })
+        Some(entry_size(key, &entry, samples))
     }
 
     /// The bytes of this database's key table, apart from the keys and
@@ -69,6 +58,23 @@ impl Store {
     /// `overhead.hashtable.main` and `overhead.db.hashtable.lut`.
     pub fn table_overhead(&self) -> (usize, usize) {
         self.entries.borrow().table_bytes()
+    }
+}
+
+/// What `MEMORY USAGE` reports for `entry` at `key` (see
+/// [`Store::memory_usage`]).
+pub(super) fn entry_size(key: &str, entry: &Entry, samples: usize) -> usize {
+    let expiry = if entry.expiry.is_some() || key.len() >= KEY_WITH_EXPIRY_ROOM {
+        EXPIRY
+    } else {
+        0
+    };
+    let object = OBJECT_HEADER + sds_size(key.len());
+    match &entry.value {
+        Value::String(value) => string_size(entry, key, value.len(), object + expiry),
+        Value::List(list) => object + expiry + list.alloc_size(),
+        Value::SortedSet(set) => object + expiry + set.alloc_size(samples),
+        Value::Stream(stream) => object + expiry + stream.alloc_size(samples),
     }
 }
 

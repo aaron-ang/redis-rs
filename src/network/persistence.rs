@@ -217,12 +217,15 @@ impl Persistence {
         let this = Rc::clone(self);
         let dbs = Rc::clone(&config.dbs);
         tokio::task::spawn_local(async move {
+            // Left out of `maxmemory`, as Redis' child is.
             let written = tokio::task::spawn_blocking(move || {
-                if let Some(hold) = hold {
-                    drop(hold.lock());
-                }
-                let rdb = snapshot.into_rdb(&cancelled)?;
-                write_rdb(&path, &temp, &rdb, &cancelled)
+                crate::alloc::uncounted(|| {
+                    if let Some(hold) = hold {
+                        drop(hold.lock());
+                    }
+                    let rdb = snapshot.into_rdb(&cancelled)?;
+                    write_rdb(&path, &temp, &rdb, &cancelled)
+                })
             })
             .await
             .map_err(anyhow::Error::from)

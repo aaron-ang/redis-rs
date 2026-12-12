@@ -211,8 +211,9 @@ impl SharedSnapshot {
         let (sender, rdb) = watch::channel(None);
         let flag = Arc::clone(&cancelled);
         tokio::task::spawn_blocking(move || {
-            let rdb = encode(&flag)
-                .map(Bytes::from)
+            // Left out of `maxmemory`, as the snapshot Redis' child makes.
+            let rdb = crate::alloc::uncounted(|| encode(&flag))
+                .map(crate::alloc::exempt)
                 .map_err(|e| Arc::from(format!("{e:#}")));
             sender.send_replace(Some(rdb));
         });
@@ -1138,6 +1139,18 @@ impl ReplicationHub {
     /// The pause a deferred `GETACK` waited for ended.
     pub fn end_deferred_acks(&self) {
         self.acks_deferred.set(false);
+    }
+
+    /// The most bytes of the stream queued for any one replica, which
+    /// Redis counts once in its shared replication buffer.
+    #[must_use]
+    pub fn max_queued(&self) -> usize {
+        self.replicas
+            .borrow()
+            .values()
+            .map(|replica| replica.feed.queued.get())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Replicas connected, whether or not their snapshot has been sent:

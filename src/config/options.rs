@@ -13,8 +13,8 @@ use clap::builder::{PathBufValueParser, StringValueParser, TypedValueParser};
 use clap::{value_parser, Arg, ArgMatches, Command};
 
 use crate::config::{AofOptions, Config, ProtectedAction};
-use crate::data::{idmp, Databases};
-use crate::network::{AppendFsync, InputLimits, ReplicationHub};
+use crate::data::{idmp, Databases, Policy};
+use crate::network::{memtoull, AppendFsync, InputLimits, ReplicationHub};
 
 /// One option.
 pub(crate) struct ConfigOption {
@@ -61,6 +61,9 @@ pub(crate) enum Set {
         max: i64,
         apply: fn(&Config, i64),
     },
+    /// An amount of memory up to `u64::MAX`, read as Redis' `memtoull`
+    /// reads it, as Redis takes its `unsigned long long` memory settings.
+    UnsignedMemory(fn(&Config, u64)),
     /// `yes` or `no`.
     Bool(fn(&Config, bool)),
     /// One of `values`, in any case, which `apply` is given the index of.
@@ -344,6 +347,159 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: Some(Runtime {
             get: |config| config.dbs.len().to_string(),
             set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    // After `databases`, which replaces the databases that keep the policy.
+    ConfigOption {
+        names: &["maxmemory"],
+        flag: Some(&Flag {
+            help: Some(
+                "Most memory the dataset may use before keys are evicted or writes \
+                refused, such as `100mb`, or 0 for no limit, as Redis' `maxmemory`",
+            ),
+            default: None,
+            parser: || parse_maxmemory,
+            apply: |config, bytes| config.maxmemory.set_limit(bytes),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.maxmemory.limit().to_string(),
+            set: Set::UnsignedMemory(|config, bytes| config.maxmemory.set_limit(bytes)),
+        }),
+    },
+    ConfigOption {
+        names: &["maxmemory-policy"],
+        flag: Some(&Flag {
+            help: Some(
+                "Which keys are evicted over `maxmemory`, as Redis' `maxmemory-policy`: \
+                `noeviction` (the default), `allkeys-lru`, `volatile-ttl` and so on",
+            ),
+            default: None,
+            parser: || parse_policy,
+            apply: |config, policy| config.dbs.set_policy(policy),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.dbs.policy().name().to_owned(),
+            set: Set::Enum {
+                values: &Policy::NAMES,
+                apply: |config, index| {
+                    config.dbs.set_policy(Policy::ALL[index]);
+                    config.maxmemory.clear_pool();
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["maxmemory-samples"],
+        flag: Some(&Flag {
+            help: Some("Keys sampled from each database for each eviction: from 1 to 64"),
+            default: None,
+            parser: || value_parser!(u32).range(1..=64),
+            apply: |config, samples| config.maxmemory.set_samples(samples),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.maxmemory.samples().to_string(),
+            set: Set::Integer {
+                min: 1,
+                max: 64,
+                apply: |config, n| config.maxmemory.set_samples(u32::try_from(n).unwrap_or(5)),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["maxmemory-eviction-tenacity"],
+        flag: Some(&Flag {
+            help: Some(
+                "How long eviction may run before each command, before it goes on in \
+                the background: from 0 to 100, which is no limit",
+            ),
+            default: None,
+            parser: || value_parser!(u32).range(0..=100),
+            apply: |config, tenacity| config.maxmemory.set_tenacity(tenacity),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.maxmemory.tenacity().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: 100,
+                apply: |config, n| {
+                    config
+                        .maxmemory
+                        .set_tenacity(u32::try_from(n).unwrap_or(10));
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["lfu-log-factor"],
+        flag: Some(&Flag {
+            help: Some(
+                "How much rarer each further access counts under an LFU policy: from 0 \
+                to `INT_MAX`",
+            ),
+            default: None,
+            parser: || value_parser!(u32).range(0..=i64::from(i32::MAX)),
+            apply: |config, factor| config.dbs.set_lfu_log_factor(factor),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.dbs.lfu_log_factor().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, n| {
+                    config
+                        .dbs
+                        .set_lfu_log_factor(u32::try_from(n).unwrap_or(10));
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["lfu-decay-time"],
+        flag: Some(&Flag {
+            help: Some(
+                "Minutes after which an LFU access count drops by one, or 0 for never: \
+                from 0 to `INT_MAX`",
+            ),
+            default: None,
+            parser: || value_parser!(u32).range(0..=i64::from(i32::MAX)),
+            apply: |config, minutes| config.dbs.set_lfu_decay_time(minutes),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.dbs.lfu_decay_time().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, n| config.dbs.set_lfu_decay_time(u32::try_from(n).unwrap_or(1)),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["replica-ignore-maxmemory", "slave-ignore-maxmemory"],
+        flag: Some(&Flag {
+            help: Some("Whether a replica leaves eviction to its leader, as by default"),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.maxmemory.set_replica_ignore(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.maxmemory.replica_ignore()),
+            set: Set::Bool(|config, on| config.maxmemory.set_replica_ignore(on)),
+        }),
+    },
+    ConfigOption {
+        names: &["lazyfree-lazy-eviction"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether evicted values are freed in the background, their deletion \
+                propagated as `UNLINK`",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.maxmemory.set_lazy(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.maxmemory.lazy()),
+            set: Set::Bool(|config, on| config.maxmemory.set_lazy(on)),
         }),
     },
     ConfigOption {
@@ -800,6 +956,21 @@ fn parse_appendfsync(s: &str) -> Result<AppendFsync, String> {
     s.parse().map_err(|e: anyhow::Error| e.to_string())
 }
 
+/// Parse `maxmemory` as Redis' `memtoull` reads it.
+fn parse_maxmemory(s: &str) -> Result<u64, String> {
+    memtoull(s.as_bytes()).ok_or_else(|| "argument must be a memory value".to_owned())
+}
+
+/// Parse `maxmemory-policy`, in any case.
+fn parse_policy(s: &str) -> Result<Policy, String> {
+    Policy::from_name(s.as_bytes()).ok_or_else(|| {
+        format!(
+            "argument(s) must be one of the following: {}",
+            Policy::NAMES.join(", ")
+        )
+    })
+}
+
 /// Parse an input limit, an amount of memory of at least 1 MiB, as Redis
 /// requires.
 fn parse_limit(s: &str) -> Result<usize, String> {
@@ -1023,6 +1194,14 @@ mod tests {
             ("backupdirname", "bd", "bd"),
             ("backup-sealed-ttl", "60", "60"),
             ("databases", "5", "5"),
+            ("maxmemory", "10K", "10000"),
+            ("maxmemory-policy", "ALLKEYS-LFU", "allkeys-lfu"),
+            ("maxmemory-samples", "64", "64"),
+            ("maxmemory-eviction-tenacity", "100", "100"),
+            ("lfu-log-factor", "0", "0"),
+            ("lfu-decay-time", "7", "7"),
+            ("replica-ignore-maxmemory", "no", "no"),
+            ("lazyfree-lazy-eviction", "yes", "yes"),
             ("proto-max-bulk-len", "2mb", "2097152"),
             ("client-query-buffer-limit", "3M", "3000000"),
             ("repl-ping-replica-period", "7", "7"),

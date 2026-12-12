@@ -98,7 +98,11 @@ impl Store {
             self.free_value(old.value);
         }
         let created = inserted || expired;
-        entry.touch(self.lru_clock());
+        if created {
+            self.stamp_new(entry);
+        } else {
+            self.accessed(entry);
+        }
         let outcome = T::from_value_mut(&mut entry.value).and_then(f);
         if outcome.is_err() && created {
             entries.remove(key);
@@ -128,7 +132,7 @@ impl Store {
             let Some(entry) = entries.get_mut(key) else {
                 return Ok(R::default());
             };
-            entry.touch(self.lru_clock());
+            self.accessed(entry);
             if self.expired(entry) {
                 // Only a leader removes it; a replica waits for its `DEL`.
                 if self.expiry_mode() == ExpiryMode::Drop {

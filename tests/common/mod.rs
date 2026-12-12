@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+pub mod binary;
+
 pub use resp::Value;
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},

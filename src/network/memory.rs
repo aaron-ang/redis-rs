@@ -16,6 +16,7 @@ use super::{
     args::{arg_str, integer_arg, is_option},
     clients::ClientType,
     info::{fixed2, Info},
+    maxmemory,
 };
 use crate::{
     config::Config,
@@ -53,6 +54,10 @@ static STARTUP: OnceLock<usize> = OnceLock::new();
 
 /// What jemalloc reports, and the process's resident set.
 struct Allocator {
+    /// What the server has allocated, as `used_memory`: the count the
+    /// counting allocator keeps, which `maxmemory` is checked against, or
+    /// jemalloc's own where that is not installed.
+    used: usize,
     allocated: usize,
     active: usize,
     resident: usize,
@@ -61,7 +66,7 @@ struct Allocator {
 }
 
 impl Allocator {
-    /// Read now, raising [`PEAK`] to what is allocated.
+    /// Read now, raising [`PEAK`] to what is used.
     fn read() -> Self {
         // jemalloc's statistics are a snapshot taken at each epoch.
         let _ = epoch::advance();
@@ -75,8 +80,10 @@ impl Allocator {
                 raw::read::<usize>(name.as_bytes()).unwrap_or(0),
             )
         };
-        PEAK.fetch_max(allocated, Ordering::Relaxed);
+        let used = crate::alloc::used_memory().unwrap_or(allocated);
+        PEAK.fetch_max(used, Ordering::Relaxed);
         Self {
+            used,
             allocated,
             active: stats::active::read().unwrap_or(0),
             resident,
@@ -104,7 +111,7 @@ fn process_rss() -> Option<usize> {
 /// refreshing jemalloc's statistics locks every arena, which can stall the
 /// thread a server runs on, so the peak is raised only when read.
 pub(super) fn note_startup() {
-    STARTUP.get_or_init(|| Allocator::read().allocated);
+    STARTUP.get_or_init(|| Allocator::read().used);
 }
 
 /// `MEMORY <subcommand> ...`, its arity already checked.
@@ -221,7 +228,7 @@ impl Overhead {
     }
 
     fn total(&self) -> usize {
-        self.allocator.allocated
+        self.allocator.used
     }
 
     /// What is not the dataset, as Redis' `overhead_total`, whose
@@ -400,6 +407,13 @@ pub(super) fn info(config: &Config, info: &mut Info) {
     info.field("allocator_active", a.active);
     info.field("allocator_resident", a.resident);
     info.field("allocator_muzzy", a.muzzy);
+    let limit = config.maxmemory.limit();
+    info.field("maxmemory", limit);
+    info.field(
+        "maxmemory_human",
+        human(usize::try_from(limit).unwrap_or(usize::MAX)),
+    );
+    info.field("maxmemory_policy", config.dbs.policy().name());
     info.field("allocator_frag_ratio", fixed2(ratio(a.active, a.allocated)));
     info.field("allocator_frag_bytes", difference(a.active, a.allocated));
     info.field("allocator_rss_ratio", fixed2(ratio(a.resident, a.active)));
@@ -408,6 +422,7 @@ pub(super) fn info(config: &Config, info: &mut Info) {
     info.field("rss_overhead_bytes", difference(a.rss, a.resident));
     info.field("mem_fragmentation_ratio", fixed2(ratio(a.rss, total)));
     info.field("mem_fragmentation_bytes", difference(a.rss, total));
+    info.field("mem_not_counted_for_evict", maxmemory::not_counted(config));
     info.field("mem_replication_backlog", o.backlog);
     info.field("mem_clients_slaves", o.replicas);
     info.field("mem_clients_normal", o.normal);

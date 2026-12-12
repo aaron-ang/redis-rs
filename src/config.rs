@@ -7,8 +7,8 @@ use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    ActiveExpire, AofWriter, AppendFsync, Backup, Clients, HotKeys, Latency, Persistence, PubSub,
-    ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
+    ActiveExpire, AofWriter, AppendFsync, Backup, Clients, HotKeys, Latency, Maxmemory,
+    Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
 };
 
 pub use live::Live;
@@ -175,6 +175,9 @@ pub struct Config {
     pub started: Instant,
     /// The server's random ID for its run, as Redis' `run_id`.
     pub run_id: Rc<str>,
+    /// `maxmemory` and eviction, apart from the policy, which the
+    /// databases keep.
+    pub maxmemory: Rc<Maxmemory>,
 }
 
 impl Config {
@@ -233,6 +236,7 @@ impl Config {
             io_threads: 1,
             started: Instant::now(),
             run_id: crate::network::random_hex_id().into(),
+            maxmemory: Rc::default(),
         }
     }
 }

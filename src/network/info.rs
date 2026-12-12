@@ -15,7 +15,7 @@ use super::{
     active_expire,
     clients::{flag, Blocked, ClientType, REDIS_VERSION},
     io_threads::clock,
-    memory, rewrite,
+    maxmemory, memory, rewrite,
 };
 use crate::config::Config;
 
@@ -261,6 +261,7 @@ fn stats(config: &Config, info: &mut Info) {
     // Redis' expiry statistics come after the traffic and sync fields this
     // server does not track, and before `pubsub_channels`.
     active_expire::info(config, info);
+    maxmemory::info_stats(config, info);
     info.field("pubsub_channels", config.pubsub.channels());
 }
 

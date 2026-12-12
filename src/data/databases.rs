@@ -7,7 +7,7 @@ use std::{fs, io, path::Path, rc::Rc};
 
 use anyhow::{ensure, Result};
 
-use super::db::{ExpiryMode, ListEffects, Shared, Snapshot, Store};
+use super::db::{ExpiryMode, ListEffects, Live, Shared, Snapshot, Store};
 use super::rdb;
 
 /// The number of databases Redis has by default (its `databases` config).
@@ -16,7 +16,7 @@ pub const DEFAULT_DATABASES: usize = 16;
 /// The databases of one server.
 pub struct Databases {
     dbs: Box<[Store]>,
-    shared: Rc<Shared>,
+    pub(super) shared: Rc<Shared>,
 }
 
 impl Default for Databases {
@@ -219,6 +219,7 @@ impl Databases {
                 .map(|db| (db.index(), db.snapshot_entries()))
                 .collect(),
             stream_db: None,
+            _live: Live::new(),
         }
     }
 

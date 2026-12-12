@@ -18,6 +18,7 @@ use super::args::Args;
 enum Checked {
     Integer(i64, fn(&Config, i64)),
     Bool(bool, fn(&Config, bool)),
+    Unsigned(u64, fn(&Config, u64)),
     Enum(usize, fn(&Config, usize)),
 }
 
@@ -144,6 +145,11 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
                 };
                 Checked::Bool(on, apply)
             }
+            Set::UnsignedMemory(apply) => {
+                let bytes = memtoull(value)
+                    .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
+                Checked::Unsigned(bytes, apply)
+            }
             Set::Enum { values, apply } => {
                 let Some(i) = values
                     .iter()
@@ -164,6 +170,7 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
             Checked::Integer(n, apply) => apply(config, n),
             Checked::Bool(on, apply) => apply(config, on),
             Checked::Enum(i, apply) => apply(config, i),
+            Checked::Unsigned(bytes, apply) => apply(config, bytes),
         }
     }
     Ok(Value::String("OK".to_owned()))
@@ -185,7 +192,7 @@ fn within(n: i64, min: i64, max: i64) -> Result<i64, String> {
 /// `m` and `g` are powers of 1000 and the others of 1024. As in Redis, no
 /// digits count as 0, and more than `u64` holds, before or after the
 /// unit, as `u64::MAX`.
-fn memtoull(value: &[u8]) -> Option<u64> {
+pub(crate) fn memtoull(value: &[u8]) -> Option<u64> {
     let digits = value.iter().take_while(|b| b.is_ascii_digit()).count();
     let (number, unit) = value.split_at(digits);
     let unit: u64 = match unit.to_ascii_lowercase().as_slice() {
@@ -292,6 +299,7 @@ mod tests {
                     vec![min.to_string(), max.to_string()]
                 }
                 Set::Bool(_) => vec!["no".to_owned(), "yes".to_owned()],
+                Set::UnsignedMemory(_) => vec![u64::MAX.to_string(), "0".to_owned()],
                 Set::Enum { values, .. } => values.iter().map(|&v| v.to_owned()).collect(),
                 Set::Refused(reason) => {
                     let before = shown(&config, name);
