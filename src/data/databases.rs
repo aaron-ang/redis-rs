@@ -125,12 +125,63 @@ impl Databases {
     /// past the last one, as Redis refuses to load it; the databases are
     /// then unchanged.
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
+        let stream_db = self.replace_from_rdb(rdb)?;
+        self.serve_blocked_lists();
+        Ok(stream_db)
+    }
+
+    /// [`Databases::load_rdb`], but the readers blocked on keys it loads
+    /// are only signalled, for the caller to serve once its command, or
+    /// the whole transaction, has run, as `DEBUG LOADAOF` does.
+    ///
+    /// # Errors
+    /// As [`Databases::load_rdb`].
+    pub fn replace_from_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let (dbs, stream_db) = rdb::load_dbs(rdb)?;
         self.replace(dbs)?;
         if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
             eprintln!("Snapshot stream is in database {db}, past the last one: ignored");
         }
         Ok(stream_db.filter(|&db| db < self.len()))
+    }
+
+    /// Load an RDB file over the databases, as `DEBUG RELOAD` does with
+    /// Redis' `rdbLoad`: emptied first if `flush`, with a key in both taking
+    /// the loaded value if `merge`. A `leader` drops the keys that had
+    /// expired, as on startup. Readers blocked on keys it loads are only
+    /// signalled, for the caller to serve once its command, or the whole
+    /// transaction, has run.
+    ///
+    /// # Errors
+    /// Returns an error if the RDB cannot be parsed, holds a database past
+    /// the last one, or, without `merge`, a key a database holds already.
+    /// The databases are emptied first anyway if `flush`, as in Redis; a
+    /// duplicate key leaves the databases before its own loaded, where
+    /// Redis stops the server.
+    pub fn reload(&self, rdb: &[u8], flush: bool, merge: bool, leader: bool) -> Result<()> {
+        if flush {
+            self.flush(false);
+        }
+        let mut loaded = rdb::load_dbs(rdb)?.0;
+        if let Some((&last, _)) = loaded.last_key_value() {
+            ensure!(
+                last < self.len(),
+                "RDB holds database {last}, but there are only {}",
+                self.len()
+            );
+        }
+        if leader {
+            let now = Store::clock_ms().get();
+            for entries in loaded.values_mut() {
+                entries.retain(|_, entry| !entry.is_expired(now));
+            }
+        }
+        for (index, entries) in loaded {
+            if !entries.is_empty() {
+                self.db(index).merge_entries(entries, merge)?;
+            }
+        }
+        Ok(())
     }
 
     fn replace(&self, mut loaded: rdb::Databases) -> Result<()> {

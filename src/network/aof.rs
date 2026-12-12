@@ -183,6 +183,10 @@ impl FileSync {
     }
 }
 
+/// What AOF files hold: the bytes of the RDB base, if there is one, and
+/// the commands of the incr files (see [`AofWriter::read_files`]).
+pub type AofContents = (Option<Vec<u8>>, Vec<Request>);
+
 /// The files of a multi-part AOF, as Redis keeps them: an optional RDB
 /// base, the incr files of commands that follow it, and the manifest that
 /// names them.
@@ -388,6 +392,61 @@ impl AofWriter {
             manifest: RefCell::new(manifest),
         });
         Ok((writer, existing))
+    }
+
+    /// What the AOF files under `dir/appenddirname` hold now, as `DEBUG
+    /// LOADAOF` reads them back: the bytes of the RDB base, if the manifest
+    /// names one, and the commands of its incr files, in order. `None` if
+    /// there is no manifest. A torn last command is left out, as on
+    /// startup.
+    ///
+    /// # Errors
+    /// Returns an error if a file cannot be read, the manifest is
+    /// malformed, the base is not an RDB file, or an incr file is missing
+    /// where `setup` refuses one missing.
+    pub fn read_files(
+        dir: &Path,
+        appenddirname: &str,
+        appendfilename: &str,
+    ) -> Result<Option<AofContents>> {
+        let aof_dir = dir.join(appenddirname);
+        let manifest_path = aof_dir.join(format!("{appendfilename}.manifest"));
+        if !manifest_path.exists() {
+            return Ok(None);
+        }
+        let manifest = read_manifest(&manifest_path)?;
+        let base = match &manifest.base {
+            Some(base) => {
+                if Path::new(&base.name).extension() != Some("rdb".as_ref()) {
+                    bail!(
+                        "the AOF base {} is not an RDB file, which is the only kind supported",
+                        base.name
+                    );
+                }
+                Some(fs::read(aof_dir.join(&base.name))?)
+            }
+            None => None,
+        };
+        // As `setup` reads them: every incr file in order, none of which
+        // may be missing after a base or another file, nor end in a torn
+        // command before a later file that holds any. Nothing is cut here.
+        let named = manifest.incrs.len();
+        let lens: Vec<u64> = manifest
+            .incrs
+            .iter()
+            .map(|incr| fs::metadata(aof_dir.join(&incr.name)).map_or(0, |meta| meta.len()))
+            .collect();
+        let mut commands = Vec::new();
+        for (i, incr) in manifest.incrs.iter().enumerate() {
+            let path = aof_dir.join(&incr.name);
+            if (base.is_some() || named > 1) && !path.exists() {
+                bail!("the AOF file {} is missing", path.display());
+            }
+            let (read, valid) = read_resp_commands(&path)?;
+            check_earlier_incr(&path, valid, lens[i], &lens[i + 1..])?;
+            commands.extend(read);
+        }
+        Ok(Some((base, commands)))
     }
 
     /// The RDB file the incr file follows, if the manifest names one: the
@@ -1363,7 +1422,7 @@ fn start_fsync_thread(
 /// Make `name` in `dir` hold `contents`, or after a crash what it held
 /// before: through a temporary file that is fsynced, then renamed over
 /// it. The rename itself is durable once [`sync_dir`] runs.
-fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
+pub(super) fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
     let temp = dir.join(format!("temp-{name}"));
     let result = File::create(&temp).and_then(|mut file| {
         file.write_all(contents)?;
@@ -1386,17 +1445,26 @@ fn write_durably(dir: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
 /// writes.
 fn settle_earlier_incr(path: &Path, valid: u64, len: u64, later: &[u64]) -> Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
+    check_earlier_incr(path, valid, len, later)?;
     if valid < len {
-        if later.iter().any(|&len| len > 0) {
-            bail!(
-                "the AOF file {} is truncated, though it is not the last",
-                path.display()
-            );
-        }
         eprintln!("Truncating {} from {len} to {valid} bytes", path.display());
         file.set_len(valid)?;
     }
     file.sync_all()?;
+    Ok(())
+}
+
+/// Refuse the incr file at `path`, of `len` bytes, the first `valid` of
+/// which hold whole commands, if it ends in a torn command while a later
+/// file, of `later` bytes each, holds any: the writes after the torn one
+/// went on, so some were lost.
+fn check_earlier_incr(path: &Path, valid: u64, len: u64, later: &[u64]) -> Result<()> {
+    if valid < len && later.iter().any(|&len| len > 0) {
+        bail!(
+            "the AOF file {} is truncated, though it is not the last",
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -1821,6 +1889,33 @@ mod tests {
         let written = rewrite.run();
         writer.finish_restart(&written);
         assert_eq!(writer.fsynced_offset(), 25);
+    }
+
+    /// `read_files` refuses what `setup` refuses: an incr file that ends in
+    /// a torn command before a later one that holds commands. It reads a
+    /// torn last file without it.
+    #[test]
+    fn read_files_refuses_a_torn_incr_before_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let aof_dir = dir.path().join("appendonlydir");
+        fs::create_dir(&aof_dir).unwrap();
+        fs::write(
+            aof_dir.join("a.aof.manifest"),
+            "file a.aof.1.incr.aof seq 1 type i\nfile a.aof.2.incr.aof seq 2 type i\n",
+        )
+        .unwrap();
+        let ping = b"*1\r\n$4\r\nPING\r\n";
+        fs::write(aof_dir.join("a.aof.1.incr.aof"), b"*1\r\n$4\r\nPI").unwrap();
+        fs::write(aof_dir.join("a.aof.2.incr.aof"), ping).unwrap();
+        let read = AofWriter::read_files(dir.path(), "appendonlydir", "a.aof");
+        assert!(read.unwrap_err().to_string().contains("is truncated"));
+        fs::write(aof_dir.join("a.aof.1.incr.aof"), ping).unwrap();
+        fs::write(aof_dir.join("a.aof.2.incr.aof"), b"*1\r\n$4\r\nPI").unwrap();
+        let (base, commands) = AofWriter::read_files(dir.path(), "appendonlydir", "a.aof")
+            .unwrap()
+            .unwrap();
+        assert!(base.is_none());
+        assert_eq!(commands.len(), 1);
     }
 
     /// History files Redis' manifest names stay named, never loaded,

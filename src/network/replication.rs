@@ -776,6 +776,14 @@ impl ReplicationHub {
         self.disconnect_replicas("its leader changed its replication ID");
     }
 
+    /// `DEBUG CHANGE-REPL-ID`: start a new replication ID and forget the
+    /// previous one, as Redis' `changeReplicationId` and
+    /// `clearReplicationId2` do. Replicas stay connected.
+    pub fn reset_replid(&self) {
+        self.replid.replace(new_replid());
+        *self.previous_id.borrow_mut() = None;
+    }
+
     /// On a leader about to follow one: stop pinging its replicas, as it
     /// will pass on its leader's pings, and keep its backlog for good, as
     /// a replica does. Its replicas stay, to continue once it syncs, as in

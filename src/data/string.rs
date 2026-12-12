@@ -23,7 +23,7 @@ pub enum Ttl {
 }
 
 /// Redis' error for a string that would pass `proto-max-bulk-len`.
-const TOO_LONG: &str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
+pub const TOO_LONG: &str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
 
 /// The length a string has after writing `added` bytes at `offset`, or
 /// an error if it would pass `max_len`, as Redis' `checkStringLength`.
@@ -99,6 +99,32 @@ impl Store {
         // As Redis' `setKey`, which looks the key up first.
         self.expire_if_needed(key);
         self.store_string(key, value, ttl);
+    }
+
+    /// `DEBUG POPULATE`: add `count` keys named `prefix:<n>` holding
+    /// `value:<n>`, each cut or zero-padded to `size` bytes if `size` is
+    /// not 0, as Redis does. A key that exists is left as it is, and a name
+    /// is cut to 127 bytes, as Redis' buffer cuts it. The prefix ends at
+    /// its first NUL, as Redis formats it as a C string.
+    pub fn populate(&self, count: u64, prefix: &[u8], size: usize) {
+        let prefix = prefix.split(|&b| b == 0).next().unwrap_or_default();
+        // Only these bytes can reach a name.
+        let prefix = &prefix[..prefix.len().min(127)];
+        for n in 0..count {
+            let mut name = prefix.to_vec();
+            name.extend_from_slice(format!(":{n}").as_bytes());
+            name.truncate(127);
+            let key = String::from_utf8_lossy(&name);
+            self.expire_if_needed(&key);
+            if self.object_exists(&key) {
+                continue;
+            }
+            let mut value = format!("value:{n}").into_bytes();
+            if size != 0 {
+                value.resize(size, 0);
+            }
+            self.store_string(&key, value.into(), Ttl::Clear);
+        }
     }
 
     /// [`Store::set_string`] for a write that has already looked the key
