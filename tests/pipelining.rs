@@ -352,6 +352,86 @@ async fn client_reply_off_keeps_an_unsubscribe_in_exec_from_no_channel() {
 }
 
 #[tokio::test]
+async fn client_reply_off_in_exec_drops_only_the_replies_after_it() {
+    // As Redis 8.12, which checks the reply mode as each reply is added:
+    // the array header and the reply before `OFF` are sent.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SET", "k", "v"],
+            &["CLIENT", "REPLY", "OFF"],
+            &["GET", "k"],
+            &["EXEC"],
+            &["CLIENT", "REPLY", "ON"],
+        ])
+        .await;
+    client
+        .expect_raw("+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n+OK\r\n+OK\r\n")
+        .await;
+}
+
+#[tokio::test]
+async fn client_reply_on_in_exec_sends_the_replies_after_it() {
+    // As Redis 8.12: the header of an `EXEC` that starts silenced is
+    // dropped, but the replies after `ON` in it are sent.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["CLIENT", "REPLY", "OFF"],
+            &["MULTI"],
+            &["CLIENT", "REPLY", "ON"],
+            &["GET", "k"],
+            &["EXEC"],
+        ])
+        .await;
+    client.expect_raw("+OK\r\n$-1\r\n").await;
+}
+
+#[tokio::test]
+async fn client_reply_skip_in_exec_skips_the_command_after_exec() {
+    // As Redis 8.12, where `SKIP` takes effect once the command running,
+    // the `EXEC`, ends.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["CLIENT", "REPLY", "SKIP"],
+            &["PING"],
+            &["EXEC"],
+            &["PING", "a"],
+            &["PING", "b"],
+        ])
+        .await;
+    client
+        .expect_raw("+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+PONG\r\n$1\r\nb\r\n")
+        .await;
+}
+
+#[tokio::test]
+async fn client_reply_off_drops_an_exec_that_fails() {
+    // As Redis 8.12, which drops the `EXECABORT` and the null reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let mut other = Client::connect(port).await;
+    assert_eq!(client.call(&["WATCH", "k"]).await, ok());
+    assert_eq!(other.call(&["SET", "k", "v"]).await, ok());
+    client
+        .send_many(&[
+            &["CLIENT", "REPLY", "OFF"],
+            &["MULTI"],
+            &["GET", "k"],
+            &["EXEC"],
+            &["MULTI"],
+            &["NOSUCH"],
+            &["EXEC"],
+            &["CLIENT", "REPLY", "ON"],
+        ])
+        .await;
+    client.expect_raw("+OK\r\n").await;
+}
+
+#[tokio::test]
 async fn commands_in_exec_see_the_subscriptions_made_before_them() {
     // As Redis 8.12, where `CLIENT INFO` shows the subscription made
     // earlier in the same `EXEC`, and its end.
