@@ -534,3 +534,177 @@ async fn a_replica_syncs_again_after_a_snapshot_it_cannot_load_as_it_arrives() {
         assert_eq!(replica.server.0.try_wait().unwrap(), None, "{mode}");
     }
 }
+
+/// While it loads its leader's snapshot, from its RDB file or as it
+/// arrives, a replica sends the leader newlines, at most one a second, as
+/// Redis' `rdbLoadProgressCallback` does, and counts them in none of
+/// `INFO stats`' bytes, as Redis writes them past its clients.
+#[tokio::test]
+async fn a_replica_sends_newlines_while_it_loads_the_snapshot() {
+    let rdb = keys_past_the_interval().await;
+    for mode in ["disabled", "on-empty-db"] {
+        let (leader, _dir, mut c) = replica(&[
+            ("repl-diskless-load", mode),
+            // Two seconds for the keys, each loaded past the interval, so
+            // the load yields far more often than once a second.
+            ("key-load-delay", "50000"),
+            ("loading-process-events-interval-bytes", "1024"),
+        ])
+        .await;
+        let mut conn = accept(&leader).await;
+        let mut burst = FULLRESYNC.to_vec();
+        burst.extend(format!("${}\r\n", rdb.len()).as_bytes());
+        burst.extend(&rdb);
+        burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+        let start = Instant::now();
+        conn.raw_write(&burst).await;
+        let ack = common::ack("100");
+        let frame = encode(&["REPLCONF", "ACK", "100"]);
+        let received = conn.read_until(&ack).await;
+        let elapsed = start.elapsed();
+        let psync = b"PSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
+        let at = received
+            .windows(psync.len())
+            .position(|w| w == psync)
+            .expect("no PSYNC")
+            + psync.len();
+        // Up to the acknowledgement's array header.
+        let newlines = &received[at..received.len() - ack.len() - b"*3\r\n".len()];
+        assert!(
+            !newlines.is_empty() && newlines.iter().all(|&b| b == b'\n'),
+            "{mode}: {newlines:?}"
+        );
+        // One in each second the load touched, at most.
+        assert!(
+            newlines.len() as u64 <= elapsed.as_secs() + 2,
+            "{mode}: {} newlines in {elapsed:?}",
+            newlines.len()
+        );
+        // The replies to `CONFIG SET`, then acknowledgements only, all as
+        // long as the first, of offset 100, so none of the newlines, which
+        // are fewer than an acknowledgement's bytes.
+        let Value::Bulk(info) = c.call(&["INFO", "stats"]).await else {
+            panic!("INFO is a bulk string");
+        };
+        let output: usize = info
+            .lines()
+            .find_map(|line| line.strip_prefix("total_net_output_bytes:"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            - 3 * "+OK\r\n".len();
+        assert!(newlines.len() < frame.len());
+        assert!(
+            output > 0 && output.is_multiple_of(frame.len()),
+            "{mode}: {output} bytes written"
+        );
+        drop(conn);
+        c.finish().await;
+    }
+}
+
+/// The keys [`fill_past_the_interval`] sets.
+const KEYS_PAST_THE_INTERVAL: i64 = 40;
+
+/// Set [`KEYS_PAST_THE_INTERVAL`] keys on `c`, with `rdbcompression` off,
+/// each of a value longer than the `loading-process-events-interval-bytes`
+/// of 1024 the tests set, so a load of their snapshot yields after each.
+async fn fill_past_the_interval(c: &mut Client) {
+    assert_eq!(
+        c.call(&["CONFIG", "SET", "rdbcompression", "no"]).await,
+        ok()
+    );
+    let value = "x".repeat(2048);
+    for i in 0..KEYS_PAST_THE_INTERVAL {
+        let key = format!("k{i}");
+        assert_eq!(c.call(&["SET", &key, &value]).await, ok());
+    }
+}
+
+/// The snapshot of the keys [`fill_past_the_interval`] sets, as a server
+/// saves it.
+async fn keys_past_the_interval() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::start_server_in(None, dir.path().to_path_buf());
+    let mut c = Client::connect(port).await;
+    fill_past_the_interval(&mut c).await;
+    assert_eq!(c.call(&["SAVE"]).await, ok());
+    c.finish().await;
+    std::fs::read(dir.path().join("dump.rdb")).unwrap()
+}
+
+/// A leader keeps a replica that takes longer than `repl-timeout` to load
+/// its snapshot, from its RDB file or as it arrives, as the newlines the
+/// replica sends meanwhile keep the link alive, as in Redis. Without them
+/// the leader would drop it, and it would connect again.
+#[tokio::test]
+async fn a_leader_keeps_a_replica_that_loads_for_longer_than_the_timeout() {
+    for mode in ["disabled", "on-empty-db"] {
+        let leader_port = common::start_server(None);
+        let mut leader = Client::connect(leader_port).await;
+        // Newlines go once in each second the load yields in, so up to a
+        // second and a yield apart.
+        assert_eq!(
+            leader.call(&["CONFIG", "SET", "repl-timeout", "2"]).await,
+            ok()
+        );
+        fill_past_the_interval(&mut leader).await;
+        let replica_port = common::start_server(None);
+        let mut c = Client::connect(replica_port).await;
+        for (name, value) in [
+            ("repl-diskless-load", mode),
+            // Four seconds for the keys.
+            ("key-load-delay", "100000"),
+            ("loading-process-events-interval-bytes", "1024"),
+        ] {
+            assert_eq!(c.call(&["CONFIG", "SET", name, value]).await, ok());
+        }
+        let port = leader_port.to_string();
+        assert_eq!(c.call(&["REPLICAOF", "127.0.0.1", &port]).await, ok());
+        let start = Instant::now();
+        while field(&mut c, "replication", "master_link_status").await != "up" {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{mode}: never up"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            start.elapsed() > Duration::from_secs(3),
+            "{mode}: loaded too soon"
+        );
+        // Long enough for a replica the leader dropped to have seen the
+        // cut and connected again.
+        sleep(Duration::from_secs(2)).await;
+        // This client's connection and the replica's one.
+        assert_eq!(
+            field(&mut leader, "stats", "total_connections_received").await,
+            "2",
+            "{mode}"
+        );
+        assert_eq!(
+            field(&mut c, "replication", "master_link_status").await,
+            "up",
+            "{mode}"
+        );
+        assert_eq!(dbsize(&mut c).await, int(KEYS_PAST_THE_INTERVAL), "{mode}");
+        leader.finish().await;
+        c.finish().await;
+    }
+}
+
+/// Without a diskless load, a replica sends no newline while the snapshot
+/// is written to its temporary file, as Redis' `readSyncBulkPayload` does
+/// not: only its load sends them.
+#[tokio::test]
+async fn a_replica_sends_no_newline_while_the_snapshot_arrives_to_disk() {
+    // Half the fixture is past the interval, where a load would send one.
+    let (leader, _dir, mut c) = replica(&[("loading-process-events-interval-bytes", "1024")]).await;
+    let mut conn = send_half(&leader, &mut c).await;
+    conn.read_until(b"PSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n").await;
+    // Long enough for a newline sent as the half arrived to come.
+    let sent = conn.read_up_to(1, Duration::from_millis(2500)).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    drop(conn);
+    c.finish().await;
+}

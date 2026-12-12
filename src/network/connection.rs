@@ -793,22 +793,25 @@ impl Connection {
 
     /// Read the `len` bytes of an RDB transfer whose header
     /// [`Connection::read_rdb_len`] read. Bytes after it stay buffered.
-    /// `progress` is told `len` and the bytes of the transfer read, at once
-    /// and after each read from the socket.
+    /// `progress` is given the connection, `len` and the bytes of the
+    /// transfer read, at once and after each read from the socket.
     ///
     /// # Errors
     /// Returns an error if the connection closes first.
     pub async fn read_rdb(
         &mut self,
         len: usize,
-        mut progress: impl FnMut(u64, u64),
+        mut progress: impl FnMut(&mut Self, u64, u64),
     ) -> Result<Bytes> {
-        let mut report = |buffered: usize| progress(len as u64, buffered.min(len) as u64);
-        report(self.input.buffer.len());
+        let mut report = |conn: &mut Self| {
+            let read = conn.input.buffer.len().min(len) as u64;
+            progress(conn, len as u64, read);
+        };
+        report(self);
         while self.input.buffer.len() < len {
             self.input.buffer.reserve(len - self.input.buffer.len());
             self.fill_buffer().await?;
-            report(self.input.buffer.len());
+            report(self);
         }
         Ok(self.input.buffer.split_to(len).freeze())
     }
@@ -839,6 +842,21 @@ impl Connection {
                 return Ok(());
             }
             self.fill_buffer().await?;
+        }
+    }
+
+    /// Send a bare newline if the socket takes it now, as a Redis
+    /// replica's `replicationSendNewlineToMaster` keeps its link alive
+    /// while it loads a snapshot. Best effort, as there: a newline the
+    /// socket does not take now is dropped, and a failure is left for the
+    /// next read or write to find. Nothing is sent behind output that
+    /// waits, which it would overtake.
+    pub fn try_send_newline(&mut self) {
+        if self.has_unsent() {
+            return;
+        }
+        if let Ok(n @ 1..) = self.stream.try_write_vectored(&[IoSlice::new(b"\n")]) {
+            self.input.state.wrote(n);
         }
     }
 
