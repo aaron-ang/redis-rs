@@ -39,6 +39,13 @@ pub struct Live {
     /// leader's writes while it cannot write them to disk, rather than
     /// exit, as Redis' `serverPanic`.
     replica_ignore_disk_write_errors: AtomicBool,
+    /// `stop-writes-on-bgsave-error`: whether writes are refused while the
+    /// last `BGSAVE` failed and a `save` rule is set.
+    stop_writes_on_bgsave_error: AtomicBool,
+    /// `rdb-del-sync-files`, which Redis uses to remove the RDB files a
+    /// sync wrote on a server without persistence. Replication here writes
+    /// none, so there is nothing for it to remove.
+    rdb_del_sync_files: AtomicBool,
 }
 
 /// One class's output limits, each read on its own: a check that runs
@@ -182,6 +189,8 @@ impl Default for Live {
             save_rules: Mutex::new(DEFAULT_SAVE_RULES.to_vec()),
             notify_keyspace_events: AtomicU32::new(Classes::NONE.bits()),
             replica_ignore_disk_write_errors: AtomicBool::new(false),
+            stop_writes_on_bgsave_error: AtomicBool::new(true),
+            rdb_del_sync_files: AtomicBool::new(false),
         }
     }
 }
@@ -316,6 +325,29 @@ impl Live {
             .save_rules
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
+    }
+
+    /// `stop-writes-on-bgsave-error`.
+    #[must_use]
+    pub fn stop_writes_on_bgsave_error(&self) -> bool {
+        self.stop_writes_on_bgsave_error.load(Ordering::Relaxed)
+    }
+
+    /// Set `stop-writes-on-bgsave-error`, which the next write checks.
+    pub fn set_stop_writes_on_bgsave_error(&self, on: bool) {
+        self.stop_writes_on_bgsave_error
+            .store(on, Ordering::Relaxed);
+    }
+
+    /// `rdb-del-sync-files`.
+    #[must_use]
+    pub fn rdb_del_sync_files(&self) -> bool {
+        self.rdb_del_sync_files.load(Ordering::Relaxed)
+    }
+
+    /// Set `rdb-del-sync-files`.
+    pub fn set_rdb_del_sync_files(&self, on: bool) {
+        self.rdb_del_sync_files.store(on, Ordering::Relaxed);
     }
 
     /// Whether any `save` rule is set: Redis' `saveparamslen > 0`.

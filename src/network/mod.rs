@@ -47,7 +47,7 @@ pub use io_threads::command_runtime;
 pub use latency::Latency;
 pub use maxmemory::Maxmemory;
 pub use output_limit::{parse_output_limits, ClientClass, OutputLimit};
-pub use persistence::{Persistence, Shutdown};
+pub use persistence::{shut_down_on_signals, Persistence, Shutdown};
 pub use pubsub::PubSub;
 pub use replication::decide as replication_decide;
 pub(crate) use replication::new_replid as random_hex_id;

@@ -202,6 +202,23 @@ pub fn start_server_in(leader_port: Option<u16>, dir: PathBuf) -> u16 {
     start(leader_port, move |config| config.dir = dir)
 }
 
+/// Start a replica of the server on `leader_port` that saves its RDB file
+/// to `dir`, with what `serve` returns once the server stops on its own:
+/// its error, if any, as text.
+pub fn start_replica_in_watched(
+    leader_port: u16,
+    dir: PathBuf,
+) -> (u16, oneshot::Receiver<Result<(), String>>) {
+    let (served, result) = oneshot::channel();
+    let port = start_thread(
+        Some(leader_port),
+        move |config| config.dir = dir,
+        false,
+        Some(served),
+    );
+    (port, result)
+}
+
 /// Start a leader with the dataset of the RDB file in `dir`, as the binary
 /// loads it at startup, and saving to it.
 pub fn start_server_from_rdb(dir: PathBuf) -> u16 {

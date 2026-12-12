@@ -10,7 +10,7 @@ use std::{
 use anyhow::Result;
 use tokio::{net::TcpListener, task::LocalSet};
 
-use redis_rs::{serve, start_following, AofReplayer, AofWriter, Config};
+use redis_rs::{serve, shut_down_on_signals, start_following, AofReplayer, AofWriter, Config};
 
 /// Like Redis, one thread runs every command, so the keyspace needs no locks.
 /// Once `SHUTDOWN` succeeds, exit at once, as Redis does, rather than
@@ -52,6 +52,10 @@ async fn run() -> Result<()> {
     // It connects in the background and keeps reconnecting, so the
     // server starts even while the leader is down, as Redis does.
     start_following(&config)?;
+    // Once the dataset is loaded. Before, a signal kills the server,
+    // where Redis would shut down without saving and exit with status 0:
+    // the load holds the only thread that could handle it.
+    shut_down_on_signals(&config)?;
 
     serve(listener, config, io_threads).await
 }
