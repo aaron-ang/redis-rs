@@ -83,6 +83,10 @@ pub enum Unblock {
     /// The server became a replica: the command fails with `UNBLOCKED`, as
     /// Redis' `disconnectAllBlockedClients` has it.
     RoleChange,
+    /// The server is a replica turned read only, and the command, woken
+    /// by its leader's write, would write: it fails with `READONLY`, as
+    /// Redis refuses a blocked command it runs again.
+    ReadOnly,
 }
 
 /// What a client is waiting for, as Redis' `CLIENT_BLOCKED` flag shows.

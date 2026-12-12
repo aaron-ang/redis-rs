@@ -478,6 +478,7 @@ impl Follower {
                 let mut getacks = 0;
                 let woke = command == Command::Exec && {
                     getacks = self.exec(&transaction, &name);
+                    self.serve_blocked_lists();
                     self.dbs.end_leader_command()
                 };
                 // A GETACK in the block acknowledges no further than its
@@ -521,6 +522,7 @@ impl Follower {
                 if let Err(e) = self.apply(command, request) {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
+                self.serve_blocked_lists();
                 woke = self.dbs.end_leader_command();
                 runs = Some(command);
             }
@@ -1169,15 +1171,38 @@ impl Follower {
         }
     }
 
+    /// Serve the `BLPOP`s of a writable replica's clients blocked on lists
+    /// the leader's last command, or block, pushed to, as Redis' replica
+    /// serves its blocked clients after each command of its master
+    /// (`handleClientsBlockedOnKeys`). Each pop is logged to the AOF after
+    /// the leader's command, and goes to no replica of this one, as in
+    /// Redis: the leader keeps the element, and the replica's dataset
+    /// parts from it, as a write by the replica's own client does. The
+    /// served client's reply waits for its pop to be written. Once
+    /// `replica-read-only` is set again, each such `BLPOP` fails with
+    /// `READONLY` instead, and the element stays, as Redis refuses the
+    /// write when it runs the woken command again.
+    fn serve_blocked_lists(&self) {
+        if self.config.live.replica_read_only() {
+            self.dbs.refuse_blocked_lists();
+        } else {
+            self.dbs.serve_blocked_lists();
+        }
+        // Also what clears the databases' listing once their ready keys
+        // are dealt with.
+        server::propagate_pending(&self.config);
+    }
+
     /// Let the blocked `XREAD`s that the leader's last command, or block,
     /// woke run their reads before the next command applies, as Redis
     /// serves blocked clients after each of the leader's commands
     /// (`handleClientsBlockedOnKeys`). Each woken reader is already
-    /// queued, so it runs before this task resumes. A replica's clients
-    /// cannot write, so the keyspace the readers see is the one the
-    /// command left. The AOF is written first, as a reader's reply does
-    /// not wait for the follower's writes, and Redis writes the AOF
-    /// before it sends replies.
+    /// queued, so it runs before this task resumes. The keyspace the
+    /// readers see is the one the command left, after the pops for the
+    /// `BLPOP`s it served, as Redis serves lists before streams. The AOF
+    /// is written first, as a reader's reply does not wait for the
+    /// follower's writes, and Redis writes the AOF before it sends
+    /// replies.
     async fn serve_woken_readers(&self, woke: bool) {
         if woke {
             self.flush_aof();
