@@ -158,7 +158,7 @@ pub(super) fn start(config: &Config, in_exec: bool) -> Result<()> {
         Some(hold) => writer.with_restart_held(hold),
         None => writer,
     };
-    // As serve does for the AOF of startup, for `WAITAOF` and `FACK`.
+    // As startup does for its AOF, for `WAITAOF` and `FACK`.
     let hub = Rc::clone(&config.replication);
     writer.track_offset(move || hub.offset());
     config.aof.writer.replace(Some(Rc::new(writer)));

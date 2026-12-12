@@ -9,7 +9,45 @@ use anyhow::{ensure, Result};
 
 use super::db::{ExpiryMode, ListEffects, Live, Shared, Snapshot, Store};
 use super::notify::{Invalidation, Sink, TrackingSink};
-use super::rdb;
+use super::rdb::{self, Step};
+
+/// The keys of every database an RDB snapshot holds, and the database its
+/// leader's stream is in, if it says (see [`rdb::load_dbs`]).
+pub(crate) type Loaded = (rdb::Databases, Option<usize>);
+
+/// An RDB snapshot read a step at a time (see [`Databases::rdb_load`]),
+/// each key's eviction clock stamped as [`Databases::load_rdb`] stamps it.
+pub(crate) struct RdbLoad<'a, R> {
+    loader: rdb::Loader<R>,
+    store: &'a Store,
+}
+
+impl<R: io::Read> RdbLoad<'_, R> {
+    /// Read the next opcode, and the key it starts, if any.
+    ///
+    /// # Errors
+    /// As [`Databases::load_rdb`].
+    pub(crate) fn step(&mut self) -> Result<Step> {
+        let store = self.store;
+        self.loader
+            .step(|entry, idle, freq| store.stamp_loaded(entry, idle, freq))
+    }
+
+    /// The bytes read so far.
+    pub(crate) fn read_bytes(&self) -> u64 {
+        self.loader.read_bytes()
+    }
+
+    /// The `used-mem` the snapshot records, once read.
+    pub(crate) fn used_mem(&self) -> Option<u64> {
+        self.loader.used_mem()
+    }
+
+    /// What was read, once [`step`](Self::step) is done.
+    pub(crate) fn finish(self) -> Loaded {
+        self.loader.finish()
+    }
+}
 
 /// The number of databases Redis has by default (its `databases` config).
 pub const DEFAULT_DATABASES: usize = 16;
@@ -79,18 +117,41 @@ impl Databases {
             }
         };
         if let Some(file) = file {
-            let file = io::BufReader::new(file);
-            let mut loaded = self.load(file)?.0;
-            if leader {
-                let now = Store::clock_ms().get();
-                for entries in loaded.values_mut() {
-                    entries.retain(|_, entry| !entry.is_expired(now));
-                }
-            }
-            self.replace(loaded)?;
-            self.signal_replaced();
+            let loaded = self.load(io::BufReader::new(file))?.0;
+            self.install_file(loaded, leader)?;
         }
         Ok(())
+    }
+
+    /// Start reading the RDB snapshot `r` holds a step at a time, for the
+    /// caller to serve clients between steps, then to install it with
+    /// [`install_file`](Self::install_file) or
+    /// [`install_rdb`](Self::install_rdb).
+    ///
+    /// # Errors
+    /// Returns an error if its header cannot be read or is not RDB's.
+    pub(crate) fn rdb_load<R: io::Read>(&self, r: R) -> Result<RdbLoad<'_, R>> {
+        Ok(RdbLoad {
+            loader: rdb::Loader::new(r)?,
+            store: self.db(0),
+        })
+    }
+
+    /// Replace every database with those of an RDB file read at startup,
+    /// as [`from_path`](Self::from_path) loads it: a `leader` drops the
+    /// keys that had expired. Not signalled as a flush, as Redis' startup
+    /// load empties nothing, though clients may track keys meanwhile.
+    ///
+    /// # Errors
+    /// Returns an error if it holds a database past the last one.
+    pub(crate) fn install_file(&self, mut loaded: rdb::Databases, leader: bool) -> Result<()> {
+        if leader {
+            let now = Store::clock_ms().get();
+            for entries in loaded.values_mut() {
+                entries.retain(|_, entry| !entry.is_expired(now));
+            }
+        }
+        self.replace(loaded)
     }
 
     /// The number of databases.
@@ -138,7 +199,29 @@ impl Databases {
     /// past the last one, as Redis refuses to load it; the databases are
     /// then unchanged.
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
-        let stream_db = self.replace_from_rdb(rdb)?;
+        let loaded = self.load(rdb)?;
+        self.install_rdb(loaded)
+    }
+
+    /// Install the base of an AOF read at startup with
+    /// [`rdb_load`](Self::rdb_load), not signalled as a flush, as
+    /// [`install_file`](Self::install_file).
+    ///
+    /// # Errors
+    /// As [`Databases::load_rdb`].
+    pub(crate) fn install_base(&self, loaded: Loaded) -> Result<()> {
+        self.replace_loaded(loaded)?;
+        self.serve_blocked_lists();
+        Ok(())
+    }
+
+    /// Install a snapshot read with [`rdb_load`](Self::rdb_load) as
+    /// [`load_rdb`](Self::load_rdb) does.
+    ///
+    /// # Errors
+    /// As [`Databases::load_rdb`].
+    pub(crate) fn install_rdb(&self, loaded: Loaded) -> Result<Option<usize>> {
+        let stream_db = self.replace_loaded(loaded)?;
         self.signal_replaced();
         self.serve_blocked_lists();
         Ok(stream_db)
@@ -152,7 +235,14 @@ impl Databases {
     /// # Errors
     /// As [`Databases::load_rdb`].
     pub fn replace_from_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
-        let (dbs, stream_db) = self.load(rdb)?;
+        let loaded = self.load(rdb)?;
+        self.replace_loaded(loaded)
+    }
+
+    /// Replace every database with `loaded`, as
+    /// [`replace_from_rdb`](Self::replace_from_rdb) does once it has read
+    /// it.
+    fn replace_loaded(&self, (dbs, stream_db): Loaded) -> Result<Option<usize>> {
         self.replace(dbs)?;
         if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
             eprintln!("Snapshot stream is in database {db}, past the last one: ignored");
@@ -202,7 +292,7 @@ impl Databases {
     /// Read an RDB snapshot (see [`rdb::load_dbs`]), each key's eviction
     /// clock stamped from what it saved, under the policy now set, as
     /// Redis' `rdbLoad` does.
-    fn load(&self, r: impl io::Read) -> Result<(rdb::Databases, Option<usize>)> {
+    fn load(&self, r: impl io::Read) -> Result<Loaded> {
         let store = self.db(0);
         rdb::load_dbs(r, |entry, idle, freq| store.stamp_loaded(entry, idle, freq))
     }

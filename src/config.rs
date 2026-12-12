@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::acl::{self, Acl, ConfiguredUser, User};
 use crate::data::Databases;
 use crate::network::{
-    ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency,
+    ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency, Loading,
     Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
     Tls, Tracker,
 };
@@ -154,6 +154,8 @@ pub struct Config {
     /// The `tls-*` settings, the context they built, and the listener on
     /// `tls-port`.
     pub tls: Rc<Tls>,
+    /// The dataset load under way, if any, as Redis' `server.loading`.
+    pub loading: Rc<Loading>,
 }
 
 impl Config {
@@ -214,6 +216,7 @@ impl Config {
             run_id: crate::network::random_hex_id().into(),
             maxmemory: Rc::default(),
             tls: Rc::default(),
+            loading: Rc::default(),
         }
     }
 

@@ -85,6 +85,10 @@ Options:
           How a replica loads the snapshot of a full sync, as Redis' `repl-diskless-load`: `disabled` (the default) writes it to the RDB file first, `on-empty-db`, `swapdb` or `flushdb`
       --tracking-table-max-keys <TRACKING_TABLE_MAX_KEYS>
           Most keys `CLIENT TRACKING` remembers clients reading before it invalidates some to make room, or 0 for no limit
+      --loading-process-events-interval-bytes <LOADING_PROCESS_EVENTS_INTERVAL_BYTES>
+          How many bytes of a dataset load before clients are served again, as Redis' `loading-process-events-interval-bytes`: from 1024 to `INT_MAX`
+      --key-load-delay <KEY_LOAD_DELAY>
+          Microseconds to wait after each key a dataset load reads, or, if negative, one microsecond once in that many keys, as Redis' test hook `key-load-delay`: from `INT_MIN` to `INT_MAX`
       --repl-ping-replica-period <REPL_PING_REPLICA_PERIOD>
           Seconds a leader's stream to its replicas may carry nothing before it pings them, as Redis' `repl-ping-replica-period`: from 1 to `INT_MAX`, as Redis allows
       --repl-timeout <REPL_TIMEOUT>

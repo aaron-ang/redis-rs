@@ -2,7 +2,9 @@
 //! clone of the [`Config`](super::Config) shares, and the I/O threads
 //! read too.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -65,6 +67,13 @@ pub struct Live {
     /// `timeout`: seconds a normal client may be idle before it is closed,
     /// or 0 for ever.
     timeout: AtomicU32,
+    /// `loading-process-events-interval-bytes`: how many bytes of a
+    /// dataset load before clients are served again.
+    loading_process_events_interval_bytes: AtomicU64,
+    /// `key-load-delay`, Redis' test hook: microseconds to wait after
+    /// each key a dataset load reads, or, if negative, one microsecond
+    /// once in that many keys on average.
+    key_load_delay: AtomicI32,
 }
 
 /// Redis' default `maxclients`.
@@ -236,6 +245,9 @@ const DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE: u64 = 64 * 1024 * 1024;
 /// Redis' default `replica-priority`.
 const DEFAULT_REPLICA_PRIORITY: u32 = 100;
 
+/// Redis' default `loading-process-events-interval-bytes`.
+pub(crate) const DEFAULT_LOADING_INTERVAL_BYTES: u64 = 512 * 1024;
+
 impl Default for Live {
     /// Redis' defaults.
     fn default() -> Self {
@@ -261,6 +273,8 @@ impl Default for Live {
             repl_diskless_load: AtomicU8::new(DisklessLoad::Disabled as u8),
             maxclients: AtomicU32::new(DEFAULT_MAXCLIENTS),
             timeout: AtomicU32::new(0),
+            loading_process_events_interval_bytes: AtomicU64::new(DEFAULT_LOADING_INTERVAL_BYTES),
+            key_load_delay: AtomicI32::new(0),
         }
     }
 }
@@ -507,6 +521,30 @@ impl Live {
     /// Set `repl-diskless-load`.
     pub fn set_repl_diskless_load(&self, mode: DisklessLoad) {
         self.repl_diskless_load.store(mode as u8, Ordering::Relaxed);
+    }
+
+    /// `loading-process-events-interval-bytes`.
+    #[must_use]
+    pub fn loading_process_events_interval_bytes(&self) -> u64 {
+        self.loading_process_events_interval_bytes
+            .load(Ordering::Relaxed)
+    }
+
+    /// Set `loading-process-events-interval-bytes`.
+    pub fn set_loading_process_events_interval_bytes(&self, bytes: u64) {
+        self.loading_process_events_interval_bytes
+            .store(bytes, Ordering::Relaxed);
+    }
+
+    /// `key-load-delay`.
+    #[must_use]
+    pub fn key_load_delay(&self) -> i32 {
+        self.key_load_delay.load(Ordering::Relaxed)
+    }
+
+    /// Set `key-load-delay`.
+    pub fn set_key_load_delay(&self, delay: i32) {
+        self.key_load_delay.store(delay, Ordering::Relaxed);
     }
 
     /// Whether any `save` rule is set: Redis' `saveparamslen > 0`.

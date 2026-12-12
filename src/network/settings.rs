@@ -71,7 +71,7 @@ fn config_get(config: &Config, patterns: &[Bytes]) -> Value {
             }
             continue;
         }
-        for setting in settings() {
+        for setting in settings().iter().filter(|setting| !setting.hidden) {
             for name in setting.names {
                 if string_match(pattern, name.as_bytes(), true) {
                     add(&mut matches, name.as_bytes(), setting);
@@ -680,11 +680,13 @@ mod tests {
         static SETTINGS: [Setting; 4] = [
             Setting {
                 names: &["first"],
+                hidden: false,
                 get: |_| fake::yes_no(fake::FIRST.get()),
                 set: Set::Toggle(fake::first),
             },
             Setting {
                 names: &["number"],
+                hidden: false,
                 get: |_| fake::NUMBER.get().to_string(),
                 set: Set::Integer {
                     min: 0,
@@ -694,11 +696,13 @@ mod tests {
             },
             Setting {
                 names: &["second"],
+                hidden: false,
                 get: |_| fake::yes_no(fake::SECOND.get()),
                 set: Set::Toggle(fake::second),
             },
             Setting {
                 names: &["size"],
+                hidden: false,
                 get: |_| fake::NUMBER.get().to_string(),
                 set: Set::Applied {
                     set: &Set::Integer {
