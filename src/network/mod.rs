@@ -32,6 +32,7 @@ mod server;
 mod settings;
 pub(crate) use settings::memtoull;
 mod slowlog;
+mod socket;
 mod sort;
 
 pub use active_expire::ActiveExpire;

@@ -299,6 +299,38 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: None,
     },
     ConfigOption {
+        names: &["unixsocket"],
+        flag: Some(&Flag {
+            help: Some(
+                "A Unix socket to accept clients on too, relative to `dir` unless absolute, \
+                as Redis' `unixsocket`; empty for none",
+            ),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, path| config.unixsocket = path,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.unixsocket.clone(),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["unixsocketperm"],
+        flag: Some(&Flag {
+            help: Some(
+                "The Unix socket's permissions, in octal, as Redis' `unixsocketperm`: from 0, \
+                which leaves them as the umask makes them, to 777",
+            ),
+            default: None,
+            parser: || parse_unixsocketperm,
+            apply: |config, perm| config.unixsocketperm = perm,
+        }),
+        runtime: Some(Runtime {
+            get: |config| format!("{:o}", config.unixsocketperm),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
         names: &["replicaof"],
         flag: Some(&Flag {
             help: None,
@@ -1150,6 +1182,38 @@ fn parse_databases(s: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("argument must be between 1 and 2147483647 inclusive: '{s}'"))
 }
 
+/// Parse `unixsocketperm` as Redis reads an octal setting, with
+/// `strtoll` in base 8: white space, then a sign and digits, all of them
+/// read, up to 777.
+fn parse_unixsocketperm(s: &str) -> Result<u32, String> {
+    const MAX: i64 = 0o777;
+    let unparsed = || "argument couldn't be parsed as an octal number".to_owned();
+    let trimmed = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    let n = if s.is_empty() {
+        // `strtoll` reads nothing from an empty string, which ends there.
+        0
+    } else {
+        if digits.is_empty() || !digits.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return Err(unparsed());
+        }
+        let n = i64::from_str_radix(digits, 8).map_err(|_| unparsed())?;
+        if negative {
+            -n
+        } else {
+            n
+        }
+    };
+    if !(0..=MAX).contains(&n) {
+        return Err(format!("argument must be between 0 and {MAX:o} inclusive"));
+    }
+    u32::try_from(n).map_err(|_| unparsed())
+}
+
 /// Parse an `appendfsync` policy, in any case.
 fn parse_appendfsync(s: &str) -> Result<AppendFsync, String> {
     s.parse().map_err(|e: anyhow::Error| e.to_string())
@@ -1404,11 +1468,43 @@ mod tests {
         assert_eq!(between.replication.replica_limits(), (256 * MB, 100 * MB));
     }
 
+    /// As Redis 8.12 reads `unixsocketperm` at startup.
+    #[test]
+    fn unixsocketperm_reads_as_redis_reads_it() {
+        let unparsed = Err("argument couldn't be parsed as an octal number".to_owned());
+        let out_of_range = Err("argument must be between 0 and 777 inclusive".to_owned());
+        let cases = [
+            ("777", Ok(0o777)),
+            ("0700", Ok(0o700)),
+            ("07", Ok(0o7)),
+            ("+7", Ok(0o7)),
+            ("-0", Ok(0)),
+            (" 7", Ok(0o7)),
+            ("", Ok(0)),
+            ("1000", out_of_range.clone()),
+            ("-1", out_of_range.clone()),
+            (" -1", out_of_range),
+            ("888", unparsed.clone()),
+            ("abc", unparsed.clone()),
+            ("0o7", unparsed.clone()),
+            ("0x7", unparsed.clone()),
+            ("7 ", unparsed.clone()),
+            ("+", unparsed.clone()),
+            (" ", unparsed.clone()),
+            ("77777777777777777777777", unparsed),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(parse_unixsocketperm(value), expected, "{value:?}");
+        }
+    }
+
     /// Each flag sets its option, which `CONFIG GET` then shows.
     #[test]
     fn every_flag_sets_its_option() {
         let cases: &[(&str, &str, &str)] = &[
             ("port", "7000", ""),
+            ("unixsocket", "/tmp/redis.sock", "/tmp/redis.sock"),
+            ("unixsocketperm", "0770", "770"),
             ("replicaof", "127.0.0.1 7001", ""),
             ("dir", "/var/data", "/var/data"),
             ("dbfilename", "x.rdb", "x.rdb"),

@@ -1,4 +1,4 @@
-//! A client or replica TCP connection: buffered request reads and reply writes.
+//! A client or replica connection, over TCP or a Unix socket: buffered request reads and reply writes.
 
 use std::collections::VecDeque;
 use std::io::IoSlice;
@@ -9,10 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use resp::Value;
 use smallvec::SmallVec;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{tcp, TcpStream},
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::Live;
 
@@ -20,6 +17,7 @@ use super::io_threads::clock;
 use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
 use super::resp::find_crlf;
+use super::socket::{self, Stream};
 
 /// Initial and minimum free space for a read buffer. Matches Redis'
 /// `PROTO_IOBUF_LEN`.
@@ -144,7 +142,7 @@ impl ClientState {
 }
 
 pub struct Connection {
-    stream: TcpStream,
+    stream: Stream,
     input: Input,
     /// Bytes the socket would not take yet. A client's output is written
     /// without waiting, as Redis keeps reading and running a client while
@@ -312,13 +310,13 @@ fn may_authenticate(request: &Request) -> bool {
 /// The reading end of a [`Connection`], which can read while its
 /// [`Writer`] writes.
 pub struct Reader<'a> {
-    stream: tcp::ReadHalf<'a>,
+    stream: socket::ReadHalf<'a>,
     input: &'a mut Input,
 }
 
 /// The writing end of a [`Connection`].
 pub struct Writer<'a> {
-    stream: tcp::WriteHalf<'a>,
+    stream: socket::WriteHalf<'a>,
 }
 
 /// Write `unsent` as the socket takes it, keeping what it counts up to
@@ -343,9 +341,9 @@ async fn write_unsent(write: &mut (impl AsyncWrite + Unpin), unsent: &mut Unsent
 
 impl Connection {
     /// A connection without input limits, such as a replica's link to its leader.
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: impl Into<Stream>) -> Self {
         Self::build(
-            stream,
+            stream.into(),
             RequestParser::default(),
             InputLimits::UNLIMITED,
             Arc::new(ClientState::new(true)),
@@ -357,16 +355,20 @@ impl Connection {
     /// authenticated, counting the bytes queued in `state` against its
     /// query buffer limit. A new `proto-max-bulk-len` applies from the
     /// next read on.
-    pub fn with_limits(stream: TcpStream, live: Arc<Live>, state: Arc<ClientState>) -> Self {
+    pub fn with_limits(
+        stream: impl Into<Stream>,
+        live: Arc<Live>,
+        state: Arc<ClientState>,
+    ) -> Self {
         let limits = live.input_limits();
         let parser = RequestParser::new(limits.max_bulk_len);
-        let mut conn = Self::build(stream, parser, limits, state);
+        let mut conn = Self::build(stream.into(), parser, limits, state);
         conn.input.live = Some(live);
         conn
     }
 
     fn build(
-        stream: TcpStream,
+        stream: Stream,
         parser: RequestParser,
         limits: InputLimits,
         state: Arc<ClientState>,
