@@ -16,7 +16,7 @@ use crate::data::{string2ll, Classes, Current, Store, Ttl};
 use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
 
-use super::super::args::{arg_str, integer_arg, is_option, Args};
+use super::super::args::{arg_key, arg_str, integer_arg, is_option, Args};
 use super::super::request::Request;
 use super::super::resp::{encode_bulk_bytes, encode_header};
 use super::StoreCommands;
@@ -69,8 +69,8 @@ fn set_pxat_frame(name: &[u8], key: &[u8], value: &[u8], expiry: SystemTime) -> 
 }
 
 /// `DEL key`, RESP-encoded.
-fn del_key_frame(key: &str) -> Vec<u8> {
-    frame([&b"DEL"[..], key.as_bytes()])
+fn del_key_frame(key: &[u8]) -> Vec<u8> {
+    frame([&b"DEL"[..], key])
 }
 
 /// How long a digest is: the 64-bit XXH3 hash in hexadecimal.
@@ -309,7 +309,7 @@ fn expire_time(
 /// and `GETSET`.
 pub(super) struct SetCommand<'a> {
     command: Command,
-    key: &'a str,
+    key: &'a [u8],
     value: &'a [u8],
     options: StringOptions<'a>,
 }
@@ -361,7 +361,7 @@ impl<'a> SetCommand<'a> {
         };
         Ok(SetCommand {
             command,
-            key: arg_str(key)?,
+            key: arg_key(key)?,
             value,
             options,
         })
@@ -461,11 +461,11 @@ impl<'a> SetCommand<'a> {
                     } else {
                         b"SET"
                     };
-                    Propagate::Frame(set_pxat_frame(name, self.key.as_bytes(), self.value, *at))
+                    Propagate::Frame(set_pxat_frame(name, self.key, self.value, *at))
                 }
             }
             SetOutcome::Stored(None) if self.command == Command::GetSet => {
-                Propagate::Frame(frame([&b"SET"[..], self.key.as_bytes(), self.value]))
+                Propagate::Frame(frame([&b"SET"[..], self.key, self.value]))
             }
             SetOutcome::Stored(None) if self.command == Command::Set && self.options.get => {
                 // Without its `GET`s, which replicas have no reply to send.
@@ -507,7 +507,7 @@ fn without_get(request: &Request) -> Vec<u8> {
 /// [EX seconds | PX milliseconds | EXAT unix-time-seconds |
 /// PXAT unix-time-milliseconds | KEEPTTL]`.
 pub(super) struct MSetEx<'a> {
-    pairs: Vec<(&'a str, &'a [u8])>,
+    pairs: Vec<(&'a [u8], &'a [u8])>,
     options: StringOptions<'a>,
     /// The words up to the options: the count and the pairs.
     head: &'a [Bytes],
@@ -528,7 +528,7 @@ impl<'a> MSetEx<'a> {
         let options = StringOptions::parse(&args[words + 1..], OptionsFor::MSetEx, lenient)?;
         let pairs = args[1..=words]
             .chunks(2)
-            .map(|pair| Ok((arg_str(&pair[0])?, &pair[1][..])))
+            .map(|pair| Ok((arg_key(&pair[0])?, &pair[1][..])))
             .collect::<Result<_>>()?;
         Ok(MSetEx {
             pairs,
@@ -601,13 +601,13 @@ impl<'a> MSetEx<'a> {
 }
 
 /// The key/value pairs of `MSET` or `MSETNX`.
-fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&str, &[u8])>> {
+fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&[u8], &[u8])>> {
     // An odd number of words, counting the name, as Redis checks.
     if args.is_empty() || args.len() % 2 == 1 {
         bail!(RedisError::InvalidArgument);
     }
     args.chunks(2)
-        .map(|pair| Ok((arg_str(&pair[0])?, &pair[1][..])))
+        .map(|pair| Ok((arg_key(&pair[0])?, &pair[1][..])))
         .collect()
 }
 
@@ -617,7 +617,7 @@ fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&str, &[u8])>> {
 /// as Redis, the lookups stop at the first key that does not.
 fn look_up<'a>(
     store: &Store,
-    mut keys: impl Iterator<Item = &'a str>,
+    mut keys: impl Iterator<Item = &'a [u8]>,
     exists: Option<bool>,
 ) -> bool {
     keys.all(|key| {
@@ -654,7 +654,7 @@ pub(super) fn incr_decr(
     args: &[Bytes],
     lenient: bool,
 ) -> Result<i64> {
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     let delta = match command {
         Command::Incr => 1,
         Command::Decr => -1,
@@ -681,7 +681,7 @@ pub(super) fn set_range(
 ) -> Result<(i64, bool)> {
     // Replay reaches here without the arity check clients get.
     args.exact_len(3)?;
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     let offset = integer_arg(&args[1])?;
     let offset = usize::try_from(offset).map_err(|_| anyhow!("ERR offset is out of range"))?;
     let bytes = &args[2];
@@ -692,7 +692,7 @@ pub(super) fn set_range(
 /// `DELEX key [IFEQ value | IFNE value | IFDEQ digest | IFDNE digest]`:
 /// whether the key was deleted.
 pub(super) fn delex(store: &Store, args: &[Bytes]) -> Result<bool> {
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     if args.len() == 1 {
         return Ok(store.del(&[key]) > 0);
     }
@@ -721,7 +721,7 @@ pub(super) fn delex(store: &Store, args: &[Bytes]) -> Result<bool> {
 
 /// The string `key` holds for an increment, looked up for a write, or
 /// `None` if missing.
-fn number_at(store: &Store, key: &str) -> Result<Option<Arc<[u8]>>> {
+fn number_at(store: &Store, key: &[u8]) -> Result<Option<Arc<[u8]>>> {
     match store.current(key) {
         Current::Missing => Ok(None),
         Current::String(value) => Ok(Some(value)),
@@ -736,7 +736,7 @@ fn number_at(store: &Store, key: &str) -> Result<Option<Arc<[u8]>>> {
 pub(super) fn incr_by_float(store: &Store, args: &[Bytes]) -> Result<(Arc<[u8]>, Propagate)> {
     // Replay reaches here without the arity check clients get.
     args.exact_len(2)?;
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     let current = number_at(store, key)?;
     let value: Arc<[u8]> = long_double::incr_by_float(current.as_deref(), &args[1])?.into();
     if store
@@ -746,7 +746,7 @@ pub(super) fn incr_by_float(store: &Store, args: &[Bytes]) -> Result<(Arc<[u8]>,
         store.notify(Classes::NEW, "new", key);
     }
     store.notify(Classes::STRING, "incrbyfloat", key);
-    let propagate = Propagate::Frame(frame([&b"SET"[..], key.as_bytes(), &value, b"KEEPTTL"]));
+    let propagate = Propagate::Frame(frame([&b"SET"[..], key, &value, b"KEEPTTL"]));
     Ok((value, propagate))
 }
 
@@ -764,7 +764,7 @@ enum Increment<'a> {
 /// EXAT unix-time-seconds | PXAT unix-time-milliseconds | PERSIST] [ENX]`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct IncrEx<'a> {
-    key: &'a str,
+    key: &'a [u8],
     increment: Increment<'a>,
     /// The bounds, as received: their type depends on the increment's.
     lower: Option<&'a [u8]>,
@@ -824,7 +824,7 @@ impl<'a> IncrEx<'a> {
     /// its errors in its order. A relative expiry counts from `now_ms`, the
     /// command's time.
     pub(super) fn parse(args: &'a [Bytes], now_ms: u64) -> Result<Self> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let mut increment = None;
         let (mut lower, mut upper, mut expire_option) = (None, None, None);
         let (mut saturate, mut persist, mut enx) = (false, false, false);
@@ -1013,7 +1013,7 @@ impl<'a> IncrEx<'a> {
             ),
             ExpiryChange::Keep => (Ttl::Keep, vec![b"KEEPTTL".to_vec()]),
         };
-        let key = self.key.as_bytes();
+        let key = self.key;
         let propagate = frame(
             [&b"SET"[..], key, &stored]
                 .into_iter()
@@ -1056,7 +1056,7 @@ pub(super) fn getex(
     args: &[Bytes],
     delete_past: bool,
 ) -> Result<(Option<Arc<[u8]>>, Propagate)> {
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     let options = StringOptions::parse(&args[1..], OptionsFor::GetEx, false)?;
     let Some(value) = store.get_string(key)? else {
         return Ok((None, Propagate::Nothing));
@@ -1073,14 +1073,10 @@ pub(super) fn getex(
         }
         Some(at) => {
             store.expire_at(key, unix_ms_i64(at));
-            Propagate::Frame(frame([
-                &b"PEXPIREAT"[..],
-                key.as_bytes(),
-                unix_ms(at).as_bytes(),
-            ]))
+            Propagate::Frame(frame([&b"PEXPIREAT"[..], key, unix_ms(at).as_bytes()]))
         }
         None if options.persist && store.persist(key) => {
-            Propagate::Frame(frame([&b"PERSIST"[..], key.as_bytes()]))
+            Propagate::Frame(frame([&b"PERSIST"[..], key]))
         }
         None => Propagate::Nothing,
     };
@@ -1140,7 +1136,7 @@ const LCS_NO_MEMORY: &str = "ERR Insufficient memory, failed allocating transien
 pub(super) fn lcs(store: &Store, args: &[Bytes], max_table: usize) -> Result<Value> {
     args.min_len(2)?;
     let string = |key: &Bytes| -> Result<Arc<[u8]>> {
-        match store.get_string(arg_str(key)?) {
+        match store.get_string(arg_key(key)?) {
             Ok(value) => Ok(value.unwrap_or_else(|| Arc::from(&b""[..]))),
             Err(_) => bail!("ERR The specified keys must contain string values"),
         }
@@ -1287,7 +1283,7 @@ fn substring(value: &[u8], start: i64, end: i64) -> &[u8] {
 fn mget(store: &Store, args: &[Bytes]) -> Result<Value> {
     args.iter()
         .map(|key| {
-            let key = arg_str(key)?;
+            let key = arg_key(key)?;
             Ok(match store.get_string(key) {
                 Ok(Some(value)) => Value::BufBulk(value.to_vec()),
                 _ => Value::Null,
@@ -1342,7 +1338,7 @@ impl Server {
                 incr_decr(store, command, args, false)
                     .map(|n| (Value::Integer(n).into(), Propagate::AsReceived))
             }
-            Command::Append => args.bulk(0).and_then(|key| {
+            Command::Append => args.key(0).and_then(|key| {
                 let len = store.append(key, &args[1], Some(self.max_string_len()))?;
                 Ok((
                     Value::Integer(i64::try_from(len)?).into(),
@@ -1359,7 +1355,7 @@ impl Server {
                     (Value::Integer(len).into(), propagate)
                 })
             }
-            Command::GetDel => args.bulk(0).and_then(|key| {
+            Command::GetDel => args.key(0).and_then(|key| {
                 let value = store.get_string(key)?;
                 let propagate = if value.is_some() && store.del(&[key]) > 0 {
                     Propagate::Frame(del_key_frame(key))
@@ -1388,11 +1384,11 @@ impl Server {
                     (false, _) => Propagate::Nothing,
                     // Without a condition, it runs as `DEL`, sent as is.
                     (true, 1) => Propagate::AsReceived,
-                    (true, _) => Propagate::Frame(del_key_frame(arg_str(&args[0]).unwrap_or(""))),
+                    (true, _) => Propagate::Frame(del_key_frame(&args[0])),
                 };
                 (Value::Integer(i64::from(deleted)).into(), propagate)
             }),
-            Command::Digest => args.bulk(0).and_then(|key| {
+            Command::Digest => args.key(0).and_then(|key| {
                 let value = store.get_string(key)?;
                 let reply = match value {
                     Some(value) => Value::Bulk(digest(&value)),
@@ -1404,7 +1400,7 @@ impl Server {
                 .handle_getrange(args)
                 .map(|reply| (reply, Propagate::Nothing)),
             Command::MGet => mget(store, args).map(|reply| (reply.into(), Propagate::Nothing)),
-            Command::StrLen => args.bulk(0).and_then(|key| {
+            Command::StrLen => args.key(0).and_then(|key| {
                 let len = store.with_string(key, |value| value.map_or(0, |v| v.len()))?;
                 Ok((
                     Value::Integer(i64::try_from(len)?).into(),
@@ -1434,7 +1430,7 @@ impl Server {
 
     /// `GETRANGE key start end`, or the deprecated `SUBSTR`.
     fn handle_getrange(&self, args: &[Bytes]) -> Result<Response> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let start = integer_arg(&args[1])?;
         let end = integer_arg(&args[2])?;
         let part = self.store().with_string(key, |value| {
@@ -1492,7 +1488,7 @@ impl Server {
 
     // GET key
     fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         self.store().with_string(key, |rec| match rec {
             // Shares the stored value: the guard is held only for a refcount increment.
             Some(value) => Response::Bulk(Arc::clone(value)),
@@ -1518,13 +1514,13 @@ pub(super) fn replay_string_write(
             incr_decr(store, command, args, true).map(drop)
         }
         Command::Append => args
-            .bulk(0)
+            .key(0)
             .and_then(|key| {
                 store.append(key, args.get(1).ok_or(RedisError::InvalidArgument)?, None)
             })
             .map(drop),
         Command::SetRange => set_range(store, args, None).map(drop),
-        Command::GetDel => args.bulk(0).map(|key| {
+        Command::GetDel => args.key(0).map(|key| {
             store.del(&[key]);
         }),
         Command::DelEx => delex(store, args).map(drop),
@@ -1698,11 +1694,11 @@ mod tests {
         let args = words(&["k", "v", "EX", "100"]);
         let set = SetCommand::parse(Command::Set, &args, false).unwrap();
         set.run(&store, true, false).unwrap();
-        assert_eq!(store.expiry("k"), Some(Some(at + 100_000)));
+        assert_eq!(store.expiry(b"k"), Some(Some(at + 100_000)));
         let args = words(&["1", "m", "v", "PX", "500"]);
         let msetex = MSetEx::parse(&args, false).unwrap();
         msetex.run(&store, false).unwrap();
-        assert_eq!(store.expiry("m"), Some(Some(at + 500)));
+        assert_eq!(store.expiry(b"m"), Some(Some(at + 500)));
         store.set_command_time(None);
     }
 

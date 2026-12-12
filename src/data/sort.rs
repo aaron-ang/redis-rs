@@ -17,7 +17,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
-    pub fn sort_source(&self, key: &str) -> Result<Option<SortSource>> {
+    pub fn sort_source(&self, key: &[u8]) -> Result<Option<SortSource>> {
         let Some(entry) = self.read(key) else {
             return Ok(None);
         };
@@ -31,7 +31,7 @@ impl Store {
     /// The string at `key`, or `None` if the key is absent, has expired, or
     /// holds another type, as `SORT` looks up a pattern's key.
     #[must_use]
-    pub fn sort_lookup(&self, key: &str) -> Option<Arc<[u8]>> {
+    pub fn sort_lookup(&self, key: &[u8]) -> Option<Arc<[u8]>> {
         match &self.read(key)?.value {
             Value::String(value) => Some(Arc::clone(value)),
             _ => None,
@@ -41,7 +41,7 @@ impl Store {
     /// `SORT ... STORE`: replace `key` with a list of `elements`, which must
     /// not be empty, with no expiry. As any new list, it wakes the clients
     /// blocked on the key.
-    pub fn sort_store(&self, key: &str, elements: Vec<Element>) {
+    pub fn sort_store(&self, key: &[u8], elements: Vec<Element>) {
         let stored = elements.len();
         let list: ListRecord = elements.into_iter().collect();
         // As Redis' `setKey`, a key replaced counts as accessed by its

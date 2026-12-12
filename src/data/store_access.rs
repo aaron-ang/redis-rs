@@ -92,7 +92,7 @@ impl Store {
     /// A key created reports `new`, then `event`, if any, when `changed`.
     pub(super) fn with_value_mut<T: ValueVariant, R>(
         &self,
-        key: &str,
+        key: &[u8],
         event: Option<Event>,
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
@@ -144,7 +144,7 @@ impl Store {
     /// emptied, as Redis' commands report them.
     pub(super) fn with_value_get_mut<T: ValueVariant, R: Default>(
         &self,
-        key: &str,
+        key: &[u8],
         event: Option<Event>,
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {

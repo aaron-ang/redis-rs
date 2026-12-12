@@ -270,12 +270,12 @@ fn replay_applies_expiry_writes() {
         .replay(&commands)
         .unwrap();
     let store = dbs.db(0);
-    assert_eq!(store.expiry("kept"), Some(Some(4_102_444_800_000)));
-    assert_eq!(store.expiry("persisted"), Some(None));
-    assert_eq!(store.expiry("gone"), None);
+    assert_eq!(store.expiry(b"kept"), Some(Some(4_102_444_800_000)));
+    assert_eq!(store.expiry(b"persisted"), Some(None));
+    assert_eq!(store.expiry(b"gone"), None);
     // Kept until now, and dropped as expired once read.
     assert_eq!(store.db_size(), 3);
-    assert_eq!(store.expiry("past"), None);
+    assert_eq!(store.expiry(b"past"), None);
     assert_eq!(store.db_size(), 2);
 }
 

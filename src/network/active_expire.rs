@@ -351,8 +351,8 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 /// Send the `DEL` for `key`, dropped from database `db`, to replicas and
 /// the AOF, as Redis' `propagateDeletion` does with `lazyfree-lazy-expire`
 /// off, its default.
-fn send_del(config: &Config, db: usize, key: &str) {
-    let frame = del_frame([&key.to_owned()]);
+fn send_del(config: &Config, db: usize, key: &[u8]) {
+    let frame = del_frame([key]);
     config.replication.publish_in(db, &frame);
     if let Some(aof) = config.aof.writer() {
         aof.append_in(db, &frame);

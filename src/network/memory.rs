@@ -13,7 +13,7 @@ use resp::Value;
 use tikv_jemalloc_ctl::{epoch, raw, stats, stats_print};
 
 use super::{
-    args::{arg_str, integer_arg, is_option},
+    args::{arg_key, integer_arg, is_option},
     clients::ClientType,
     info::{fixed2, Info},
     maxmemory,
@@ -156,7 +156,7 @@ fn usage(store: &Store, args: &[Bytes]) -> Result<Value> {
         samples = usize::try_from(integer_arg(count)?).map_err(|_| RedisError::SyntaxError)?;
     }
     Ok(store
-        .memory_usage(arg_str(&args[0])?, samples)
+        .memory_usage(arg_key(&args[0])?, samples)
         .map_or(Value::Null, int))
 }
 

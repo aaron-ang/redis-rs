@@ -56,7 +56,7 @@ impl Server {
             [unit] => unit_in_meters(unit)?,
             _ => bail!(RedisError::SyntaxError),
         };
-        let distance = self.store().geodist(args.bulk(0)?, &args[1], &args[2])?;
+        let distance = self.store().geodist(args.key(0)?, &args[1], &args[2])?;
         match distance {
             Some(d) => Ok(Value::Bulk(fixed4(d / meters_per_unit))),
             None => Ok(Value::Null),
@@ -65,7 +65,7 @@ impl Server {
 
     // GEOPOS key [member [member ...]]
     fn handle_geopos(&self, args: &[Bytes]) -> Result<Value> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let members: Vec<&[u8]> = args[1..].iter().map(|member| &member[..]).collect();
         let positions = self.store().geopos(key, &members)?;
 
@@ -91,7 +91,7 @@ impl Server {
     // missing key.
     fn handle_geosearch(&self, name: &[u8], args: &[Bytes]) -> Result<Value> {
         args.min_len(6)?;
-        let set = self.store().geo_set(args.bulk(0)?)?;
+        let set = self.store().geo_set(args.key(0)?)?;
         let search = GeoSearch::parse(name, &args[1..], set.as_deref(), false)?;
         let Some(set) = set else {
             return Ok(Value::Array(Vec::new()));
@@ -309,7 +309,7 @@ trait GeoWrites: StoreCommands {
     // leader or the AOF, which is not propagated again.
     #[allow(clippy::cast_precision_loss)]
     fn handle_geoadd(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let ([nx, xx, ch], first) = leading_options(args, 1, ["nx", "xx", "ch"]);
         let triples = &args[first..];
         if triples.is_empty() || !triples.len().is_multiple_of(3) || (nx && xx) {
@@ -380,8 +380,8 @@ trait GeoSearchStore: StoreCommands {
     // replace the destination, which is deleted if there are none.
     fn handle_geosearchstore(&self, name: &[u8], args: &[Bytes]) -> Result<(Value, bool)> {
         args.min_len(7)?;
-        let destination = args.bulk(0)?;
-        let set = self.store().geo_set(args.bulk(1)?)?;
+        let destination = args.key(0)?;
+        let set = self.store().geo_set(args.key(1)?)?;
         let search = GeoSearch::parse(name, &args[2..], set.as_deref(), true)?;
         let points = set.map_or_else(Vec::new, |set| search.run(&set));
         let conversion = search.conversion();

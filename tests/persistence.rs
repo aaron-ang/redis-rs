@@ -91,7 +91,9 @@ async fn until_blocked(observer: &mut Client, id: i64) {
 fn saved_string(dir: &Path, key: &str) -> Option<String> {
     let dbs = Databases::from_path(Some(dir), Some("dump.rdb"), 16, true).unwrap();
     dbs.db(0)
-        .with_string(key, |v| v.map(|v| String::from_utf8_lossy(v).into_owned()))
+        .with_string(key.as_bytes(), |v| {
+            v.map(|v| String::from_utf8_lossy(v).into_owned())
+        })
         .unwrap()
 }
 

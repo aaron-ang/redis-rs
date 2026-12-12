@@ -18,6 +18,13 @@ pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
     }
 }
 
+/// A key argument. The keyspace holds any bytes, but a key argument is
+/// still refused unless it is UTF-8, as the commands are yet to be checked
+/// against Redis with other keys.
+pub(crate) fn arg_key(arg: &Bytes) -> Result<&[u8]> {
+    arg_str(arg).map(str::as_bytes)
+}
+
 /// The command's name as Redis quotes it in errors: lowercase, and with
 /// its subcommand after a `|`, as `config|get`.
 pub(crate) fn command_name(command: Command, args: &[Bytes]) -> String {
@@ -232,6 +239,10 @@ pub(crate) trait Args {
     fn exact_len(&self, n: usize) -> Result<()>;
     fn bulk(&self, index: usize) -> Result<&str>;
     fn bulks_from(&self, from: usize) -> Result<Vec<&str>>;
+    /// The key argument at `index`, as [`arg_key`] reads it.
+    fn key(&self, index: usize) -> Result<&[u8]>;
+    /// The key arguments from `from` on, as [`arg_key`] reads them.
+    fn keys_from(&self, from: usize) -> Result<Vec<&[u8]>>;
 }
 
 impl Args for [Bytes] {
@@ -259,6 +270,18 @@ impl Args for [Bytes] {
             .ok_or(RedisError::InvalidArgument)?
             .iter()
             .map(arg_str)
+            .collect()
+    }
+
+    fn key(&self, i: usize) -> Result<&[u8]> {
+        arg_key(self.get(i).ok_or(RedisError::InvalidArgument)?)
+    }
+
+    fn keys_from(&self, from: usize) -> Result<Vec<&[u8]>> {
+        self.get(from..)
+            .ok_or(RedisError::InvalidArgument)?
+            .iter()
+            .map(arg_key)
             .collect()
     }
 }

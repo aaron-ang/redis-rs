@@ -25,7 +25,7 @@ pub(super) enum Propagate {
 
 // DUMP key
 pub(super) fn handle_dump(store: &Store, args: &[Bytes]) -> Result<Value> {
-    Ok(match store.dump(args.bulk(0)?)? {
+    Ok(match store.dump(args.key(0)?)? {
         Some(payload) => Value::BufBulk(payload),
         None => Value::Null,
     })
@@ -91,7 +91,7 @@ pub(super) fn parse_ll(arg: &Bytes) -> Result<i64> {
 /// or as a replica, for the leader's `DEL` to remove.
 pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Result<Propagate> {
     args.min_len(3)?;
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     let options = restore_options(&args[3..])?;
     // As Redis' `lookupKeyWrite`, an expired key is dropped here, and a
     // live one counts as an access even though it is refused.
@@ -120,7 +120,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
         // and propagates that `DEL`, if any.
         if replaced {
             store.del(&[key]);
-            return Ok(Propagate::As(frame(&[b"DEL", key.as_bytes()])));
+            return Ok(Propagate::As(frame(&[b"DEL", key])));
         }
         return Ok(Propagate::Nothing);
     }
@@ -131,7 +131,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
         // time it ends, with `ABSTTL` added.
         Some(at) if !options.absttl => {
             let at = at.to_string();
-            let mut parts: Vec<&[u8]> = vec![b"RESTORE", key.as_bytes(), at.as_bytes()];
+            let mut parts: Vec<&[u8]> = vec![b"RESTORE", key, at.as_bytes()];
             parts.extend(args[2..].iter().map(|arg| &arg[..]));
             parts.push(b"ABSTTL");
             Propagate::As(frame(&parts))

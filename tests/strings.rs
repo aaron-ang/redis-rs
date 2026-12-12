@@ -1917,14 +1917,14 @@ fn replay_reads_every_set_option() {
         .unwrap();
     let store = dbs.db(0);
     let get = |key| store.with_string(key, |v| v.map(|v| v.to_vec())).unwrap();
-    assert_eq!(get("a").as_deref(), Some(&b"w"[..]));
-    assert_eq!(get("b"), None);
-    assert_eq!(get("c").as_deref(), Some(&b"v"[..]));
-    assert_eq!(get("d").as_deref(), Some(&b"v"[..]));
-    assert_eq!(get("e").as_deref(), Some(&b"v"[..]));
-    assert_eq!(get("n").as_deref(), Some(&b"2"[..]));
-    assert_eq!(get("f").as_deref(), Some(&b"1.5"[..]));
-    assert_eq!(get("x").as_deref(), Some(&b"2"[..]));
-    assert_eq!(store.expiry("x"), Some(None));
-    assert_eq!(store.expiry("a"), Some(None));
+    assert_eq!(get(b"a").as_deref(), Some(&b"w"[..]));
+    assert_eq!(get(b"b"), None);
+    assert_eq!(get(b"c").as_deref(), Some(&b"v"[..]));
+    assert_eq!(get(b"d").as_deref(), Some(&b"v"[..]));
+    assert_eq!(get(b"e").as_deref(), Some(&b"v"[..]));
+    assert_eq!(get(b"n").as_deref(), Some(&b"2"[..]));
+    assert_eq!(get(b"f").as_deref(), Some(&b"1.5"[..]));
+    assert_eq!(get(b"x").as_deref(), Some(&b"2"[..]));
+    assert_eq!(store.expiry(b"x"), Some(None));
+    assert_eq!(store.expiry(b"a"), Some(None));
 }

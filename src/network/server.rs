@@ -20,7 +20,7 @@ use tokio::{
 use crate::commands::{CommandSpec, Family};
 use crate::config::Config;
 use crate::data::{
-    idmp, keyspace_messages, string2ll, BlockedClient, Classes, Databases, ListEffect, Store,
+    idmp, keyspace_messages, string2ll, BlockedClient, Classes, Databases, Key, ListEffect, Store,
 };
 use crate::types::{quotable, Command, QuotedArgs, RedisError};
 
@@ -208,7 +208,7 @@ pub struct Server {
     mode: ClientMode,
     authenticated: bool,
     /// The keys this client watches, each with its database, once each.
-    watched_keys: HashSet<(usize, String)>,
+    watched_keys: HashSet<(usize, Key)>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
     /// Replies held until the AOF is flushed, each with the AOF mark its
@@ -373,10 +373,10 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     // subscribers of their channels.
     let (live, pubsub) = (Arc::clone(&config.live), Rc::clone(&config.pubsub));
     config.dbs.set_notify_sink(Rc::new(
-        move |class: Classes, event: &str, key: &str, db: usize| {
+        move |class: Classes, event: &str, key: &[u8], db: usize| {
             let classes = live.notify_keyspace_events();
             for (channel, message) in keyspace_messages(classes, class, event, key, db) {
-                let _ = pubsub.publish(channel.as_bytes(), message.as_bytes());
+                let _ = pubsub.publish(&channel, message);
             }
         },
     ));
@@ -1386,9 +1386,9 @@ pub fn extract_command(request: &Request) -> Result<Command> {
 }
 
 /// The key of a `GET` request.
-fn get_key(request: &Request) -> Option<&str> {
+fn get_key(request: &Request) -> Option<&[u8]> {
     match request.args() {
-        [key] if request.name().eq_ignore_ascii_case(b"GET") => std::str::from_utf8(key).ok(),
+        [key] if request.name().eq_ignore_ascii_case(b"GET") => Some(key),
         _ => None,
     }
 }
@@ -1492,28 +1492,31 @@ impl Drop for RestoreTime<'_> {
 
 /// Propagate the eviction of `key` from database `db`, as Redis'
 /// `propagateDeletion`: a `DEL`, or an `UNLINK` if `lazy`, alone.
-pub(super) fn propagate_evicted(config: &Config, db: usize, key: &str, lazy: bool) {
-    let command = if lazy { "UNLINK" } else { "DEL" };
-    let frame = format!(
-        "*2\r\n${}\r\n{command}\r\n${}\r\n{key}\r\n",
-        command.len(),
-        key.len()
-    );
-    Log::default().send(config, db, frame.as_bytes());
+pub(super) fn propagate_evicted(config: &Config, db: usize, key: &[u8], lazy: bool) {
+    let command: &[u8] = if lazy { b"UNLINK" } else { b"DEL" };
+    let frame = Value::Array(vec![
+        Value::BufBulk(command.to_vec()),
+        Value::BufBulk(key.to_vec()),
+    ]);
+    Log::default().send(config, db, &frame.encode());
 }
 
 /// `DEL key [key ...]`, RESP-encoded.
-pub(super) fn del_frame<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
-    let parts = std::iter::once("DEL")
-        .chain(keys.into_iter().map(String::as_str))
-        .map(|part| Value::Bulk(part.to_owned()))
+pub(super) fn del_frame(keys: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
+    let parts = std::iter::once(b"DEL".to_vec())
+        .chain(keys.into_iter().map(|key| key.as_ref().to_vec()))
+        .map(Value::BufBulk)
         .collect();
     Value::Array(parts).encode()
 }
 
 /// `LPOP key`, RESP-encoded.
-fn lpop_frame(key: &str) -> Vec<u8> {
-    format!("*2\r\n$4\r\nLPOP\r\n${}\r\n{key}\r\n", key.len()).into_bytes()
+fn lpop_frame(key: &[u8]) -> Vec<u8> {
+    Value::Array(vec![
+        Value::BufBulk(b"LPOP".to_vec()),
+        Value::BufBulk(key.to_vec()),
+    ])
+    .encode()
 }
 
 /// A list change made for a `BLPOP`, RESP-encoded.
@@ -1544,15 +1547,15 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             // without its expiry.
             let mut frame = Value::Array(vec![Value::Bulk("MULTI".into())]).encode();
             if *replaced > 0 {
-                let pop = ["LPOP", key, &replaced.to_string()]
-                    .map(|part| Value::Bulk(part.to_owned()))
+                let pop = [&b"LPOP"[..], key, replaced.to_string().as_bytes()]
+                    .map(|part| Value::BufBulk(part.to_vec()))
                     .into();
                 frame.extend(Value::Array(pop).encode());
             }
             frame.extend(push);
             if let Some(expiry) = expiry {
-                let expire = ["PEXPIREAT", key, &expiry.to_string()]
-                    .map(|part| Value::Bulk(part.to_owned()))
+                let expire = [&b"PEXPIREAT"[..], key, expiry.to_string().as_bytes()]
+                    .map(|part| Value::BufBulk(part.to_vec()))
                     .into();
                 frame.extend(Value::Array(expire).encode());
             }
@@ -1714,7 +1717,7 @@ struct Changes {
 /// wrap.
 fn changes_frame(
     effects: &[ListEffect],
-    expired: &[(usize, String)],
+    expired: &[(usize, Key)],
     one_del_per_key: bool,
 ) -> Changes {
     let mut frame = Vec::new();
@@ -2164,10 +2167,10 @@ mod tests {
     fn expiry_dels_go_in_their_place_among_list_changes() {
         let effects = [returned(&["a"]), returned(&["b"])];
         let expired = [
-            (0, "x".to_owned()),
-            (1, "k".to_owned()),
-            (1, "y".to_owned()),
-            (5, "z".to_owned()),
+            (0, Key::from("x")),
+            (1, Key::from("k")),
+            (1, Key::from("y")),
+            (5, Key::from("z")),
         ];
         let changes = changes_frame(&effects, &expired, false);
         let expected = [

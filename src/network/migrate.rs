@@ -64,7 +64,7 @@ impl Failure {
 /// nothing.
 struct Failed {
     failure: Failure,
-    deleted: Vec<String>,
+    deleted: Vec<Vec<u8>>,
     retry: bool,
 }
 
@@ -82,7 +82,7 @@ impl Failed {
 /// to propagate as a `DEL`.
 pub(super) struct Migrated {
     pub reply: Value,
-    pub deleted: Vec<String>,
+    pub deleted: Vec<Vec<u8>>,
 }
 
 /// `MIGRATE`'s options after the timeout.
@@ -215,7 +215,7 @@ fn push_command(cmd: &mut Vec<u8>, parts: &[&[u8]]) {
 
 /// The keys to send, with their payloads and remaining TTLs.
 struct Payload {
-    key: String,
+    key: Vec<u8>,
     ttl: i64,
     dump: Vec<u8>,
 }
@@ -234,12 +234,8 @@ pub(super) fn handle_migrate(store: &Store, args: &[Bytes]) -> Result<Migrated> 
     );
     let keys = options.keys.unwrap_or(&args[2..3]);
 
-    // The store's keys are UTF-8, so no other key exists.
     let mut found = Vec::new();
     for key in keys {
-        let Ok(key) = std::str::from_utf8(key) else {
-            continue;
-        };
         let Some(expiry) = store.expiry(key) else {
             // As Redis' `lookupKeyRead`.
             store.notify_miss(key);
@@ -270,7 +266,7 @@ pub(super) fn handle_migrate(store: &Store, args: &[Bytes]) -> Result<Migrated> 
                 None => 0,
             };
             Some(Payload {
-                key: key.to_owned(),
+                key: key.to_vec(),
                 ttl,
                 dump,
             })
@@ -361,12 +357,7 @@ fn commands(options: &MigrateOptions, select: Option<i64>, payloads: &[Payload])
     }
     for payload in payloads {
         let ttl = payload.ttl.to_string();
-        let mut parts: Vec<&[u8]> = vec![
-            b"RESTORE",
-            payload.key.as_bytes(),
-            ttl.as_bytes(),
-            &payload.dump,
-        ];
+        let mut parts: Vec<&[u8]> = vec![b"RESTORE", &payload.key, ttl.as_bytes(), &payload.dump];
         if options.replace {
             parts.push(b"REPLACE");
         }

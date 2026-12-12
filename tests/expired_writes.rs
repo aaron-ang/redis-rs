@@ -53,12 +53,19 @@ fn expiring_rdb(at: SystemTime) -> Vec<u8> {
         for id in ids {
             let fields = vec![(b"f"[..].into(), b"v"[..].into())];
             store
-                .xadd_with(key, id.parse().unwrap(), fields, false, None, None)
+                .xadd_with(
+                    key.as_bytes(),
+                    id.parse().unwrap(),
+                    fields,
+                    false,
+                    None,
+                    None,
+                )
                 .unwrap();
         }
     }
-    store.rpush("l", &["a"]).unwrap();
-    store.set("n", Arc::from(&b"5"[..]), None);
+    store.rpush(b"l", &["a"]).unwrap();
+    store.set(b"n", Arc::from(&b"5"[..]), None);
     let mut rdb = store.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
     // The store gives no other way to set an expiry on a list or a stream,
@@ -322,6 +329,6 @@ async fn aof_replay_applies_writes_to_expired_keys() {
 
     // Once loaded, a key accessed after its expiry is dropped as usual.
     store.set_expiry_mode(ExpiryMode::Drop);
-    assert_eq!(store.type_("n"), "none");
+    assert_eq!(store.type_(b"n"), "none");
     assert_eq!(store.db_size(), 3);
 }

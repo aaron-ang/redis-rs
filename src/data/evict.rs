@@ -333,7 +333,7 @@ impl Store {
 
     /// Record a write to `key` under an LRM policy, as Redis'
     /// `keyModified` does.
-    pub(super) fn modified(&self, key: &str) {
+    pub(super) fn modified(&self, key: &[u8]) {
         if self.clock().policy.get().is_lrm() {
             if let Some(entry) = self.entries.borrow().get(key) {
                 entry.touch(self.lru_clock());
@@ -378,7 +378,7 @@ impl Store {
     ///
     /// `Err(())` when the policy is not an LFU one.
     #[allow(clippy::result_unit_err)]
-    pub fn object_freq(&self, key: &str) -> Result<Option<u8>, ()> {
+    pub fn object_freq(&self, key: &[u8]) -> Result<Option<u8>, ()> {
         let Some(entry) = self.live_untouched(key) else {
             return Ok(None);
         };
@@ -413,7 +413,7 @@ impl Store {
     /// stays popped. Its value is freed now, or in the background if
     /// `lazy` and large. `None` if it is absent. The caller propagates its
     /// deletion.
-    pub fn evict(&self, key: &str, lazy: bool) -> Option<EvictedKey> {
+    pub fn evict(&self, key: &[u8], lazy: bool) -> Option<EvictedKey> {
         let entry = self.entries.borrow_mut().remove(key)?;
         self.changes.set(self.changes.get() + 1);
         self.list_replaced(key);
@@ -509,7 +509,7 @@ impl Store {
 
     /// Whether `key` is still one `policy` may evict. A key pooled before
     /// it was blessed is not, as in Redis 8.12.
-    fn evictable(&self, policy: Policy, key: &str) -> bool {
+    fn evictable(&self, policy: Policy, key: &[u8]) -> bool {
         self.entries
             .borrow()
             .get(key)
@@ -777,7 +777,7 @@ mod tests {
         }
     }
 
-    fn set(dbs: &Databases, db: usize, key: &str, ttl: Option<u64>) {
+    fn set(dbs: &Databases, db: usize, key: &[u8], ttl: Option<u64>) {
         let expiry = ttl.map(|secs| SystemTime::now() + Duration::from_secs(secs));
         dbs.db(db).set(key, Arc::from(&b"v"[..]), expiry);
     }
@@ -788,7 +788,7 @@ mod tests {
         let mut order = Vec::new();
         while let Victim::Key(db, key) = dbs.pick_victim(&mut pool, samples) {
             dbs.db(db).evict(&key, false).unwrap();
-            order.push(key.to_string());
+            order.push(String::from_utf8(key.into()).unwrap());
         }
         order
     }
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn noeviction_picks_nothing() {
         let dbs = Databases::new(1);
-        set(&dbs, 0, "a", None);
+        set(&dbs, 0, b"a", None);
         assert_eq!(
             dbs.pick_victim(&mut EvictionPool::default(), 5),
             Victim::None
@@ -830,10 +830,10 @@ mod tests {
             // So few keys have an expiry that a walk that gives up after a
             // few keys mostly finds none, and the full walk must.
             for n in 0..2000 {
-                set(&dbs, n % 3, &format!("keep:{n}"), None);
+                set(&dbs, n % 3, format!("keep:{n}").as_bytes(), None);
             }
             for n in 0..10 {
-                set(&dbs, 2, &format!("ttl:{n}"), Some(100));
+                set(&dbs, 2, format!("ttl:{n}").as_bytes(), Some(100));
             }
             let mut evicted = evict_all(&dbs, 5);
             evicted.sort();
@@ -851,10 +851,10 @@ mod tests {
     fn a_value_a_snapshot_holds_is_kept_track_of() {
         let dbs = Databases::new(1);
         let store = dbs.db(0);
-        store.set("k", Arc::from(vec![b'v'; 1000]), None);
+        store.set(b"k", Arc::from(vec![b'v'; 1000]), None);
         let snapshot = dbs.snapshot();
         assert!(snapshots_alive());
-        let evicted = store.evict("k", false).unwrap();
+        let evicted = store.evict(b"k", false).unwrap();
         assert!(evicted.size > 1000);
         assert!(evicted.held);
         drop(snapshot);
@@ -871,7 +871,12 @@ mod tests {
             let dbs = Databases::new(2);
             dbs.set_policy(policy);
             for n in 0..300 {
-                set(&dbs, n % 2, &format!("k:{n}"), (n % 3 == 0).then_some(100));
+                set(
+                    &dbs,
+                    n % 2,
+                    format!("k:{n}").as_bytes(),
+                    (n % 3 == 0).then_some(100),
+                );
             }
             assert_eq!(evict_all(&dbs, 5).len(), 300, "{policy:?}");
         }
@@ -885,9 +890,14 @@ mod tests {
         let store = dbs.db(0);
         dbs.set_policy(Policy::AllkeysLru);
         for n in 0..10u32 {
-            set(&dbs, 0, &format!("k{n}"), Some(100 + u64::from(n)));
+            set(
+                &dbs,
+                0,
+                format!("k{n}").as_bytes(),
+                Some(100 + u64::from(n)),
+            );
             let lru = store.lru_clock().wrapping_sub(n * 10) & Store::LRU_CLOCK_MAX;
-            store.entries.borrow()[format!("k{n}").as_str()].touch(lru);
+            store.entries.borrow()[format!("k{n}").as_bytes()].touch(lru);
         }
         let mut pool = EvictionPool::default();
         assert_eq!(key_of(dbs.pick_victim(&mut pool, 64)), "k9");
@@ -900,7 +910,7 @@ mod tests {
         pool.clear();
         let minutes = store.lfu_minutes();
         for n in 0..10u32 {
-            store.entries.borrow()[format!("k{n}").as_str()].touch(minutes << 8 | (50 - n));
+            store.entries.borrow()[format!("k{n}").as_bytes()].touch(minutes << 8 | (50 - n));
         }
         assert_eq!(key_of(dbs.pick_victim(&mut pool, 64)), "k9");
     }
@@ -912,25 +922,25 @@ mod tests {
         let dbs = Databases::new(1);
         let store = dbs.db(0);
         dbs.set_policy(Policy::AllkeysLfu);
-        set(&dbs, 0, "k", None);
-        assert_eq!(store.object_freq("k"), Ok(Some(5)));
+        set(&dbs, 0, b"k", None);
+        assert_eq!(store.object_freq(b"k"), Ok(Some(5)));
         // With a factor of 0 every read counts.
         dbs.set_lfu_log_factor(0);
         for _ in 0..10 {
-            assert!(store.with_string("k", |v| v.is_some()).unwrap());
+            assert!(store.with_string(b"k", |v| v.is_some()).unwrap());
         }
-        assert_eq!(store.object_freq("k"), Ok(Some(15)));
+        assert_eq!(store.object_freq(b"k"), Ok(Some(15)));
         // Three minutes ago, at the default decay of a minute.
         let minutes = store.lfu_minutes();
         let then = (minutes + 0x1_0000 - 3) & 0xFFFF;
-        store.entries.borrow()["k"].touch(then << 8 | 15);
-        assert_eq!(store.object_freq("k"), Ok(Some(12)));
+        store.entries.borrow()[b"k"].touch(then << 8 | 15);
+        assert_eq!(store.object_freq(b"k"), Ok(Some(12)));
         dbs.set_lfu_decay_time(0);
-        assert_eq!(store.object_freq("k"), Ok(Some(15)));
+        assert_eq!(store.object_freq(b"k"), Ok(Some(15)));
         // Another policy keeps no count.
         dbs.set_policy(Policy::AllkeysLru);
-        assert_eq!(store.object_freq("k"), Err(()));
-        assert_eq!(store.object_freq("missing"), Ok(None));
+        assert_eq!(store.object_freq(b"k"), Err(()));
+        assert_eq!(store.object_freq(b"missing"), Ok(None));
     }
 
     /// Under an LRM policy a read leaves the clock alone and a write sets
@@ -940,13 +950,13 @@ mod tests {
         let dbs = Databases::new(1);
         let store = dbs.db(0);
         dbs.set_policy(Policy::AllkeysLrm);
-        store.rpush("l", &["a"]).unwrap();
+        store.rpush(b"l", &["a"]).unwrap();
         let earlier = store.lru_clock().wrapping_sub(50) & Store::LRU_CLOCK_MAX;
-        store.entries.borrow()["l"].touch(earlier);
-        assert_eq!(store.lrange("l", 0, -1).unwrap().len(), 1);
-        assert_eq!(store.object_idletime("l"), Some(50));
-        store.rpush("l", &["b"]).unwrap();
-        assert_eq!(store.object_idletime("l"), Some(0));
+        store.entries.borrow()[b"l"].touch(earlier);
+        assert_eq!(store.lrange(b"l", 0, -1).unwrap().len(), 1);
+        assert_eq!(store.object_idletime(b"l"), Some(50));
+        store.rpush(b"l", &["b"]).unwrap();
+        assert_eq!(store.object_idletime(b"l"), Some(0));
     }
 
     /// A volatile policy samples the index of keys with an expiry, and
@@ -957,12 +967,12 @@ mod tests {
         for policy in [Policy::VolatileLru, Policy::VolatileRandom] {
             let dbs = Databases::new(1);
             dbs.set_policy(policy);
-            set(&dbs, 0, "a", None);
+            set(&dbs, 0, b"a", None);
             let mut pool = EvictionPool::default();
             assert_eq!(dbs.pick_victim(&mut pool, 5), Victim::None);
-            set(&dbs, 0, "b", Some(100));
+            set(&dbs, 0, b"b", Some(100));
             assert_eq!(key_of(dbs.pick_victim(&mut pool, 5)), "b");
-            assert!(dbs.db(0).persist("b"));
+            assert!(dbs.db(0).persist(b"b"));
             assert_eq!(dbs.db(0).entries.borrow().volatile_len(), 1);
             assert_eq!(dbs.pick_victim(&mut pool, 5), Victim::None, "{policy:?}");
             // The walk dropped it, so the next finds the index empty.
@@ -978,10 +988,13 @@ mod tests {
             let dbs = Databases::new(2);
             dbs.set_policy(policy);
             for n in 0..50 {
-                set(&dbs, n % 2, &format!("b{n}"), Some(100));
-                assert_eq!(dbs.db(n % 2).bless(&format!("b{n}"), true), Some(true));
+                set(&dbs, n % 2, format!("b{n}").as_bytes(), Some(100));
+                assert_eq!(
+                    dbs.db(n % 2).bless(format!("b{n}").as_bytes(), true),
+                    Some(true)
+                );
             }
-            set(&dbs, 1, "plain", Some(100));
+            set(&dbs, 1, b"plain", Some(100));
             assert_eq!(evict_all(&dbs, 5), ["plain"], "{policy:?}");
             assert_eq!(
                 dbs.pick_victim(&mut EvictionPool::default(), 5),
@@ -999,7 +1012,7 @@ mod tests {
         dbs.set_policy(Policy::AllkeysLru);
         let store = dbs.db(0);
         for n in 0..40 {
-            set(&dbs, 0, &format!("k{n}"), None);
+            set(&dbs, 0, format!("k{n}").as_bytes(), None);
         }
         let mut pool = EvictionPool::default();
         let first = key_of(dbs.pick_victim(&mut pool, 3));
@@ -1011,7 +1024,7 @@ mod tests {
         // Picked, not evicted, so blessed too to keep it from a second pick.
         store.bless(&first, true);
         let next = key_of(dbs.pick_victim(&mut pool, 3));
-        assert!(!pooled.contains(&next), "{next} was blessed");
+        assert!(!pooled.contains(&next), "{next:?} was blessed");
         assert_ne!(next, first);
     }
 

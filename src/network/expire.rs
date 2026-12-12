@@ -10,7 +10,7 @@ use bytes::Bytes;
 use crate::data::{string2ll, until_nul, Store};
 use crate::types::{Command, RedisError};
 
-use super::args::{arg_str, Args};
+use super::args::Args;
 use super::resp::{encode_bulk_bytes, encode_header};
 
 /// What an `EXPIRE` or one of its kin did.
@@ -114,7 +114,7 @@ pub(super) fn expire(
 ) -> Result<ExpireOutcome> {
     // Checked here too: a leader's stream or the AOF skip the arity check.
     args.min_len(2)?;
-    let key = arg_str(&args[0])?;
+    let key = args.key(0)?;
     let conditions = Conditions::parse(&args[2..])?;
     let when = std::str::from_utf8(&args[1])
         .ok()
@@ -180,7 +180,7 @@ pub(super) fn pexpireat_frame(args: &[Bytes], when: i64) -> Vec<u8> {
 /// `ttlGenericCommand`: -2 if the key is absent, -1 if it has no expiry,
 /// and otherwise the time left, or the time it expires at with `absolute`,
 /// never below 0. Seconds are rounded to the nearest.
-pub(super) fn ttl(store: &Store, key: &str, millis: bool, absolute: bool) -> i64 {
+pub(super) fn ttl(store: &Store, key: &[u8], millis: bool, absolute: bool) -> i64 {
     let Some(expiry) = store.expiry_untouched(key) else {
         // As Redis' `lookupKeyReadWithFlags`.
         store.notify_miss(key);
@@ -222,7 +222,7 @@ mod tests {
             .to_string()
     }
 
-    fn with_key(key: &str) -> Store {
+    fn with_key(key: &[u8]) -> Store {
         let store = Store::default();
         store.set(key, Arc::from(&b"v"[..]), None);
         store
@@ -311,7 +311,7 @@ mod tests {
         let past = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(1));
         let fill = |store: &Store| {
             for i in 0..50 {
-                store.set(&format!("e{i}"), Arc::from(&b"v"[..]), past);
+                store.set(format!("e{i}").as_bytes(), Arc::from(&b"v"[..]), past);
             }
         };
 
@@ -320,10 +320,12 @@ mod tests {
         let replica = Store::default();
         fill(&replica);
         replica.set_expiry_mode(ExpiryMode::Hide);
-        assert!(replica.random_key().is_some_and(|key| key.starts_with('e')));
-        replica.set("live", Arc::from(&b"v"[..]), None);
+        assert!(replica
+            .random_key()
+            .is_some_and(|key| key.starts_with(b"e")));
+        replica.set(b"live", Arc::from(&b"v"[..]), None);
         for _ in 0..20 {
-            assert_eq!(replica.random_key().as_deref(), Some("live"));
+            assert_eq!(replica.random_key().as_deref(), Some(&b"live"[..]));
         }
         assert_eq!(replica.db_size(), 51);
 
@@ -333,19 +335,19 @@ mod tests {
         assert_eq!(leader.random_key(), None);
         assert_eq!(leader.db_size(), 0);
         fill(&leader);
-        leader.set("live", Arc::from(&b"v"[..]), None);
-        assert_eq!(leader.random_key().as_deref(), Some("live"));
+        leader.set(b"live", Arc::from(&b"v"[..]), None);
+        assert_eq!(leader.random_key().as_deref(), Some(&b"live"[..]));
         assert!(leader.db_size() <= 51);
     }
 
     #[test]
     fn a_past_time_deletes_the_key_only_on_a_leader() {
-        let store = with_key("k");
+        let store = with_key(b"k");
         let outcome = expire(&store, Command::Expire, &args(&["k", "-1"]), false).unwrap();
         assert!(matches!(outcome, ExpireOutcome::Set(when) if when < now_ms(&store)));
         assert_eq!(store.db_size(), 1);
 
-        let store = with_key("k");
+        let store = with_key(b"k");
         let outcome = expire(&store, Command::PExpireAt, &args(&["k", "0"]), true).unwrap();
         assert_eq!(outcome, ExpireOutcome::Deleted);
         assert_eq!(store.db_size(), 0);
@@ -355,18 +357,18 @@ mod tests {
     fn expiry_is_judged_at_the_command_time() {
         use std::num::NonZeroU64;
         let at = |ms| Some(NonZeroU64::new(ms).unwrap());
-        let store = with_key("k");
-        store.expire_at("k", 1_000);
+        let store = with_key(b"k");
+        store.expire_at(b"k", 1_000);
         // Live at the time it expires, and expired only after it.
         store.set_command_time(at(1_000));
-        assert_eq!(store.expiry("k"), Some(Some(1_000)));
-        assert_eq!(ttl(&store, "k", true, false), 0);
+        assert_eq!(store.expiry(b"k"), Some(Some(1_000)));
+        assert_eq!(ttl(&store, b"k", true, false), 0);
         assert_eq!(
             expire(&store, Command::PExpire, &args(&["k", "500"]), true).unwrap(),
             ExpireOutcome::Set(1_500)
         );
         store.set_command_time(at(1_501));
-        assert_eq!(store.expiry("k"), None);
+        assert_eq!(store.expiry(b"k"), None);
         // Without a command time, the clock's.
         store.set_command_time(None);
         let before = Store::clock_ms().get();
@@ -375,18 +377,18 @@ mod tests {
 
     #[test]
     fn ttl_rounds_to_the_nearest_second() {
-        let store = with_key("k");
-        assert_eq!(ttl(&store, "missing", false, false), -2);
-        assert_eq!(ttl(&store, "k", true, true), -1);
-        store.expire_at("k", now_ms(&store) + 100_000);
-        assert_eq!(ttl(&store, "k", false, false), 100);
-        let left = ttl(&store, "k", true, false);
+        let store = with_key(b"k");
+        assert_eq!(ttl(&store, b"missing", false, false), -2);
+        assert_eq!(ttl(&store, b"k", true, true), -1);
+        store.expire_at(b"k", now_ms(&store) + 100_000);
+        assert_eq!(ttl(&store, b"k", false, false), 100);
+        let left = ttl(&store, b"k", true, false);
         assert!(left > 99_000 && left <= 100_000, "{left}");
-        store.expire_at("k", 4_102_444_800_499);
-        assert_eq!(ttl(&store, "k", false, true), 4_102_444_800);
-        assert_eq!(ttl(&store, "k", true, true), 4_102_444_800_499);
-        store.expire_at("k", 1_234_567_890_499);
-        assert_eq!(ttl(&store, "k", true, true), -2, "expired");
+        store.expire_at(b"k", 4_102_444_800_499);
+        assert_eq!(ttl(&store, b"k", false, true), 4_102_444_800);
+        assert_eq!(ttl(&store, b"k", true, true), 4_102_444_800_499);
+        store.expire_at(b"k", 1_234_567_890_499);
+        assert_eq!(ttl(&store, b"k", true, true), -2, "expired");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::data::{dataset_digest, set_packed_threshold, Store, TOO_LONG};
 use crate::network::{aof::write_durably, rewrite, AofReplayer, AofWriter};
 use crate::types::{quotable, Command, RedisError};
 
-use super::super::args::arg_str;
+use super::super::args::arg_key;
 use super::StoreCommands;
 use super::{Response, Server};
 
@@ -189,24 +189,27 @@ impl Server {
         } else if is("loadaof") {
             self.debug_loadaof()?
         } else if is("object") && words == 3 {
-            debug_object(store, arg_str(&args[1])?)?
+            debug_object(store, arg_key(&args[1])?)?
         } else if is("listpack") && words == 3 {
-            let key = arg_str(&args[1])?;
+            let key = arg_key(&args[1])?;
             match store.object_encoding(key) {
                 None => bail!("ERR no such key"),
                 Some("listpack") => {
-                    println!("{key}: listpack");
+                    println!("{}: listpack", key.escape_ascii());
                     Value::String("Listpack structure printed on stdout".into())
                 }
                 Some(_) => bail!("ERR Not a listpack encoded object."),
             }
         } else if is("quicklist") && (words == 3 || words == 4) {
-            let key = arg_str(&args[1])?;
+            let key = arg_key(&args[1])?;
             match store.object_encoding(key) {
                 None => bail!("ERR no such key"),
                 Some("quicklist") => {
                     let layout = store.list_layout(key).unwrap_or_default();
-                    println!("{key}: quicklist of nodes (elements, plain) {layout:?}");
+                    println!(
+                        "{}: quicklist of nodes (elements, plain) {layout:?}",
+                        key.escape_ascii()
+                    );
                     Value::String("Quicklist structure printed on stdout".into())
                 }
                 Some(_) => bail!("ERR Not a quicklist encoded object."),
@@ -235,16 +238,7 @@ impl Server {
             Value::Array(
                 args[1..]
                     .iter()
-                    .map(|key| {
-                        // Keys are held as UTF-8 here, so a name that is not
-                        // UTF-8 matches none, and its digest is zeros. Unlike
-                        // Redis, `DEBUG POPULATE` decodes such a prefix
-                        // lossily, so the keys it makes are not found by
-                        // their raw names.
-                        let digest = std::str::from_utf8(key)
-                            .map_or_else(|_| Default::default(), |key| store.value_digest(key));
-                        Value::String(dataset_digest::hex(&digest))
-                    })
+                    .map(|key| Value::String(dataset_digest::hex(&store.value_digest(key))))
                     .collect(),
             )
         } else if is("protocol") && words == 3 {
@@ -418,7 +412,7 @@ impl Server {
 
 /// `DEBUG OBJECT key`, as Redis formats it. The address is made up, and
 /// a quicklist is never compressed here, as by default in Redis.
-fn debug_object(store: &Store, key: &str) -> Result<Value> {
+fn debug_object(store: &Store, key: &[u8]) -> Result<Value> {
     let Some(object) = store.debug_object(key)? else {
         bail!("ERR no such key");
     };
