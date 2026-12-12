@@ -32,7 +32,7 @@ pub use dump::{check_dump, load_dump};
 pub use evict::{EvictionPool, Policy, Victim};
 pub use key::Key;
 pub use list::{set_packed_threshold, Element};
-pub use notify::{messages as keyspace_messages, Classes, INVALID_CLASSES};
+pub use notify::{messages as keyspace_messages, Classes, Invalidation, INVALID_CLASSES};
 pub(crate) use rdb::{BadHeader, Corrupt};
 pub use sort::SortSource;
 pub use sorted_set::{

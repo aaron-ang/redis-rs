@@ -8,7 +8,7 @@ use std::{fs, io, path::Path, rc::Rc};
 use anyhow::{ensure, Result};
 
 use super::db::{ExpiryMode, ListEffects, Live, Shared, Snapshot, Store};
-use super::notify::Sink;
+use super::notify::{Invalidation, Sink, TrackingSink};
 use super::rdb;
 
 /// The number of databases Redis has by default (its `databases` config).
@@ -88,6 +88,7 @@ impl Databases {
                 }
             }
             self.replace(loaded)?;
+            self.signal_replaced();
         }
         Ok(())
     }
@@ -138,13 +139,15 @@ impl Databases {
     /// then unchanged.
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let stream_db = self.replace_from_rdb(rdb)?;
+        self.signal_replaced();
         self.serve_blocked_lists();
         Ok(stream_db)
     }
 
     /// [`Databases::load_rdb`], but the readers blocked on keys it loads
     /// are only signalled, for the caller to serve once its command, or
-    /// the whole transaction, has run, as `DEBUG LOADAOF` does.
+    /// the whole transaction, has run, as `DEBUG LOADAOF` does. Nor is
+    /// the replacement signalled as a flush: `DEBUG LOADAOF` flushed first.
     ///
     /// # Errors
     /// As [`Databases::load_rdb`].
@@ -217,6 +220,12 @@ impl Databases {
             db.replace_entries(loaded.remove(&db.index()).unwrap_or_default());
         }
         Ok(())
+    }
+
+    /// Signal a replacement as a flush, as Redis empties the data before
+    /// it loads, and signals that.
+    fn signal_replaced(&self) {
+        self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
     /// Every database as it is now, as a leader sends on a full resync
@@ -332,12 +341,10 @@ impl Databases {
     pub fn flush(&self, lazy: bool) {
         self.forget_replica_keys();
         for db in self.iter() {
-            if lazy {
-                db.flush_async();
-            } else {
-                db.flush();
-            }
+            db.empty_and_free(lazy);
         }
+        // Once, as Redis signals one flush for all of them.
+        self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
     /// `SWAPDB`: swap the keys of databases `a` and `b` (see
@@ -352,6 +359,11 @@ impl Databases {
     /// classes turned on.
     pub fn set_notify_sink(&self, sink: Sink) {
         self.shared.notifier.set_sink(sink);
+    }
+
+    /// Tell `sink` of each change to the keys clients may cache.
+    pub fn set_tracking_sink(&self, sink: TrackingSink) {
+        self.shared.notifier.set_tracking_sink(sink);
     }
 
     /// How many keys expired and were dropped, lazily or by the active

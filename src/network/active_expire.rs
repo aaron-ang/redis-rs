@@ -381,6 +381,8 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
         loop {
             tokio::time::sleep(config.active_expire.period()).await;
             run(&config, Cycle::Slow);
+            // So `BCAST` clients hear of the keys that expired.
+            config.tracker.before_sleep();
         }
     })
     .abort_handle()

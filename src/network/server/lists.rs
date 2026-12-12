@@ -16,9 +16,7 @@ use crate::network::args::{arg_key, arg_str, integer_arg, Args};
 use crate::network::resp::Value;
 use crate::types::RedisError;
 
-use super::{
-    lpop_frame, queued_output, unless_closed, Call, Response, Server, StoreCommands, Waiter,
-};
+use super::{lpop_frame, unless_closed, Call, Response, Server, StoreCommands, Waiter};
 
 impl Server {
     /// Run a command of Redis' `list` group.
@@ -112,7 +110,7 @@ impl Server {
         // Dropping the wait before it takes its element puts the element
         // back for other clients. A RESP3 subscriber gets its messages
         // while it waits, as Redis sends them.
-        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+        let output = self.output.as_ref();
         let popped = unless_closed(
             &mut self.conn,
             &mut self.hung_up,

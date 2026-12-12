@@ -1136,6 +1136,30 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["tracking-table-max-keys"],
+        flag: Some(&Flag {
+            help: Some(
+                "Most keys `CLIENT TRACKING` remembers clients reading before it \
+                invalidates some to make room, or 0 for no limit",
+            ),
+            default: None,
+            parser: || value_parser!(u64).range(0..=i64::MAX.unsigned_abs()),
+            apply: |config, max| config.tracker.set_max_keys(max),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.tracker.max_keys().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i64::MAX,
+                apply: |config, max| {
+                    config
+                        .tracker
+                        .set_max_keys(u64::try_from(max).unwrap_or_default());
+                },
+            },
+        }),
+    },
+    ConfigOption {
         names: &["repl-ping-replica-period", "repl-ping-slave-period"],
         flag: Some(&Flag {
             help: Some(
@@ -2121,6 +2145,7 @@ mod tests {
             ),
             ("client-query-buffer-limit", "3M", "3000000"),
             ("repl-diskless-load", "SWAPDB", "swapdb"),
+            ("tracking-table-max-keys", "5", "5"),
             ("repl-ping-replica-period", "7", "7"),
             ("repl-timeout", "33", "33"),
             // Less than 16 KiB counts as 16 KiB.
