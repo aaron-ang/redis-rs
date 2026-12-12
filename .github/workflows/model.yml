@@ -1,0 +1,39 @@
+name: Model check
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+# Nightly and manual runs queue apart, so a manual dispatch cannot replace
+# a nightly run waiting to start.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deep:
+    name: deep Stateright checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Deeper than the tests' defaults. Each search holds every state it
+      # has seen, so each depth is the deepest whose search fits a 4 GB
+      # budget, with the tests run one at a time. deep_failover's state
+      # space ends well before depth 50, so it is searched in full.
+      MODEL_DEPTH_DEEP_FAILOVER: 50
+      MODEL_DEPTH_DEEP_FAILOVER_ABORT: 15
+      MODEL_DEPTH_DEEP_REPLICAOF: 15
+      MODEL_DEPTH_DEEP_LOSSY: 15
+      MODEL_DEPTH_DEEP_MIXED: 24
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --test model_replication -- --ignored --test-threads=1 --nocapture
