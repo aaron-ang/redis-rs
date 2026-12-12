@@ -371,6 +371,15 @@ impl From<TcpStream> for Client {
     }
 }
 
+impl From<tokio_rustls::client::TlsStream<TcpStream>> for Client {
+    fn from(stream: tokio_rustls::client::TlsStream<TcpStream>) -> Self {
+        Self {
+            stream: Socket::Tls(Box::new(stream)),
+            buf: Vec::new(),
+        }
+    }
+}
+
 impl From<UnixStream> for Client {
     fn from(stream: UnixStream) -> Self {
         Self {
@@ -400,13 +409,15 @@ impl Client {
     }
 
     pub async fn raw_write(&mut self, bytes: &[u8]) {
-        self.stream.write_all(bytes).await.unwrap();
+        self.try_raw_write(bytes).await.unwrap();
     }
 
     /// Write `bytes`, returning the failure if the server closes the
     /// connection before it has read them all.
     pub async fn try_raw_write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.stream.write_all(bytes).await
+        self.stream.write_all(bytes).await?;
+        // What a TLS stream holds of them.
+        self.stream.flush().await
     }
 
     /// Close the sending side, so the server reads end of input, while
@@ -421,6 +432,7 @@ impl Client {
         match &self.stream {
             Socket::Tcp(stream) => stream.peer_addr().unwrap().port(),
             Socket::Unix(_) => panic!("a Unix socket has no port"),
+            Socket::Tls(stream) => stream.get_ref().0.peer_addr().unwrap().port(),
         }
     }
 
@@ -537,6 +549,7 @@ impl Client {
             match &self.stream {
                 Socket::Tcp(stream) => stream.try_read_buf(&mut self.buf),
                 Socket::Unix(stream) => stream.try_read_buf(&mut self.buf),
+                Socket::Tls(_) => panic!("a TLS stream is read only by waiting"),
             }
         } else {
             Ok(self.buf.len())
@@ -561,6 +574,37 @@ impl Client {
     pub async fn finish(mut self) {
         self.send(&["ECHO", "end-of-test"]).await;
         self.expect_raw("$11\r\nend-of-test\r\n").await;
+    }
+
+    /// Up to `n` bytes: fewer if the connection closes or fails first,
+    /// or `wait` passes.
+    pub async fn read_up_to(&mut self, n: usize, wait: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + wait;
+        while self.buf.len() < n {
+            self.buf.reserve(n - self.buf.len());
+            match timeout_at(deadline, self.stream.read_buf(&mut self.buf)).await {
+                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(_)) => {}
+            }
+        }
+        let end = self.buf.len().min(n);
+        self.buf.drain(..end).collect()
+    }
+
+    /// The certificate the server showed, for a TLS client.
+    pub fn tls_peer_certificate(&self) -> Vec<u8> {
+        match &self.stream {
+            Socket::Tls(stream) => stream.get_ref().1.peer_certificates().unwrap()[0].to_vec(),
+            _ => panic!("not a TLS client"),
+        }
+    }
+
+    /// The TLS version agreed on, for a TLS client.
+    pub fn tls_version(&self) -> rustls::ProtocolVersion {
+        match &self.stream {
+            Socket::Tls(stream) => stream.get_ref().1.protocol_version().unwrap(),
+            _ => panic!("not a TLS client"),
+        }
     }
 
     /// Read until the server closes the connection, failing after 10
@@ -597,6 +641,7 @@ impl Client {
 enum Socket {
     Tcp(TcpStream),
     Unix(UnixStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for Socket {
@@ -608,6 +653,7 @@ impl AsyncRead for Socket {
         match self.get_mut() {
             Socket::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Socket::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            Socket::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -621,6 +667,7 @@ impl AsyncWrite for Socket {
         match self.get_mut() {
             Socket::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Socket::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            Socket::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -628,6 +675,7 @@ impl AsyncWrite for Socket {
         match self.get_mut() {
             Socket::Tcp(s) => Pin::new(s).poll_flush(cx),
             Socket::Unix(s) => Pin::new(s).poll_flush(cx),
+            Socket::Tls(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -635,6 +683,7 @@ impl AsyncWrite for Socket {
         match self.get_mut() {
             Socket::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Socket::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            Socket::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }

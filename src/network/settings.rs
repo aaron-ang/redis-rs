@@ -8,7 +8,9 @@ use crate::config::options::{lookup, settings, Set, Setting};
 use crate::config::{parse_save_rules, Config, SaveRule};
 use crate::data::{string2ll, Classes, INVALID_CLASSES};
 use crate::network::resp::Value;
-use crate::network::{parse_output_limits, ClientClass, OutputLimit, ShutdownFlags};
+use crate::network::{
+    parse_output_limits, AuthClients, ClientClass, OutputLimit, ShutdownFlags, TlsField, TlsValue,
+};
 use crate::pattern::string_match;
 use crate::types::quotable;
 
@@ -26,6 +28,7 @@ enum Checked {
     Classes(Classes, fn(&Config, Classes)),
     ShutdownFlags(ShutdownFlags, fn(&Config, ShutdownFlags)),
     Applied(Box<Checked>, fn(&Config) -> Result<(), &'static str>),
+    Tls(TlsField, TlsValue),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -220,6 +223,7 @@ impl Checked {
             Checked::Classes(classes, apply) => apply(config, *classes),
             Checked::ShutdownFlags(flags, apply) => apply(config, *flags),
             Checked::Applied(value, _) => value.set(config),
+            Checked::Tls(field, value) => config.tls.store(*field, value),
         }
     }
 
@@ -301,18 +305,7 @@ fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) ->
                 .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
             Checked::Unsigned(bytes, apply)
         }
-        Set::Enum { values, apply } => {
-            let Some(i) = values
-                .iter()
-                .position(|name| value.eq_ignore_ascii_case(name.as_bytes()))
-            else {
-                bail!(fail(format!(
-                    "argument(s) must be one of the following: {}",
-                    values.join(", ")
-                )));
-            };
-            Checked::Enum(i, apply)
-        }
+        Set::Enum { values, apply } => Checked::Enum(one_of(values, value).map_err(fail)?, apply),
         Set::OutputLimits => Checked::OutputLimits(
             parse_output_limits(&split_at_spaces(value))
                 .map_err(|reason| fail(reason.to_owned()))?,
@@ -331,8 +324,51 @@ fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) ->
                 .map_err(|reason| fail(reason.to_owned()))?,
             apply,
         ),
+        Set::Tls(field) => Checked::Tls(
+            field,
+            match field {
+                TlsField::Port => {
+                    let n = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(string2ll)
+                        .ok_or_else(|| {
+                            fail("argument couldn't be parsed into an integer".to_owned())
+                        })?;
+                    let port = within(n, 0, u16::MAX.into()).map_err(fail)?;
+                    TlsValue::Port(u16::try_from(port).unwrap_or_default())
+                }
+                TlsField::AuthClients => TlsValue::AuthClients(AuthClients::from_index(
+                    one_of(&AuthClients::NAMES, value).map_err(fail)?,
+                )),
+                // As Redis keeps an empty one as none. A name that is not
+                // UTF-8 is refused, where Redis takes any bytes, rather
+                // than changed into one that names another file.
+                _ => TlsValue::Text(if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        String::from_utf8(value.to_vec())
+                            .map_err(|_| fail("argument must be valid UTF-8".to_owned()))?,
+                    )
+                }),
+            },
+        ),
         Set::Refused(_) => unreachable!("refused above"),
     })
+}
+
+/// The index of `value` in `values`, in any case, or Redis' reason it is
+/// none of them.
+fn one_of(values: &[&str], value: &[u8]) -> Result<usize, String> {
+    values
+        .iter()
+        .position(|name| value.eq_ignore_ascii_case(name.as_bytes()))
+        .ok_or_else(|| {
+            format!(
+                "argument(s) must be one of the following: {}",
+                values.join(", ")
+            )
+        })
 }
 
 /// `n`, if it is in `min..=max`, or Redis' reason it is not.
@@ -534,7 +570,14 @@ mod tests {
                 Set::UnsignedMemory(_) => vec![u64::MAX.to_string(), "0".to_owned()],
                 // Only the value it has: turning the AOF on needs a server's
                 // runtime and directory, which the integration tests have.
-                Set::Toggle(_) => vec![(setting.get)(&config)],
+                // `tls-port` too, whose context needs files.
+                Set::Toggle(_) | Set::Tls(TlsField::Port) => vec![(setting.get)(&config)],
+                // Any file or list while TLS is off, which only the
+                // integration tests turn on.
+                Set::Tls(TlsField::AuthClients) => {
+                    AuthClients::NAMES.iter().map(|&v| v.to_owned()).collect()
+                }
+                Set::Tls(_) => vec!["x".to_owned(), String::new()],
                 Set::Enum { values, .. } => values.iter().map(|&v| v.to_owned()).collect(),
                 Set::OutputLimits => vec![
                     "normal 1 2 3 slave 4 5 6 pubsub 7 8 9".to_owned(),

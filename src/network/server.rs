@@ -15,6 +15,7 @@ use tokio::{
     net::{TcpListener, UnixStream},
     time::{Duration, Instant},
 };
+use tokio_rustls::TlsStream;
 
 use crate::commands::{CommandSpec, Family};
 use crate::config::Config;
@@ -307,11 +308,11 @@ impl Drop for AbortOnDrop {
 pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize) -> Result<()> {
     // What `CONFIG GET io-threads` and `INFO` report.
     config.io_threads = io_threads;
-    let threads = if io_threads > 1 {
+    let threads = Rc::new(if io_threads > 1 {
         Some(IoThreads::start(io_threads - 1)?)
     } else {
         None
-    };
+    });
     // The AOF reaches the offsets of the stream, for `WAITAOF` and `FACK`.
     // Set before any task runs, so no write goes untracked.
     if let Some(aof) = config.aof.writer() {
@@ -402,9 +403,12 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
     );
     // Bound before the first client is accepted, as Redis listens on
-    // every socket before it serves any.
+    // every socket before it serves any, TLS before the Unix socket, so a
+    // TLS that does not start leaves no socket file behind.
+    config.tls.start()?;
     let unix = UnixSocket::bind(&config)?;
     let shutdown = Rc::clone(&config.shutdown);
+    let tls = Rc::clone(&config.tls);
     loop {
         let (stream, peer): (Stream, Peer) = tokio::select! {
             accepted = listener.accept() => {
@@ -423,6 +427,60 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
                 }
                 (stream.into(), peer)
+            }
+            accepted = tls.accept() => {
+                // As Redis, which logs a failed accept and goes on.
+                let (stream, addr) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        eprintln!("Accepting client connection: {e}");
+                        continue;
+                    }
+                };
+                let peer = Peer {
+                    addr: addr.to_string(),
+                    laddr: stream
+                        .local_addr()
+                        .map_or_else(|_| String::new(), |a| a.to_string()),
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
+                    unix: false,
+                };
+                if let Err(e) = stream.set_nodelay(true) {
+                    eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
+                }
+                let Some(acceptor) = tls.acceptor() else {
+                    continue;
+                };
+                // In its own task, so a slow client holds up no other, and
+                // within a deadline, so one that stalls holds no socket. A
+                // shutdown ends it, so no client is served once the server
+                // has stopped.
+                let (config, threads) = (config.clone(), Rc::clone(&threads));
+                let deadline = tls.handshake_timeout();
+                tokio::task::spawn_local(async move {
+                    let handshake = tokio::time::timeout(deadline, acceptor.accept(stream.into()));
+                    let shutdown = Rc::clone(&config.shutdown);
+                    let handshake = tokio::select! {
+                        // A shutdown first, should both be ready at once.
+                        biased;
+                        () = shutdown.exited() => return,
+                        handshake = handshake => handshake,
+                    };
+                    let failure = match handshake {
+                        Ok(Ok(stream)) => {
+                            let stream = TlsStream::from(stream).into();
+                            serve_client(&config, threads.as_ref().as_ref(), stream, peer);
+                            return;
+                        }
+                        Ok(Err(e)) => e.to_string(),
+                        Err(_) => "the handshake timed out".to_owned(),
+                    };
+                    eprintln!(
+                        "Error accepting a client connection: {failure} (addr={} laddr={})",
+                        peer.addr, peer.laddr
+                    );
+                });
+                continue;
             }
             accepted = accept_unix(unix.as_ref()) => {
                 // As Redis, which logs a failed accept and goes on.
@@ -451,37 +509,44 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 if let Some(unix) = &unix {
                     unix.remove();
                 }
+                tls.close();
                 return Ok(());
             }
         };
-        let addr = &peer.addr;
-        println!("Accepted new connection from {addr}");
-        // As Redis' `clientSetDefaultAuth`: a client starts authenticated
-        // if the default user needs no password and is on. Set before the
-        // socket is read, which an I/O thread may start at once.
-        let authenticated = !config.acl.auth_required();
-        let state = Arc::new(ClientState::new(authenticated));
-        let conn = match &threads {
-            Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
-                Ok(conn) => conn,
-                Err(e) => {
-                    eprintln!("Dropping connection from {addr}: {e:?}");
-                    continue;
-                }
-            },
-            None => ClientConn::Direct(Box::new(Connection::with_limits(
-                stream,
-                Arc::clone(&config.live),
-                state,
-            ))),
-        };
-        let config = config.clone();
-        tokio::task::spawn_local(async move {
-            if let Err(e) = Server::new(config, conn, peer).handle_conn().await {
-                eprintln!("Error handling connection: {e:?}");
-            }
-        });
+        serve_client(&config, threads.as_ref().as_ref(), stream, peer);
     }
+}
+
+/// Serve a client just accepted, on an I/O thread if there are some, in
+/// a task of its own.
+fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, peer: Peer) {
+    let addr = &peer.addr;
+    println!("Accepted new connection from {addr}");
+    // As Redis' `clientSetDefaultAuth`: a client starts authenticated
+    // if the default user needs no password and is on. Set before the
+    // socket is read, which an I/O thread may start at once.
+    let authenticated = !config.acl.auth_required();
+    let state = Arc::new(ClientState::new(authenticated));
+    let conn = match threads {
+        Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("Dropping connection from {addr}: {e:?}");
+                return;
+            }
+        },
+        None => ClientConn::Direct(Box::new(Connection::with_limits(
+            stream,
+            Arc::clone(&config.live),
+            state,
+        ))),
+    };
+    let config = config.clone();
+    tokio::task::spawn_local(async move {
+        if let Err(e) = Server::new(config, conn, peer).handle_conn().await {
+            eprintln!("Error handling connection: {e:?}");
+        }
+    });
 }
 
 /// The next client on the Unix socket, if there is one; otherwise never.

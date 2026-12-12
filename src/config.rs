@@ -10,6 +10,7 @@ use crate::data::Databases;
 use crate::network::{
     ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency,
     Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
+    Tls,
 };
 
 pub use live::{parse_save_rules, save_rules_text, DisklessLoad, Live, SaveRule};
@@ -148,6 +149,9 @@ pub struct Config {
     /// `maxmemory` and eviction, apart from the policy, which the
     /// databases keep.
     pub maxmemory: Rc<Maxmemory>,
+    /// The `tls-*` settings, the context they built, and the listener on
+    /// `tls-port`.
+    pub tls: Rc<Tls>,
 }
 
 impl Config {
@@ -205,6 +209,7 @@ impl Config {
             started: Instant::now(),
             run_id: crate::network::random_hex_id().into(),
             maxmemory: Rc::default(),
+            tls: Rc::default(),
         }
     }
 
