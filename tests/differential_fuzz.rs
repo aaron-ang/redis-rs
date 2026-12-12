@@ -32,7 +32,7 @@
 //!   shrink and report before failing (default 1).
 //! - `REDIS_RS_FUZZ_KNOWN_GAPS=1`: also generate the options redis-rs is
 //!   known to lack (see [`known_gaps`]), which otherwise hide other
-//!   mismatches in the same commands.
+//!   mismatches in the same commands. There are none at present.
 //!
 //! Hashes and sets are not generated at all: redis-rs does not implement
 //! them yet (#10).
@@ -747,9 +747,9 @@ const UNIX_SECONDS: &[&str] = &["1", FUTURE_SECONDS];
 const UNIX_MILLIS: &[&str] = &["1", "4000000000000"];
 const DBS: &[&str] = &["0", "1", "2"];
 
-/// Whether to generate options that redis-rs does not implement yet:
-///
-/// - `ZRANK` with `WITHSCORE`, an arity error.
+/// Whether to generate options that redis-rs does not implement yet. There
+/// are none at present: a new one is generated only when this holds, until
+/// redis-rs implements it.
 fn known_gaps() -> bool {
     static GAPS: OnceLock<bool> = OnceLock::new();
     *GAPS.get_or_init(|| std::env::var_os("REDIS_RS_FUZZ_KNOWN_GAPS").is_some_and(|v| v == "1"))
@@ -1051,7 +1051,7 @@ fn zset_command(rng: &mut Rng) -> Vec<String> {
         }
         7 => {
             let mut c = vec!["ZRANK".into(), k, rng.pick(MEMBERS).into()];
-            if known_gaps() && rng.chance(30) {
+            if rng.chance(30) {
                 c.push("WITHSCORE".into());
             }
             c

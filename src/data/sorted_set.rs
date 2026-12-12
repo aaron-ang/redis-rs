@@ -676,11 +676,17 @@ impl SortedSetRecord {
     }
 
     pub fn rank(&self, member: &[u8]) -> Option<i64> {
+        self.rank_with_score(member).map(|(rank, _)| rank)
+    }
+
+    /// The rank of `member` in score order and its score, as Redis'
+    /// `zsetRank` gives them for `ZRANK ... WITHSCORE`.
+    pub fn rank_with_score(&self, member: &[u8]) -> Option<(i64, f64)> {
         let score = *self.by_member.get(member)?;
         let rank = self
             .by_score
             .count_below(|e| (e.score, &*e.member) < (score, member));
-        i64::try_from(rank).ok()
+        Some((i64::try_from(rank).ok()?, score.into_inner()))
     }
 
     pub fn score(&self, member: &[u8]) -> Option<f64> {
@@ -801,16 +807,19 @@ impl Store {
         Ok(sorted_set.query(query))
     }
 
+    /// The rank of `member` in the sorted set at `key`, in score order,
+    /// and its score.
+    ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrank(&self, key: &[u8], member: &[u8]) -> Result<Option<i64>> {
+    pub fn zrank(&self, key: &[u8], member: &[u8]) -> Result<Option<(i64, f64)>> {
         let Some(entry) = self.read(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
-        Ok(sorted_set.rank(member))
+        Ok(sorted_set.rank_with_score(member))
     }
 
     /// # Errors
@@ -1100,6 +1109,10 @@ mod tests {
                     Some(i64::try_from(rank).unwrap())
                 );
                 assert_eq!(set.score(member.as_bytes()), model.1.get(member).copied());
+                assert_eq!(
+                    set.rank_with_score(member.as_bytes()),
+                    Some((i64::try_from(rank).unwrap(), model.1[member],))
+                );
             }
             assert_eq!(set.rank(b"absent"), None);
             let len = i64::try_from(ordered.len()).unwrap();

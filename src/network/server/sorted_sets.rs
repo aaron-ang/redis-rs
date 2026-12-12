@@ -85,13 +85,27 @@ impl Server {
         Ok(Value::Array(reply))
     }
 
-    // ZRANK key member
+    // ZRANK key member [WITHSCORE]
+    //
+    // As Redis' `zrankGenericCommand`: the arity is checked before the
+    // option, and the option before the key.
     fn handle_zrank(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(2)?;
-        match self.store().zrank(args.key(0)?, &args[1])? {
-            Some(rank) => Ok(Value::Integer(rank)),
-            None => Ok(Value::Null),
+        if !(2..=3).contains(&args.len()) {
+            bail!(RedisError::InvalidArgument);
         }
+        let withscore = match args.get(2) {
+            None => false,
+            Some(option) if is_option(option, b"WITHSCORE") => true,
+            Some(_) => bail!(RedisError::SyntaxError),
+        };
+        Ok(match self.store().zrank(args.key(0)?, &args[1])? {
+            Some((rank, score)) if withscore => {
+                Value::Array(vec![Value::Integer(rank), Value::Double(d2string(score))])
+            }
+            Some((rank, _)) => Value::Integer(rank),
+            None if withscore => Value::NullArray,
+            None => Value::Null,
+        })
     }
 
     // ZSCORE key member
