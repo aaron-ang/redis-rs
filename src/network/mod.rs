@@ -36,6 +36,7 @@ pub use io_threads::command_runtime;
 pub use latency::Latency;
 pub use persistence::{Persistence, Shutdown};
 pub use pubsub::PubSub;
+pub use replication::decide as replication_decide;
 pub use replication::{ReplicaType, ReplicationHub};
 pub use request::Request;
 pub use rewrite::Rewrites;
