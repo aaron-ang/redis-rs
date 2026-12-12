@@ -158,6 +158,86 @@ async fn scores_and_coordinates_are_doubles() {
     check(&mut c, &["INCRBYFLOAT", "f", "1"], "$3\r\n2.5\r\n").await;
 }
 
+/// `ZRANK ... WITHSCORE` adds the member's score, a bulk string in RESP2
+/// and a double in RESP3, and gives a null array for a member or key that
+/// is missing, as Redis 8.12. Its option is checked before the key, its
+/// arity before its option.
+#[tokio::test]
+async fn zrank_withscore_adds_the_score() {
+    const ARITY: &str = "-ERR wrong number of arguments for 'zrank' command\r\n";
+    const SYNTAX: &str = "-ERR syntax error\r\n";
+    const WRONG_TYPE: &str =
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    let port = common::start_server(None);
+    for resp3 in [false, true] {
+        let mut c = if resp3 {
+            self::resp3(port).await
+        } else {
+            Client::connect(port).await
+        };
+        let null = if resp3 { "_\r\n" } else { "$-1\r\n" };
+        let null_array = if resp3 { "_\r\n" } else { "*-1\r\n" };
+        let ranked = |rank: u8, score: &str| {
+            let score = if resp3 {
+                format!(",{score}\r\n")
+            } else {
+                format!("${}\r\n{score}\r\n", score.len())
+            };
+            format!("*2\r\n:{rank}\r\n{score}")
+        };
+        check(&mut c, &["FLUSHALL"], "+OK\r\n").await;
+        check(
+            &mut c,
+            &[
+                "ZADD", "z", "1.5", "a", "2", "b", "3e-5", "c", "0.1", "d", "inf", "e", "-inf",
+                "f", "-0", "g", "1e300", "h",
+            ],
+            ":8\r\n",
+        )
+        .await;
+        check(&mut c, &["SET", "s", "x"], "+OK\r\n").await;
+        check(&mut c, &["ZRANK", "z", "a"], ":4\r\n").await;
+        for (member, option, rank, score) in [
+            ("a", "WITHSCORE", 4, "1.5"),
+            ("b", "withscore", 5, "2"),
+            ("c", "WithScore", 2, "0.00003"),
+            ("d", "WITHSCORE", 3, "0.1"),
+            ("e", "WITHSCORE", 7, "inf"),
+            ("f", "WITHSCORE", 0, "-inf"),
+            ("g", "WITHSCORE", 1, "0"),
+            ("h", "WITHSCORE", 6, "1e+300"),
+            // As Redis' `strcasecmp`, which stops at a NUL byte.
+            ("a", "WITHSCORE\0x", 4, "1.5"),
+            ("a", "withscore\0", 4, "1.5"),
+        ] {
+            check(
+                &mut c,
+                &["ZRANK", "z", member, option],
+                &ranked(rank, score),
+            )
+            .await;
+        }
+        for (parts, reply) in [
+            (&["ZRANK", "z", "nope", "WITHSCORE"][..], null_array),
+            (&["ZRANK", "z", "nope"], null),
+            (&["ZRANK", "nokey", "a", "WITHSCORE"], null_array),
+            (&["ZRANK", "nokey", "a"], null),
+            (&["ZRANK", "z", "a", "WITHSCORES"], SYNTAX),
+            (&["ZRANK", "z", "a", "foo"], SYNTAX),
+            (&["ZRANK", "z", "a", "WITHSCOR\0E"], SYNTAX),
+            (&["ZRANK", "z", "a", "WITHSCORE", "x"], ARITY),
+            (&["ZRANK", "z"], ARITY),
+            (&["ZRANK"], ARITY),
+            (&["ZRANK", "s", "a", "WITHSCORE"], WRONG_TYPE),
+            (&["ZRANK", "s", "a", "foo"], SYNTAX),
+            (&["ZRANK", "nokey", "a", "foo"], SYNTAX),
+            (&["ZRANK", "s", "a", "WITHSCORE", "x"], ARITY),
+        ] {
+            check(&mut c, parts, reply).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn maps_and_sets() {
     let port = common::start_server(None);
