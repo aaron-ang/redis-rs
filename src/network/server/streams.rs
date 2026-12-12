@@ -168,7 +168,7 @@ impl Server {
         let streams: Vec<(&[u8], &str)> = stream_keys
             .iter()
             .zip(start_ids)
-            .map(|(key, id)| Ok((arg_key(key)?, arg_str(id)?)))
+            .map(|(key, id)| Ok((arg_key(key), arg_str(id)?)))
             .collect::<Result<_>>()?;
 
         let dbs = Rc::clone(&self.config.dbs);

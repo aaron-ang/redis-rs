@@ -189,9 +189,9 @@ impl Server {
         } else if is("loadaof") {
             self.debug_loadaof()?
         } else if is("object") && words == 3 {
-            debug_object(store, arg_key(&args[1])?)?
+            debug_object(store, arg_key(&args[1]))?
         } else if is("listpack") && words == 3 {
-            let key = arg_key(&args[1])?;
+            let key = arg_key(&args[1]);
             match store.object_encoding(key) {
                 None => bail!("ERR no such key"),
                 Some("listpack") => {
@@ -201,7 +201,7 @@ impl Server {
                 Some(_) => bail!("ERR Not a listpack encoded object."),
             }
         } else if is("quicklist") && (words == 3 || words == 4) {
-            let key = arg_key(&args[1])?;
+            let key = arg_key(&args[1]);
             match store.object_encoding(key) {
                 None => bail!("ERR no such key"),
                 Some("quicklist") => {

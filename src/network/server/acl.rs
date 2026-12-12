@@ -168,7 +168,7 @@ impl Server {
         if self.in_exec {
             return Some(anyhow!(acl::exec_denial_message(denial.reason)));
         }
-        let message = acl::denial_message(denial, &name, spec.name, object, false);
+        let message = acl::denial_message(denial, &name, spec.name);
         Some(anyhow!("NOPERM {message}"))
     }
 
@@ -505,9 +505,7 @@ impl Server {
                     Reason::Command => &[][..],
                     Reason::Key | Reason::Channel => &words[denial.pos][..],
                 };
-                Value::Bulk(acl::denial_message(
-                    denial, &user.name, spec.name, object, true,
-                ))
+                Value::BufBulk(acl::dryrun_message(denial, &user.name, spec.name, object))
             }
         })
     }
