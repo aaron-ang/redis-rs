@@ -5,14 +5,18 @@
 
 use std::sync::Arc;
 
+use anyhow::{bail, Result};
 use ordered_float::OrderedFloat;
 
 use super::{
+    db::{self, Store, Value},
     list::{listpack_entry_size, LISTPACK_OVERHEAD},
     rank_tree::RankTree,
     shard_map::ShardMap,
 };
 use crate::fpconv::d2string;
+use crate::geo::{decode, get_distance};
+use crate::types::RedisError;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Entry {
@@ -291,9 +295,216 @@ impl SortedSetRecord {
     }
 }
 
+impl Store {
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zadd(&self, key: &str, members: &[(f64, &str)]) -> Result<i64> {
+        Ok(self.zadd_with(key, members, ZAddRules::default())?.added)
+    }
+
+    /// `ZADD` with its options. Under XX, a missing key stays missing.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value,
+    /// `NanScore` if INCR would make a score NaN, and an error for INCR
+    /// with more than one member.
+    pub fn zadd_with(
+        &self,
+        key: &str,
+        members: &[(f64, &str)],
+        rules: ZAddRules,
+    ) -> Result<ZAdded> {
+        // Checked before any change: then only a NaN from INCR fails
+        // midway, and with one member that failure changes nothing.
+        if rules.incr && members.len() > 1 {
+            bail!("ERR INCR option supports a single increment-element pair")
+        }
+        if members.iter().any(|(score, _)| score.is_nan()) {
+            bail!(RedisError::NanScore)
+        }
+        // Nothing to add must not leave an empty set behind.
+        if members.is_empty() {
+            return Ok(ZAdded::default());
+        }
+        // One lookup for every member, so the key cannot expire midway.
+        let add = |s: &mut SortedSetRecord| {
+            s.before_zadd(members.len(), members[0].1.len());
+            let mut done = ZAdded::default();
+            for &(score, member) in members {
+                match s.add_with(member, score, rules) {
+                    Ok(ZAddOutcome::Skipped) => {}
+                    Ok(ZAddOutcome::Added(score)) => {
+                        done.added += 1;
+                        done.score = Some(score);
+                    }
+                    Ok(ZAddOutcome::Updated(score)) => {
+                        done.updated += 1;
+                        done.score = Some(score);
+                    }
+                    Ok(ZAddOutcome::Kept(score)) => done.score = Some(score),
+                    Err(NanScore) => bail!(RedisError::NanScore),
+                }
+            }
+            let changed = done.added + done.updated > 0;
+            Ok((done, changed))
+        };
+        let done = if rules.only == ZAddOnly::Existing {
+            self.with_value_get_mut(key, add)
+        } else {
+            self.with_value_mut(key, add)
+        };
+        done.inspect(|done| self.dirtied(usize::try_from(done.added + done.updated).unwrap_or(0)))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zcard(&self, key: &str) -> Result<i64> {
+        let Some(entry) = self.live(key) else {
+            return Ok(0);
+        };
+        let Value::SortedSet(sorted_set) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        Ok(sorted_set.len())
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
+        let Some(entry) = self.live(key) else {
+            return Ok(Vec::new());
+        };
+        let Value::SortedSet(sorted_set) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        Ok(sorted_set.range(start, end))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zrank(&self, key: &str, member: &str) -> Result<Option<i64>> {
+        let Some(entry) = self.live(key) else {
+            return Ok(None);
+        };
+        let Value::SortedSet(sorted_set) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        Ok(sorted_set.rank(member))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
+        // Removing nothing must not copy a set that a snapshot shares.
+        if let Some(db::Entry {
+            value: Value::SortedSet(set),
+            ..
+        }) = self.live(key).as_deref()
+        {
+            if members.iter().all(|member| set.score(member).is_none()) {
+                return Ok(0);
+            }
+        }
+        self.with_value_get_mut(key, |s: &mut SortedSetRecord| {
+            let removed = s.remove(members);
+            Ok((removed, removed > 0))
+        })
+        .inspect(|&removed| self.dirtied(usize::try_from(removed).unwrap_or(0)))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zscore(&self, key: &str, member: &str) -> Result<Option<f64>> {
+        let Some(entry) = self.live(key) else {
+            return Ok(None);
+        };
+        let Value::SortedSet(sorted_set) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        Ok(sorted_set.score(member))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn geodist(&self, key: &str, member1: &str, member2: &str) -> Result<Option<f64>> {
+        let (score1, score2) = {
+            let Some(entry) = self.live(key) else {
+                return Ok(None);
+            };
+            let Value::SortedSet(sorted_set) = &entry.value else {
+                bail!(RedisError::WrongType);
+            };
+            (sorted_set.score(member1), sorted_set.score(member2))
+        };
+        match (score1, score2) {
+            (Some(score1), Some(score2)) => {
+                let (lat1, lon1) = decode(score1 as u64);
+                let (lat2, lon2) = decode(score2 as u64);
+                let distance = get_distance(lon1, lat1, lon2, lat2);
+                Ok(Some(distance))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
+        let Some(entry) = self.live(key) else {
+            return Ok(vec![None; members.len()]);
+        };
+        let Value::SortedSet(sorted_set) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        let positions = members
+            .iter()
+            .map(|member| {
+                sorted_set.score(member).map(|score| {
+                    let (latitude, longitude) = decode(score as u64);
+                    (latitude, longitude)
+                })
+            })
+            .collect();
+        Ok(positions)
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn geosearch(
+        &self,
+        key: &str,
+        from_lon: f64,
+        from_lat: f64,
+        radius_m: f64,
+    ) -> Result<Vec<String>> {
+        let Some(entry) = self.live(key) else {
+            return Ok(Vec::new());
+        };
+        let Value::SortedSet(sorted_set) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+
+        let results = sorted_set
+            .entries()
+            .filter_map(|(member, score)| {
+                let (lat, lon) = decode(score as u64);
+                let distance = get_distance(from_lon, from_lat, lon, lat);
+                (distance <= radius_m).then(|| member.to_owned())
+            })
+            .collect();
+
+        Ok(results)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
+
+    use tokio::time::Instant;
 
     use super::*;
 
@@ -477,5 +688,100 @@ mod tests {
             zadd(&mut set, &members);
             assert_eq!(set.encoding(), encoding, "{members:?}");
         }
+    }
+
+    #[test]
+    fn zrem_on_a_missing_key_does_not_create_it() {
+        let store = Store::default();
+        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        assert_eq!(store.type_("z"), "none");
+    }
+
+    #[test]
+    fn a_failed_zadd_changes_nothing() {
+        let store = Store::default();
+        store
+            .zadd("z", &[(1.0, "a"), (f64::INFINITY, "b")])
+            .unwrap();
+        let incr = ZAddRules {
+            incr: true,
+            ..ZAddRules::default()
+        };
+        let err = store
+            .zadd_with("z", &[(1.0, "a"), (f64::NEG_INFINITY, "b")], incr)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ERR INCR option supports a single increment-element pair"
+        );
+        let err = store
+            .zadd_with("z", &[(f64::NEG_INFINITY, "b")], incr)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
+        // A NaN given as a score is refused before the members before it
+        // are added.
+        let err = store.zadd("z", &[(2.0, "a"), (f64::NAN, "b")]).unwrap_err();
+        assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
+        assert_eq!(store.zscore("z", "a").unwrap(), Some(1.0));
+        assert_eq!(store.zscore("z", "b").unwrap(), Some(f64::INFINITY));
+    }
+
+    /// Prints what sorted set commands cost with no snapshot holding the
+    /// set. Run it with
+    /// `cargo test --release --lib -- --ignored --nocapture zset_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn zset_cost() {
+        const N: u32 = 1_000_000;
+        fn time(what: &str, ops: u32, f: impl FnOnce()) {
+            let start = Instant::now();
+            f();
+            eprintln!("{what}: {:?} per call", start.elapsed() / ops);
+        }
+        // Scores in a fixed pseudo-random order, so inserts land all over
+        // the set rather than at one end.
+        let mut seed: u32 = 1;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            f64::from(seed >> 8)
+        };
+        let members: Vec<String> = (0..N).map(|i| format!("member:{i}")).collect();
+        let scores: Vec<f64> = (0..N).map(|_| next()).collect();
+        let store = Store::default();
+        time("ZADD of a new member", N, || {
+            for (member, &score) in members.iter().zip(&scores) {
+                store.zadd("z", &[(score, member)]).unwrap();
+            }
+        });
+        time("ZADD that changes a score", N, || {
+            for member in &members {
+                store.zadd("z", &[(next(), member)]).unwrap();
+            }
+        });
+        time("ZSCORE", N, || {
+            for member in &members {
+                store.zscore("z", member).unwrap();
+            }
+        });
+        time("ZRANK", N, || {
+            for member in &members {
+                store.zrank("z", member).unwrap();
+            }
+        });
+        time("ZRANGE of 100 members", N / 10, || {
+            for _ in 0..N / 10 {
+                store.zrange("z", 0, 99).unwrap();
+            }
+        });
+        time("ZRANGE of 100 members from the middle", N / 10, || {
+            for _ in 0..N / 10 {
+                store.zrange("z", 500_000, 500_099).unwrap();
+            }
+        });
+        time("ZREM until empty", N, || {
+            for member in &members {
+                store.zrem("z", &[member]).unwrap();
+            }
+        });
     }
 }

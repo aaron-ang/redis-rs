@@ -11,6 +11,12 @@ use std::{
     },
 };
 
+use anyhow::{bail, Result};
+
+use crate::types::RedisError;
+
+use super::db::{Store, Value};
+
 /// The most elements a chunk holds. A first write after a snapshot copies
 /// a pointer per chunk and the elements of one chunk, so this balances the
 /// two.
@@ -528,8 +534,98 @@ impl std::fmt::Debug for ListRecord {
     }
 }
 
+impl Store {
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-list value.
+    pub fn rpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
+        let len = self.with_value_mut(key, |list: &mut ListRecord| {
+            list.before_push(elements.iter().copied());
+            for element in elements {
+                list.push_back(element.to_string());
+            }
+            Ok((list.len(), true))
+        })?;
+        self.dirtied(elements.len());
+        self.mark_list_ready(key);
+        Ok(i64::try_from(len).unwrap_or(i64::MAX))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-list value.
+    pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<String>> {
+        self.with_value_get_mut(key, |list: &mut ListRecord| {
+            // The count is the client's, so it must not size the buffer.
+            let count = count.min(list.len());
+            let mut result = Vec::with_capacity(count);
+            for _ in 0..count {
+                if let Some(val) = list.pop_front() {
+                    result.push(val);
+                } else {
+                    break;
+                }
+            }
+            let changed = !result.is_empty();
+            Ok((result, changed))
+        })
+        .inspect(|popped| self.dirtied(popped.len()))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-list value.
+    pub fn lpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
+        let len = self.with_value_mut(key, |list: &mut ListRecord| {
+            list.before_push(elements.iter().copied());
+            for element in elements {
+                list.push_front(element.to_string());
+            }
+            Ok((list.len(), true))
+        })?;
+        self.dirtied(elements.len());
+        self.mark_list_ready(key);
+        Ok(i64::try_from(len).unwrap_or(i64::MAX))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-list value.
+    pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
+        let Some(entry) = self.live(key) else {
+            return Ok(Vec::new());
+        };
+        let Value::List(list) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+
+        let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
+        let start = if start < 0 { len + start } else { start }.max(0);
+        let end = if end < 0 { len + end } else { end }.min(len - 1);
+        if start > end {
+            return Ok(Vec::new());
+        }
+        // Both are now within `0..len`, so the conversions cannot fail.
+        let (start, end) = (
+            usize::try_from(start).unwrap_or_default(),
+            usize::try_from(end).unwrap_or_default(),
+        );
+        Ok(list.range(start, end))
+    }
+
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-list value.
+    pub fn llen(&self, key: &str) -> Result<i64> {
+        let Some(entry) = self.live(key) else {
+            return Ok(0);
+        };
+        let Value::List(list) = &entry.value else {
+            bail!(RedisError::WrongType);
+        };
+        Ok(i64::try_from(list.len()).unwrap_or(i64::MAX))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use tokio::time::Instant;
+
     use super::*;
 
     /// Every chunk but the ends is full, only the first may be empty, and
@@ -709,5 +805,77 @@ mod tests {
         assert_eq!(listpack_entry_size("128"), 3);
         assert_eq!(listpack_entry_size(&"a".repeat(63)), 65);
         assert_eq!(listpack_entry_size(&"a".repeat(64)), 67);
+    }
+
+    #[test]
+    fn lrange_clamps_and_handles_empty_ranges() {
+        let store = Store::default();
+        store.rpush("l", &["a", "b", "c"]).unwrap();
+        let range = |start, end| store.lrange("l", start, end).unwrap();
+        let none: [&str; 0] = [];
+        assert_eq!(range(0, -1), ["a", "b", "c"]);
+        assert_eq!(range(-2, -1), ["b", "c"]);
+        assert_eq!(range(-100, 100), ["a", "b", "c"]);
+        assert_eq!(range(1, 1), ["b"]);
+        assert_eq!(range(2, 1), none);
+        assert_eq!(range(3, 10), none);
+        assert_eq!(range(-1, -2), none);
+        assert_eq!(range(0, -4), none);
+        assert_eq!(store.lrange("missing", 0, -1).unwrap(), none);
+
+        store.lpop("l", 3).unwrap();
+        assert_eq!(range(0, -1), none);
+        assert_eq!(range(0, 0), none);
+    }
+
+    /// Prints what list commands cost with no snapshot holding the list.
+    /// Run it with
+    /// `cargo test --release --lib -- --ignored --nocapture list_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn list_cost() {
+        const N: u32 = 2_000_000;
+        fn time(what: &str, ops: u32, f: impl FnOnce()) {
+            let start = Instant::now();
+            f();
+            eprintln!("{what}: {:?} per call", start.elapsed() / ops);
+        }
+        let store = Store::default();
+        time("RPUSH of one element", N, || {
+            for _ in 0..N {
+                store.rpush("l", &["element"]).unwrap();
+            }
+        });
+        time("LPUSH of one element", N, || {
+            for _ in 0..N {
+                store.lpush("l", &["element"]).unwrap();
+            }
+        });
+        time("LRANGE of 100 elements", N / 10, || {
+            for _ in 0..N / 10 {
+                store.lrange("l", 0, 99).unwrap();
+            }
+        });
+        time("LRANGE of 100 elements from the middle", N / 10, || {
+            for _ in 0..N / 10 {
+                store.lrange("l", 2_000_000, 2_000_099).unwrap();
+            }
+        });
+        time("LPOP until empty", 2 * N, || {
+            for _ in 0..2 * N {
+                store.lpop("l", 1).unwrap();
+            }
+        });
+        // A list whose length is a multiple of any chunk size up to 1024,
+        // so each LPUSH may start a chunk and each LPOP drop it.
+        let items: Vec<String> = (0..1024).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+        store.rpush("l", &refs).unwrap();
+        time("LPUSH then LPOP at a chunk boundary", N, || {
+            for _ in 0..N {
+                store.lpush("l", &["element"]).unwrap();
+                store.lpop("l", 1).unwrap();
+            }
+        });
     }
 }

@@ -3,9 +3,11 @@ pub mod dataset_digest;
 mod db;
 mod dump;
 pub(crate) mod idmp;
+mod keyspace;
 mod lazy_free;
 mod list;
 mod memory;
+mod object;
 mod rank_tree;
 mod rdb;
 mod shard_map;
@@ -16,15 +18,14 @@ mod stream;
 mod string;
 
 pub use databases::{Databases, DEFAULT_DATABASES};
-pub use db::{
-    BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady, Value, XAdded,
-};
+pub use db::{BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady, Value};
 pub use dump::{check_dump, load_dump};
 pub use list::set_packed_threshold;
 pub use sort::SortSource;
 pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
 pub use stream::{
-    parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XReadLimits,
+    parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XAdded,
+    XReadLimits,
 };
 pub(crate) use stream::{string2ll, until_nul};
 pub use string::{Current, Ttl, TOO_LONG};

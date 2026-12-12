@@ -11,7 +11,7 @@ use sha1::{Digest, Sha1};
 
 use crate::fpconv::fpconv_dtoa;
 
-use super::db::{Entry, Value};
+use super::db::{Entry, Store, Value};
 
 /// A SHA1 digest.
 pub type Sha = [u8; 20];
@@ -88,6 +88,40 @@ pub fn hex(digest: &Sha) -> String {
             let _ = write!(out, "{byte:02x}");
             out
         })
+}
+
+impl Store {
+    /// Add this database to a `DEBUG DIGEST` of every database, as Redis'
+    /// `computeDatasetDigest` does: an empty one adds nothing; otherwise
+    /// its index is mixed in, so the same keys in another database differ,
+    /// then the digest of each key and its value is xored in. Keys that
+    /// have expired but are still held count too.
+    pub fn add_to_digest(&self, digest: &mut Sha) {
+        let entries = self.entries.borrow();
+        if entries.len() == 0 {
+            return;
+        }
+        let index = u32::try_from(self.index()).unwrap_or(u32::MAX);
+        mix(digest, &index.to_be_bytes());
+        for (key, entry) in entries.iter() {
+            let mut pair = Sha::default();
+            mix(&mut pair, key.as_bytes());
+            mix_value(&mut pair, entry);
+            xor(digest, &pair);
+        }
+    }
+
+    /// The `DEBUG DIGEST-VALUE` of `key`: the digest of its value alone,
+    /// or all zeros if it is absent. A key that has expired but is still
+    /// held counts, as Redis looks it up without expiring it.
+    #[must_use]
+    pub fn value_digest(&self, key: &str) -> Sha {
+        let mut digest = Sha::default();
+        if let Some(entry) = self.entries.borrow().get(key) {
+            mix_value(&mut digest, entry);
+        }
+        digest
+    }
 }
 
 #[cfg(test)]
