@@ -2562,13 +2562,13 @@ async fn a_getack_inside_a_block_acknowledges_the_fsync_of_the_block_after_it() 
 /// After a stall longer than the replication timeout, a replica reads what
 /// its leader sent meanwhile before it checks the timeout, as a Redis
 /// replica's event loop reads before its cron checks it, so it keeps a
-/// leader that pinged through the stall. The ACK due by then goes out
-/// first, and its send does not end the link either.
+/// leader that pinged through the stall. The ACKs due by then go out
+/// first, and their sends do not end the link either.
 #[tokio::test]
 async fn a_replica_keeps_a_leader_that_pinged_through_a_stall() {
-    // Each stall leaves two or three ACKs due, and each of those ended
-    // the link half the time when the timeout won.
-    const STALLS: usize = 4;
+    // Each stall leaves about three ACKs due, and each of those ended the
+    // link half the time when the timeout won.
+    const STALLS: usize = 3;
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let replica_port = common::start_server_with_config(|config| {
         config.enable_debug_command = ProtectedAction::Yes;
@@ -2602,13 +2602,20 @@ async fn a_replica_keeps_a_leader_that_pinged_through_a_stall() {
             }
         }
     });
+    // Above the 1s minimum, so a loaded machine that holds up the pinger
+    // or the replica for a second outside a stall does not end the link.
     assert_eq!(
-        replica.call(&["CONFIG", "SET", "repl-timeout", "1"]).await,
+        replica.call(&["CONFIG", "SET", "repl-timeout", "2"]).await,
         ok()
     );
     for _ in 0..STALLS {
-        // The whole server stops, its link to the leader too.
-        assert_eq!(replica.call(&["DEBUG", "SLEEP", "2.5"]).await, ok());
+        // The whole server stops, its link to the leader too, for longer
+        // than the timeout. The reply comes after it, so it may take
+        // longer than most on a loaded machine.
+        replica.send(&["DEBUG", "SLEEP", "3"]).await;
+        replica
+            .read_until_within(b"+OK\r\n", Duration::from_secs(30))
+            .await;
         assert_eq!(link_status(&mut replica).await, "master_link_status:up");
     }
     stop.notify_one();
