@@ -8,7 +8,8 @@ use std::time::Duration;
 use common::{array, bulk, err, int, Client};
 use tokio::time::Instant;
 
-const MIB: usize = 1024 * 1024;
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
 
 /// Subscribe a new client to `channel`.
 async fn subscriber(port: u16, channel: &str) -> Client {
@@ -394,17 +395,22 @@ async fn replies_from_before_a_subscription_are_not_held_to_its_limit_at_once() 
     // As Redis 8.12, which marks the client as a subscriber only after
     // the `SUBSCRIBE` replies, and so checks the limit later, against
     // what the client has not read by then. Each reply counts until all
-    // of it is written, so they are small enough for the client to read
-    // the first before that check.
+    // of it is written, so the replies are small enough for the socket to
+    // take the first before that check, even from a client held up from
+    // reading, and just enough of them to pass the hard limit. The
+    // pipeline fits in one read. With I/O threads, replies from that read
+    // reach the socket only after it, so a check at the `SUBSCRIBE` would
+    // close the client; without, the socket takes some as they are made.
     let port = common::start_server(None);
     let mut client = Client::connect(port).await;
-    let value = "x".repeat(7 * MIB / 2);
+    let value = "x".repeat(64 * KIB);
     assert_eq!(client.call(&["SET", "p", &value]).await, common::ok());
-    let mut commands: Vec<&[&str]> = vec![&["GET", "p"]; 10];
+    let reply = format!("${}\r\n{value}\r\n", value.len());
+    let count = 32 * MIB / reply.len() + 1;
+    let mut commands: Vec<&[&str]> = vec![&["GET", "p"]; count];
     commands.push(&["SUBSCRIBE", "a"]);
     client.send_many(&commands).await;
-    let reply = format!("${}\r\n{value}\r\n", value.len());
-    for _ in 0..10 {
+    for _ in 0..count {
         // Compared without printing such a long value.
         assert!(client.read_exact(reply.len()).await == reply.as_bytes());
     }

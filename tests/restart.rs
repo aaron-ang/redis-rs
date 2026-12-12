@@ -33,6 +33,38 @@ async fn start_with(dir: &Path, args: &[&str]) -> (Server, Client) {
     panic!("every port tried was taken before the server could bind it");
 }
 
+/// Accept the replica's link on the stand-in `leader`, and answer its
+/// `PING`. A server started elsewhere, by this test binary or another
+/// process, can be given a port `free_port` found free just before the
+/// leader bound it. Its start-up probe then connects here, and also sends
+/// `PING` first. A link that goes on with anything but the replica's
+/// `REPLCONF` is that probe, and is dropped.
+async fn accept_replica(leader: &TcpListener) -> Client {
+    let ping = encode(&["PING"]);
+    let replconf: &[u8] = b"*3\r\n$8\r\nREPLCONF";
+    loop {
+        let (mut conn, _) = timeout(Duration::from_secs(5), leader.accept())
+            .await
+            .expect("the replica never connected")
+            .unwrap();
+        let replica = async {
+            let mut got = vec![0; ping.len()];
+            conn.read_exact(&mut got).await.ok()?;
+            if got != ping {
+                return None;
+            }
+            conn.write_all(b"+PONG\r\n").await.ok()?;
+            let mut got = vec![0; replconf.len()];
+            conn.read_exact(&mut got).await.ok()?;
+            Some(got == replconf)
+        };
+        // What the replica sends next is read from after these bytes.
+        if let Ok(Some(true)) = timeout(Duration::from_secs(5), replica).await {
+            return Client::from(conn);
+        }
+    }
+}
+
 /// Start the binary in `dir` with neither `--dir` nor `--dbfilename`, and
 /// the AOF off, and connect to it, on another port if one is taken.
 async fn start_with_defaults(dir: &Path) -> (Server, Client) {
@@ -350,14 +382,11 @@ async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> Serve
         &["--replicaof", &replicaof, "--appendfsync", appendfsync],
     )
     .await;
-    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
-        .await
-        .expect("replica never connected")
-        .unwrap();
-    let mut conn = Client::from(conn);
+    let mut conn = accept_replica(&leader).await;
 
-    // The replies to the handshake, which the replica reads in turn.
-    let mut stream = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 0\r\n".to_vec();
+    // The replies to the rest of the handshake, which the replica reads
+    // in turn.
+    let mut stream = b"+OK\r\n+OK\r\n+FULLRESYNC 0123 0\r\n".to_vec();
     stream.extend(format!("${}\r\n", RDB.len()).as_bytes());
     stream.extend(RDB);
     conn.raw_write(&stream).await;
@@ -556,9 +585,9 @@ async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> Server {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let replicaof = format!("127.0.0.1 {}", leader.local_addr().unwrap().port());
     let (server, mut replica) = start_with(dir, &["--replicaof", &replicaof]).await;
-    let handshake = b"+PONG\r\n+OK\r\n+OK\r\n";
+    let handshake = b"+OK\r\n+OK\r\n";
 
-    let mut conn = Client::from(leader.accept().await.unwrap().0);
+    let mut conn = accept_replica(&leader).await;
     let mut stream = handshake.to_vec();
     stream.extend(b"+FULLRESYNC 0123 0\r\n");
     stream.extend(format!("${}\r\n", RDB.len()).as_bytes());
@@ -569,11 +598,7 @@ async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> Server {
     wait_for(&mut replica, "old", "1").await;
     drop(conn);
 
-    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
-        .await
-        .expect("the replica reconnects")
-        .unwrap();
-    let mut conn = Client::from(conn);
+    let mut conn = accept_replica(&leader).await;
     let mut stream = handshake.to_vec();
     stream.extend(resync);
     stream.extend(encode(&["SET", "new", "1"]));
@@ -839,8 +864,8 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let replicaof = format!("127.0.0.1 {}", leader.local_addr().unwrap().port());
     let (server, mut replica) = start_with(dir.path(), &["--replicaof", &replicaof]).await;
-    let mut conn = Client::from(leader.accept().await.unwrap().0);
-    let mut stream = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 0\r\n".to_vec();
+    let mut conn = accept_replica(&leader).await;
+    let mut stream = b"+OK\r\n+OK\r\n+FULLRESYNC 0123 0\r\n".to_vec();
     stream.extend(format!("${}\r\n", RDB.len()).as_bytes());
     stream.extend(RDB);
     conn.raw_write(&stream).await;
