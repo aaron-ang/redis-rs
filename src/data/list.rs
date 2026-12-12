@@ -22,7 +22,11 @@ use super::db::{Store, Value};
 /// two.
 const CHUNK: usize = 128;
 
-type Chunk = VecDeque<String>;
+/// An element, which may be any bytes, as in Redis. Shared, so a copy
+/// for a reply or a snapshot does not copy its bytes.
+pub type Element = Arc<[u8]>;
+
+type Chunk = VecDeque<Element>;
 
 /// The bytes of a listpack Redis' default `list-max-listpack-size` of -2
 /// allows: a list larger than this is a quicklist, and so is each node of
@@ -160,16 +164,16 @@ struct Node {
 }
 
 impl Node {
-    fn packed(element: &str) -> Self {
+    fn packed(element: &[u8]) -> Self {
         Node {
-            bytes: LISTPACK_OVERHEAD + listpack_entry_size(element.as_bytes()),
+            bytes: LISTPACK_OVERHEAD + listpack_entry_size(element),
             count: 1,
             plain: false,
         }
     }
 
     /// Whether Redis' `_quicklistNodeAllowInsert` lets `element` join it.
-    fn takes(&self, element: &str) -> bool {
+    fn takes(&self, element: &[u8]) -> bool {
         !self.plain
             && !is_large(element.len())
             && self.bytes + element.len() + SIZE_ESTIMATE_OVERHEAD <= LISTPACK_MAX
@@ -179,9 +183,9 @@ impl Node {
 impl Encoding {
     /// Account for `element` pushed at the front or back, as Redis'
     /// `quicklistPushHead` and `quicklistPushTail` do.
-    fn push(&mut self, element: &str, front: bool) {
+    fn push(&mut self, element: &[u8], front: bool) {
         match self {
-            Encoding::Listpack(bytes) => *bytes += listpack_entry_size(element.as_bytes()),
+            Encoding::Listpack(bytes) => *bytes += listpack_entry_size(element),
             Encoding::Quicklist(nodes) => {
                 if is_large(element.len()) {
                     let node = Node {
@@ -203,7 +207,7 @@ impl Encoding {
                 };
                 match end {
                     Some(node) if node.takes(element) => {
-                        node.bytes += listpack_entry_size(element.as_bytes());
+                        node.bytes += listpack_entry_size(element);
                         node.count += 1;
                     }
                     _ if front => nodes.push_front(Node::packed(element)),
@@ -215,16 +219,16 @@ impl Encoding {
 
     /// Account for `element` popped from the front, then convert as
     /// Redis' `listTypeTryConversion` does for a list shrinking.
-    fn pop_front(&mut self, element: &str) {
+    fn pop_front(&mut self, element: &[u8]) {
         match self {
-            Encoding::Listpack(bytes) => *bytes -= listpack_entry_size(element.as_bytes()),
+            Encoding::Listpack(bytes) => *bytes -= listpack_entry_size(element),
             Encoding::Quicklist(nodes) => {
                 if let Some(node) = nodes.front_mut() {
                     node.count -= 1;
                     if node.count == 0 {
                         nodes.pop_front();
                     } else {
-                        node.bytes -= listpack_entry_size(element.as_bytes());
+                        node.bytes -= listpack_entry_size(element);
                     }
                 }
                 self.try_listpack(LISTPACK_MAX / 2);
@@ -255,7 +259,7 @@ pub struct QuicklistStats {
     pub bytes: usize,
 }
 
-/// A list of strings, in chunks that clones share until one is written.
+/// A list of elements, in chunks that clones share until one is written.
 ///
 /// Elements are only added and removed at the ends, so every chunk but the
 /// first and the last is full. That keeps indexing constant-time. Only the
@@ -295,11 +299,11 @@ impl ListRecord {
     /// Convert as Redis' `listTypeTryConversionAppend` does before a
     /// command pushes `elements`: a listpack becomes a quicklist of itself
     /// if their lengths would take it past [`LISTPACK_MAX`].
-    pub fn before_push<'a>(&mut self, elements: impl IntoIterator<Item = &'a str>) {
+    pub fn before_push<'a>(&mut self, elements: impl IntoIterator<Item = &'a [u8]>) {
         let Encoding::Listpack(bytes) = self.encoding else {
             return;
         };
-        let added: usize = elements.into_iter().map(str::len).sum();
+        let added: usize = elements.into_iter().map(<[u8]>::len).sum();
         if LISTPACK_OVERHEAD + bytes + added > LISTPACK_MAX {
             let mut nodes = VecDeque::new();
             if self.len > 0 {
@@ -334,18 +338,18 @@ impl ListRecord {
     /// file has it, as Redis' loader does: a plain node holds one element
     /// as is. An empty node is skipped, as in Redis. Call
     /// [`ListRecord::finish_load`] once every node is in.
-    pub fn push_loaded_node(&mut self, elements: Vec<String>, plain: bool) {
+    pub fn push_loaded_node(&mut self, elements: Vec<Element>, plain: bool) {
         if elements.is_empty() {
             return;
         }
         let node = Node {
             bytes: if plain {
-                elements.iter().map(String::len).sum()
+                elements.iter().map(|e| e.len()).sum()
             } else {
                 LISTPACK_OVERHEAD
                     + elements
                         .iter()
-                        .map(|e| listpack_entry_size(e.as_bytes()))
+                        .map(|e| listpack_entry_size(e))
                         .sum::<usize>()
             },
             count: elements.len(),
@@ -401,7 +405,7 @@ impl ListRecord {
         self.len == 0
     }
 
-    pub fn push_back(&mut self, element: String) {
+    pub fn push_back(&mut self, element: Element) {
         self.encoding.push(&element, false);
         match self.chunks.back_mut() {
             Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push_back(element),
@@ -413,7 +417,7 @@ impl ListRecord {
         self.len += 1;
     }
 
-    pub fn push_front(&mut self, element: String) {
+    pub fn push_front(&mut self, element: Element) {
         self.encoding.push(&element, true);
         match self.chunks.front_mut() {
             Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push_front(element),
@@ -428,7 +432,7 @@ impl ListRecord {
     /// A chunk holding `element`. A list that already filled a chunk is
     /// likely to fill this one too, so it gets room for a full chunk at
     /// once; a new list starts small.
-    fn new_chunk(&self, element: String) -> Arc<Chunk> {
+    fn new_chunk(&self, element: Element) -> Arc<Chunk> {
         let mut chunk = if self.chunks.is_empty() {
             Chunk::new()
         } else {
@@ -438,7 +442,7 @@ impl ListRecord {
         Arc::new(chunk)
     }
 
-    pub fn pop_front(&mut self) -> Option<String> {
+    pub fn pop_front(&mut self) -> Option<Element> {
         if self.chunks.front()?.is_empty() {
             self.chunks.pop_front();
         }
@@ -462,7 +466,7 @@ impl ListRecord {
 
     /// Copies of the elements from `start` to `end`, inclusive. Both must
     /// be less than [`len`](Self::len).
-    pub fn range(&self, start: usize, end: usize) -> Vec<String> {
+    pub fn range(&self, start: usize, end: usize) -> Vec<Element> {
         debug_assert!(start <= end && end < self.len);
         let (first, from) = self.locate(start);
         let (last, to) = self.locate(end);
@@ -479,8 +483,10 @@ impl ListRecord {
         elements
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &String> {
-        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().map(|e| &**e))
     }
 
     /// The chunk holding element `index`, and its offset there.
@@ -504,17 +510,17 @@ impl ListRecord {
     }
 }
 
-impl Extend<String> for ListRecord {
-    fn extend<I: IntoIterator<Item = String>>(&mut self, elements: I) {
+impl Extend<Element> for ListRecord {
+    fn extend<I: IntoIterator<Item = Element>>(&mut self, elements: I) {
         for element in elements {
             self.push_back(element);
         }
     }
 }
 
-impl FromIterator<String> for ListRecord {
+impl FromIterator<Element> for ListRecord {
     /// A list of `elements`, encoded as Redis encodes one it loads.
-    fn from_iter<I: IntoIterator<Item = String>>(elements: I) -> Self {
+    fn from_iter<I: IntoIterator<Item = Element>>(elements: I) -> Self {
         let mut list = Self::default();
         list.extend(elements);
         list.settle();
@@ -522,6 +528,18 @@ impl FromIterator<String> for ListRecord {
     }
 }
 
+/// A list of UTF-8 `elements`, for tests.
+#[cfg(test)]
+impl FromIterator<String> for ListRecord {
+    fn from_iter<I: IntoIterator<Item = String>>(elements: I) -> Self {
+        elements
+            .into_iter()
+            .map(|element| Element::from(element.into_bytes()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
 impl<const N: usize> From<[String; N]> for ListRecord {
     fn from(elements: [String; N]) -> Self {
         elements.into_iter().collect()
@@ -530,18 +548,32 @@ impl<const N: usize> From<[String; N]> for ListRecord {
 
 impl std::fmt::Debug for ListRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        f.debug_list()
+            .entries(
+                self.iter()
+                    .map(|element| element.escape_ascii().to_string()),
+            )
+            .finish()
     }
+}
+
+/// `elements` as strings, for tests that push only UTF-8.
+#[cfg(test)]
+pub(crate) fn strings(elements: Vec<Element>) -> Vec<String> {
+    elements
+        .into_iter()
+        .map(|element| String::from_utf8(element.to_vec()).unwrap())
+        .collect()
 }
 
 impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn rpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
+    pub fn rpush(&self, key: &str, elements: &[impl AsRef<[u8]>]) -> Result<i64> {
         let len = self.with_value_mut(key, |list: &mut ListRecord| {
-            list.before_push(elements.iter().copied());
+            list.before_push(elements.iter().map(AsRef::as_ref));
             for element in elements {
-                list.push_back(element.to_string());
+                list.push_back(Element::from(element.as_ref()));
             }
             Ok((list.len(), true))
         })?;
@@ -552,7 +584,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<String>> {
+    pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<Element>> {
         self.with_value_get_mut(key, |list: &mut ListRecord| {
             // The count is the client's, so it must not size the buffer.
             let count = count.min(list.len());
@@ -572,11 +604,11 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn lpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
+    pub fn lpush(&self, key: &str, elements: &[impl AsRef<[u8]>]) -> Result<i64> {
         let len = self.with_value_mut(key, |list: &mut ListRecord| {
-            list.before_push(elements.iter().copied());
+            list.before_push(elements.iter().map(AsRef::as_ref));
             for element in elements {
-                list.push_front(element.to_string());
+                list.push_front(Element::from(element.as_ref()));
             }
             Ok((list.len(), true))
         })?;
@@ -587,7 +619,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
+    pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<Element>> {
         let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
@@ -628,6 +660,11 @@ mod tests {
 
     use super::*;
 
+    /// `text` as an element.
+    fn e(text: &str) -> Element {
+        Element::from(text.as_bytes())
+    }
+
     /// Every chunk but the ends is full, only the first may be empty, and
     /// `len` adds up.
     fn check(list: &ListRecord) {
@@ -651,7 +688,7 @@ mod tests {
         let mut seed: u32 = 1;
         for i in 0..20_000 {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let element = i.to_string();
+            let element = e(&i.to_string());
             match (seed >> 16) % 5 {
                 0 | 1 => {
                     list.push_back(element.clone());
@@ -666,7 +703,7 @@ mod tests {
             check(&list);
             assert_eq!(list.len(), model.len());
         }
-        assert!(list.iter().eq(model.iter()));
+        assert!(list.iter().eq(model.iter().map(|element| &element[..])));
         for start in (0..model.len()).step_by(37) {
             for end in (start..model.len()).step_by(101) {
                 assert!(list.range(start, end).iter().eq(model.range(start..=end)));
@@ -678,8 +715,8 @@ mod tests {
     fn a_write_copies_one_chunk_of_a_shared_list() {
         let mut list: ListRecord = (0..10 * CHUNK).map(|i| i.to_string()).collect();
         let shared = list.clone();
-        list.push_back("back".into());
-        list.push_front("front".into());
+        list.push_back(e("back"));
+        list.push_front(e("front"));
         list.pop_front();
         list.pop_front();
         // The front chunk lost an element and was copied. The back chunk
@@ -690,25 +727,26 @@ mod tests {
         assert!(shared.iter().eq((0..10 * CHUNK)
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
-            .iter()));
+            .iter()
+            .map(String::as_bytes)));
         assert_eq!(list.len(), 10 * CHUNK);
-        assert_eq!(list.iter().next().map(String::as_str), Some("1"));
-        assert_eq!(list.iter().last().map(String::as_str), Some("back"));
+        assert_eq!(list.iter().next(), Some(&b"1"[..]));
+        assert_eq!(list.iter().last(), Some(&b"back"[..]));
     }
 
     #[test]
     fn pushing_and_popping_at_a_chunk_boundary_reuses_the_chunk() {
         let mut list: ListRecord = (0..CHUNK).map(|i| i.to_string()).collect();
-        list.push_front("a".into());
+        list.push_front(e("a"));
         let front = Arc::as_ptr(&list.chunks[0]);
         for _ in 0..3 {
-            assert_eq!(list.pop_front().as_deref(), Some("a"));
+            assert_eq!(list.pop_front().as_deref(), Some(&b"a"[..]));
             check(&list);
-            list.push_front("a".into());
+            list.push_front(e("a"));
             assert_eq!(Arc::as_ptr(&list.chunks[0]), front);
         }
-        assert_eq!(list.pop_front().as_deref(), Some("a"));
-        assert_eq!(list.pop_front().as_deref(), Some("0"));
+        assert_eq!(list.pop_front().as_deref(), Some(&b"a"[..]));
+        assert_eq!(list.pop_front().as_deref(), Some(&b"0"[..]));
         assert_eq!(list.chunks.len(), 1);
         check(&list);
     }
@@ -716,10 +754,10 @@ mod tests {
     #[test]
     fn popping_a_shared_chunk_of_one_drops_it_without_copying() {
         let mut list: ListRecord = (0..CHUNK).map(|i| i.to_string()).collect();
-        list.push_front("front".into());
+        list.push_front(e("front"));
         assert_eq!(list.chunks.len(), 2);
         let shared = list.clone();
-        assert_eq!(list.pop_front().as_deref(), Some("front"));
+        assert_eq!(list.pop_front().as_deref(), Some(&b"front"[..]));
         assert_eq!(list.chunks.len(), 1);
         assert!(Arc::ptr_eq(&list.chunks[0], &shared.chunks[1]));
         assert_eq!(shared.len(), CHUNK + 1);
@@ -727,9 +765,9 @@ mod tests {
 
     /// `RPUSH key` with `n` copies of `element`, as the store runs it.
     fn rpush(list: &mut ListRecord, n: usize, element: &str) {
-        list.before_push(std::iter::repeat_n(element, n));
+        list.before_push(std::iter::repeat_n(element.as_bytes(), n));
         for _ in 0..n {
-            list.push_back(element.to_owned());
+            list.push_back(e(element));
         }
     }
 
@@ -766,7 +804,7 @@ mod tests {
     /// one packed node that fits one.
     #[test]
     fn a_loaded_quicklist_keeps_its_nodes() {
-        let small = |n: usize| vec!["v".to_owned(); n];
+        let small = |n: usize| vec![e("v"); n];
         let mut one = ListRecord::default();
         one.push_loaded_node(small(3), false);
         one.push_loaded_node(Vec::new(), false);
@@ -811,7 +849,7 @@ mod tests {
     fn lrange_clamps_and_handles_empty_ranges() {
         let store = Store::default();
         store.rpush("l", &["a", "b", "c"]).unwrap();
-        let range = |start, end| store.lrange("l", start, end).unwrap();
+        let range = |start, end| strings(store.lrange("l", start, end).unwrap());
         let none: [&str; 0] = [];
         assert_eq!(range(0, -1), ["a", "b", "c"]);
         assert_eq!(range(-2, -1), ["b", "c"]);
@@ -821,7 +859,7 @@ mod tests {
         assert_eq!(range(3, 10), none);
         assert_eq!(range(-1, -2), none);
         assert_eq!(range(0, -4), none);
-        assert_eq!(store.lrange("missing", 0, -1).unwrap(), none);
+        assert_eq!(strings(store.lrange("missing", 0, -1).unwrap()), none);
 
         store.lpop("l", 3).unwrap();
         assert_eq!(range(0, -1), none);
