@@ -271,8 +271,16 @@ impl Server {
                 self.conn.abort();
                 return Err(e);
             }
+            let client = Rc::clone(&self.client);
             let result = hub
-                .run_replica(&mut self.conn, id, feed, self.config.aof.as_deref(), true)
+                .run_replica(
+                    &mut self.conn,
+                    id,
+                    feed,
+                    self.config.aof.as_deref(),
+                    true,
+                    |len| client.replied(len),
+                )
                 .await;
             self.conn.abort();
             return result;
@@ -299,6 +307,7 @@ impl Server {
             self.conn.abort();
             return Err(e);
         }
+        let client = Rc::clone(&self.client);
         let result = hub
             .run_replica(
                 &mut self.conn,
@@ -306,6 +315,7 @@ impl Server {
                 feed,
                 self.config.aof.as_deref(),
                 !psync.legacy,
+                |len| client.replied(len),
             )
             .await;
         // It returns once the replica closes, fails, or is dropped by the

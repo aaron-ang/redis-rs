@@ -388,6 +388,37 @@ async fn fake_replica(leader_port: u16) -> Client {
 }
 
 #[tokio::test]
+async fn the_stream_counts_toward_the_bytes_written_to_a_replica() {
+    let leader_port = common::start_server(None);
+    let mut replica = Client::connect(leader_port).await;
+    // One step at a time, as Redis refuses a `PSYNC` behind unsent replies.
+    assert_eq!(replica.call(&["PING"]).await, simple("PONG"));
+    for capa in [["listening-port", "1"], ["capa", "psync2"]] {
+        assert_eq!(replica.call(&["REPLCONF", capa[0], capa[1]]).await, ok());
+    }
+    replica.send(&["PSYNC", "?", "-1"]).await;
+    replica.read_until(b"FULLRESYNC").await;
+    let mut client = Client::connect(leader_port).await;
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    let mut stream = encode(&["SELECT", "0"]);
+    stream.extend(encode(&["SET", "k", "v"]));
+    replica.read_until(&stream).await;
+    let Value::Bulk(list) = client.call(&["CLIENT", "LIST"]).await else {
+        panic!("CLIENT LIST is not a bulk reply");
+    };
+    let line = list
+        .lines()
+        .find(|line| line.contains(" flags=S "))
+        .unwrap_or_else(|| panic!("no replica in {list}"));
+    // As Redis 8.12 counts: the handshake's replies and the stream, but
+    // not FULLRESYNC or the snapshot.
+    let net_out = line
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("tot-net-out="));
+    assert_eq!(net_out, Some("67"), "{line}");
+}
+
+#[tokio::test]
 async fn a_key_dropped_on_expiry_propagates_a_del_first() {
     let leader_port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
