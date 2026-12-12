@@ -43,7 +43,15 @@ impl Store {
     pub fn sort_store(&self, key: &str, elements: Vec<Element>) {
         let stored = elements.len();
         let list: ListRecord = elements.into_iter().collect();
-        self.restore(key, Value::List(Arc::new(list)), None, None);
+        // As Redis' `setKey`, a key replaced counts as accessed by its
+        // lookup and keeps its clock.
+        let old = self.live(key).map(|entry| entry.lru());
+        self.restore(key, Value::List(Arc::new(list)), None, None, None);
+        if let Some(lru) = old {
+            if let Some(entry) = self.entries.borrow().get(key) {
+                self.stamp_replacing(entry, || Some(lru));
+            }
+        }
         // A change for each element stored, as Redis counts, the first
         // counted by `restore`.
         self.dirtied(stored.saturating_sub(1));

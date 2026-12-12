@@ -42,9 +42,17 @@ impl Store {
     /// `streamKeyLoaded`, a stream with IDMP IIDs is tracked for them to
     /// expire.
     ///
-    /// The key counts as last accessed `idle` seconds ago, as `RESTORE`'s
-    /// `IDLETIME` sets it with Redis' `objectSetLRUOrLFU`, or now.
-    pub fn restore(&self, key: &str, value: Value, expiry: Option<SystemTime>, idle: Option<i64>) {
+    /// The key counts as last accessed `idle` seconds ago, or as read
+    /// `freq` times, as `RESTORE`'s `IDLETIME` and `FREQ` set it with
+    /// Redis' `objectSetLRUOrLFU`, or as new.
+    pub fn restore(
+        &self,
+        key: &str,
+        value: Value,
+        expiry: Option<SystemTime>,
+        idle: Option<i64>,
+        freq: Option<u8>,
+    ) {
         let (list, stream, idmp) = match &value {
             Value::List(_) => (true, false, false),
             Value::Stream(stream) => (
@@ -56,20 +64,9 @@ impl Store {
         };
         self.notify_watchers(key);
         let entry = Entry::new(value, expiry);
-        let clock = self.lru_clock();
-        entry.touch(match idle {
-            // An access before the clock last wrapped is stored past
-            // `LRU_CLOCK_MAX`'s wrap, as Redis does, and its 24-bit field
-            // keeps the low bits of anything further back.
-            Some(idle) => {
-                let mut at = i64::from(clock) - idle;
-                if at < 0 {
-                    at += i64::from(Store::LRU_CLOCK_MAX);
-                }
-                u32::try_from(at.rem_euclid(1 << 24)).unwrap_or(0)
-            }
-            None => clock,
-        });
+        if !self.set_lru_or_lfu(&entry, freq, idle) {
+            self.stamp_new(&entry);
+        }
         let old = self.entries.borrow_mut().insert(Key::from(key), entry);
         if let Some(old) = old {
             self.free_value(old.value);

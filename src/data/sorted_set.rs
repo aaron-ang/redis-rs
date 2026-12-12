@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use ordered_float::OrderedFloat;
 
 use super::{
-    db::{self, Store, Value},
+    db::{Store, Value},
     list::{listpack_entry_size, LISTPACK_OVERHEAD},
     rank_tree::RankTree,
     shard_map::ShardMap,
@@ -814,13 +814,13 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrem(&self, key: &str, members: &[&[u8]]) -> Result<i64> {
         // Removing nothing must not copy a set that a snapshot shares.
-        if let Some(db::Entry {
-            value: Value::SortedSet(set),
-            ..
-        }) = self.live(key).as_deref()
-        {
-            if members.iter().all(|member| set.score(member).is_none()) {
-                return Ok(0);
+        if let Some(entry) = self.live_untouched(key) {
+            if let Value::SortedSet(set) = &entry.value {
+                if members.iter().all(|member| set.score(member).is_none()) {
+                    // The lookup counts as an access, as Redis' does.
+                    self.accessed(&entry);
+                    return Ok(0);
+                }
             }
         }
         self.with_value_get_mut(key, |s: &mut SortedSetRecord| {

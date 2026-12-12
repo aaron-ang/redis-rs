@@ -340,7 +340,7 @@ impl Store {
     fn read_stream_in_place(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
         if let Some(entry) = self.entries.borrow().get(key) {
             if !self.expired(entry) {
-                entry.touch(self.lru_clock());
+                self.accessed(entry);
             }
         }
         self.peek_stream(key)

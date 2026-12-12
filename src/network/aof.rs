@@ -1338,6 +1338,11 @@ impl AofRestart {
     /// Returns an error if the new files cannot be written; the manifest
     /// then still names the old ones.
     pub(crate) fn run(self) -> Result<RestartedAof> {
+        // Left out of `maxmemory`, as Redis' child is.
+        crate::alloc::uncounted(|| self.write_files())
+    }
+
+    fn write_files(self) -> Result<RestartedAof> {
         if let Some(hold) = &self.hold {
             drop(hold.lock());
         }

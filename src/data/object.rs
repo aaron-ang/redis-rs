@@ -93,7 +93,7 @@ impl Store {
 
     /// How many seconds ago `entry` was last looked up, as Redis'
     /// `estimateObjectIdleTime`, which allows for the clock wrapping.
-    fn idle_seconds(&self, entry: &Entry) -> u64 {
+    pub(super) fn idle_seconds(&self, entry: &Entry) -> u64 {
         let now = self.lru_clock();
         let then = entry.lru();
         if now >= then {

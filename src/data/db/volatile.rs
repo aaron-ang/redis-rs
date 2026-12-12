@@ -103,6 +103,30 @@ impl Keyspace {
         self.volatile.len()
     }
 
+    /// Walk the index from a place `random` picks, as
+    /// [`ShardMap::walk_from`] walks a map, until `visit` returns false.
+    /// Each key is passed with its entry if it has an expiry, else with
+    /// `None`, and then dropped from the index, as
+    /// [`Keyspace::scan_volatile`] drops it, so a walk passes it once.
+    pub fn walk_volatile_from(
+        &mut self,
+        random: u64,
+        mut visit: impl FnMut(&Key, Option<&Entry>) -> bool,
+    ) {
+        let mut stale = Vec::new();
+        let map = &self.map;
+        self.volatile.walk_from(random, |key, ()| {
+            let entry = map.get(key).filter(|entry| entry.expiry.is_some());
+            if entry.is_none() {
+                stale.push(key.clone());
+            }
+            visit(key, entry)
+        });
+        for key in stale {
+            self.volatile.remove(&key);
+        }
+    }
+
     /// Visit the keys with an expiry from `cursor` on, as
     /// [`ShardMap::scan`] visits the index: until `count` indexed keys were
     /// seen or `shards` of its shards walked. Each key that has an expiry

@@ -50,6 +50,8 @@ impl Store {
         if self.idmp_keys.borrow_mut().remove(key) {
             dst.idmp_keys.borrow_mut().insert(Key::from(key));
         }
+        // As Redis' `dbAddInternal`, the moved key starts its clock anew.
+        dst.stamp_new(&entry);
         let old = dst.entries.borrow_mut().insert(Key::from(key), entry);
         if let Some(old) = old {
             // An expired key a replica or the AOF still held.
@@ -153,8 +155,9 @@ impl Store {
     /// `dbAddInternal`: it counts as just accessed, wakes the clients
     /// blocked on the key for its type, and a stream with IDMP IIDs is
     /// tracked under its new name. Watchers of `key` count it modified.
+    /// Its clock starts anew, as Redis' `initObjectLRUOrLFU` starts it.
     fn add_moved(&self, key: &str, entry: Entry) {
-        entry.touch(self.lru_clock());
+        self.stamp_new(&entry);
         let (list, stream, idmp) = match &entry.value {
             Value::List(_) => (true, false, false),
             Value::Stream(stream) => (

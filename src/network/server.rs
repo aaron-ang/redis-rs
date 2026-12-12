@@ -27,6 +27,7 @@ use super::clients::{flag, Blocked, Client, Peer, Unblock};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
 use super::latency::Latency;
+use super::maxmemory::{self, Evicted};
 use super::memory;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::reply::Reply;
@@ -330,9 +331,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         })
         .abort_handle(),
     );
-    // As Redis' serverCron at its default `hz`: the clock keys are stamped
-    // with when looked up, for `OBJECT IDLETIME`, which the databases
-    // share, and a scheduled `BGSAVE` starts once it can.
+    // As Redis' serverCron at its default `hz`: the databases' key clock
+    // ticks, eviction catches up with a lowered `maxmemory`, and a
+    // scheduled `BGSAVE` starts once it can.
     let cron = config.clone();
     let _cron = AbortOnDrop(
         tokio::task::spawn_local(async move {
@@ -340,8 +341,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             loop {
                 ticks.tick().await;
                 cron.dbs.db(0).update_lru_clock();
-                let persistence = Rc::clone(&cron.persistence);
-                persistence.start_scheduled(&cron);
+                maxmemory::cron(&cron);
+                Rc::clone(&cron.persistence).start_scheduled(&cron);
             }
         })
         .abort_handle(),
@@ -997,6 +998,19 @@ impl Server {
             return Err(self.refuse(command, request, error));
         }
 
+        // As Redis' `processCommand`, keys are evicted before any command
+        // when over `maxmemory`, and one that may grow the dataset is
+        // refused if not enough could be, queued or not. Those an `EXEC`
+        // runs were judged with it.
+        if !self.in_exec
+            && self.config.maxmemory.limit() != 0
+            && maxmemory::perform_evictions(&self.config) == Evicted::Fail
+            && self.denies_oom(command, args)
+        {
+            let error = anyhow::anyhow!("OOM command not allowed when used memory > 'maxmemory'.");
+            return Err(self.refuse(command, request, error));
+        }
+
         // As Redis refuses a write for the disk or on a read-only replica
         // before it checks the client's mode, and an `EXEC` so for the
         // commands it queued.
@@ -1187,6 +1201,24 @@ impl Server {
         }
     }
 
+    /// Whether `command` with `args` is refused when out of memory: one
+    /// Redis flags `denyoom`, or an `EXEC` that would run one, as Redis
+    /// judges it by the flags of the commands it queued.
+    fn denies_oom(&self, command: Command, args: &[Bytes]) -> bool {
+        if running_spec(command, args).has_flag("denyoom") {
+            return true;
+        }
+        match &self.mode {
+            ClientMode::Transaction {
+                queued_commands, ..
+            } if command == Command::Exec => queued_commands.iter().any(|request| {
+                extract_command(request)
+                    .is_ok_and(|queued| running_spec(queued, request.args()).has_flag("denyoom"))
+            }),
+            _ => false,
+        }
+    }
+
     /// As in Redis with `replica-read-only yes`: a replica's data comes
     /// only from its leader. Also, as Redis' `writeCommandsDeniedByDiskError`,
     /// writes and `PING` are refused while the AOF cannot be written, so
@@ -1347,6 +1379,18 @@ impl Drop for RestoreTime<'_> {
     fn drop(&mut self) {
         self.0.set_command_time(self.1);
     }
+}
+
+/// Propagate the eviction of `key` from database `db`, as Redis'
+/// `propagateDeletion`: a `DEL`, or an `UNLINK` if `lazy`, alone.
+pub(super) fn propagate_evicted(config: &Config, db: usize, key: &str, lazy: bool) {
+    let command = if lazy { "UNLINK" } else { "DEL" };
+    let frame = format!(
+        "*2\r\n${}\r\n{command}\r\n${}\r\n{key}\r\n",
+        command.len(),
+        key.len()
+    );
+    Log::default().send(config, db, frame.as_bytes());
 }
 
 /// `DEL key [key ...]`, RESP-encoded.

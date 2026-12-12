@@ -1,5 +1,5 @@
 #[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static GLOBAL: redis_rs::alloc::CountingJemalloc = redis_rs::alloc::CountingJemalloc;
 
 use std::{
     fs,

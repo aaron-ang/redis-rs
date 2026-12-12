@@ -238,6 +238,38 @@ where
             .flat_map(|shard| shard.iter().map(|(k, v)| (k, v)))
     }
 
+    /// Visits entries from a place `random` picks, a shard and an entry in
+    /// it, through the rest of that shard and the shards after it,
+    /// wrapping around, until `visit` returns false or every entry was
+    /// visited once. Neighbours in a shard come in turn, as Redis'
+    /// `dictGetSomeKeys` takes keys from neighbouring buckets.
+    pub fn walk_from(&self, random: u64, mut visit: impl FnMut(&K, &V) -> bool) {
+        if self.len == 0 {
+            return;
+        }
+        let first = usize::try_from(random % self.shards as u64).unwrap_or(0);
+        let len = self.shard(first).len();
+        let skip = if len == 0 {
+            0
+        } else {
+            usize::try_from((random >> 32) % len as u64).unwrap_or(0)
+        };
+        let shards = (first..self.shards).chain(0..first);
+        for (n, i) in shards.enumerate() {
+            let entries = self.shard(i).iter().skip(if n == 0 { skip } else { 0 });
+            for (key, value) in entries {
+                if !visit(key, value) {
+                    return;
+                }
+            }
+        }
+        for (key, value) in self.shard(first).iter().take(skip) {
+            if !visit(key, value) {
+                return;
+            }
+        }
+    }
+
     /// Inserts `value` under `key`. A key already present keeps its
     /// original pointer.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
@@ -655,5 +687,35 @@ mod tests {
         let next = map.scan(0, usize::MAX, 1, |_, _| visited += 1);
         assert_eq!(visited, map.shard(0).len());
         assert_ne!(next, 0);
+    }
+
+    /// A walk from any place visits each key once, and stops when told.
+    #[test]
+    fn walk_from_visits_each_key_once_from_anywhere() {
+        let mut map: ShardMap<Arc<str>, u32> = ShardMap::default();
+        map.walk_from(7, |_, _| panic!("an empty map has nothing to visit"));
+        for n in 0..1000 {
+            map.insert(Arc::from(n.to_string()), n);
+        }
+        assert!(map.shards > 1);
+        let mut firsts = HashSet::new();
+        for random in [0, 1, 7, u64::MAX, 0xDEAD_BEEF_0000_0003, 1 << 40] {
+            let mut seen = HashSet::new();
+            map.walk_from(random, |_, &n| {
+                assert!(seen.insert(n), "{n} visited twice");
+                true
+            });
+            assert_eq!(seen.len(), 1000, "{random}");
+            let mut first = None;
+            let mut visits = 0;
+            map.walk_from(random, |_, &n| {
+                first.get_or_insert(n);
+                visits += 1;
+                visits < 10
+            });
+            assert_eq!(visits, 10);
+            firsts.insert(first);
+        }
+        assert!(firsts.len() > 1, "every walk started at the same key");
     }
 }

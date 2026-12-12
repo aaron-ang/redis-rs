@@ -390,6 +390,11 @@ impl<'a> SetCommand<'a> {
             _ => None,
         };
         let found = !matches!(current, Current::Missing);
+        if self.options.get && found {
+            // As Redis, whose `GET` reads the key in a lookup of its own
+            // before the write's, which an LFU count sees twice.
+            store.looked_up_again(self.key);
+        }
         let aborted = match self.options.condition {
             Some(Condition::Nx) => found,
             Some(Condition::Xx | Condition::IfEq(_) | Condition::IfDeq(_)) => !found,
@@ -543,6 +548,11 @@ impl<'a> MSetEx<'a> {
             None => Ttl::Clear,
         };
         for &(key, value) in &self.pairs {
+            if wanted.is_some() {
+                // As Redis, whose `setKey` looks each key up again after
+                // the condition did, which an LFU count sees twice.
+                store.looked_up_again(key);
+            }
             store.store_string(key, value.into(), ttl);
         }
         Ok(Some(ttl))
@@ -954,7 +964,7 @@ impl<'a> IncrEx<'a> {
         let Some(stored) = stored else {
             return Ok((reply, Propagate::Nothing));
         };
-        let has_expiry = current.is_some() && store.expiry(self.key).flatten().is_some();
+        let has_expiry = current.is_some() && store.expiry_untouched(self.key).flatten().is_some();
         // With `ENX`, a key that has an expiry keeps it.
         let expiry = match self.expiry {
             ExpiryChange::At { enx: true, .. } if has_expiry => ExpiryChange::Keep,
