@@ -20,6 +20,9 @@ use super::resp::{encode_bulk_bytes, encode_header, encode_into};
 /// with I/O threads a copy makes the command thread read the whole value.
 const SHARE_MIN_LEN: usize = 512;
 
+/// The size of Redis' reply blocks, which it frees as each is written.
+pub const PROTO_REPLY_CHUNK_BYTES: usize = 16 * 1024;
+
 /// RESP-encoded replies for one batch of requests.
 #[derive(Default)]
 pub struct Reply {
@@ -79,6 +82,24 @@ impl Reply {
         self.shared.is_empty().then_some(self.buf.as_slice())
     }
 
+    /// The lengths of the parts of [`Reply::io_slices`] an output buffer
+    /// counts in full until all of each is written, in order: as Redis
+    /// holds encoded replies in blocks of `PROTO_REPLY_CHUNK_BYTES`, and a
+    /// large value by reference, which it counts until the whole value is
+    /// written.
+    #[must_use]
+    pub fn counted_parts(&self) -> Vec<usize> {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for (offset, value) in &self.shared {
+            push_chunked(&mut parts, offset - start);
+            parts.push(value.len());
+            start = *offset;
+        }
+        push_chunked(&mut parts, self.buf.len() - start);
+        parts
+    }
+
     #[must_use]
     pub fn io_slices(&self) -> SmallVec<[IoSlice<'_>; 32]> {
         let mut slices = SmallVec::with_capacity(2 * self.shared.len() + 1);
@@ -94,6 +115,16 @@ impl Reply {
             slices.push(IoSlice::new(&self.buf[start..]));
         }
         slices
+    }
+}
+
+/// Push `len` encoded bytes to `parts` as Redis' reply blocks hold them.
+fn push_chunked(parts: &mut Vec<usize>, len: usize) {
+    let mut left = len;
+    while left > 0 {
+        let part = left.min(PROTO_REPLY_CHUNK_BYTES);
+        parts.push(part);
+        left -= part;
     }
 }
 
@@ -125,5 +156,24 @@ mod tests {
         reply.clear();
         assert!(reply.is_empty());
         assert_eq!(Arc::strong_count(&big), 1);
+    }
+
+    #[test]
+    fn counted_parts_hold_encoded_bytes_in_blocks_and_values_whole() {
+        let mut reply = Reply::default();
+        reply.extend_from_slice(&vec![b'+'; PROTO_REPLY_CHUNK_BYTES + 1]);
+        let big: Arc<[u8]> = Arc::from(vec![b'x'; 3 * PROTO_REPLY_CHUNK_BYTES]);
+        reply.push_bulk_shared(big);
+        let header = format!("${}\r\n", 3 * PROTO_REPLY_CHUNK_BYTES).len();
+        assert_eq!(
+            reply.counted_parts(),
+            [
+                PROTO_REPLY_CHUNK_BYTES,
+                1 + header,
+                3 * PROTO_REPLY_CHUNK_BYTES,
+                2
+            ]
+        );
+        assert_eq!(reply.counted_parts().iter().sum::<usize>(), reply.len());
     }
 }

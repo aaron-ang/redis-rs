@@ -37,8 +37,10 @@ const LIMIT: OutputLimit = OutputLimit {
 };
 
 /// How often a subscriber past `SOFT_LIMIT` is checked again while nothing
-/// is published to it, as Redis' `clientsCron` checks each client.
-const SOFT_LIMIT_CHECK: Duration = Duration::from_secs(1);
+/// is published to it, as Redis' `clientsCron` checks each client: every
+/// run, at the default `hz` of 10, while there are few clients. Only a
+/// subscriber past `SOFT_LIMIT` has this timer, so idle ones cost none.
+const SOFT_LIMIT_CHECK: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct PubSub {
