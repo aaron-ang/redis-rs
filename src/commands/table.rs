@@ -49,6 +49,7 @@ pub enum Command {
     GeoDist,
     GeoPos,
     GeoSearch,
+    GeoSearchStore,
     Get,
     GetDel,
     GetEx,
@@ -196,6 +197,7 @@ pub enum GeoCommand {
     GeoDist,
     GeoPos,
     GeoSearch,
+    GeoSearchStore,
 }
 
 impl From<GeoCommand> for Command {
@@ -205,6 +207,7 @@ impl From<GeoCommand> for Command {
             GeoCommand::GeoDist => Command::GeoDist,
             GeoCommand::GeoPos => Command::GeoPos,
             GeoCommand::GeoSearch => Command::GeoSearch,
+            GeoCommand::GeoSearchStore => Command::GeoSearchStore,
         }
     }
 }
@@ -570,6 +573,7 @@ impl Command {
             Command::GeoDist => Family::Geo(GeoCommand::GeoDist),
             Command::GeoPos => Family::Geo(GeoCommand::GeoPos),
             Command::GeoSearch => Family::Geo(GeoCommand::GeoSearch),
+            Command::GeoSearchStore => Family::Geo(GeoCommand::GeoSearchStore),
             Command::Get => Family::String(StringCommand::Get),
             Command::GetDel => Family::String(StringCommand::GetDel),
             Command::GetEx => Family::String(StringCommand::GetEx),
@@ -679,7 +683,7 @@ impl Command {
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 125] = [
+pub(super) static COMMANDS: [CommandSpec; 126] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -4330,6 +4334,255 @@ pub(super) static COMMANDS: [CommandSpec; 125] = [
                     kind: "pure-token",
                     display_text: Some("withhash"),
                     token: Some("WITHHASH"),
+                    flags: &["optional"],
+                    ..Arg::NONE
+                },
+            ]),
+        },
+    },
+    CommandSpec {
+        name: "geosearchstore",
+        arity: -8,
+        flags: &["write", "denyoom"],
+        first_key: 1,
+        last_key: 2,
+        key_step: 1,
+        acl_categories: &["write", "geo", "slow"],
+        tips: &[],
+        key_specs: &[
+            KeySpec {
+                notes: None,
+                flags: &["OW", "update"],
+                begin_search: BeginSearch::Index(1),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+            KeySpec {
+                notes: None,
+                flags: &["RO", "access"],
+                begin_search: BeginSearch::Index(2),
+                find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+            },
+        ],
+        subcommands: None,
+        docs: Docs {
+            summary: Some("Queries a geospatial index for members inside an area of a box or a circle, optionally stores the result."),
+            since: Some("6.2.0"),
+            group: "geo",
+            complexity: Some("O(N+log(M)) where N is the number of elements in the grid-aligned bounding box area around the shape provided as the filter and M is the number of items inside the shape"),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: Some(&[("7.0.0", "Added support for uppercase unit names.")]),
+            arguments: Some(&[
+                Arg {
+                    name: "destination",
+                    kind: "key",
+                    display_text: Some("destination"),
+                    key_spec_index: Some(0),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "source",
+                    kind: "key",
+                    display_text: Some("source"),
+                    key_spec_index: Some(1),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "from",
+                    kind: "oneof",
+                    arguments: Some(&[
+                        Arg {
+                            name: "member",
+                            kind: "string",
+                            display_text: Some("member"),
+                            token: Some("FROMMEMBER"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "fromlonlat",
+                            kind: "block",
+                            token: Some("FROMLONLAT"),
+                            arguments: Some(&[
+                                Arg {
+                                    name: "longitude",
+                                    kind: "double",
+                                    display_text: Some("longitude"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "latitude",
+                                    kind: "double",
+                                    display_text: Some("latitude"),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "by",
+                    kind: "oneof",
+                    arguments: Some(&[
+                        Arg {
+                            name: "circle",
+                            kind: "block",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "radius",
+                                    kind: "double",
+                                    display_text: Some("radius"),
+                                    token: Some("BYRADIUS"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "unit",
+                                    kind: "oneof",
+                                    arguments: Some(&[
+                                        Arg {
+                                            name: "m",
+                                            kind: "pure-token",
+                                            display_text: Some("m"),
+                                            token: Some("M"),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "km",
+                                            kind: "pure-token",
+                                            display_text: Some("km"),
+                                            token: Some("KM"),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "ft",
+                                            kind: "pure-token",
+                                            display_text: Some("ft"),
+                                            token: Some("FT"),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "mi",
+                                            kind: "pure-token",
+                                            display_text: Some("mi"),
+                                            token: Some("MI"),
+                                            ..Arg::NONE
+                                        },
+                                    ]),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "box",
+                            kind: "block",
+                            arguments: Some(&[
+                                Arg {
+                                    name: "width",
+                                    kind: "double",
+                                    display_text: Some("width"),
+                                    token: Some("BYBOX"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "height",
+                                    kind: "double",
+                                    display_text: Some("height"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "unit",
+                                    kind: "oneof",
+                                    arguments: Some(&[
+                                        Arg {
+                                            name: "m",
+                                            kind: "pure-token",
+                                            display_text: Some("m"),
+                                            token: Some("M"),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "km",
+                                            kind: "pure-token",
+                                            display_text: Some("km"),
+                                            token: Some("KM"),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "ft",
+                                            kind: "pure-token",
+                                            display_text: Some("ft"),
+                                            token: Some("FT"),
+                                            ..Arg::NONE
+                                        },
+                                        Arg {
+                                            name: "mi",
+                                            kind: "pure-token",
+                                            display_text: Some("mi"),
+                                            token: Some("MI"),
+                                            ..Arg::NONE
+                                        },
+                                    ]),
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "order",
+                    kind: "oneof",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "asc",
+                            kind: "pure-token",
+                            display_text: Some("asc"),
+                            token: Some("ASC"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "desc",
+                            kind: "pure-token",
+                            display_text: Some("desc"),
+                            token: Some("DESC"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "count-block",
+                    kind: "block",
+                    flags: &["optional"],
+                    arguments: Some(&[
+                        Arg {
+                            name: "count",
+                            kind: "integer",
+                            display_text: Some("count"),
+                            token: Some("COUNT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "any",
+                            kind: "pure-token",
+                            display_text: Some("any"),
+                            token: Some("ANY"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                    ]),
+                    ..Arg::NONE
+                },
+                Arg {
+                    name: "storedist",
+                    kind: "pure-token",
+                    display_text: Some("storedist"),
+                    token: Some("STOREDIST"),
                     flags: &["optional"],
                     ..Arg::NONE
                 },

@@ -286,7 +286,7 @@ async fn boxes_wrap_around_the_antimeridian() {
 }
 
 #[tokio::test]
-async fn options_not_run_yet_are_taken_only_where_redis_takes_them() {
+async fn options_out_of_place_are_syntax_errors() {
     let mut client = Client::connect(common::start_server(None)).await;
     members(&mut client).await;
 

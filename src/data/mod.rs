@@ -32,7 +32,8 @@ pub use list::{set_packed_threshold, Element};
 pub use notify::{messages as keyspace_messages, Classes, INVALID_CLASSES};
 pub use sort::SortSource;
 pub use sorted_set::{
-    LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, ZAddCompare, ZAddOnly, ZAddRules,
+    GeoPoint, LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, SortedSetRecord, ZAddCompare,
+    ZAddOnly, ZAddRules,
 };
 pub(crate) use stream::{bytes_until_nul, string2ll, until_nul};
 pub use stream::{

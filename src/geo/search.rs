@@ -1,10 +1,105 @@
-//! The geohash boxes a radius search scans, as Redis' `geohash_helper.c`
-//! and `geohash.c` find them, and in the order `membersOfAllNeighbors`
-//! scans them, which is the order of GEOSEARCH's reply.
+//! The area a GEOSEARCH looks in, and the geohash boxes it scans, as
+//! Redis' `geohash_helper.c` and `geohash.c` find them, in the order
+//! `membersOfAllNeighbors` scans them, which is the order of GEOSEARCH's
+//! reply before any sorting.
 
 use super::geocode::{
-    area, deg_rad, encode_step, Area, DEG_TO_RAD, EARTH_RADIUS_IN_METERS, GEO_STEP_MAX,
+    area, deg_rad, encode_step, get_distance, get_lat_distance, Area, DEG_TO_RAD,
+    EARTH_RADIUS_IN_METERS, GEO_STEP_MAX,
 };
+
+/// The area a GEOSEARCH looks in, as Redis' `GeoShape`: a circle or an
+/// axis-aligned box around a center, in a unit of `conversion` meters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub longitude: f64,
+    pub latitude: f64,
+    pub extent: Extent,
+    /// The meters in the unit of the extent, as Redis' `conversion`.
+    pub conversion: f64,
+}
+
+/// The size of a [`Shape`], in its unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Extent {
+    /// `BYRADIUS`.
+    Radius(f64),
+    /// `BYBOX`.
+    Box { width: f64, height: f64 },
+}
+
+impl Shape {
+    /// The bounds of the area, `(min_lon, min_lat, max_lon, max_lat)`, as
+    /// Redis' `geohashBoundingBox` computes them.
+    fn bounds(&self) -> (f64, f64, f64, f64) {
+        let (height, width) = match self.extent {
+            Extent::Radius(radius) => (self.conversion * radius, self.conversion * radius),
+            Extent::Box { width, height } => (
+                self.conversion * (height / 2.0),
+                self.conversion * (width / 2.0),
+            ),
+        };
+        let rad_deg = |ang: f64| ang / DEG_TO_RAD;
+        let latitude = self.latitude;
+        let lat_delta = rad_deg(height / EARTH_RADIUS_IN_METERS);
+        let long_delta_top =
+            rad_deg(width / EARTH_RADIUS_IN_METERS / deg_rad(latitude + lat_delta).cos());
+        let long_delta_bottom =
+            rad_deg(width / EARTH_RADIUS_IN_METERS / deg_rad(latitude - lat_delta).cos());
+        // The hemispheres take their widest longitudes on opposite sides.
+        let long_delta = if latitude < 0.0 {
+            long_delta_bottom
+        } else {
+            long_delta_top
+        };
+        (
+            self.longitude - long_delta,
+            latitude - lat_delta,
+            self.longitude + long_delta,
+            latitude + lat_delta,
+        )
+    }
+
+    /// The distance from the center that picks the step of the boxes, as
+    /// Redis' `geohashCalculateAreasByShapeWGS84` takes it: the radius, or
+    /// the distance to a corner of the box.
+    fn radius_meters(&self) -> f64 {
+        let radius = match self.extent {
+            Extent::Radius(radius) => radius,
+            Extent::Box { width, height } => {
+                ((width / 2.0) * (width / 2.0) + (height / 2.0) * (height / 2.0)).sqrt()
+            }
+        };
+        radius * self.conversion
+    }
+
+    /// The distance in meters from the center to `longitude`, `latitude`,
+    /// if that point is in the area, as Redis' `geoWithinShape` finds it.
+    #[must_use]
+    pub fn distance_to(&self, longitude: f64, latitude: f64) -> Option<f64> {
+        let (x1, y1) = (self.longitude, self.latitude);
+        match self.extent {
+            Extent::Radius(radius) => {
+                let distance = get_distance(x1, y1, longitude, latitude);
+                // As Redis' `distance > radius`, which a NaN passes.
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                let within = !(distance > radius * self.conversion);
+                within.then_some(distance)
+            }
+            Extent::Box { width, height } => {
+                // As Redis' `geohashGetDistanceIfInRectangle`.
+                let (width_m, height_m) = (width * self.conversion, height * self.conversion);
+                if get_lat_distance(latitude, y1) > height_m / 2.0 {
+                    return None;
+                }
+                if get_distance(longitude, latitude, x1, latitude) > width_m / 2.0 {
+                    return None;
+                }
+                Some(get_distance(x1, y1, longitude, latitude))
+            }
+        }
+    }
+}
 
 /// A geohash of `step` bits per coordinate, as Redis' `GeoHashBits`. Both
 /// zero is a box that is not scanned, as `GZERO` leaves it.
@@ -89,13 +184,13 @@ fn estimate_steps(mut range_meters: f64, latitude: f64) -> u8 {
     u8::try_from(step.clamp(1, i32::from(GEO_STEP_MAX))).unwrap_or(GEO_STEP_MAX)
 }
 
-/// The boxes to scan for members within `radius_meters` of `longitude`,
-/// `latitude`, in the order Redis' `membersOfAllNeighbors` scans them, as
-/// its score ranges `min..max`. As in Redis, a box the same as the one
-/// scanned before it is skipped, but not one the same as an earlier box,
-/// which is scanned again.
-pub fn search_boxes(longitude: f64, latitude: f64, radius_meters: f64) -> Vec<(f64, f64)> {
-    let boxes = areas_by_radius(longitude, latitude, radius_meters);
+/// The boxes to scan for members in `shape`, in the order Redis'
+/// `membersOfAllNeighbors` scans them, as its score ranges `min..max`. As
+/// in Redis, a box the same as the one scanned before it is skipped, but
+/// not one the same as an earlier box, which is scanned again.
+#[must_use]
+pub fn search_boxes(shape: &Shape) -> Vec<(f64, f64)> {
+    let boxes = areas(shape);
     let mut ranges = Vec::with_capacity(boxes.len());
     let mut last = None;
     for (i, hash) in boxes.iter().enumerate() {
@@ -113,27 +208,13 @@ pub fn search_boxes(longitude: f64, latitude: f64, radius_meters: f64) -> Vec<(f
 }
 
 /// The center box and its eight neighbours, as Redis'
-/// `geohashCalculateAreasByShapeWGS84` finds them for a circle, in the
-/// order center, north, south, east, west, north-east, north-west,
-/// south-east, south-west. A neighbour that cannot hold a member in the
-/// circle is zero.
-fn areas_by_radius(longitude: f64, latitude: f64, radius_meters: f64) -> [GeoHash; 9] {
-    // As Redis' `geohashBoundingBox`.
-    let rad_deg = |ang: f64| ang / DEG_TO_RAD;
-    let lat_delta = rad_deg(radius_meters / EARTH_RADIUS_IN_METERS);
-    let long_delta_top =
-        rad_deg(radius_meters / EARTH_RADIUS_IN_METERS / deg_rad(latitude + lat_delta).cos());
-    let long_delta_bottom =
-        rad_deg(radius_meters / EARTH_RADIUS_IN_METERS / deg_rad(latitude - lat_delta).cos());
-    let long_delta = if latitude < 0.0 {
-        long_delta_bottom
-    } else {
-        long_delta_top
-    };
-    let (min_lon, max_lon) = (longitude - long_delta, longitude + long_delta);
-    let (min_lat, max_lat) = (latitude - lat_delta, latitude + lat_delta);
-
-    let mut step = estimate_steps(radius_meters, latitude);
+/// `geohashCalculateAreasByShapeWGS84` finds them, in the order center,
+/// north, south, east, west, north-east, north-west, south-east,
+/// south-west. A neighbour that cannot hold a member of the shape is zero.
+fn areas(shape: &Shape) -> [GeoHash; 9] {
+    let (min_lon, min_lat, max_lon, max_lat) = shape.bounds();
+    let (longitude, latitude) = (shape.longitude, shape.latitude);
+    let mut step = estimate_steps(shape.radius_meters(), latitude);
     let center = |step: u8| GeoHash {
         bits: encode_step(longitude, latitude, step),
         step,
@@ -158,7 +239,7 @@ fn areas_by_radius(longitude: f64, latitude: f64, radius_meters: f64) -> [GeoHas
     let mut north_west = hash.moved(-1, 1);
     let mut south_east = hash.moved(1, -1);
     let mut south_west = hash.moved(-1, -1);
-    // Drop the neighbours the circle cannot reach.
+    // Drop the neighbours the shape cannot reach.
     if step >= 2 {
         if area.latitude_min < min_lat {
             south = GeoHash::ZERO;
