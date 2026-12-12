@@ -16,7 +16,7 @@ use super::{
     clients::{flag, Blocked, ClientType, REDIS_VERSION},
     io_threads::clock,
     maxmemory, memory, rewrite,
-    role::LinkState,
+    role::{LeaderLink, LinkState},
 };
 use crate::config::Config;
 
@@ -276,6 +276,31 @@ fn stats(config: &Config, info: &mut Info) {
     info.field("pubsub_channels", config.pubsub.channels());
 }
 
+/// The progress of the snapshot a replica receives, as Redis reports it
+/// while its link is in `REPL_STATE_TRANSFER`: a length of -1 until the
+/// leader sends it.
+fn transfer(link: &LeaderLink, info: &mut Info) {
+    let (size, read) = link.transfer();
+    let size = size.map_or(-1, |size| i64::try_from(size).unwrap_or(i64::MAX));
+    let read = i64::try_from(read).unwrap_or(i64::MAX);
+    // As Redis divides by -1 too, which makes `-0.00` before any byte.
+    #[allow(clippy::cast_precision_loss)]
+    let perc = if size == 0 {
+        0.0
+    } else {
+        read as f64 / size as f64 * 100.0
+    };
+    let heard = link.heard.load(Ordering::Relaxed);
+    info.field("master_sync_total_bytes", size);
+    info.field("master_sync_read_bytes", read);
+    info.field("master_sync_left_bytes", size - read);
+    info.field("master_sync_perc", format!("{perc:.2}"));
+    info.field(
+        "master_sync_last_io_seconds_ago",
+        clock().saturating_sub(heard) / 1_000_000_000,
+    );
+}
+
 fn replication(config: &Config, info: &mut Info) {
     let role = &config.role;
     let hub = &config.replication;
@@ -316,6 +341,27 @@ fn replication(config: &Config, info: &mut Info) {
         };
         info.field("slave_read_repl_offset", read);
         info.field("slave_repl_offset", applied);
+        // Redis' buffer for the stream while a snapshot comes over its
+        // own connection, which this server's syncs never use.
+        info.field("replica_full_sync_buffer_size", 0);
+        info.field("replica_full_sync_buffer_peak", 0);
+        let (current, total) = link.attempts();
+        info.field("master_current_sync_attempts", current);
+        info.field("master_total_sync_attempts", total);
+        if link.state.get() == LinkState::Sync {
+            transfer(&link, info);
+        }
+        if link.up.get() {
+            info.field("master_link_up_since_seconds", link.up_for().unwrap_or(-1));
+            // The link runs on the command thread, as `CLIENT LIST`
+            // shows with its `io-thread=0`.
+            info.field("master_client_io_thread", 0);
+        } else {
+            info.field(
+                "master_link_down_since_seconds",
+                link.down_for().unwrap_or(-1),
+            );
+        }
     }
     info.field("connected_slaves", hub.num_replicas());
     info.field("master_failover_state", role.failover.state());

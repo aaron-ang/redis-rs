@@ -168,8 +168,7 @@ impl Follower {
                     None => eprintln!("Lost the link to the leader: {e:?}"),
                 },
             }
-            self.link.up.set(false);
-            self.link.state.set(LinkState::Connect);
+            self.link.went_down();
             if !std::mem::take(&mut self.synced) {
                 time::sleep(RECONNECT_DELAY).await;
             }
@@ -208,7 +207,7 @@ impl Follower {
         let hub = Rc::clone(&self.hub);
         let limit = || hub.timeout();
         let (host, port) = &self.leader_addr;
-        self.link.state.set(LinkState::Connecting);
+        self.link.connecting();
         let stream = time::timeout(limit(), TcpStream::connect((host.as_str(), *port)))
             .await
             .context("Timed out connecting to the leader")?
@@ -268,8 +267,7 @@ impl Follower {
         // The dataset is synced, so the link is up even while the AOF
         // restarts, as Redis' is while its rewrite runs: this server's own
         // replicas may sync from it meanwhile.
-        self.link.up.set(true);
-        self.link.state.set(LinkState::Connected);
+        self.link.went_up();
         self.synced = true;
         // From here the link runs as a client, as Redis' master client,
         // created once the sync is done. What it has read past the sync
@@ -286,8 +284,7 @@ impl Follower {
         self.link.close_client();
         if let Some((replid, files)) = restart {
             // The link is gone, though the restart may take a while yet.
-            self.link.up.set(false);
-            self.link.state.set(LinkState::Connect);
+            self.link.went_down();
             // The new AOF holds the snapshot and every command applied
             // since, as the dataset does, so the restart still ends, and the
             // next sync may continue from here.
@@ -885,8 +882,11 @@ impl Follower {
                 // From here the data and the AOF no longer match the old
                 // stream, so a failure must lead to another full resync.
                 self.role.set_psync_replid(None);
-                self.link.state.set(LinkState::Sync);
-                let rdb = leader.read_rdb().await?;
+                self.link.syncing();
+                let link = &self.link;
+                let rdb = leader
+                    .read_rdb(|size, read| link.transferred(size, read))
+                    .await?;
                 // As Redis stops the AOF before it loads the snapshot,
                 // which breaks the incr file a backup follows.
                 if self.aof().is_some() {
@@ -1161,8 +1161,7 @@ struct LinkDownOnDrop(Rc<LeaderLink>);
 
 impl Drop for LinkDownOnDrop {
     fn drop(&mut self) {
-        self.0.up.set(false);
-        self.0.state.set(LinkState::Connect);
+        self.0.went_down();
         self.0.close_client();
     }
 }
