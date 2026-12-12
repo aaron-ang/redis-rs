@@ -153,7 +153,7 @@ async fn expired_keys_reach_replicas_and_the_aof_as_one_del_each() {
             AppendFsync::Always,
         )
         .unwrap();
-        config.aof = Some(Rc::new(aof));
+        config.aof.set(Some(Rc::new(aof)));
         config.enable_debug_command = ProtectedAction::Yes;
         config.active_expire.set_enabled(false);
     });

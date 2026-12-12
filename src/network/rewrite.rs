@@ -98,6 +98,28 @@ impl Rewrites {
         self.running()
     }
 
+    /// Have a rewrite start once nothing holds it back, as Redis sets
+    /// `aof_rewrite_scheduled`.
+    pub(super) fn schedule(&self) {
+        self.scheduled.set(true);
+    }
+
+    /// Forget a scheduled rewrite, as Redis' `stopAppendOnly` does.
+    pub(super) fn unschedule(&self) {
+        self.scheduled.set(false);
+    }
+
+    /// Whether a rewrite is scheduled.
+    pub(super) fn scheduled(&self) -> bool {
+        self.scheduled.get()
+    }
+
+    /// Start the tries of a rewrite asked for afresh, as Redis clears
+    /// `stat_aofrw_consecutive_failures` for one.
+    pub(super) fn retry_afresh(&self) {
+        self.failures.set(0);
+    }
+
     /// Record a rewrite that could not start.
     fn not_started(&self) {
         self.last_failed.set(true);
@@ -164,10 +186,11 @@ pub(super) fn running(config: &Config) -> bool {
 }
 
 /// Whether a rewrite runs: one started here, or a replica's restart of
-/// its AOF after a full resync, which is one in Redis. Either stands for
-/// Redis' AOF child, which a `BGSAVE` waits for.
+/// its AOF after a full resync, which is one in Redis, or one of an AOF
+/// turned off since, which has yet to end. Each stands for Redis' AOF
+/// child, which a `BGSAVE` waits for.
 pub(super) fn in_progress(config: &Config) -> bool {
-    config.aof_rewrites.running() || config.aof.as_ref().is_some_and(|aof| aof.restarting())
+    config.aof_rewrites.running() || config.aof.restarting()
 }
 
 /// Whether a rewrite must wait: while a snapshot for replicas is encoded,
@@ -231,21 +254,54 @@ pub(super) fn start(config: &Config) -> Result<()> {
     // incr file too.
     propagate_pending(config);
     let snapshot = config.dbs.snapshot();
-    if let Some(aof) = &config.aof {
-        let rewrite = aof.begin_rewrite(snapshot).inspect_err(|_| {
-            rewrites.not_started();
+    if let Some(aof) = config.aof.writer() {
+        // An AOF turned on while the server runs holds no base yet: its
+        // first rewrite is a restart, which writes the dataset as one, as
+        // Redis' rewrite in `AOF_WAIT_REWRITE`.
+        let first = aof.awaits_base();
+        let rewrite = if first {
+            aof.begin_restart(snapshot)
+        } else {
+            aof.begin_rewrite(snapshot)
+        };
+        let rewrite = rewrite.inspect_err(|_| {
+            // As Redis, whose temporary incr file failing to open marks
+            // the rewrite failed without counting it among failures in a
+            // row.
+            if first {
+                rewrites.last_failed.set(true);
+            } else {
+                rewrites.not_started();
+            }
         })?;
         rewrites.begin();
-        let aof = Rc::clone(aof);
         let config = config.clone();
         tokio::task::spawn_local(async move {
             let written = run_blocking(move || rewrite.run()).await;
             aof.finish_restart(&written);
             rewrites.finish(&written);
+            // As Redis: a first rewrite that failed is tried again while
+            // `appendonly` asks for this AOF, but not for one a `BACKUP`
+            // turned on, which fails instead.
+            let current = config
+                .aof
+                .writer()
+                .is_some_and(|now| Rc::ptr_eq(&now, &aof));
+            let cancelled = written
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<RewriteCancelled>);
+            if first && written.is_err() && !cancelled && current && config.aof.enabled() {
+                rewrites.schedule();
+            }
+            // That of an AOF turned off or on since is not the one a
+            // backup snapshots, as Redis has killed it.
+            if !current {
+                return;
+            }
             // As Redis' rewrite child: one cancelled was killed by
             // `SIGUSR1`, and any other failure exits with an error.
-            let failed = written.as_ref().err().map(|e| {
-                if e.is::<RewriteCancelled>() {
+            let failed = written.as_ref().err().map(|_| {
+                if cancelled {
                     "child terminated by signal 10"
                 } else {
                     "child exited with code 1"
@@ -316,7 +372,7 @@ pub(super) fn cron(config: &Config) {
         }
         return;
     }
-    let Some(aof) = &config.aof else {
+    let Some(aof) = config.aof.writer() else {
         return;
     };
     let percentage = u64::from(config.live.auto_aof_rewrite_percentage());
@@ -338,7 +394,8 @@ pub(super) fn cron(config: &Config) {
 /// on.
 pub(super) fn info(config: &Config, info: &mut Info) {
     let rewrites = &config.aof_rewrites;
-    let aof = config.aof.as_deref();
+    let aof = config.aof.writer();
+    let aof = aof.as_deref();
     let current = rewrites.started.get().map_or(-1, |started| {
         i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX)
     });
@@ -360,7 +417,9 @@ pub(super) fn info(config: &Config, info: &mut Info) {
     );
     info.field("aof_last_cow_size", 0);
     info.field("backup_in_progress", u8::from(config.backup.in_progress()));
-    if let Some(aof) = aof {
+    // As Redis: only while `appendonly` asks for the AOF, not for one a
+    // `BACKUP` writes.
+    if let Some(aof) = aof.filter(|_| config.aof.enabled()) {
         let (size, base) = aof.sizes();
         info.field("aof_current_size", size);
         info.field("aof_base_size", base);

@@ -94,6 +94,28 @@ impl AofSink for File {
     }
 }
 
+/// The sink of a writer that has no incr file yet (see
+/// [`AofWriter::awaiting_base`]): it takes every byte and keeps none,
+/// as Redis feeds nothing to an AOF that waits for its first rewrite to
+/// start.
+struct NoFile;
+
+impl Write for NoFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl AofSink for NoFile {
+    fn sync_data(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The largest buffer kept for the next batch once written, as Redis
 /// reuses `aof_buf` only while it is this small.
 const REUSE_MAX: usize = 4000;
@@ -144,6 +166,15 @@ pub struct AofWriter {
     /// same successful restart clears both, so a change to one needs the
     /// other.
     replaced: Cell<bool>,
+    /// Whether the dataset was replaced while the restart in progress
+    /// ran, so the dataset it writes is not the one now, and its success
+    /// leaves `replaced` set.
+    restart_outdated: Cell<bool>,
+    /// Whether the files hold no base of the dataset yet, as an AOF turned
+    /// on while the server runs, until its first restart succeeds: as
+    /// Redis' `AOF_WAIT_REWRITE`, the files the manifest names are of an
+    /// earlier dataset, if any.
+    awaits_base: Cell<bool>,
     /// Whether the last restart or rewrite renamed its manifest into place
     /// but could not fsync the directory: once
     /// [`finish_rename`](Self::finish_rename) does, its files are safe. A
@@ -423,6 +454,50 @@ impl AofWriter {
         Ok((writer, existing))
     }
 
+    /// A writer for the AOF in `dir/appenddirname` of a server that turns
+    /// it on while it runs, as Redis' `startAppendOnly`: it has no incr
+    /// file, and drops what is appended, until a restart
+    /// ([`begin_restart`](Self::begin_restart)) writes the dataset as its
+    /// base and creates the incr file that follows it. Only once that
+    /// succeeds does the manifest name them, and the files it named
+    /// before, of an earlier dataset, are removed. Nothing is read or
+    /// changed now but the directory, created if missing.
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be created, or a manifest
+    /// it holds is malformed.
+    pub fn awaiting_base(
+        dir: &Path,
+        appenddirname: &str,
+        appendfilename: &str,
+        fsync: AppendFsync,
+    ) -> Result<Self> {
+        let aof_dir = dir.join(appenddirname);
+        if !aof_dir.exists() {
+            fs::create_dir_all(&aof_dir)?;
+            sync_dir(dir)?;
+        }
+        let manifest = manifest_on_disk(&aof_dir, appendfilename)?;
+        let mut writer = Self::new(Box::new(NoFile), fsync, Arc::default());
+        // Nothing it takes is on disk until the restart's files are named.
+        writer.unsafe_base.set(true);
+        writer.awaits_base.set(true);
+        writer.files = Some(AofFiles {
+            dir: aof_dir,
+            name: appendfilename.to_string(),
+            manifest: RefCell::new(manifest),
+        });
+        Ok(writer)
+    }
+
+    /// Whether the files hold no base of the dataset yet (see
+    /// [`awaiting_base`](Self::awaiting_base)), so the next rewrite must be
+    /// a restart.
+    #[must_use]
+    pub fn awaits_base(&self) -> bool {
+        self.awaits_base.get()
+    }
+
     /// What the AOF files under `dir/appenddirname` hold now, as `DEBUG
     /// LOADAOF` reads them back: the bytes of the RDB base, if the manifest
     /// names one, and the commands of its incr files, in order. `None` if
@@ -538,6 +613,13 @@ impl AofWriter {
         if self.restarting.get() || self.rewriting.get() {
             bail!("an AOF restart or rewrite is already in progress");
         }
+        // The files of an AOF turned off may have changed since this one
+        // was turned on, while its last rewrite ended.
+        if self.awaits_base.get() {
+            files
+                .manifest
+                .replace(manifest_on_disk(&files.dir, &files.name)?);
+        }
         let old = files.manifest.borrow().clone();
         let manifest = Manifest::rewritten(&files.name, old.seq + 1, true);
         let incr = self.create_incr(files, &manifest.incrs[0].name)?;
@@ -554,6 +636,7 @@ impl AofWriter {
             *self.error.borrow_mut() = None;
         }
         self.restarting.set(true);
+        self.restart_outdated.set(false);
         self.restart_cancelled.store(false, Ordering::Relaxed);
         self.unsafe_base.set(true);
         self.rename_unsynced.set(false);
@@ -576,6 +659,12 @@ impl AofWriter {
     /// AOF restarted.
     pub(crate) fn dataset_replaced(&self) {
         self.replaced.set(true);
+        // A restart in progress, as one an AOF turned on meanwhile began,
+        // writes the dataset replaced: it is stopped, and if it already
+        // named its files, they still count as replaced.
+        if self.cancel_restart() {
+            self.restart_outdated.set(true);
+        }
     }
 
     /// Stop the rewrite in progress, if any, before it names its files,
@@ -850,18 +939,20 @@ impl AofWriter {
     /// rename, the old files stay, and the fsync is retried, with writes
     /// failing as they do while the AOF cannot be written, until it works.
     pub(crate) fn finish_restart(&self, restarted: &Result<RestartedAof>) {
+        let outdated = self.restart_outdated.replace(false);
         self.restarting.set(false);
         let rewrite = self.rewriting.replace(false);
-        if rewrite {
-            self.rewritten.notify_waiters();
-        }
+        self.rewritten.notify_waiters();
         let (Some(files), Ok(restarted)) = (&self.files, restarted) else {
             return;
         };
         // A restart wrote the dataset as of now; a rewrite, the one the
         // AOF held, which may have been replaced since it began.
         if !rewrite {
-            self.replaced.set(false);
+            if !outdated {
+                self.replaced.set(false);
+            }
+            self.awaits_base.set(false);
         }
         files.manifest.replace(restarted.manifest.clone());
         self.size.set(restarted.base_len + self.incr_size.get());
@@ -896,7 +987,7 @@ impl AofWriter {
         self.rewriting.get()
     }
 
-    /// Complete once no rewrite runs, so a restart may begin.
+    /// Complete once no rewrite or restart runs, so a restart may begin.
     pub async fn until_rewritten(&self) {
         loop {
             // Registered before the check, so a rewrite that ends right
@@ -904,7 +995,7 @@ impl AofWriter {
             let notified = self.rewritten.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.rewriting.get() {
+            if !self.rewriting.get() && !self.restarting.get() {
                 return;
             }
             notified.await;
@@ -976,6 +1067,8 @@ impl AofWriter {
             fsynced: Arc::default(),
             unsafe_base: Cell::new(false),
             replaced: Cell::new(false),
+            restart_outdated: Cell::new(false),
+            awaits_base: Cell::new(false),
             rename_unsynced: Cell::new(false),
             files: None,
             stale: RefCell::default(),
@@ -1617,6 +1710,21 @@ fn check_earlier_incr(path: &Path, valid: u64, len: u64, later: &[u64]) -> Resul
 /// Fsync `dir`, so the files created and renamed in it last.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// The manifest of the AOF `name` in `dir`, or an empty one, before the
+/// first sequence number, if there is none.
+fn manifest_on_disk(dir: &Path, name: &str) -> Result<Manifest> {
+    let path = dir.join(format!("{name}.manifest"));
+    if !path.exists() {
+        return Ok(Manifest {
+            base: None,
+            history: Vec::new(),
+            incrs: Vec::new(),
+            seq: 0,
+        });
+    }
+    read_manifest(&path)
 }
 
 /// Read the base and incr entries of a manifest, from Redis'

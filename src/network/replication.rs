@@ -14,7 +14,7 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::data::{string2ll, Snapshot};
 
-use super::aof::AofWriter;
+use super::appendonly::AppendOnly;
 use super::block::{select_frame, Block};
 use super::io_threads::{clock, ClientConn, ConnWriter};
 use super::output_limit::{ClientClass, OutputLimit};
@@ -1309,7 +1309,7 @@ impl ReplicationHub {
     /// Serve `conn` as registered replica `id`, whose snapshot has been
     /// sent: forward the stream to it and record its acknowledgements.
     /// Each part of the stream waits until `aof` holds it (see
-    /// [`AofWriter::until_written`]), so with `appendfsync always` a
+    /// [`AofWriter::until_written`](super::aof::AofWriter::until_written)), so with `appendfsync always` a
     /// replica never gets a write this server's AOF lacks, as Redis
     /// writes `aof_buf` before it writes to replicas, and exits if it
     /// cannot.
@@ -1330,7 +1330,7 @@ impl ReplicationHub {
         conn: &mut ClientConn,
         id: usize,
         feed: ReplicaFeed,
-        aof: Option<&AofWriter>,
+        aof: &AppendOnly,
         acknowledges: bool,
         written: impl Fn(usize),
     ) -> Result<()> {
@@ -1352,7 +1352,7 @@ impl ReplicationHub {
         conn: &mut ClientConn,
         id: usize,
         feed: ReplicaFeed,
-        aof: Option<&AofWriter>,
+        aof: &AppendOnly,
         acknowledges: bool,
         written: impl Fn(usize),
     ) -> Result<()> {
@@ -1386,7 +1386,9 @@ impl ReplicationHub {
             while let Some(msg) = rx.recv().await {
                 // Published once its AOF bytes were appended, so this
                 // waits for them too.
-                if let Some(aof) = aof {
+                // The AOF of now, which `CONFIG SET appendonly` may have
+                // turned on or off since the replica connected.
+                if let Some(aof) = aof.writer() {
                     aof.until_written().await;
                 }
                 // Each piece is counted until the connection has it, for

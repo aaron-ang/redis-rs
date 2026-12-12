@@ -7,7 +7,7 @@ use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    ActiveExpire, AofWriter, AppendFsync, Backup, ClientClass, Clients, HotKeys, Latency,
+    ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency,
     Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
 };
 
@@ -127,7 +127,6 @@ pub struct Config {
     pub port: u16,
     pub dir: PathBuf,
     pub dbfilename: String,
-    pub appendonly: bool,
     pub appenddirname: String,
     pub appendfilename: String,
     /// The directory in `dir` that `BACKUP` pins its files in, as Redis'
@@ -150,7 +149,9 @@ pub struct Config {
     /// The connected clients, and the client pause.
     pub clients: Rc<Clients>,
     pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
-    pub aof: Option<Rc<AofWriter>>,
+    /// Whether the AOF is on, and its writer, which `CONFIG SET
+    /// appendonly` and `BACKUP` change while the server runs.
+    pub aof: Rc<AppendOnly>,
     /// The state of AOF rewrites, with the AOF on or off.
     pub aof_rewrites: Rc<Rewrites>,
     /// The settings `CONFIG SET` changes while the server runs, which
@@ -198,6 +199,8 @@ impl Config {
                 passwords: vec![],
             },
         );
+        let appendonly = AppendOnly::default();
+        appendonly.set_enabled(aof.appendonly.unwrap_or(false));
         let live = Live::default();
         if let Some(policy) = aof.appendfsync {
             live.set_appendfsync(policy);
@@ -207,7 +210,6 @@ impl Config {
             port,
             dir: dir.unwrap_or_else(default_dir),
             dbfilename: dbfilename.unwrap_or_else(|| DEFAULT_DBFILE.to_string()),
-            appendonly: aof.appendonly.unwrap_or(false),
             appenddirname: aof
                 .appenddirname
                 .unwrap_or_else(|| DEFAULT_APPENDDIRNAME.to_string()),
@@ -224,7 +226,7 @@ impl Config {
             pubsub: Rc::new(PubSub::new(Arc::clone(&live))),
             clients: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),
-            aof: None,
+            aof: Rc::new(appendonly),
             aof_rewrites: Rc::default(),
             live,
             slowlog: Rc::default(),

@@ -227,7 +227,7 @@ pub(crate) fn used_memory() -> u64 {
 /// snapshot still holds.
 pub(crate) fn not_counted(config: &Config) -> u64 {
     let replicas = config.replication.max_queued();
-    let aof = config.aof.as_ref().map_or(0, |aof| aof.buffer_len());
+    let aof = config.aof.writer().map_or(0, |aof| aof.buffer_len());
     (replicas + aof + alloc::exempt_memory() + config.maxmemory.retained()) as u64
 }
 

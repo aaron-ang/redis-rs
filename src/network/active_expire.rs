@@ -318,7 +318,7 @@ impl ActiveExpire {
             // sleeps, so no reply that saw a key gone goes out before them.
             // A failure is left to the AOF's retry, and refuses writes
             // meanwhile.
-            if let Some(aof) = &config.aof {
+            if let Some(aof) = config.aof.writer() {
                 let _ = aof.flush();
             }
         }
@@ -354,7 +354,7 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 fn send_del(config: &Config, db: usize, key: &str) {
     let frame = del_frame([&key.to_owned()]);
     config.replication.publish_in(db, &frame);
-    if let Some(aof) = &config.aof {
+    if let Some(aof) = config.aof.writer() {
         aof.append_in(db, &frame);
     }
 }

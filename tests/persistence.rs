@@ -913,8 +913,7 @@ async fn a_failed_shutdown_counts_the_aof_it_fsynced() {
             redis_rs::AppendFsync::No,
         )
         .unwrap();
-        config.appendonly = true;
-        config.aof = Some(std::rc::Rc::new(aof));
+        config.aof.set(Some(std::rc::Rc::new(aof)));
         config.dir = path.join("missing");
     });
     let mut client = Client::connect(port).await;
@@ -1098,8 +1097,7 @@ async fn shutdown_with_the_aof_on_keeps_every_write() {
             redis_rs::AppendFsync::EverySec,
         )
         .unwrap();
-        config.appendonly = true;
-        config.aof = Some(std::rc::Rc::new(aof));
+        config.aof.set(Some(std::rc::Rc::new(aof)));
     });
     let mut client = Client::connect(port).await;
     assert_eq!(info_field(&mut client, "aof_enabled").await, "1");

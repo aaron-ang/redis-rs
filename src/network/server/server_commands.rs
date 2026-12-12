@@ -191,7 +191,9 @@ impl Server {
                 Value::String(rewrite::bgrewriteaof(&self.config, self.in_exec)?.into()).into()
             }
             ServerCommand::Cmd => handle_command(args)?.into(),
-            ServerCommand::Config => settings::handle_config(&self.config, args)?.into(),
+            ServerCommand::Config => {
+                settings::handle_config(&self.config, args, self.in_exec)?.into()
+            }
             ServerCommand::DbSize => self.handle_db_size().into(),
             ServerCommand::Debug => self.handle_debug(args)?,
             ServerCommand::Hotkeys => self.handle_hotkeys(args)?.into(),

@@ -24,10 +24,10 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let mut config = Config::from_args(std::env::args_os())?;
+    let config = Config::from_args(std::env::args_os())?;
     let io_threads = config.io_threads;
 
-    if config.appendonly {
+    if config.aof.enabled() {
         let (writer, existing) = AofWriter::setup(
             &config.dir,
             &config.appenddirname,
@@ -41,7 +41,7 @@ async fn run() -> Result<()> {
         if !existing.is_empty() {
             AofReplayer::new(Rc::clone(&config.dbs)).replay(&existing)?;
         }
-        config.aof = Some(Rc::new(writer));
+        config.aof.set(Some(Rc::new(writer)));
     }
 
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);

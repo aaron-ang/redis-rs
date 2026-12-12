@@ -124,7 +124,9 @@ fn select(db: usize) -> String {
 fn start(sink: &FlakySink, fsync: AppendFsync) -> u16 {
     let sink = sink.clone();
     common::start_server_with_config(move |config| {
-        config.aof = Some(Rc::new(AofWriter::with_sink(sink, fsync)));
+        config
+            .aof
+            .set(Some(Rc::new(AofWriter::with_sink(sink, fsync))));
         // These tests drop keys that have expired by looking them up, so
         // the active expire cycle must not drop them first.
         config.active_expire.set_enabled(false);

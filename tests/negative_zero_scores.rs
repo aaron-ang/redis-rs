@@ -50,8 +50,7 @@ fn start_debug_server_with_aof(dir: PathBuf) -> u16 {
     common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = dir;
         config.enable_debug_command = ProtectedAction::Yes;
     })

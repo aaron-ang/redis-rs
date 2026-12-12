@@ -219,7 +219,7 @@ impl Overhead {
             normal,
             unshared,
             clients,
-            aof: config.aof.as_ref().map_or(0, |aof| aof.buffer_len()),
+            aof: config.aof.writer().map_or(0, |aof| aof.buffer_len()),
             dbs,
             lut,
             keys,

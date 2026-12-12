@@ -46,7 +46,7 @@ fn start_with(
             Some(hold) => aof.with_restart_held(hold),
             None => aof,
         };
-        config.aof = Some(Rc::new(aof));
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = dir;
         config.enable_debug_command = ProtectedAction::Yes;
         setup(config);
@@ -499,16 +499,189 @@ async fn start_refuses_a_backup_directory_that_is_not_empty() {
     assert_eq!(files(&backup), ["sub"]);
 }
 
-/// Unlike Redis, this server cannot enable the AOF at runtime, so a backup
-/// with `appendonly no` fails as Redis' does when it cannot.
+/// Start a leader in `dir` with the AOF off.
+fn start_without_aof(dir: &Path) -> u16 {
+    let dir = dir.to_owned();
+    common::start_server_with_config(move |config| config.dir = dir)
+}
+
+/// The value of `field` in `INFO`, if it is there.
+async fn maybe_info_field(conn: &mut Client, field: &str) -> Option<String> {
+    let Value::Bulk(info) = conn.call(&["INFO"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let prefix = format!("{field}:");
+    info.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(str::to_owned)
+}
+
+/// A server started from the AOF files of `from`, copied into a fresh
+/// `appendonlydir` in `to`.
+async fn restore_from(from: &Path, to: &Path) -> Client {
+    let aof_dir = to.join("appendonlydir");
+    fs::create_dir(&aof_dir).unwrap();
+    for name in files(from) {
+        fs::copy(from.join(&name), aof_dir.join(&name)).unwrap();
+    }
+    Client::connect(common::start_server_from_aof(PathBuf::from(to))).await
+}
+
+/// With `appendonly no`, a backup turns the AOF on for itself, as Redis
+/// does: `INFO` counts the AOF as on, though `CONFIG GET` still says no and
+/// the AOF's size stays out of `INFO`. Sealed, the backup turns it off
+/// again and, as the AOF directory was empty, removes the files it wrote
+/// there, leaving the directory.
 #[tokio::test]
-async fn start_without_the_aof_fails() {
+async fn a_backup_without_the_aof_turns_it_on_until_sealed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_owned();
-    let mut conn = Client::connect(common::start_server_with_config(move |config| {
-        config.dir = path;
-    }))
+    let mut conn = Client::connect(start_without_aof(dir.path())).await;
+    expect(&mut conn, &["SET", "before", "1"], OK).await;
+    start_backup(&mut conn).await;
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "1");
+    assert_eq!(maybe_info_field(&mut conn, "aof_current_size").await, None);
+    expect(
+        &mut conn,
+        &["CONFIG", "GET", "appendonly"],
+        b"*2\r\n$10\r\nappendonly\r\n$2\r\nno\r\n",
+    )
     .await;
+    // The setting is already no, so this changes nothing.
+    expect(&mut conn, &["CONFIG", "SET", "appendonly", "no"], OK).await;
+    assert_eq!(status(&mut conn).await.0, "incrementing");
+    expect(&mut conn, &["SET", "during", "2"], OK).await;
+
+    expect(&mut conn, &["BACKUP", "SEAL"], OK).await;
+    assert_eq!(status(&mut conn).await.0, "sealed");
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "0");
+    expect(&mut conn, &["SET", "after", "3"], OK).await;
+    let backup = dir.path().join("backupdir");
+    assert_eq!(
+        files(&backup),
+        [
+            "appendonly.aof.1.base.rdb",
+            "appendonly.aof.1.incr.aof",
+            "appendonly.aof.manifest"
+        ]
+    );
+    assert_eq!(
+        files(&dir.path().join("appendonlydir")),
+        Vec::<String>::new()
+    );
+
+    let restored = tempfile::tempdir().unwrap();
+    let mut loaded = restore_from(&backup, restored.path()).await;
+    assert_eq!(loaded.call(&["GET", "before"]).await, bulk("1"));
+    assert_eq!(loaded.call(&["GET", "during"]).await, bulk("2"));
+    assert_eq!(loaded.call(&["GET", "after"]).await, Value::Null);
+}
+
+/// Aborted, a backup that turned the AOF on turns it off and removes the
+/// files it wrote to the AOF directory, as Redis does, but only if that
+/// directory was empty before.
+#[tokio::test]
+async fn abort_turns_the_backups_aof_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Client::connect(start_without_aof(dir.path())).await;
+    start_backup(&mut conn).await;
+    expect(&mut conn, &["BACKUP", "ABORT"], OK).await;
+    let (state, error, ..) = status(&mut conn).await;
+    assert_eq!(
+        (state.as_str(), error.as_str()),
+        ("failed", "aborted by user")
+    );
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "0");
+    let aof_dir = dir.path().join("appendonlydir");
+    assert_eq!(files(&aof_dir), Vec::<String>::new());
+
+    // Not empty now, so the files stay.
+    fs::write(aof_dir.join("other"), b"").unwrap();
+    expect(&mut conn, &["BACKUP", "CLEANUP"], OK).await;
+    start_backup(&mut conn).await;
+    expect(&mut conn, &["BACKUP", "ABORT"], OK).await;
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "0");
+    assert_eq!(
+        files(&aof_dir),
+        [
+            "appendonly.aof.1.base.rdb",
+            "appendonly.aof.1.incr.aof",
+            "appendonly.aof.manifest",
+            "other"
+        ]
+    );
+}
+
+/// `appendonly yes` during a backup that turned the AOF on keeps it on
+/// once the backup is sealed, as the user's AOF.
+#[tokio::test]
+async fn appendonly_yes_keeps_the_backups_aof() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Client::connect(start_without_aof(dir.path())).await;
+    start_backup(&mut conn).await;
+    expect(&mut conn, &["CONFIG", "SET", "appendonly", "yes"], OK).await;
+    assert!(maybe_info_field(&mut conn, "aof_current_size")
+        .await
+        .is_some());
+    expect(&mut conn, &["SET", "during", "2"], OK).await;
+    expect(&mut conn, &["BACKUP", "SEAL"], OK).await;
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "1");
+    expect(&mut conn, &["SET", "after", "3"], OK).await;
+
+    let restored = tempfile::tempdir().unwrap();
+    let mut loaded = restore_from(&dir.path().join("appendonlydir"), restored.path()).await;
+    assert_eq!(loaded.call(&["GET", "during"]).await, bulk("2"));
+    assert_eq!(loaded.call(&["GET", "after"]).await, bulk("3"));
+}
+
+/// `appendonly no` fails a backup, as Redis' `stopAppendOnly` does.
+#[tokio::test]
+async fn appendonly_no_fails_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Client::connect(start(dir.path(), None)).await;
+    start_backup(&mut conn).await;
+    expect(&mut conn, &["CONFIG", "SET", "appendonly", "no"], OK).await;
+    let (state, error, ..) = status(&mut conn).await;
+    assert_eq!(
+        (state.as_str(), error.as_str()),
+        ("failed", "appendonly is stopped")
+    );
+    assert_eq!(files(&dir.path().join("backupdir")), Vec::<String>::new());
+}
+
+/// A backup started while the rewrite of an AOF still off runs, cancelled
+/// by `appendonly yes`, waits for it to end, then snapshots the AOF's
+/// first rewrite, as Redis, which kills the old rewrite at once.
+#[tokio::test]
+async fn start_waits_for_a_rewrite_appendonly_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Client::connect(start_without_aof(dir.path())).await;
+    expect(&mut conn, &["SET", "before", "1"], OK).await;
+    // In one batch, so the cancelled rewrite still runs at `BACKUP START`.
+    conn.send_many(&[
+        &["BGREWRITEAOF"],
+        &["CONFIG", "SET", "appendonly", "yes"],
+        &["BACKUP", "START"],
+    ])
+    .await;
+    conn.expect_raw([STARTED, OK, OK].concat()).await;
+    wait_for_state(&mut conn, "incrementing").await;
+    expect(&mut conn, &["SET", "during", "2"], OK).await;
+    expect(&mut conn, &["BACKUP", "SEAL"], OK).await;
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "1");
+
+    let restored = tempfile::tempdir().unwrap();
+    let mut loaded = restore_from(&dir.path().join("backupdir"), restored.path()).await;
+    assert_eq!(loaded.call(&["GET", "before"]).await, bulk("1"));
+    assert_eq!(loaded.call(&["GET", "during"]).await, bulk("2"));
+}
+
+/// A backup whose AOF cannot be turned on fails, as Redis words it.
+#[tokio::test]
+async fn start_fails_when_the_aof_cannot_be_turned_on() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the AOF directory goes.
+    fs::write(dir.path().join("appendonlydir"), b"").unwrap();
+    let mut conn = Client::connect(start_without_aof(dir.path())).await;
     expect(
         &mut conn,
         &["BACKUP", "START"],
@@ -521,6 +694,7 @@ async fn start_without_the_aof_fails() {
         &status_bytes("failed", "failed to temporarily enable AOF for backup"),
     )
     .await;
+    assert_eq!(info_field(&mut conn, "aof_enabled").await, "0");
 }
 
 #[tokio::test]
