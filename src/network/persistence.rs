@@ -123,8 +123,8 @@ pub(super) struct ReceivedRdb {
 
 /// Write the `len` bytes of the snapshot `leader` sends next to a new
 /// temporary file in `dir`, `temp-<unix time>.<pid>.rdb` as Redis names it,
-/// and fsync it, as Redis' `readSyncBulkPayload` does with
-/// `repl-diskless-load` disabled, telling `progress` as
+/// fsyncing it every 8 MB and at the end, as Redis' `readSyncBulkPayload`
+/// does with `repl-diskless-load` disabled, telling `progress` as
 /// [`Connection::read_rdb`] does. The file is removed if this fails.
 pub(super) async fn receive_rdb(
     dir: &Path,
@@ -152,10 +152,90 @@ pub(super) async fn receive_rdb(
         temp,
         installed: false,
     };
-    leader.copy_rdb(len, &mut file, progress).await?;
+    // Redis ignores a failure here, but the kernel reports a writeback
+    // error once, so the final fsync would not see it again.
+    let mut writer = FsyncEvery::new(&mut file, |file: &&mut File, offset, len| {
+        fsync_range(file, offset, len)
+    });
+    leader.copy_rdb(len, &mut writer, progress).await?;
     file.sync_all()
         .context("Failed trying to sync the temp DB to disk")?;
     Ok(received)
+}
+
+/// How many bytes of its leader's snapshot a replica writes between
+/// fsyncs of the temporary file, as Redis' `REPL_MAX_WRITTEN_BEFORE_FSYNC`.
+const WRITTEN_BEFORE_FSYNC: u64 = 8 * 1024 * 1024;
+
+/// A writer that, once [`WRITTEN_BEFORE_FSYNC`] bytes or more have been
+/// written since the last call of `sync`, calls it with the offset and
+/// length of those bytes, as Redis' `readSyncBulkPayload` does after each
+/// read of the snapshot it receives. The final fsync then has little left
+/// to write, rather than the whole snapshot at once.
+struct FsyncEvery<W, S> {
+    inner: W,
+    sync: S,
+    written: u64,
+    synced: u64,
+}
+
+impl<W, S: FnMut(&W, u64, u64) -> std::io::Result<()>> FsyncEvery<W, S> {
+    fn new(inner: W, sync: S) -> Self {
+        Self {
+            inner,
+            sync,
+            written: 0,
+            synced: 0,
+        }
+    }
+}
+
+impl<W: Write, S: FnMut(&W, u64, u64) -> std::io::Result<()>> Write for FsyncEvery<W, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        if self.written >= self.synced + WRITTEN_BEFORE_FSYNC {
+            (self.sync)(&self.inner, self.synced, self.written - self.synced)?;
+            self.synced = self.written;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Wait for the writeback already under way of the `len` bytes of `file`
+/// at `offset`, then start writing their dirty pages, as Redis'
+/// `rdb_fsync_range`: `sync_file_range` on Linux, an fsync of the data
+/// elsewhere.
+fn fsync_range(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        // SAFETY: the descriptor is open for as long as `file` is
+        // borrowed, and `sync_file_range` touches no memory of ours.
+        let status = unsafe {
+            libc::sync_file_range(
+                file.as_raw_fd(),
+                offset,
+                len,
+                libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE,
+            )
+        };
+        if status == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (offset, len);
+        file.sync_data()
+    }
 }
 
 impl ReceivedRdb {
@@ -831,4 +911,41 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::{fsync_range, FsyncEvery, WRITTEN_BEFORE_FSYNC};
+
+    /// The snapshot a replica receives is fsynced every 8 MB written, from
+    /// where the last fsync ended to what has been written, as Redis'
+    /// `readSyncBulkPayload` does, whatever the reads it comes in.
+    #[test]
+    fn a_received_snapshot_is_fsynced_every_8_mb() {
+        let mut synced = Vec::new();
+        let mut file = Vec::new();
+        let mut writer = FsyncEvery::new(&mut file, |_: &&mut Vec<u8>, offset, len| {
+            synced.push((offset, len));
+            Ok(())
+        });
+        let read = 3 * 1024 * 1024;
+        for _ in 0..7 {
+            writer.write_all(&vec![0; read]).unwrap();
+        }
+        assert_eq!(file.len(), 7 * read);
+        let read = read as u64;
+        // After the third read, at 9 MB, and the sixth, at 18 MB.
+        assert_eq!(synced, [(0, 3 * read), (3 * read, 3 * read)]);
+        assert!(3 * read >= WRITTEN_BEFORE_FSYNC && 2 * read < WRITTEN_BEFORE_FSYNC);
+    }
+
+    /// `sync_file_range` accepts a range of a real file and its flags.
+    #[test]
+    fn fsync_range_accepts_a_real_file() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[1; 4096]).unwrap();
+        fsync_range(&file, 0, 4096).unwrap();
+    }
 }
