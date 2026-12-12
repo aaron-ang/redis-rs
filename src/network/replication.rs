@@ -102,8 +102,8 @@ fn over_limit(
 /// A new random replication ID: 40 hex digits, as Redis makes one for each
 /// server start. A leader that restarts with other data then has another
 /// ID, so no replica, nor a replica's replica, continues its old stream on
-/// the new data.
-fn new_replid() -> String {
+/// the new data. Also the server's `run_id`, as Redis makes both alike.
+pub(crate) fn new_replid() -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     use std::hash::{BuildHasher, Hasher};

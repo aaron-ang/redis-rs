@@ -59,6 +59,12 @@ impl std::fmt::Debug for PubSub {
 }
 
 impl PubSub {
+    /// The channels with a subscriber, as Redis' `pubsub_channels`.
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.channels.borrow().len()
+    }
+
     /// Queue `message` for every subscriber of `channel`, and return how
     /// many there are. As in Redis, one closed for its output limit gets
     /// nothing, but is counted until its connection has gone.

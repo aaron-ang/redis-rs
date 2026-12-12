@@ -20,6 +20,7 @@ use tokio::{sync::Notify, time::Instant};
 use crate::config::Config;
 use crate::data::Databases;
 
+use super::info::Info;
 use super::server;
 
 /// How long a `BGSAVE SCHEDULE` waits after a failed `BGSAVE` before it
@@ -295,27 +296,26 @@ impl Persistence {
 
     /// The persistence fields of `INFO`, from `rdb_changes_since_last_save`
     /// to `rdb_current_bgsave_time_sec`, in Redis' order.
-    #[must_use]
-    pub fn info(&self, dbs: &Databases) -> String {
+    pub(super) fn info(&self, dbs: &Databases, info: &mut Info) {
         let current = self
             .running
             .borrow()
             .as_ref()
             .map_or(-1, |bgsave| unix_secs() - bgsave.started);
-        format!(
-            "rdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
-             rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\n\
-             rdb_last_bgsave_time_sec:{}\r\nrdb_current_bgsave_time_sec:{current}\r\n",
-            dbs.dirty(),
+        let status = if self.last_bgsave_ok.get() {
+            "ok"
+        } else {
+            "err"
+        };
+        info.field("rdb_changes_since_last_save", dbs.dirty());
+        info.field(
+            "rdb_bgsave_in_progress",
             u8::from(self.bgsave_in_progress()),
-            self.lastsave.get(),
-            if self.last_bgsave_ok.get() {
-                "ok"
-            } else {
-                "err"
-            },
-            self.last_bgsave_secs.get(),
-        )
+        );
+        info.field("rdb_last_save_time", self.lastsave.get());
+        info.field("rdb_last_bgsave_status", status);
+        info.field("rdb_last_bgsave_time_sec", self.last_bgsave_secs.get());
+        info.field("rdb_current_bgsave_time_sec", current);
     }
 }
 

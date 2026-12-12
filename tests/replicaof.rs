@@ -15,9 +15,10 @@ const READONLY: &str = "READONLY You can't write against a read only replica.";
 const UNBLOCKED: &str =
     "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)";
 
-/// The `INFO replication` of the server `client` is connected to.
+/// The `INFO replication` and `persistence` of the server `client` is
+/// connected to.
 async fn info(client: &mut Client) -> String {
-    let Value::Bulk(info) = client.call(&["INFO", "replication"]).await else {
+    let Value::Bulk(info) = client.call(&["INFO", "replication", "persistence"]).await else {
         panic!("INFO is not a bulk string");
     };
     info

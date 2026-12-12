@@ -1085,7 +1085,7 @@ async fn an_always_replica_acks_no_unwritten_bytes_after_following_anew() {
     // continue the stream.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let Value::Bulk(info) = reader.call(&["INFO", "replication"]).await else {
+        let Value::Bulk(info) = reader.call(&["INFO", "persistence"]).await else {
             panic!("INFO failed");
         };
         if info.contains("aof_rewrite_in_progress:0") {
