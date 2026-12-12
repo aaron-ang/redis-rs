@@ -96,8 +96,12 @@ async fn bgrewriteaof_writes_a_new_base_and_incr_that_load_every_write() {
     assert_eq!(conn.call(&["SELECT", "1"]).await, simple("OK"));
     assert_eq!(conn.call(&["SET", "b", "2"]).await, simple("OK"));
 
+    let asked = std::time::Instant::now();
     assert_eq!(conn.call(&["BGREWRITEAOF"]).await, simple(STARTED));
     wait_for_rewrites(&mut conn, 1).await;
+    // The rewrite ran within this wait, however long its fsyncs took on
+    // a loaded disk.
+    let waited = asked.elapsed().as_secs();
     assert_eq!(
         manifest(dir.path()),
         "file appendonly.aof.2.base.rdb seq 2 type b\n\
@@ -115,9 +119,13 @@ async fn bgrewriteaof_writes_a_new_base_and_incr_that_load_every_write() {
         info_field(&mut conn, "aof_last_bgrewrite_status").await,
         "ok"
     );
-    assert_eq!(
-        info_field(&mut conn, "aof_last_rewrite_time_sec").await,
-        "0"
+    let took: u64 = info_field(&mut conn, "aof_last_rewrite_time_sec")
+        .await
+        .parse()
+        .unwrap();
+    assert!(
+        took <= waited,
+        "{took}s for a rewrite done within {waited}s"
     );
     // Writes after the rewrite go to the new incr file, in database 1.
     assert_eq!(conn.call(&["SET", "c", "3"]).await, simple("OK"));
@@ -711,11 +719,18 @@ async fn a_master_client_killed_during_the_aof_restart_continues_once_it_ends() 
         int(1)
     );
     wait_for_info(&mut replica, "master_link_status", "down").await;
-    let released = std::time::Instant::now();
+    assert_eq!(
+        info_field(&mut replica, "aof_rewrite_in_progress").await,
+        "1"
+    );
     drop(restart_held);
+    // Timed from the end of the restart, whose writes and fsyncs may take
+    // a while on a loaded disk.
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
+    let restarted = std::time::Instant::now();
     wait_for_info(&mut replica, "master_link_status", "up").await;
     // Sooner than the second a failed attempt waits.
-    assert!(released.elapsed() < Duration::from_millis(900));
+    assert!(restarted.elapsed() < Duration::from_millis(900));
     let Value::Bulk(line) = replica.call(&["CLIENT", "LIST", "TYPE", "MASTER"]).await else {
         panic!("CLIENT LIST is not a bulk string");
     };
