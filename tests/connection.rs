@@ -552,7 +552,11 @@ async fn hello_replies_with_the_server_map_for_protocol_two() {
     assert_eq!(c.call(&["HELLO", "2", "SETNAME", "n"]).await, expected);
     assert_eq!(c.call(&["CLIENT", "GETNAME"]).await, bulk("n"));
     assert_eq!(
-        c.call(&["HELLO", "3"]).await,
+        c.call(&["HELLO", "4"]).await,
+        err("NOPROTO unsupported protocol version")
+    );
+    assert_eq!(
+        c.call(&["HELLO", "1"]).await,
         err("NOPROTO unsupported protocol version")
     );
     assert_eq!(

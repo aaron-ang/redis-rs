@@ -12,14 +12,13 @@ use std::{
 };
 
 use bytes::Bytes;
-use resp::Value;
 use tokio::{
     sync::Notify,
     time::{sleep_until, Duration, Instant},
 };
 
 use super::output_limit::{ClientClass, OutputLimit};
-use super::resp::encode_into;
+use super::resp::{encode_into, Proto, Value};
 use crate::config::Live;
 
 /// How often a client past its soft limit is checked again while nothing
@@ -89,17 +88,24 @@ impl PubSub {
         let Some(outboxes) = channels.get(channel) else {
             return 0;
         };
-        let mut encoded = Vec::new();
-        let reply = Value::Array(vec![
+        let reply = Value::Push(vec![
             Value::Bulk("message".into()),
             Value::BufBulk(channel.to_vec()),
             Value::BufBulk(message.to_vec()),
         ]);
-        encode_into(&reply, &mut encoded);
-        let encoded = Bytes::from(encoded);
+        // Encoded once for each protocol its subscribers speak.
+        let mut encoded: [Option<Bytes>; 2] = [None, None];
         let now = Instant::now();
         for outbox in outboxes {
-            outbox.push(encoded.clone(), now);
+            let proto = outbox.proto.get();
+            let bytes = encoded[usize::from(proto == Proto::Resp3)]
+                .get_or_insert_with(|| {
+                    let mut buf = Vec::new();
+                    encode_into(&reply, proto, &mut buf);
+                    Bytes::from(buf)
+                })
+                .clone();
+            outbox.push(bytes, now);
         }
         outboxes.len()
     }
@@ -178,6 +184,8 @@ struct Outbox {
     checked: Cell<Instant>,
     closed: Cell<bool>,
     changed: Notify,
+    /// The protocol the client's messages are encoded in.
+    proto: Cell<Proto>,
 }
 
 impl Outbox {
@@ -274,6 +282,7 @@ impl Output {
             checked: Cell::new(Instant::now()),
             closed: Cell::new(false),
             changed: Notify::new(),
+            proto: Cell::default(),
         }))
     }
 
@@ -300,6 +309,12 @@ impl Output {
             }
             self.0.changed().await;
         }
+    }
+
+    /// Encode the client's messages in `proto` from now on, as `HELLO`
+    /// switched it.
+    pub fn set_proto(&self, proto: Proto) {
+        self.0.proto.set(proto);
     }
 
     /// Whether the client was closed for its output limit.

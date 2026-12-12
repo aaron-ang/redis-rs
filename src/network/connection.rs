@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
-use resp::Value;
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -16,7 +15,7 @@ use crate::config::Live;
 use super::io_threads::clock;
 use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
-use super::resp::find_crlf;
+use super::resp::{find_crlf, Proto, Value};
 use super::socket::{self, Stream};
 
 /// Initial and minimum free space for a read buffer. Matches Redis'
@@ -667,11 +666,12 @@ impl Connection {
         self.flush_unsent().await
     }
 
-    /// Write `value`, after the replies the socket did not take before, as
-    /// Redis writes a client's output before closing it after an error.
+    /// Write `value` in RESP2, after the replies the socket did not take
+    /// before, as Redis writes a client's output before closing it after an
+    /// error. An error or a command is the same in either protocol.
     pub async fn write_value(&mut self, value: &Value) -> Result<()> {
         let mut reply = Reply::default();
-        reply.push_value(value);
+        reply.push_value(value, Proto::Resp2);
         self.flush_unsent().await?;
         write_reply(&mut self.stream, &reply).await
     }

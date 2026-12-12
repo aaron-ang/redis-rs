@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::ServerCommand;
 use crate::network::args::{is_option, Args};
@@ -19,6 +18,7 @@ use crate::network::failover::failover_command;
 use crate::network::info::{self, Info, Section, Sections};
 use crate::network::lolwut::lolwut;
 use crate::network::persistence::ShutdownFlags;
+use crate::network::resp::Value;
 use crate::network::role::LinkState;
 use crate::network::{memory, rewrite, settings};
 use crate::types::RedisError;
@@ -214,7 +214,7 @@ impl Server {
                 .latency
                 .handle(args, &self.config.slowlog)?
                 .into(),
-            ServerCommand::Lolwut => Value::BufBulk(lolwut(args)?).into(),
+            ServerCommand::Lolwut => Value::Verbatim(lolwut(args)?).into(),
             ServerCommand::Memory => {
                 // `MEMORY STATS` counts keys; `MEMORY USAGE` is a read.
                 if is_option(&args[0], b"stats") {
@@ -259,7 +259,7 @@ impl Server {
         for section in sections.iter() {
             info::write_section(&self.config, section, &mut info);
         }
-        Ok(Value::Bulk(info.into_string()))
+        Ok(Value::Verbatim(info.into_string().into_bytes()))
     }
 }
 

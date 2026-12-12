@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::acl::{
     self, Access, ChannelAccess, Denial, KeyAccess, LogContext, LogEntry, LogReason, Reason,
@@ -18,6 +17,7 @@ use crate::fpconv::d2string;
 use crate::network::args::check_arity;
 use crate::network::command::find_keys;
 use crate::network::request::Request;
+use crate::network::resp::Value;
 use crate::network::settings::{help_reply, one_line};
 use crate::types::Command;
 
@@ -361,16 +361,16 @@ impl Server {
         let mut selectors = user.selector_descriptions();
         let mut reply = vec![
             field("flags"),
-            Value::Array(user.flags().map(field).collect()),
+            Value::Set(user.flags().map(field).collect()),
             field("passwords"),
             Value::Array(user.passwords().iter().map(|p| field(p)).collect()),
         ];
         reply.extend(describe(selectors.next().expect("a root selector")));
         reply.push(field("selectors"));
         reply.push(Value::Array(
-            selectors.map(|s| Value::Array(describe(s))).collect(),
+            selectors.map(|s| Value::Map(describe(s))).collect(),
         ));
-        Value::Array(reply)
+        Value::Map(reply)
     }
 
     // ACL LOG [count | RESET]
@@ -396,7 +396,7 @@ impl Server {
                 .map(|entry| {
                     #[allow(clippy::cast_precision_loss)] // Milliseconds as Redis' double.
                     let age = now.saturating_sub(entry.ctime) as f64 / 1000.0;
-                    Value::Array(vec![
+                    Value::Map(vec![
                         field("count"),
                         int(entry.count),
                         field("reason"),
@@ -408,7 +408,7 @@ impl Server {
                         field("username"),
                         Value::BufBulk(entry.username),
                         field("age-seconds"),
-                        Value::Bulk(d2string(age)),
+                        Value::Double(d2string(age)),
                         field("client-info"),
                         Value::Bulk(entry.client_info),
                         field("entry-id"),

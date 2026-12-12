@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 use strum::VariantArray;
 
 use crate::commands::{lookup, CommandSpec};
+use crate::network::resp::Value;
 use crate::types::Command;
 
 use super::args::Args;
@@ -143,11 +143,11 @@ impl Histogram {
             previous = count;
             level *= 2;
         }
-        Value::Array(vec![
+        Value::Map(vec![
             Value::Bulk("calls".to_owned()),
             integer(self.total),
             Value::Bulk("histogram_usec".to_owned()),
-            Value::Array(cdf),
+            Value::Map(cdf),
         ])
     }
 }
@@ -236,7 +236,7 @@ impl Latency {
         let subcommand = args.bulk(0)?.to_ascii_lowercase();
         let rest = &args[1..];
         Ok(match subcommand.as_str() {
-            "doctor" => Value::Bulk(self.report(slowlog)),
+            "doctor" => Value::Verbatim(self.report(slowlog).into_bytes()),
             "graph" => {
                 let event = &rest[0];
                 let events = self.events.borrow();
@@ -247,7 +247,7 @@ impl Latency {
                         settings::one_line(event)
                     );
                 };
-                Value::Bulk(graph(name, series))
+                Value::Verbatim(graph(name, series).into_bytes())
             }
             "histogram" => self.histogram(rest),
             "history" => {
@@ -336,7 +336,7 @@ impl Latency {
                 }
             }
         }
-        Value::Array(reply)
+        Value::Map(reply)
     }
 
     /// As Redis' `createLatencyReport`, for the events this server notes.
@@ -603,12 +603,10 @@ mod tests {
         for nanos in [100, 1500, 1500, 3_000_000, 2_000_000_000] {
             histogram.record(nanos);
         }
-        let Value::Array(reply) = histogram.reply() else {
+        let Value::Map(reply) = histogram.reply() else {
             panic!()
         };
-        let Value::Array(cdf) = &reply[3] else {
-            panic!()
-        };
+        let Value::Map(cdf) = &reply[3] else { panic!() };
         let cdf: Vec<i64> = cdf
             .iter()
             .map(|v| match v {

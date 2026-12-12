@@ -4,13 +4,12 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::data::{check_dump, load_dump, string2ll, Store};
 use crate::types::RedisError;
 
 use super::args::{is_option, Args};
-use super::resp::encode_into;
+use super::resp::{encode_into, Proto, Value};
 
 /// What a write sends to replicas and the AOF.
 #[derive(Debug, PartialEq, Eq)]
@@ -150,6 +149,6 @@ pub(super) fn now_ms(store: &Store) -> i64 {
 pub(super) fn frame(parts: &[&[u8]]) -> Vec<u8> {
     let parts = parts.iter().map(|part| Value::BufBulk(part.to_vec()));
     let mut out = Vec::new();
-    encode_into(&Value::Array(parts.collect()), &mut out);
+    encode_into(&Value::Array(parts.collect()), Proto::Resp2, &mut out);
     out
 }

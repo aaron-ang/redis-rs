@@ -1,13 +1,13 @@
 //! `COMMAND` and its subcommands, answered from the metadata table in
-//! [`crate::commands`] with Redis' reply shapes, in RESP2.
+//! [`crate::commands`] with Redis' reply shapes.
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 use strum::VariantArray;
 
 use crate::commands::{lookup, parse_command, Arg, BeginSearch, CommandSpec, FindKeys, KeySpec};
 use crate::data::string2ll;
+use crate::network::resp::Value;
 use crate::pattern::string_match;
 use crate::types::{quotable, Command, RedisError};
 
@@ -22,13 +22,13 @@ pub(super) fn handle_command(args: &[Bytes]) -> Result<Value> {
     let rest = &args[1..];
     match subcommand.to_ascii_uppercase().as_slice() {
         b"COUNT" => Ok(Value::Integer(i64::try_from(Command::VARIANTS.len())?)),
-        b"DOCS" if rest.is_empty() => Ok(Value::Array(
+        b"DOCS" if rest.is_empty() => Ok(Value::Map(
             Command::VARIANTS
                 .iter()
                 .flat_map(|command| named_docs(command.spec()))
                 .collect(),
         )),
-        b"DOCS" => Ok(Value::Array(
+        b"DOCS" => Ok(Value::Map(
             rest.iter()
                 .filter_map(|name| lookup(name))
                 .flat_map(named_docs)
@@ -63,9 +63,13 @@ fn statuses(items: &[&str]) -> Value {
     Value::Array(items.iter().map(|s| status(s)).collect())
 }
 
-/// A RESP3 map as RESP2 sends it: keys and values in turn.
+/// Flags, as Redis' `addReplyCommandFlags`: a set.
+fn flags(items: &[&str]) -> Value {
+    Value::Set(items.iter().map(|s| status(s)).collect())
+}
+
 fn map(entries: Vec<(&str, Value)>) -> Value {
-    Value::Array(
+    Value::Map(
         entries
             .into_iter()
             .flat_map(|(key, value)| [bulk(key), value])
@@ -92,14 +96,20 @@ fn info(spec: &CommandSpec) -> Value {
     Value::Array(vec![
         bulk(spec.name),
         Value::Integer(spec.arity.into()),
-        statuses(spec.flags),
+        flags(spec.flags),
         Value::Integer(spec.first_key.into()),
         Value::Integer(spec.last_key.into()),
         Value::Integer(spec.key_step.into()),
-        Value::Array(categories),
-        Value::Array(spec.tips.iter().map(|tip| bulk(tip)).collect()),
-        Value::Array(spec.key_specs.iter().map(key_spec).collect()),
-        Value::Array(spec.implemented_subcommands().map(info).collect()),
+        Value::Set(categories),
+        Value::Set(spec.tips.iter().map(|tip| bulk(tip)).collect()),
+        Value::Set(spec.key_specs.iter().map(key_spec).collect()),
+        // As Redis' `addReplyCommandSubCommands`: a set when there are
+        // none.
+        if spec.subcommands.is_some() {
+            Value::Array(spec.implemented_subcommands().map(info).collect())
+        } else {
+            Value::Set(Vec::new())
+        },
     ])
 }
 
@@ -108,7 +118,7 @@ fn key_spec(spec: &KeySpec) -> Value {
     if let Some(notes) = spec.notes {
         entries.push(("notes", bulk(notes)));
     }
-    entries.push(("flags", statuses(spec.flags)));
+    entries.push(("flags", flags(spec.flags)));
     let (kind, search) = match spec.begin_search {
         BeginSearch::Unknown => ("unknown", Vec::new()),
         BeginSearch::Index(index) => ("index", vec![("index", Value::Integer(index.into()))]),
@@ -178,7 +188,7 @@ fn docs(spec: &CommandSpec) -> Value {
         entries.push(("complexity", bulk(complexity)));
     }
     if !docs.doc_flags.is_empty() {
-        entries.push(("doc_flags", statuses(docs.doc_flags)));
+        entries.push(("doc_flags", flags(docs.doc_flags)));
     }
     if let Some(since) = docs.deprecated_since {
         entries.push(("deprecated_since", bulk(since)));
@@ -191,7 +201,7 @@ fn docs(spec: &CommandSpec) -> Value {
             .iter()
             .map(|(since, change)| Value::Array(vec![bulk(since), bulk(change)]))
             .collect();
-        entries.push(("history", Value::Array(history)));
+        entries.push(("history", Value::Set(history)));
     }
     if let Some(arguments) = docs.arguments {
         entries.push(("arguments", args_docs(arguments)));
@@ -201,7 +211,7 @@ fn docs(spec: &CommandSpec) -> Value {
             .implemented_subcommands()
             .flat_map(named_docs)
             .collect();
-        entries.push(("subcommands", Value::Array(subcommands)));
+        entries.push(("subcommands", Value::Map(subcommands)));
     }
     map(entries)
 }
@@ -230,7 +240,7 @@ fn args_docs(arguments: &[Arg]) -> Value {
                     }
                 }
                 if !arg.flags.is_empty() {
-                    entries.push(("flags", statuses(arg.flags)));
+                    entries.push(("flags", flags(arg.flags)));
                 }
                 if let Some(arguments) = arg.arguments {
                     entries.push(("arguments", args_docs(arguments)));
@@ -361,7 +371,7 @@ fn get_keys(argv: &[Bytes], with_flags: bool) -> Result<Value> {
             .map(|(pos, flags)| {
                 let key = Value::BufBulk(argv[pos].to_vec());
                 if with_flags {
-                    Value::Array(vec![key, statuses(flags)])
+                    Value::Array(vec![key, self::flags(flags)])
                 } else {
                     key
                 }

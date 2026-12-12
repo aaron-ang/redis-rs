@@ -4,13 +4,13 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::PubSubCommand;
 use crate::network::args::Args;
 use crate::network::pubsub::Subscriber;
+use crate::network::resp::Value;
 
-use super::{Call, ClientMode, Response, Server};
+use super::{Call, Response, Server};
 
 impl Server {
     /// Run a command of Redis' `pubsub` group.
@@ -41,12 +41,13 @@ impl Server {
     fn handle_subscribe(&mut self, channels: &[Bytes]) -> Result<Response> {
         channels.min_len(1)?;
 
-        if !matches!(self.mode, ClientMode::Subscribed { .. }) {
+        if self.subscriber.is_none() {
             let subscriber = Subscriber::new(
                 Rc::clone(&self.config.pubsub),
                 Some(self.conn.unwritten_check()),
                 self.monitor.as_deref(),
             );
+            subscriber.set_proto(self.client.proto());
             // The replies this batch gathered so far, and the messages an
             // earlier subscription in it let in, still wait to go out, so
             // they count toward this one's limit. A monitor's output,
@@ -60,9 +61,9 @@ impl Server {
             subscriber.hold(earlier + self.unheld_reply_bytes);
             // Held now, so charged as those made while subscribed are.
             self.exec_reply_bytes += std::mem::take(&mut self.unheld_reply_bytes);
-            self.mode = ClientMode::Subscribed { subscriber };
+            self.subscriber = Some(subscriber);
         }
-        let ClientMode::Subscribed { subscriber } = &mut self.mode else {
+        let Some(subscriber) = &mut self.subscriber else {
             unreachable!()
         };
 
@@ -71,7 +72,7 @@ impl Server {
             // Already-subscribed channels are confirmed again, as Redis does.
             subscriber.subscribe(channel);
 
-            let response = Value::Array(vec![
+            let response = Value::Push(vec![
                 Value::Bulk("subscribe".into()),
                 Value::BufBulk(channel.to_vec()),
                 Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
@@ -84,11 +85,11 @@ impl Server {
 
     // UNSUBSCRIBE [channel [channel ...]]
     fn handle_unsubscribe(&mut self, channels: &[Bytes]) -> Response {
-        let ClientMode::Subscribed { subscriber } = &mut self.mode else {
+        let Some(subscriber) = &mut self.subscriber else {
             // As Redis: each channel named, or a nil one when none is.
             if !channels.is_empty() {
                 let replies = channels.iter().map(|channel| {
-                    Value::Array(vec![
+                    Value::Push(vec![
                         Value::Bulk("unsubscribe".into()),
                         Value::BufBulk(channel.to_vec()),
                         Value::Integer(0),
@@ -96,7 +97,7 @@ impl Server {
                 });
                 return Response::Many(replies.collect());
             }
-            return Value::Array(vec![
+            return Value::Push(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::Null,
                 Value::Integer(0),
@@ -113,7 +114,7 @@ impl Server {
         let mut replies = Vec::new();
         for channel in target_channels {
             subscriber.unsubscribe(&channel);
-            let response = Value::Array(vec![
+            let response = Value::Push(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::BufBulk(channel),
                 Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
@@ -134,7 +135,7 @@ impl Server {
         // from a channel after the reply that ends its subscription.
         let messages = subscriber.take_all();
         if subscriber.channels().is_empty() {
-            self.mode = ClientMode::Normal;
+            self.subscriber = None;
         }
         // Inside `EXEC`, after its whole reply, as Redis sends them.
         if self.in_exec {

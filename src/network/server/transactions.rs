@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::TransactionsCommand;
 use crate::data::Key;
 use crate::network::args::Args;
 use crate::network::request::Request;
+use crate::network::resp::{Proto, Value};
 use crate::types::{Command, RedisError};
 
 use super::connection_commands::no_reply;
@@ -65,7 +65,7 @@ impl Server {
     /// reply.
     fn exec_ended(&mut self) -> Vec<u8> {
         let mut messages = std::mem::take(&mut self.exec_messages);
-        if let ClientMode::Subscribed { subscriber } = &self.mode {
+        if let Some(subscriber) = &self.subscriber {
             messages.extend(subscriber.take_all());
             // As Redis checks the limit as it adds the `EXEC` header, once
             // a `SUBSCRIBE` in it made the client a subscriber, against
@@ -74,6 +74,21 @@ impl Server {
         }
         self.exec_reply_bytes += messages.len();
         messages
+    }
+
+    /// As Redis encodes each reply as it is made: a `HELLO` in the
+    /// transaction changes the protocol of the replies after it, each
+    /// made in `protos`.
+    fn in_their_protocols(&self, replies: Vec<Response>, protos: Vec<Proto>) -> Vec<Response> {
+        let proto = self.client.proto();
+        if protos.iter().all(|&p| p == proto) {
+            return replies;
+        }
+        replies
+            .into_iter()
+            .zip(protos)
+            .map(|(reply, p)| Response::In(p, Box::new(reply)))
+            .collect()
     }
 
     pub(super) async fn process_transaction(
@@ -135,11 +150,14 @@ impl Server {
                 // if `CLIENT REPLY` drops replies as the `EXEC` begins.
                 let framed = !self.reply_mode.silenced();
                 let mut any_logged = false;
+                let mut protos = Vec::with_capacity(commands.len());
                 for cmd in &commands {
                     let (reply, logged) = self.run_queued(cmd).await;
                     any_logged |= logged;
                     replies.push(reply);
+                    protos.push(self.client.proto());
                 }
+                let replies = self.in_their_protocols(replies, protos);
                 // The `EXEC` reply waits on the block, which `end_exec`
                 // appends; if that is not written, only the marked replies
                 // in it get the error (see `release_replies`).
@@ -216,7 +234,7 @@ impl Server {
         self.log.logged = false;
         let command = extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
-        let subscribed_before = matches!(self.mode, ClientMode::Subscribed { .. });
+        let subscribed_before = self.subscriber.is_some();
         let reply = Box::pin(self.execute(command, cmd)).await;
         self.client.count_commands(std::mem::take(&mut self.ran));
         // So the commands after it in `EXEC` see the subscriptions it
@@ -241,8 +259,8 @@ impl Server {
         // `EXEC` can end the subscription. One made while not subscribed
         // counts toward a subscription later in this batch, as Redis
         // still has it in the output buffer then.
-        if let ClientMode::Subscribed { subscriber } = &self.mode {
-            let bytes = reply.encoded_len();
+        if let Some(subscriber) = &self.subscriber {
+            let bytes = reply.encoded_len(self.client.proto());
             self.exec_reply_bytes += bytes;
             subscriber.hold(bytes);
             // Not for the replies of the `SUBSCRIBE` that made it a
@@ -251,7 +269,7 @@ impl Server {
                 subscriber.check();
             }
         } else {
-            self.unheld_reply_bytes += reply.encoded_len();
+            self.unheld_reply_bytes += reply.encoded_len(self.client.proto());
         }
         // Marked per command, so a failed AOF flush errors only the
         // replies of the commands that appended to it.
