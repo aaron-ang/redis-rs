@@ -302,6 +302,12 @@ impl Client {
         self.stream.write_all(bytes).await.unwrap();
     }
 
+    /// Write `bytes`, returning the failure if the server closes the
+    /// connection before it has read them all.
+    pub async fn try_raw_write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes).await
+    }
+
     /// Close the sending side, so the server reads end of input, while
     /// replies can still be read.
     pub async fn shutdown_write(&mut self) {

@@ -638,3 +638,99 @@ async fn an_unauthenticated_client_that_reads_its_replies_is_not_closed() {
         .unwrap();
     admin.finish().await;
 }
+
+/// `SET`s sent behind a waiting command: 40 MiB of them, more than the
+/// server reads ahead of the requests it runs and more than the socket
+/// buffers on both ends hold besides, so the write completes only if the
+/// server reads them. Many requests, not one, so each read of the I/O
+/// threads ends a request and leaves the rest to be read ahead.
+const SETS_PAST_READ_AHEAD: usize = 640;
+
+/// Send [`SETS_PAST_READ_AHEAD`] pipelined `SET`s of 64 KiB from
+/// `client`, failing if the server stops reading them or closes the
+/// connection.
+async fn send_past_read_ahead(client: &mut Client) {
+    let value = value(64 * 1024);
+    let set = common::encode(&["SET", "big", &value]);
+    let sets = set.repeat(SETS_PAST_READ_AHEAD);
+    tokio::time::timeout(Duration::from_secs(10), client.raw_write(&sets))
+        .await
+        .expect("the server stopped reading the client");
+}
+
+/// Read the replies to the `SET`s of [`send_past_read_ahead`].
+async fn expect_sets_past_read_ahead(client: &mut Client) {
+    for _ in 0..SETS_PAST_READ_AHEAD {
+        assert_eq!(client.reply().await, ok());
+    }
+}
+
+/// Pause writes from `admin`, and have `client` send a write the pause
+/// holds, so the bytes it sends after arrive while it waits.
+async fn hold_a_write(admin: &mut Client, client: &mut Client) {
+    let id = client.id().await;
+    assert_eq!(
+        admin.call(&["CLIENT", "PAUSE", "20000", "WRITE"]).await,
+        ok()
+    );
+    client.send(&["SET", "small", "1"]).await;
+    admin.wait_until_blocked(id).await;
+}
+
+#[tokio::test]
+async fn a_paused_client_is_read_past_the_read_ahead_up_to_its_limit() {
+    // As Redis 8.12, which reads a paused client into its query buffer
+    // and closes it only past `client-query-buffer-limit`.
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    let mut client = Client::connect(port).await;
+    hold_a_write(&mut admin, &mut client).await;
+    send_past_read_ahead(&mut client).await;
+    assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    assert_eq!(client.reply().await, ok());
+    expect_sets_past_read_ahead(&mut client).await;
+    client.finish().await;
+    admin.finish().await;
+}
+
+#[tokio::test]
+async fn a_blocked_client_is_read_past_the_read_ahead_up_to_its_limit() {
+    let port = common::start_server(None);
+    let mut pusher = Client::connect(port).await;
+    let mut client = Client::connect(port).await;
+    let id = client.id().await;
+    client.send(&["BLPOP", "list", "0"]).await;
+    pusher.wait_until_blocked(id).await;
+    send_past_read_ahead(&mut client).await;
+    assert_eq!(pusher.call(&["LPUSH", "list", "a"]).await, common::int(1));
+    assert_eq!(client.reply().await, array(vec![bulk("list"), bulk("a")]));
+    expect_sets_past_read_ahead(&mut client).await;
+    client.finish().await;
+    pusher.finish().await;
+}
+
+#[tokio::test]
+async fn a_paused_client_past_its_query_buffer_limit_is_closed() {
+    let port = common::start_server_with_input_limits(limits(8 * MIB, 4 * MIB));
+    let mut admin = Client::connect(port).await;
+    let mut client = Client::connect(port).await;
+    let id = client.id().await;
+    hold_a_write(&mut admin, &mut client).await;
+    // Raw bytes, as the server may close the connection before it has
+    // read them all.
+    let _ = client
+        .try_raw_write(&common::encode(&["SET", "big", &value(6 * MIB)]))
+        .await;
+    // As in Redis, while it is still paused, and without a reply, even to
+    // the write it held.
+    expect_silent_close(&mut client).await;
+    // An I/O thread closes the socket before the command thread hears of
+    // it, so unpause only once the client is gone from the list.
+    while admin.call(&["CLIENT", "LIST", "ID", &id.to_string()]).await != bulk("") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    admin.finish().await;
+    expect_unset(port, "small").await;
+    expect_unset(port, "big").await;
+}

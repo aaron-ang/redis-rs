@@ -102,6 +102,8 @@ enum ToSocket {
     Bytes(Vec<u8>),
     /// Set this to [`clock`] whenever bytes arrive.
     TrackReads(Arc<AtomicU64>),
+    /// See [`Connection::set_waiting`].
+    Waiting(bool),
 }
 
 /// From an I/O thread to the command thread.
@@ -110,9 +112,6 @@ enum ToCmd {
     /// The peer closed the socket, or it failed, while batches it sent
     /// before may still be on their way.
     HungUp(ConnId),
-    /// Whether the peer has sent `MAX_READ_AHEAD` bytes beyond the batches
-    /// already parsed, sent when that changes.
-    Full(ConnId, bool),
     /// The socket closed or failed.
     Closed(ConnId),
 }
@@ -144,9 +143,6 @@ struct Queue<T> {
     /// For a connection's batches: the peer has gone, though batches it
     /// sent before may still be queued or on their way.
     hung_up: Cell<bool>,
-    /// For a connection's batches: the peer sent too much beyond the
-    /// batches already parsed, as last reported by the I/O thread.
-    full: Cell<bool>,
     signal: Signal,
 }
 
@@ -156,7 +152,6 @@ impl<T> Default for Queue<T> {
             items: RefCell::default(),
             closed: Cell::new(false),
             hung_up: Cell::new(false),
-            full: Cell::new(false),
             signal: Signal::default(),
         }
     }
@@ -175,11 +170,6 @@ impl<T> Queue<T> {
 
     fn hang_up(&self) {
         self.hung_up.set(true);
-        self.signal.wake();
-    }
-
-    fn set_full(&self, full: bool) {
-        self.full.set(full);
         self.signal.wake();
     }
 
@@ -204,11 +194,10 @@ impl Queue<Batch> {
     /// Complete once the peer has gone: the queue is closed or hung up, or
     /// holds a failed read that ends it. A malformed request does not
     /// count: as in Redis, it is answered once the requests before it run.
-    /// Also completes once the peer has sent too much beyond the running
-    /// batch, as `Connection::closed` does. Cancel-safe.
+    /// One that passes its query buffer limit does. Cancel-safe.
     async fn gone(&self) {
         poll_fn(|cx| {
-            if self.has_gone() || self.full.get() {
+            if self.has_gone() {
                 return Poll::Ready(());
             }
             self.signal.register(cx.waker());
@@ -217,9 +206,9 @@ impl Queue<Batch> {
         .await;
     }
 
-    /// Whether the peer has gone, as for [`Queue::gone`]. Unlike the queue
-    /// being full, which can clear, this stays true until the connection
-    /// takes the failed read, which a blocked command does not do.
+    /// Whether the peer has gone, as for [`Queue::gone`]. This stays true
+    /// until the connection takes the failed read, which a blocked command
+    /// does not do.
     fn has_gone(&self) -> bool {
         let lost = |batch: &Batch| {
             batch
@@ -585,6 +574,19 @@ impl ClientConn {
         }
     }
 
+    /// See [`Connection::set_waiting`]. Call it around [`closed`](Self::closed)
+    /// while the client blocks, so the peer is read on meanwhile, as far as
+    /// `Input::read_ahead_limit` allows.
+    pub fn set_waiting(&mut self, waiting: bool) {
+        match self {
+            ClientConn::Direct(conn) => conn.set_waiting(waiting),
+            // A connection already closed has nothing to read.
+            ClientConn::Threaded(conn) => {
+                let _ = conn.send(ToSocket::Waiting(waiting));
+            }
+        }
+    }
+
     /// See [`ClientState::set_queued`].
     pub fn set_queued(&self, bytes: usize) {
         self.state().set_queued(bytes);
@@ -796,11 +798,6 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
                 ToCmd::HungUp(id) => {
                     if let Some(batches) = conns.get(&id) {
                         batches.hang_up();
-                    }
-                }
-                ToCmd::Full(id, full) => {
-                    if let Some(batches) = conns.get(&id) {
-                        batches.set_full(full);
                     }
                 }
                 ToCmd::Closed(id) => {
@@ -1024,15 +1021,6 @@ enum Read {
     Ahead(Result<()>),
 }
 
-/// Tell the command thread when the read-ahead buffer of socket `id`
-/// becomes full or stops being full, with `full` what it was last told.
-fn report_full(id: ConnId, full: &mut bool, now: bool, outbox: &Outbox<ToCmd>) {
-    if *full != now {
-        *full = now;
-        outbox.push(ToCmd::Full(id, now));
-    }
-}
-
 /// Serve one socket on an I/O thread until it fails or the command thread
 /// drops its end.
 async fn run_socket(
@@ -1067,7 +1055,6 @@ async fn run_socket(
         let mut credit = true;
         let mut reading = true;
         let mut hung_up = false;
-        let mut full = false;
         loop {
             // Parse the next batch only once the command thread can take it
             // and replies have drained, or, for a client whose replies are
@@ -1107,15 +1094,10 @@ async fn run_socket(
                         if reading {
                             reader.batch_sent();
                         }
-                        // Before the batch, so the command thread judges it
-                        // by the buffer it left behind, which can be full.
-                        report_full(id, &mut full, reader.read_ahead_full(), outbox);
                         outbox.push(ToCmd::Batch(id, msg));
                     }
                     // `read_ahead` never completes once the buffer is full.
-                    Read::Ahead(Ok(())) => {
-                        report_full(id, &mut full, reader.read_ahead_full(), outbox);
-                    }
+                    Read::Ahead(Ok(())) => {}
                     Read::Ahead(Err(_)) => {
                         // Requests already buffered are still parsed and run.
                         hung_up = true;
@@ -1126,6 +1108,8 @@ async fn run_socket(
                 msg = inbox.recv() => match msg {
                     Some(ToSocket::Credit) => credit = true,
                     Some(ToSocket::TrackReads(heard)) => reader.track_reads(heard),
+                    // Read on past a full buffer, or stop there again.
+                    Some(ToSocket::Waiting(waiting)) => reader.set_waiting(waiting),
                     Some(ToSocket::Reply(reply, requests)) => {
                         if let Err(e) = reader.count_reply(&reply) {
                             // As Redis frees such a client, close the socket
@@ -1211,7 +1195,7 @@ async fn write_queued(
                 written
             }
             // Handled as they arrive, never queued.
-            ToSocket::Credit | ToSocket::TrackReads(_) => Ok(()),
+            ToSocket::Credit | ToSocket::TrackReads(_) | ToSocket::Waiting(_) => Ok(()),
         };
         if written.is_err() {
             return;

@@ -24,10 +24,10 @@ use super::resp::find_crlf;
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 /// Unparsed bytes read ahead of the requests being run, beyond which
-/// `read_ahead` stops reading, so a client cannot make the server buffer
-/// without bound. A client blocked in a command that sends this much more
-/// is disconnected, as Redis does past `client-query-buffer-limit`: a
-/// close behind those bytes could not be seen.
+/// `read_ahead` stops reading, so a client that pipelines faster than its
+/// requests run, or does not read its replies, waits on the socket rather
+/// than making the server buffer for it. A blocked or paused client is
+/// read on past this: see `Input::read_ahead_limit`.
 pub const MAX_READ_AHEAD: usize = 16 * 1024 * 1024;
 
 /// `MAX_READ_AHEAD` for a client that has not authenticated, which only
@@ -283,6 +283,8 @@ struct Input {
     read_replies: usize,
     /// Replies wait for the socket to take them. Set by the writer.
     output_pending: bool,
+    /// The client is blocked or paused: see `Input::read_ahead_limit`.
+    waiting: bool,
 }
 
 /// Whether `request` may authenticate the client, so that the requests
@@ -357,6 +359,7 @@ impl Connection {
                 later_reads: VecDeque::new(),
                 read_replies: 0,
                 output_pending: false,
+                waiting: false,
             },
             unsent: Unsent::default(),
         }
@@ -402,18 +405,24 @@ impl Connection {
         self.input.read_ahead(&mut self.stream).await
     }
 
-    /// Whether `MAX_READ_AHEAD` bytes are buffered, or, for a client that
-    /// has not authenticated, `UNAUTHENTICATED_READ_AHEAD`.
+    /// Whether `read_ahead` has stopped reading: see
+    /// `Input::read_ahead_limit`.
     pub fn read_ahead_full(&self) -> bool {
         self.input.full()
     }
 
+    /// Note whether the client is blocked or paused, which lifts the
+    /// read-ahead limit: see `Input::read_ahead_limit`.
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.input.waiting = waiting;
+    }
+
     /// Complete once the peer closes the connection or it fails, keeping
     /// what it sends meanwhile for `read_requests`, or once the buffer is
-    /// full. Meanwhile writes the replies the socket did not take before,
-    /// as Redis keeps writing to a client that is blocked or paused, but
-    /// not once the buffer is full, which ends the wait as before.
-    /// Cancel-safe.
+    /// full, which on this path it never is while the client is waiting
+    /// (see `Input::read_ahead_limit`). Meanwhile
+    /// writes the replies the socket did not take before, as Redis keeps
+    /// writing to a client that is blocked or paused. Cancel-safe.
     pub async fn closed(&mut self) {
         while !self.unsent.is_empty() && !self.read_ahead_full() {
             let (mut read, mut write) = self.stream.split();
@@ -653,13 +662,40 @@ impl Input {
         self.fill(stream).await
     }
 
-    fn full(&self) -> bool {
-        let max = if self.state.authenticated() {
-            MAX_READ_AHEAD
+    /// The unparsed bytes `read_ahead` reads up to, or `None` if it reads
+    /// on until the query buffer limit closes the client. The one place
+    /// that decides how far any client is read ahead of what it runs.
+    ///
+    /// A client is normally read up to `MAX_READ_AHEAD`, or, before it
+    /// authenticates, `UNAUTHENTICATED_READ_AHEAD`. A client that is
+    /// blocked or paused is read on, as Redis reads such a client into
+    /// its query buffer and closes it only past `client-query-buffer-limit`,
+    /// so a close behind what it sends is still seen. One that has not
+    /// authenticated is read on only while no batch is out: while one is,
+    /// `update_limit` holds it to the general limit, since the batch may
+    /// authenticate it. On the I/O-thread path, where the held batch is
+    /// out, such a client waits on the socket instead: Redis' close at
+    /// 1 MiB is not reproduced, and a close behind it is seen only once
+    /// the pause ends.
+    ///
+    /// Requests already split from the buffer, such as those behind a
+    /// blocked one, do not count against the query buffer limit, so a
+    /// waiting client may hold up to about twice it.
+    fn read_ahead_limit(&self) -> Option<usize> {
+        let authenticated = self.state.authenticated();
+        if self.waiting && (authenticated || self.batches_out == 0) {
+            None
+        } else if authenticated {
+            Some(MAX_READ_AHEAD)
         } else {
-            UNAUTHENTICATED_READ_AHEAD
-        };
-        self.buffer.len() >= max
+            Some(UNAUTHENTICATED_READ_AHEAD)
+        }
+    }
+
+    /// Whether `read_ahead` has stopped reading: see `read_ahead_limit`.
+    fn full(&self) -> bool {
+        self.read_ahead_limit()
+            .is_some_and(|max| self.buffer.len() >= max)
     }
 
     /// See [`Connection::read_requests`].
@@ -788,10 +824,9 @@ impl Reader<'_> {
         self.input.read_ahead(&mut self.stream).await
     }
 
-    /// Whether `MAX_READ_AHEAD` bytes are buffered, or, for a client that
-    /// has not authenticated, `UNAUTHENTICATED_READ_AHEAD`.
-    pub fn read_ahead_full(&self) -> bool {
-        self.input.full()
+    /// See [`Connection::set_waiting`].
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.input.waiting = waiting;
     }
 
     /// Whether the next batch may be parsed now. For a client that has not
