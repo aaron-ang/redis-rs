@@ -11,6 +11,7 @@ mod follower;
 mod io_threads;
 mod latency;
 mod lolwut;
+mod memory;
 mod migrate;
 mod output_limit;
 mod persistence;

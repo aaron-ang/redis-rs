@@ -93,6 +93,19 @@ pub mod flag {
     pub const MONITOR: u32 = 1 << 6;
 }
 
+/// What a client's buffers hold, in bytes, as `CLIENT LIST` shows it.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientMemory {
+    pub qbuf: usize,
+    pub qbuf_free: usize,
+    pub argv_mem: usize,
+    pub multi_mem: usize,
+    /// Its replies not yet written.
+    pub omem: usize,
+    /// All of it, with the client's own struct and reply buffer: `tot-mem`.
+    pub total: usize,
+}
+
 /// `CLIENT TRACKING`'s settings. No invalidation messages are sent: those
 /// need the keys each client reads, and RESP3 or a redirection client's
 /// pubsub channel, which this server does not keep yet.
@@ -412,6 +425,36 @@ impl Client {
         self.tracking.borrow_mut()
     }
 
+    /// The memory fields of [`Client::info_line`].
+    #[must_use]
+    pub fn memory(&self) -> ClientMemory {
+        let qbuf = self.qbuf.get();
+        // As Redis' query buffer, which starts at `PROTO_IOBUF_LEN` and
+        // grows greedily, so a small request leaves this much free.
+        let qbuf_free = if qbuf > 0 {
+            QUERY_BUFFER_ALLOC.saturating_sub(qbuf)
+        } else {
+            0
+        };
+        let omem = (self.unwritten)();
+        let argv_mem = self.argv_mem.get();
+        let multi_mem = self.multi_mem.get();
+        ClientMemory {
+            qbuf,
+            qbuf_free,
+            argv_mem,
+            multi_mem,
+            omem,
+            total: qbuf
+                + qbuf_free
+                + argv_mem
+                + multi_mem
+                + REPLY_BUFFER_SIZE
+                + omem
+                + CLIENT_STRUCT_SIZE,
+        }
+    }
+
     /// The line `CLIENT LIST` and `CLIENT INFO` show, without its newline,
     /// field for field as Redis 8.12's `catClientInfoString`. Memory
     /// fields are estimates from what this server buffers; Redis' fixed
@@ -441,19 +484,14 @@ impl Client {
         if shown.is_empty() {
             shown.push('N');
         }
-        let qbuf = self.qbuf.get();
-        // As Redis' query buffer, which starts at `PROTO_IOBUF_LEN` and
-        // grows greedily, so a small request leaves this much free.
-        let qbuf_free = if qbuf > 0 {
-            QUERY_BUFFER_ALLOC.saturating_sub(qbuf)
-        } else {
-            0
-        };
-        let omem = (self.unwritten)();
-        let argv_mem = self.argv_mem.get();
-        let multi_mem = self.multi_mem.get();
-        let tot_mem =
-            qbuf + qbuf_free + argv_mem + multi_mem + REPLY_BUFFER_SIZE + omem + CLIENT_STRUCT_SIZE;
+        let ClientMemory {
+            qbuf,
+            qbuf_free,
+            argv_mem,
+            multi_mem,
+            omem,
+            total: tot_mem,
+        } = self.memory();
         let multi = if flags & flag::MULTI != 0 {
             i64::try_from(self.multi.get()).unwrap_or(i64::MAX)
         } else {

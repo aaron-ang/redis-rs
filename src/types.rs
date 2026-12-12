@@ -66,6 +66,7 @@ pub enum Command {
     LPop,
     LPush,
     LRange,
+    Memory,
     MGet,
     Migrate,
     Monitor,
