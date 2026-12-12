@@ -13,7 +13,7 @@ use tokio::{net::TcpStream, time};
 
 use crate::config::{Config, DisklessLoad};
 use crate::data::{BadHeader, Corrupt, Databases, ExpiryMode, Snapshot};
-use crate::network::resp::Value;
+use crate::network::resp::{Proto, Value};
 use crate::types::Command;
 
 use super::aof::{AofWriter, AppendFsync};
@@ -25,6 +25,7 @@ use super::failover;
 use super::io_threads::clock;
 use super::persistence::{self, Persistence};
 use super::replication::{decide, silence, ReplicationHub};
+use super::reply::Reply;
 use super::request::Request;
 use super::rewrite;
 use super::role::{LeaderLink, LinkState, Role};
@@ -724,13 +725,18 @@ impl Follower {
         offset: usize,
         fsynced: Option<usize>,
     ) -> Result<()> {
-        tokio::select! {
+        let sent = tokio::select! {
             biased;
-            sent = send_ack(leader, offset, fsynced) => sent,
+            sent = send_ack(leader, offset, fsynced) => sent?,
             limit = silence(&self.link.heard, || self.hub.timeout()) => {
                 bail!("Leader timed out: nothing received for {limit:?}");
             }
+        };
+        // As Redis adds an ACK to its master client's output.
+        if let Some(client) = &self.client {
+            client.acked(sent);
         }
+        Ok(())
     }
 
     /// Run a block's queued commands, as Redis' `execCommand` does for its
@@ -1268,14 +1274,18 @@ async fn command(leader: &mut Connection, parts: &[&str], expected: &str) -> Res
     Ok(())
 }
 
-async fn send(leader: &mut Connection, parts: &[&str]) -> Result<()> {
+/// Send `parts` as a RESP array of bulk strings, and return the bytes it took.
+async fn send(leader: &mut Connection, parts: &[&str]) -> Result<usize> {
     let value = Value::Array(parts.iter().map(|p| Value::Bulk((*p).into())).collect());
-    leader.write_value(&value).await
+    let mut reply = Reply::default();
+    reply.push_value(&value, Proto::Resp2);
+    leader.write_value(&value).await?;
+    Ok(reply.len())
 }
 
 /// Send `REPLCONF ACK <offset>`, followed by `FACK <fsynced>` if given,
-/// as Redis' `replicationSendAck`.
-async fn send_ack(leader: &mut Connection, offset: usize, fsynced: Option<usize>) -> Result<()> {
+/// as Redis' `replicationSendAck`, and return the bytes it took.
+async fn send_ack(leader: &mut Connection, offset: usize, fsynced: Option<usize>) -> Result<usize> {
     let offset = offset.to_string();
     match fsynced {
         Some(fsynced) => {

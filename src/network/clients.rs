@@ -353,6 +353,13 @@ impl Client {
         }
     }
 
+    /// A master client sent its leader `bytes` bytes, an ACK. They count
+    /// as output, but, as in Redis, not as an interaction, so the link
+    /// stays idle while only the replica sends.
+    pub fn acked(&self, bytes: usize) {
+        add(&self.net_out, bytes);
+    }
+
     pub fn replied(&self, bytes: usize) {
         add(&self.net_out, bytes);
         if bytes > 0 {
