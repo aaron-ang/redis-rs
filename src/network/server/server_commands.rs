@@ -9,10 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
-use sha2::{Digest, Sha256};
 
 use crate::commands::ServerCommand;
-use crate::network::args::{arg_str, is_option, Args};
+use crate::network::args::{is_option, Args};
 use crate::network::backup::backup_command;
 use crate::network::clients::Blocked;
 use crate::network::command::handle_command;
@@ -22,7 +21,7 @@ use crate::network::lolwut::lolwut;
 use crate::network::persistence::ShutdownFlags;
 use crate::network::role::LinkState;
 use crate::network::{memory, rewrite, settings};
-use crate::types::{quotable, RedisError};
+use crate::types::RedisError;
 
 use super::{parse_db_index, unless_closed, Call, Response, Server, StoreCommands};
 
@@ -242,54 +241,6 @@ impl Server {
             }
             ServerCommand::Time => self.handle_time().into(),
         })
-    }
-
-    fn handle_acl(&self, args: &[Bytes]) -> Result<Value> {
-        let subcommand = args.bulk(0)?;
-        match subcommand.to_lowercase().as_str() {
-            "whoami" => Ok(Value::Bulk("default".into())),
-            "getuser" => {
-                let username = args.bulk(1)?;
-                if let Some(user) = self.config.acl_users.borrow().get(username) {
-                    let flags: Vec<Value> =
-                        user.flags.names().map(|s| Value::Bulk(s.into())).collect();
-                    let passwords: Vec<Value> = user
-                        .passwords
-                        .iter()
-                        .map(|s| Value::Bulk(s.clone()))
-                        .collect();
-                    Ok(Value::Array(vec![
-                        Value::Bulk("flags".into()),
-                        Value::Array(flags),
-                        Value::Bulk("passwords".into()),
-                        Value::Array(passwords),
-                    ]))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-            "setuser" => {
-                let username = args.bulk(1)?.to_string();
-                let mut users = self.config.acl_users.borrow_mut();
-                let user = users
-                    .get_mut(&username)
-                    .ok_or_else(|| anyhow::anyhow!("ERR User '{username}' does not exist"))?;
-                for rule in args.iter().skip(2) {
-                    let rule_str = arg_str(rule)?;
-                    if let Some(password) = rule_str.strip_prefix('>') {
-                        let hash = Sha256::digest(password.as_bytes());
-                        let hex_hash = format!("{hash:x}");
-                        user.passwords.push(hex_hash);
-                        user.flags.set("nopass", false);
-                    }
-                }
-                Ok(Value::String("OK".into()))
-            }
-            _ => bail!(
-                "ERR Unsupported ACL subcommand: {}",
-                quotable(subcommand.as_bytes()).to_ascii_uppercase()
-            ),
-        }
     }
 
     fn handle_db_size(&self) -> Value {

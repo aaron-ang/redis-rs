@@ -4,7 +4,9 @@
 The file holds the `Command` enum, Redis' metadata for every command in
 it and for all of their subcommands (what `COMMAND INFO` and `COMMAND
 DOCS` report), and each command's Redis group, which picks the module
-under src/network/server/ that runs it. Run it against the Redis release
+under src/network/server/ that runs it. It also lists the ACL categories
+of every command and subcommand Redis has, but for those of modules, as
+ACL rules may name a command this server lacks. Run it against the Redis release
 the server follows, for example:
 
     redis-server --port 0 --unixsocket /tmp/redis.sock &
@@ -524,6 +526,37 @@ def spec(info, doc):
     )
 
 
+def acl_commands(redis):
+    """The `ACL_COMMANDS` table: every command and subcommand Redis has,
+    but for those of modules, with its ACL categories, sorted by name."""
+    docs = redis.call("COMMAND", "DOCS")
+    rows = []
+
+    def add(info):
+        name, acl, subs = info[0], info[6], info[9]
+        rows.append((name, [c.removeprefix("@") for c in acl]))
+        for sub in subs:
+            add(sub)
+
+    for info in redis.call("COMMAND"):
+        if "module" not in docs[info[0]]:
+            add(info)
+    rows.sort()
+    out = [
+        "",
+        "/// Every command and subcommand Redis has, but for those of modules,",
+        "/// with its ACL categories without the leading `@`, sorted by name:",
+        "/// what ACL rules and `ACL CAT` know.",
+        "#[rustfmt::skip]",
+        f"pub(super) static ACL_COMMANDS: [(&str, &[&str]); {len(rows)}] = [",
+    ]
+    for name, acl in rows:
+        cats = ", ".join(lit(c).flat() for c in acl)
+        out.append(f"    ({lit(name).flat()}, &[{cats}]),")
+    out.append("];")
+    return out
+
+
 def main():
     redis = Resp3(sys.argv[1])
     version = redis.call("INFO", "server")
@@ -565,6 +598,7 @@ def main():
         out.append("    " + first)
         out.extend(rest)
     out.append("];")
+    out += acl_commands(redis)
     # Replace the table in one step, so a failure leaves the old one.
     tmp = TABLE.with_suffix(".rs.tmp")
     tmp.write_text("\n".join(out) + "\n")
