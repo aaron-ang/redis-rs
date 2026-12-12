@@ -193,7 +193,7 @@ impl Server {
                         // The connection checks the queue with its buffer on
                         // each read, as Redis does; this also catches requests
                         // already read, so the queue never passes the limit.
-                        if *queued_bytes > self.config.input_limits.query_buffer {
+                        if *queued_bytes > self.config.live.input_limits().query_buffer {
                             eprintln!("Closing client that reached max query buffer length");
                             self.hung_up = true;
                             // As Redis frees the client, without writing

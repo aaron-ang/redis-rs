@@ -219,7 +219,7 @@ impl Server {
             };
             // Unlike Redis, which allocates any size and aborts when it
             // cannot, a value longer than a client could write is refused.
-            if size > self.config.input_limits.max_bulk_len {
+            if size > self.config.live.max_bulk_len() {
                 bail!(TOO_LONG);
             }
             let prefix = args.get(2).map_or(&b"key"[..], |prefix| &prefix[..]);

@@ -1395,6 +1395,28 @@ async fn a_replica_retries_a_leader_that_stalls() {
     Client::connect(replica_port).await.finish().await;
 }
 
+/// `CONFIG SET repl-timeout` applies to a replica's link already waiting
+/// on its leader, as Redis' cron reads the setting each time.
+#[tokio::test]
+async fn a_replica_takes_a_new_repl_timeout_while_it_waits() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader.local_addr().unwrap().port();
+    let replica_port = common::start_server(Some(leader_port));
+    let mut stalled = Client::from(leader.accept().await.unwrap().0);
+    stalled.read_until(&encode(&["PING"])).await;
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(
+        replica.call(&["CONFIG", "SET", "repl-timeout", "1"]).await,
+        ok()
+    );
+    let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
+        .await
+        .expect("the replica gives up after the new timeout")
+        .unwrap();
+    Client::from(retried).read_until(&encode(&["PING"])).await;
+    replica.finish().await;
+}
+
 /// A replica waiting for its snapshot is sent newlines while it encodes,
 /// so it does not mistake a slow snapshot for a stalled leader.
 #[tokio::test]

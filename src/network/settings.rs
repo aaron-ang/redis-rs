@@ -18,6 +18,7 @@ use super::args::Args;
 enum Checked {
     Integer(i64, fn(&Config, i64)),
     Bool(bool, fn(&Config, bool)),
+    Enum(usize, fn(&Config, usize)),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -123,12 +124,15 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
                     .ok_or_else(|| {
                         fail("argument couldn't be parsed into an integer".to_owned())
                     })?;
-                if !(min..=max).contains(&n) {
-                    bail!(fail(format!(
-                        "argument must be between {min} and {max} inclusive"
-                    )));
-                }
-                Checked::Integer(n, apply)
+                Checked::Integer(within(n, min, max).map_err(fail)?, apply)
+            }
+            Set::Memory { min, max, apply } => {
+                let n = memtoull(value)
+                    .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
+                // As Redis reads the amount into a `long long`.
+                #[allow(clippy::cast_possible_wrap)]
+                let n = n as i64;
+                Checked::Integer(within(n, min, max).map_err(fail)?, apply)
             }
             Set::Bool(apply) => {
                 let on = if value.eq_ignore_ascii_case(b"yes") {
@@ -140,6 +144,18 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
                 };
                 Checked::Bool(on, apply)
             }
+            Set::Enum { values, apply } => {
+                let Some(i) = values
+                    .iter()
+                    .position(|name| value.eq_ignore_ascii_case(name.as_bytes()))
+                else {
+                    bail!(fail(format!(
+                        "argument(s) must be one of the following: {}",
+                        values.join(", ")
+                    )));
+                };
+                Checked::Enum(i, apply)
+            }
             Set::Refused(_) => unreachable!("refused above"),
         });
     }
@@ -147,9 +163,52 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
         match value {
             Checked::Integer(n, apply) => apply(config, n),
             Checked::Bool(on, apply) => apply(config, on),
+            Checked::Enum(i, apply) => apply(config, i),
         }
     }
     Ok(Value::String("OK".to_owned()))
+}
+
+/// `n`, if it is in `min..=max`, or Redis' reason it is not.
+fn within(n: i64, min: i64, max: i64) -> Result<i64, String> {
+    if (min..=max).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!(
+            "argument must be between {min} and {max} inclusive"
+        ))
+    }
+}
+
+/// An amount of memory, as Redis' `memtoull` reads it: digits, then `b`,
+/// `k`, `kb`, `m`, `mb`, `g` or `gb` in any case, or nothing, where `k`,
+/// `m` and `g` are powers of 1000 and the others of 1024. As in Redis, no
+/// digits count as 0, and more than `u64` holds, before or after the
+/// unit, as `u64::MAX`.
+fn memtoull(value: &[u8]) -> Option<u64> {
+    let digits = value.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (number, unit) = value.split_at(digits);
+    let unit: u64 = match unit.to_ascii_lowercase().as_slice() {
+        b"" | b"b" => 1,
+        b"k" => 1000,
+        b"kb" => 1024,
+        b"m" => 1000 * 1000,
+        b"mb" => 1024 * 1024,
+        b"g" => 1000 * 1000 * 1000,
+        b"gb" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    // Redis copies the digits into a buffer of 128 bytes first.
+    if digits >= 128 {
+        return None;
+    }
+    let number = number
+        .iter()
+        .try_fold(0u64, |n, &b| {
+            n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+        })
+        .unwrap_or(u64::MAX);
+    Some(number.saturating_mul(unit))
 }
 
 fn set_failed(name: &str, reason: &str) -> anyhow::Error {
@@ -220,8 +279,8 @@ mod tests {
     }
 
     /// Every setting `CONFIG SET` may change takes each end of its range,
-    /// which `CONFIG GET` then shows, and every other refuses, as Redis
-    /// words it, and keeps its value.
+    /// or each of its values, which `CONFIG GET` then shows, and every
+    /// other refuses, as Redis words it, and keeps its value.
     #[test]
     fn every_setting_round_trips_or_is_refused() {
         let dbs = Rc::new(Databases::new(1));
@@ -229,8 +288,11 @@ mod tests {
         for setting in settings() {
             let name = setting.names[0];
             let values = match setting.set {
-                Set::Integer { min, max, .. } => vec![min.to_string(), max.to_string()],
+                Set::Integer { min, max, .. } | Set::Memory { min, max, .. } => {
+                    vec![min.to_string(), max.to_string()]
+                }
                 Set::Bool(_) => vec!["no".to_owned(), "yes".to_owned()],
+                Set::Enum { values, .. } => values.iter().map(|&v| v.to_owned()).collect(),
                 Set::Refused(reason) => {
                     let before = shown(&config, name);
                     // A value it does not have, so a wrongly applied one shows.
@@ -251,14 +313,55 @@ mod tests {
                     Value::String("OK".to_owned()),
                     "{name} {value}"
                 );
-                // `hz` is kept from 1 to 500, as Redis' `updateHZ` keeps it.
+                // `hz` is kept from 1 to 500, as Redis' `updateHZ` keeps it,
+                // and less than 16 KiB of backlog counts as 16 KiB, as in
+                // Redis.
                 let value = match (name, value.as_str()) {
                     ("hz", "0") => "1".to_owned(),
                     ("hz", _) => "500".to_owned(),
+                    ("repl-backlog-size", "1") => "16384".to_owned(),
                     _ => value,
                 };
                 assert_eq!(shown(&config, name), pair(name, &value), "{name}");
             }
         }
+    }
+
+    /// Amounts read as Redis' `memtoull` reads them, overflow included.
+    #[test]
+    fn memory_amounts_read_as_redis_reads_them() {
+        let cases: &[(&str, Option<u64>)] = &[
+            ("0", Some(0)),
+            ("1", Some(1)),
+            ("2b", Some(2)),
+            ("3k", Some(3000)),
+            ("3KB", Some(3072)),
+            ("1m", Some(1_000_000)),
+            ("1Mb", Some(1024 * 1024)),
+            ("2g", Some(2_000_000_000)),
+            ("2gB", Some(2 * 1024 * 1024 * 1024)),
+            // No digits count as 0.
+            ("", Some(0)),
+            ("mb", Some(0)),
+            // Past `u64`, before or after the unit, `u64::MAX`.
+            ("99999999999999999999", Some(u64::MAX)),
+            ("99999999999999999999k", Some(u64::MAX)),
+            ("18446744073709552k", Some(u64::MAX)),
+            ("18446744073709551k", Some(18_446_744_073_709_551_000)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("-1", None),
+            ("+1", None),
+            (" 1", None),
+            ("1.5mb", None),
+            ("1tb", None),
+            ("1kbb", None),
+            ("abc", None),
+        ];
+        for &(value, expected) in cases {
+            assert_eq!(memtoull(value.as_bytes()), expected, "{value:?}");
+        }
+        // Redis copies the digits into 128 bytes, ending in a NUL.
+        assert_eq!(memtoull("0".repeat(127).as_bytes()), Some(0));
+        assert_eq!(memtoull("0".repeat(128).as_bytes()), None);
     }
 }

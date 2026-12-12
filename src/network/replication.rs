@@ -128,7 +128,7 @@ struct FeedState {
     queued: Cell<usize>,
     /// The replica's soft limit, its hub's `replica_limit.soft`, below
     /// which `soft_since` starts over.
-    soft_limit: usize,
+    soft_limit: Cell<usize>,
     /// When `queued` was first seen at or past the soft limit, since
     /// which it has stayed there.
     soft_since: Cell<Option<tokio::time::Instant>>,
@@ -145,7 +145,7 @@ impl FeedState {
     fn taken(&self, len: usize) {
         let queued = self.queued.get() - len;
         self.queued.set(queued);
-        if queued < self.soft_limit {
+        if queued < self.soft_limit.get() {
             self.soft_since.set(None);
         }
     }
@@ -375,6 +375,12 @@ impl Backlog {
         }
     }
 
+    /// Keep at least `size` bytes from now on, dropping the oldest past it.
+    fn resize(&mut self, size: usize) {
+        self.size = size;
+        self.start += self.writes.trim(size);
+    }
+
     fn push(&mut self, msg: &[u8]) {
         if let Some(skip) = msg.len().checked_sub(self.size) {
             // It alone fills the backlog, so only its end is copied.
@@ -434,7 +440,7 @@ impl PendingSync {
 
 pub struct ReplicationHub {
     /// Like `REPL_TIMEOUT`, which it is unless set otherwise.
-    timeout: Duration,
+    timeout: Cell<Duration>,
     /// Like `REPL_PING_PERIOD`, which it is unless set otherwise.
     ping_period: Duration,
     next_id: Cell<usize>,
@@ -452,9 +458,9 @@ pub struct ReplicationHub {
     /// none for `backlog_ttl`. A replica keeps one from its first sync on.
     backlog: RefCell<Option<Backlog>>,
     /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
-    backlog_size: usize,
+    backlog_size: Cell<usize>,
     /// `REPLICA_LIMIT`, raised to `backlog_size` as Redis raises it.
-    replica_limit: OutputLimit,
+    replica_limit: Cell<OutputLimit>,
     /// How long a leader keeps its backlog with no replicas, or forever if
     /// `None`: `repl-backlog-ttl`.
     backlog_ttl: Option<Duration>,
@@ -501,7 +507,7 @@ impl ReplicationHub {
     #[must_use]
     pub fn new(timeout: Duration) -> Self {
         Self {
-            timeout,
+            timeout: Cell::new(timeout),
             ping_period: REPL_PING_PERIOD,
             next_id: Cell::default(),
             replicas: RefCell::default(),
@@ -509,8 +515,8 @@ impl ReplicationHub {
             previous_id: RefCell::default(),
             offset: Cell::default(),
             backlog: RefCell::default(),
-            backlog_size: BACKLOG_SIZE,
-            replica_limit: REPLICA_LIMIT.at_least(BACKLOG_SIZE),
+            backlog_size: Cell::new(BACKLOG_SIZE),
+            replica_limit: Cell::new(REPLICA_LIMIT.at_least(BACKLOG_SIZE)),
             backlog_ttl: Some(BACKLOG_TTL),
             no_replicas_since: Cell::default(),
             follows_leader: Cell::default(),
@@ -527,9 +533,16 @@ impl ReplicationHub {
     /// This hub, dropping replicas after `timeout` without progress, and
     /// on a replica giving up on a leader silent for as long: `repl-timeout`.
     #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        self.set_timeout(timeout);
         self
+    }
+
+    /// Drop replicas, and give up on a leader, after `timeout` without
+    /// progress from now on, as `CONFIG SET repl-timeout` does: links
+    /// already up take it within a second, as Redis' cron reads it.
+    pub fn set_timeout(&self, timeout: Duration) {
+        self.timeout.set(timeout);
     }
 
     /// This hub, pinging its replicas once its stream has carried nothing
@@ -598,30 +611,47 @@ impl ReplicationHub {
     /// `repl-backlog-size` and `repl-backlog-ttl`.
     #[must_use]
     pub fn with_backlog(mut self, size: usize, ttl: Duration) -> Self {
-        self.backlog_size = size.max(MIN_BACKLOG_SIZE);
-        self.replica_limit = REPLICA_LIMIT.at_least(self.backlog_size);
+        self.set_backlog_size(size);
         self.backlog_ttl = (!ttl.is_zero()).then_some(ttl);
         self
+    }
+
+    /// Keep at least `size` bytes in the backlog, or `MIN_BACKLOG_SIZE` if
+    /// more, from now on, as Redis' `resizeReplicationBacklog`: the backlog
+    /// there is drops its oldest bytes past the new size, and replicas'
+    /// output limits are raised to it, or lowered back.
+    pub fn set_backlog_size(&self, size: usize) {
+        let size = size.max(MIN_BACKLOG_SIZE);
+        self.backlog_size.set(size);
+        let limit = REPLICA_LIMIT.at_least(size);
+        self.replica_limit.set(limit);
+        for replica in self.replicas.borrow().values() {
+            replica.feed.soft_limit.set(limit.soft);
+        }
+        if let Some(backlog) = self.backlog.borrow_mut().as_mut() {
+            backlog.resize(size);
+        }
     }
 
     /// The most a replica may start with queued, joining a snapshot or
     /// continuing from the backlog, so it has room under its hard limit
     /// for the writes made while it catches up.
     fn max_join_backlog(&self) -> usize {
-        decide::max_join_backlog(self.replica_limit.hard)
+        decide::max_join_backlog(self.replica_limit.get().hard)
     }
 
     /// A replica's hard and soft output limits, for tests of how a hub is
     /// built.
     #[cfg(test)]
     pub(crate) fn replica_limits(&self) -> (usize, usize) {
-        (self.replica_limit.hard, self.replica_limit.soft)
+        let limit = self.replica_limit.get();
+        (limit.hard, limit.soft)
     }
 
     /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
     #[must_use]
     pub fn backlog_size(&self) -> usize {
-        self.backlog_size
+        self.backlog_size.get()
     }
 
     /// How long a leader keeps its backlog with no replicas, zero for
@@ -645,7 +675,7 @@ impl ReplicationHub {
         let backlog = self.backlog.borrow();
         BacklogStatus {
             active: backlog.is_some(),
-            size: self.backlog_size,
+            size: self.backlog_size.get(),
             // Counted from 1, as Redis counts it.
             first_byte_offset: backlog.as_ref().map_or(0, |b| b.start + 1),
             histlen: backlog.as_ref().map_or(0, |b| b.writes.len),
@@ -683,7 +713,7 @@ impl ReplicationHub {
         let before = replicas.len();
         replicas.retain(|id, replica| {
             !over_limit(
-                &self.replica_limit,
+                &self.replica_limit.get(),
                 *id,
                 replica,
                 replica.feed.queued.get(),
@@ -729,8 +759,9 @@ impl ReplicationHub {
         /// within the timeout.
         const PIECE: usize = 64 * 1024;
         for piece in bytes.chunks(PIECE) {
-            let Ok(written) = timeout(self.timeout, conn.write_all(piece)).await else {
-                bail!("Replica timed out: it took nothing for {:?}", self.timeout);
+            let limit = self.timeout();
+            let Ok(written) = timeout(limit, conn.write_all(piece)).await else {
+                bail!("Replica timed out: it took nothing for {limit:?}");
             };
             written?;
             taken(piece.len());
@@ -767,9 +798,10 @@ impl ReplicationHub {
         // made only once a replica takes it.
         let mut copy = None;
         let now = tokio::time::Instant::now();
+        let limit = self.replica_limit.get();
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
-            if over_limit(&self.replica_limit, *id, replica, queued, now) {
+            if over_limit(&limit, *id, replica, queued, now) {
                 return false;
             }
             replica.feed.queued.set(queued);
@@ -783,7 +815,7 @@ impl ReplicationHub {
     /// How long a replication link may make no progress: `repl-timeout`.
     #[must_use]
     pub fn timeout(&self) -> Duration {
-        self.timeout
+        self.timeout.get()
     }
 
     #[must_use]
@@ -859,7 +891,7 @@ impl ReplicationHub {
         replid.clone_into(&mut self.replid.borrow_mut());
         *self.previous_id.borrow_mut() = None;
         self.offset.set(offset);
-        *self.backlog.borrow_mut() = Some(Backlog::new(offset, self.backlog_size));
+        *self.backlog.borrow_mut() = Some(Backlog::new(offset, self.backlog_size.get()));
     }
 
     /// On a replica whose leader continued its stream under a new ID: take
@@ -1164,7 +1196,7 @@ impl ReplicationHub {
         self.expire_backlog();
         let mut backlog = self.backlog.borrow_mut();
         if backlog.is_none() {
-            *backlog = Some(Backlog::new(self.offset.get(), self.backlog_size));
+            *backlog = Some(Backlog::new(self.offset.get(), self.backlog_size.get()));
         }
     }
 
@@ -1183,7 +1215,7 @@ impl ReplicationHub {
         }
         let state = Rc::new(FeedState {
             queued: Cell::new(len),
-            soft_limit: self.replica_limit.soft,
+            soft_limit: Cell::new(self.replica_limit.get().soft),
             ..FeedState::default()
         });
         self.no_replicas_since.set(None);
@@ -1290,9 +1322,9 @@ impl ReplicationHub {
         };
         let silence = async {
             if acknowledges {
-                silence(&heard, self.timeout).await;
+                silence(&heard, || self.timeout()).await
             } else {
-                std::future::pending::<()>().await;
+                std::future::pending().await
             }
         };
         let writing = async {
@@ -1317,7 +1349,7 @@ impl ReplicationHub {
             // holds during a write too, as reads do not wait for writes.
             biased;
             () = reading => Ok(()),
-            () = silence => bail!("Replica timed out: nothing received for {:?}", self.timeout),
+            limit = silence => bail!("Replica timed out: nothing received for {limit:?}"),
             e = state.dropped() => Err(e),
             written = writing => written,
         }
@@ -1360,16 +1392,19 @@ impl ReplicationHub {
     }
 }
 
-/// Complete once nothing has been heard for `limit`: `heard` holds the
-/// [`clock`] time bytes last arrived on the link.
-pub(super) async fn silence(heard: &AtomicU64, limit: Duration) {
-    let limit = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+/// Complete once nothing has been heard for the time `limit` gives, with
+/// that time: `heard` holds the [`clock`] time bytes last arrived on the
+/// link. The limit is read again at least once a second, as Redis' cron
+/// reads `repl-timeout`, so a new one applies to a link already waiting.
+pub(super) async fn silence(heard: &AtomicU64, limit: impl Fn() -> Duration) -> Duration {
     loop {
+        let timeout = limit();
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let silent = clock().saturating_sub(heard.load(Ordering::Relaxed));
-        if silent >= limit {
-            return;
+        if silent >= nanos {
+            return timeout;
         }
-        sleep(Duration::from_nanos(limit - silent)).await;
+        sleep(Duration::from_nanos(nanos - silent).min(Duration::from_secs(1))).await;
     }
 }
 
@@ -1825,6 +1860,53 @@ mod tests {
         hub.publish(b"y");
         assert_eq!(hub.num_replicas(), 0, "kept past the backlog's size");
         drop(feed);
+    }
+
+    /// `CONFIG SET repl-backlog-size` raises the limits of a replica
+    /// already connected, as Redis raises them at each check, and lowers
+    /// them back.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_backlog_size_applies_to_a_connected_replica() {
+        const MIB: usize = 1024 * 1024;
+        let hub = ReplicationHub::default();
+        let (_, feed) = hub.register([], 0);
+        hub.set_backlog_size(80 * MIB);
+        assert_eq!(hub.replica_limits(), (256 * MIB, 80 * MIB));
+        let write = vec![b'x'; MIB];
+        for _ in 0..72 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(REPLICA_LIMIT.soft_time + Duration::from_secs(1)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 1, "dropped under the new size");
+        // Back under the default soft limit's size, its queue is past it.
+        hub.set_backlog_size(1);
+        assert_eq!(hub.backlog_size(), MIN_BACKLOG_SIZE);
+        assert_eq!(hub.replica_limits(), (256 * MIB, 64 * MIB));
+        hub.publish(b"y");
+        tokio::time::advance(REPLICA_LIMIT.soft_time + Duration::from_secs(1)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 0, "kept past the default limit");
+        drop(feed);
+    }
+
+    /// A smaller backlog drops its oldest bytes past the new size, a chunk
+    /// at a time, keeping at least the size.
+    #[test]
+    fn a_smaller_backlog_drops_its_oldest_bytes() {
+        let mut backlog = Backlog::new(0, 1024 * 1024);
+        for _ in 0..8 {
+            backlog.push(&vec![b'x'; BACKLOG_CHUNK]);
+        }
+        assert_eq!(backlog.writes.len, 8 * BACKLOG_CHUNK);
+        backlog.resize(2 * BACKLOG_CHUNK + 1);
+        assert_eq!(backlog.writes.len, 3 * BACKLOG_CHUNK);
+        assert_eq!(backlog.start, 5 * BACKLOG_CHUNK);
+        assert_eq!(backlog.end(), 8 * BACKLOG_CHUNK);
+        // A larger one keeps more from now on.
+        backlog.resize(1024 * 1024);
+        backlog.push(&vec![b'y'; BACKLOG_CHUNK]);
+        assert_eq!(backlog.writes.len, 4 * BACKLOG_CHUNK);
     }
 
     /// With a large backlog, a replica whose queue drains below the raised

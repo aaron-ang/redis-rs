@@ -441,7 +441,7 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof = Some(Rc::new(aof));
-        config.auto_aof_rewrite_min_size = 100;
+        config.live.set_auto_aof_rewrite_min_size(100);
     });
     let mut conn = Client::connect(port).await;
     // Under the minimum size, nothing starts.

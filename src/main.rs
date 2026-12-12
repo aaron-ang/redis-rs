@@ -10,7 +10,7 @@ use std::{
 use anyhow::Result;
 use tokio::{net::TcpListener, task::LocalSet};
 
-use redis_rs::{serve, start_following, AofReplayer, AofWriter, AppendFsync, Config};
+use redis_rs::{serve, start_following, AofReplayer, AofWriter, Config};
 
 /// Like Redis, one thread runs every command, so the keyspace needs no locks.
 /// Once `SHUTDOWN` succeeds, exit at once, as Redis does, rather than
@@ -27,14 +27,12 @@ async fn run() -> Result<()> {
     let mut config = Config::from_args(std::env::args_os())?;
     let io_threads = config.io_threads;
 
-    // Rejected even without an AOF, as Redis does.
-    let fsync: AppendFsync = config.appendfsync.parse()?;
     if config.appendonly {
         let (writer, existing) = AofWriter::setup(
             &config.dir,
             &config.appenddirname,
             &config.appendfilename,
-            fsync,
+            config.live.appendfsync(),
         )?;
         // As in Redis, the AOF, not the RDB file, holds the dataset.
         if let Some(base) = writer.base_path()? {

@@ -37,6 +37,34 @@ pub enum AppendFsync {
     No,
 }
 
+impl AppendFsync {
+    /// The policies, in the order Redis lists them in its error.
+    pub const ALL: [AppendFsync; 3] = [Self::EverySec, Self::Always, Self::No];
+
+    /// The policy's name, as `CONFIG GET` shows it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::EverySec => "everysec",
+            Self::No => "no",
+        }
+    }
+
+    /// The policy as a number, to keep in an atomic.
+    pub(crate) fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The policy [`code`](Self::code) gave `code`.
+    pub(crate) fn from_code(code: u8) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|policy| policy.code() == code)
+            .unwrap_or(Self::EverySec)
+    }
+}
+
 impl FromStr for AppendFsync {
     type Err = anyhow::Error;
 
@@ -91,7 +119,8 @@ pub struct AofWriter {
     /// Wakes [`until_written`](Self::until_written) callers whenever every
     /// frame appended so far is written.
     written: Notify,
-    fsync: AppendFsync,
+    /// When the file is fsynced, which `CONFIG SET appendfsync` changes.
+    fsync: Cell<AppendFsync>,
     /// What the file's `everysec` thread shares with the writer. The
     /// thread exits once the writer drops this, so replacing it stops the
     /// thread of the file written before.
@@ -380,7 +409,7 @@ impl AofWriter {
         // from now on must not follow a manifest a power loss could undo.
         sync_dir(&aof_dir)?;
         let fsynced = Arc::default();
-        let sync = start_fsync_thread(&file, fsync, FileSync::at(0), &fsynced)?;
+        let sync = start_fsync_thread(&file, FileSync::at(0), &fsynced)?;
         let mut writer = Self::new(Box::new(file), fsync, sync);
         writer.fsynced = fsynced;
         // As Redis sets `aof_rewrite_base_size` once the AOF is loaded.
@@ -642,7 +671,7 @@ impl AofWriter {
         if self.unsafe_base.get() || self.replaced.get() {
             bail!("the AOF holds a dataset a full resync replaced");
         }
-        if self.fsync != AppendFsync::Always {
+        if self.fsync.get() != AppendFsync::Always {
             self.file.borrow_mut().sync_data()?;
             // Counted at once, so a `WAITAOF` already waiting sees it even
             // if the rotation that follows fails.
@@ -768,7 +797,7 @@ impl AofWriter {
     ) -> Result<(Box<dyn AofSink>, Arc<FileSync>)> {
         let file = File::create(files.dir.join(name))?;
         let sync = FileSync::at(self.offset());
-        let sync = start_fsync_thread(&file, self.fsync, sync, &self.fsynced)?;
+        let sync = start_fsync_thread(&file, sync, &self.fsynced)?;
         let sink = match &self.restart_sink {
             Some(make) => make(file),
             None => Box::new(file),
@@ -941,7 +970,7 @@ impl AofWriter {
             done: Cell::new(0),
             error: RefCell::default(),
             written: Notify::default(),
-            fsync,
+            fsync: Cell::new(fsync),
             sync: RefCell::new(sync),
             offset: RefCell::default(),
             fsynced: Arc::default(),
@@ -983,7 +1012,22 @@ impl AofWriter {
     /// When the AOF is fsynced.
     #[must_use]
     pub fn fsync(&self) -> AppendFsync {
-        self.fsync
+        self.fsync.get()
+    }
+
+    /// Fsync as `policy` says from now on, as `CONFIG SET appendfsync`
+    /// does. As Redis' next flush does, bytes already written but not
+    /// fsynced are fsynced at once with `always`, and within a second with
+    /// `everysec`.
+    pub fn set_fsync(&self, policy: AppendFsync) {
+        self.fsync.set(policy);
+        // It writes nothing new, as nothing is buffered between flushes,
+        // but counts what is written as `policy` does. A failure is kept
+        // for the next write and `check`, as any other is.
+        let _ = self.write_pending();
+        // `until_written` callers check the policy again, as one that no
+        // longer waits on the disk lets them go.
+        self.written.notify_waiters();
     }
 
     /// Read the replication offset from `offset` from now on: the offset
@@ -1114,7 +1158,7 @@ impl AofWriter {
             return Ok(());
         }
         match self.write_pending() {
-            Err(e) if self.fsync == AppendFsync::Always => Err(e),
+            Err(e) if self.fsync.get() == AppendFsync::Always => Err(e),
             _ => Ok(()),
         }
     }
@@ -1163,7 +1207,7 @@ impl AofWriter {
     /// no I/O: writes, flushes and the retry timer pay for retries.
     #[must_use]
     pub fn unwritten_error(&self) -> Option<RedisError> {
-        if self.fsync != AppendFsync::Always || self.is_written(self.appended()) {
+        if self.fsync.get() != AppendFsync::Always || self.is_written(self.appended()) {
             return None;
         }
         let message = self.error.borrow().clone()?;
@@ -1176,7 +1220,7 @@ impl AofWriter {
     /// to succeed. With the other policies, complete at once, as nothing
     /// waits on the disk there.
     pub async fn until_written(&self) {
-        if self.fsync != AppendFsync::Always {
+        if self.fsync.get() != AppendFsync::Always {
             return;
         }
         loop {
@@ -1200,10 +1244,11 @@ impl AofWriter {
         written: usize,
         result: io::Result<()>,
     ) -> Result<(), RedisError> {
+        let fsync = self.fsync.get();
         // With `always`, an earlier failed fsync is retried even if
         // nothing new was written.
         let result = result
-            .and_then(|()| match self.fsync {
+            .and_then(|()| match fsync {
                 AppendFsync::Always => file.sync_data(),
                 AppendFsync::EverySec | AppendFsync::No => Ok(()),
             })
@@ -1216,7 +1261,7 @@ impl AofWriter {
         // stream's offset.
         if result.is_ok() {
             let offset = self.offset();
-            match self.fsync {
+            match fsync {
                 AppendFsync::Always => {
                     sync.fsynced.store(offset, Ordering::Release);
                     self.fsynced.notify_waiters();
@@ -1231,7 +1276,7 @@ impl AofWriter {
             }
         }
         // After the offset, so the fsync that clears it covers it.
-        if dirty && self.fsync == AppendFsync::EverySec {
+        if dirty && fsync == AppendFsync::EverySec {
             sync.dirty.store(true, Ordering::Release);
         }
         drop(sync);
@@ -1498,22 +1543,20 @@ fn fsync_every_second(file: &File, sync: &Weak<FileSync>, fsynced: &Notify) {
 }
 
 /// Start the thread that fsyncs `file` with `everysec`, sharing `sync`,
-/// which keeps it running, and waking `fsynced` after each fsync. With
-/// other policies, no thread starts.
+/// which keeps it running, and waking `fsynced` after each fsync. It runs
+/// whatever the policy, as `CONFIG SET` may change it, but only writes
+/// with `everysec` give it work.
 fn start_fsync_thread(
     file: &File,
-    fsync: AppendFsync,
     sync: Arc<FileSync>,
     fsynced: &Arc<Notify>,
 ) -> Result<Arc<FileSync>> {
-    if fsync == AppendFsync::EverySec {
-        let file = file.try_clone()?;
-        let weak = Arc::downgrade(&sync);
-        let fsynced = Arc::clone(fsynced);
-        thread::Builder::new()
-            .name("aof-fsync".into())
-            .spawn(move || fsync_every_second(&file, &weak, &fsynced))?;
-    }
+    let file = file.try_clone()?;
+    let weak = Arc::downgrade(&sync);
+    let fsynced = Arc::clone(fsynced);
+    thread::Builder::new()
+        .name("aof-fsync".into())
+        .spawn(move || fsync_every_second(&file, &weak, &fsynced))?;
     Ok(sync)
 }
 

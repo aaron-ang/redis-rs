@@ -163,6 +163,12 @@ impl RequestParser {
         }
     }
 
+    /// Refuse arguments longer than `max_bulk_len` in the requests split
+    /// from now on.
+    pub fn set_max_bulk_len(&mut self, max_bulk_len: usize) {
+        self.rules.max_bulk_len = max_bulk_len;
+    }
+
     /// Set whether the client has authenticated, or need not, for the
     /// requests split from now on. One that has not is held to Redis'
     /// tighter limits, and gets one request per call.
