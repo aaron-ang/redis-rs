@@ -349,16 +349,7 @@ fn get_keys(argv: &[Bytes], with_flags: bool) -> Result<Value> {
     if (arity > 0 && words != arity) || words < -arity {
         bail!("ERR Invalid number of arguments specified for command")
     }
-    let variable_flags = spec
-        .key_specs
-        .iter()
-        .any(|key| key.flags.contains(&"variable_flags"));
-    // As Redis, key specs if their flags hold, else the command's own rule.
-    let keys = (has_keys && !variable_flags)
-        .then(|| keys_from_specs(spec, argv))
-        .flatten()
-        .or_else(|| proc.map(|proc| proc(argv)))
-        .unwrap_or_default();
+    let keys = find_keys(spec, argv);
     if keys.is_empty() {
         if spec.has_flag("no_mandatory_keys") {
             return Ok(Value::Array(Vec::new()));
@@ -377,6 +368,40 @@ fn get_keys(argv: &[Bytes], with_flags: bool) -> Result<Value> {
             })
             .collect(),
     ))
+}
+
+/// Where the keys are among the words of `argv`, the full command with its
+/// name, as Redis' `getKeysFromCommandWithSpecs`: none for a command
+/// without keys, or whose words do not give them.
+pub(crate) fn key_positions(command: Command, argv: &[Bytes]) -> Vec<usize> {
+    let spec = match argv.get(1) {
+        Some(sub) if command.has_subcommands() => command.subcommand(sub),
+        _ => Some(command.spec()),
+    };
+    spec.map_or_else(Vec::new, |spec| {
+        find_keys(spec, argv)
+            .into_iter()
+            .map(|(pos, _)| pos)
+            .collect()
+    })
+}
+
+/// The keys of `argv`, the full command with its name: as Redis, from the
+/// key specs if their flags hold, else by the command's own rule.
+fn find_keys(spec: &CommandSpec, argv: &[Bytes]) -> Vec<Key> {
+    let has_keys = spec
+        .key_specs
+        .iter()
+        .any(|key| !key.flags.contains(&"not_key"));
+    let variable_flags = spec
+        .key_specs
+        .iter()
+        .any(|key| key.flags.contains(&"variable_flags"));
+    (has_keys && !variable_flags)
+        .then(|| keys_from_specs(spec, argv))
+        .flatten()
+        .or_else(|| getkeys_proc(spec).map(|proc| proc(argv)))
+        .unwrap_or_default()
 }
 
 /// The keys the command's key specs find, as Redis'

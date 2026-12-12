@@ -4,8 +4,8 @@ use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    AofWriter, Clients, InputLimits, Latency, Persistence, PubSub, ReplicationHub, Rewrites, Role,
-    Shutdown, SlowLog,
+    AofWriter, Clients, HotKeys, InputLimits, Latency, Persistence, PubSub, ReplicationHub,
+    Rewrites, Role, Shutdown, SlowLog,
 };
 
 pub(crate) const DEFAULT_DBFILE: &str = "dump.rdb";
@@ -161,6 +161,8 @@ pub struct Config {
     pub enable_debug_command: ProtectedAction,
     /// Who may run `MODULE LOAD`, `LOADEX` and `UNLOAD`.
     pub enable_module_command: ProtectedAction,
+    /// The `HOTKEYS` session, which every client shares.
+    pub hotkeys: Rc<HotKeys>,
 }
 
 impl Config {
@@ -213,6 +215,7 @@ impl Config {
             shutdown: Rc::default(),
             enable_debug_command: ProtectedAction::default(),
             enable_module_command: ProtectedAction::default(),
+            hotkeys: Rc::default(),
         }
     }
 }
