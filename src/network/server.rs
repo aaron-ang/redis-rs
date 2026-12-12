@@ -20,8 +20,7 @@ use tokio::{
 };
 
 use crate::commands::{
-    CommandSpec, Family, KeyspaceCommand, ListCommand, PubSubCommand, ServerCommand,
-    TransactionsCommand,
+    CommandSpec, Family, KeyspaceCommand, PubSubCommand, ServerCommand, TransactionsCommand,
 };
 use crate::config::Config;
 use crate::data::{idmp, string2ll, BlockedClient, Databases, ListEffect, Store};
@@ -56,6 +55,7 @@ mod connection_commands;
 mod debug;
 mod geo;
 mod hotkeys;
+mod lists;
 mod server_commands;
 mod sorted_sets;
 mod streams;
@@ -1245,52 +1245,6 @@ impl Server {
         })
     }
 
-    /// Run a command of Redis' `list` group.
-    async fn list_command(
-        &mut self,
-        command: ListCommand,
-        call: &mut Call<'_>,
-    ) -> Result<Response> {
-        let args = call.args;
-        Ok(match command {
-            ListCommand::BLPop => {
-                let (popped, served) = self.handle_blpop(args).await?;
-                // As in Redis, replicas see the pop that happened, or
-                // nothing. A pop served while blocked was sent already.
-                call.propagate = popped
-                    .as_ref()
-                    .filter(|_| !served)
-                    .map(|(key, _)| Cow::Owned(lpop_frame(key)));
-                match popped {
-                    Some((key, value)) => {
-                        Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
-                    }
-                    None => Value::NullArray.into(),
-                }
-            }
-            ListCommand::LLen => self.handle_llen(args)?.into(),
-            ListCommand::LPop => {
-                // Checked only here: replaying an older AOF or leader
-                // applies an LPOP whose extra arguments were ignored.
-                if args.len() > 2 {
-                    bail!(RedisError::InvalidArgument)
-                }
-                let reply = self.handle_lpop(args)?;
-                let popped = match &reply {
-                    Value::Array(elements) => !elements.is_empty(),
-                    reply => !matches!(reply, Value::Null | Value::NullArray),
-                };
-                if !popped {
-                    call.propagate = None;
-                }
-                reply.into()
-            }
-            ListCommand::LPush => self.handle_lpush(args)?.into(),
-            ListCommand::LRange => self.handle_lrange(args)?.into(),
-            ListCommand::RPush => self.handle_rpush(args)?.into(),
-        })
-    }
-
     /// Run a command of Redis' `pubsub` group.
     fn pub_sub_command(&mut self, command: PubSubCommand, call: &mut Call<'_>) -> Result<Response> {
         let args = call.args;
@@ -1777,22 +1731,6 @@ impl Server {
         args.exact_len(1)?;
         let keys = self.store().keys(&args[0]);
         Ok(Value::Array(keys.into_iter().map(Value::Bulk).collect()))
-    }
-
-    // LLEN key
-    fn handle_llen(&self, args: &[Bytes]) -> Result<Value> {
-        Ok(Value::Integer(self.store().llen(args.bulk(0)?)?))
-    }
-
-    // LRANGE key start stop
-    fn handle_lrange(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(3)?;
-        let key = args.bulk(0)?;
-        let start = args.bulk(1)?.parse::<i64>()?;
-        let end = args.bulk(2)?.parse::<i64>()?;
-
-        let values = self.store().lrange(key, start, end)?;
-        Ok(Value::Array(values.into_iter().map(Value::Bulk).collect()))
     }
 
     // OBJECT ENCODING | FREQ | IDLETIME | REFCOUNT key, or OBJECT HELP
@@ -2427,59 +2365,6 @@ impl Server {
         Ok(Value::String("OK".into()))
     }
 
-    // BLPOP key [key ...] timeout
-    /// The element popped, if any, and whether it was served while blocked,
-    /// its pop then being sent by the client whose write served it.
-    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<(Option<(String, String)>, bool)> {
-        // Inside EXEC, as in Redis, it does not wait.
-        if self.in_exec {
-            return Ok((self.blpop_now(args)?, false));
-        }
-        let (keys, timeout) = blpop_args(args)?;
-        let dbs = Rc::clone(&self.config.dbs);
-        let store = dbs.db(self.db_index());
-        // Send the `DEL`s for keys found expired before each wait.
-        let client = Rc::clone(&self.client);
-        let waiter = Box::new(Waiter {
-            gone: self.conn.gone_check(),
-            client: Rc::clone(&client),
-        });
-        let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), waiter);
-        // Dropping the wait before it takes its element puts the element
-        // back for other clients.
-        let popped =
-            unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), popped).await?;
-        self.log.settle_wait(&self.config);
-        let Some(popped) = popped.done()?.transpose()?.flatten() else {
-            return Ok((None, false));
-        };
-        if popped.served {
-            // Sent by the client whose push served it; a later `WAIT` from
-            // this client must cover it. The client that served it sends it
-            // before this one runs, so it is unknown only if nothing was
-            // sent to replicas.
-            self.log.write_offset = popped
-                .sent
-                .unwrap_or_else(|| self.config.replication.offset());
-            if let Some(aof) = &self.config.aof {
-                // As when it pops at once, the reply needs its pop written,
-                // and is the error if that fails. Written now if it is not
-                // yet, so a later write in this batch that fails does not
-                // turn an element already logged into an error.
-                let mark = popped.logged.unwrap_or_else(|| aof.appended());
-                if aof.flush_to(mark).is_err() {
-                    self.log.aof_owed = self.log.aof_owed.max(mark);
-                    self.log.logged = true;
-                } else {
-                    // The `DEL`s it sent before it blocked came first, so
-                    // they are written too.
-                    self.log.logged = false;
-                }
-            }
-        }
-        Ok((Some((popped.key, popped.value)), popped.served))
-    }
-
     // WAIT numreplicas timeout
     async fn handle_wait(&mut self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
@@ -2686,28 +2571,6 @@ impl FsyncedCounts {
 /// A whole number as Redis' `string2ll` reads one.
 fn parse_whole(arg: &[u8]) -> Option<i64> {
     std::str::from_utf8(arg).ok().and_then(string2ll)
-}
-
-/// The keys and timeout, in seconds, of `BLPOP key [key ...] timeout`.
-fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
-    args.min_len(2)?;
-    let timeout = args.bulk(args.len() - 1)?.parse::<f64>()?;
-    // Checked in Redis' order.
-    if timeout.is_nan() {
-        bail!("ERR timeout is not a float or out of range");
-    }
-    #[allow(clippy::cast_precision_loss)]
-    if timeout * 1000.0 > i64::MAX as f64 {
-        bail!("ERR timeout is out of range");
-    }
-    if timeout < 0.0 {
-        bail!("ERR timeout is negative");
-    }
-    let keys = args[..args.len() - 1]
-        .iter()
-        .map(arg_str)
-        .collect::<Result<_>>()?;
-    Ok((keys, timeout))
 }
 
 /// Run `command`, a command's future, at one time, as Redis runs each
@@ -3095,67 +2958,6 @@ pub(crate) trait StoreCommands {
         Ok(Value::Integer(i64::try_from(removed).unwrap_or(i64::MAX)))
     }
 
-    // RPUSH key element [element ...]
-    fn handle_rpush(&self, args: &[Bytes]) -> Result<Value> {
-        args.min_len(2)?;
-        let key = args.bulk(0)?;
-        let elements = args.bulks_from(1)?;
-        let count = self.store().rpush(key, &elements)?;
-        Ok(Value::Integer(count))
-    }
-
-    // LPOP key [count]
-    fn handle_lpop(&self, args: &[Bytes]) -> Result<Value> {
-        let key = args.bulk(0)?;
-        let count = match args.get(1) {
-            Some(arg) => Some(
-                std::str::from_utf8(arg)
-                    .ok()
-                    .and_then(string2ll)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(RedisError::NotPositive)?,
-            ),
-            None => None,
-        };
-
-        let mut elements = self.store().lpop(key, count.unwrap_or(1))?;
-
-        // A list is never empty, so popping nothing means there is no
-        // list, unless the count was zero.
-        Ok(match count {
-            None => elements.pop().map_or(Value::Null, Value::Bulk),
-            Some(0) if self.store().exists(&[key]) > 0 => Value::Array(Vec::new()),
-            Some(_) if elements.is_empty() => Value::NullArray,
-            Some(_) => Value::Array(elements.into_iter().map(Value::Bulk).collect()),
-        })
-    }
-
-    // LPUSH key element [element ...]
-    fn handle_lpush(&self, args: &[Bytes]) -> Result<Value> {
-        args.min_len(2)?;
-        let key = args.bulk(0)?;
-        let elements = args.bulks_from(1)?;
-        let count = self.store().lpush(key, &elements)?;
-        Ok(Value::Integer(count))
-    }
-
-    // BLPOP key [key ...] timeout
-    /// `BLPOP` without waiting: pop from the first non-empty list, if any.
-    fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
-        let (keys, _) = blpop_args(args)?;
-        self.pop_first(keys)
-    }
-
-    /// Pop from the first of `keys` that holds a non-empty list, if any.
-    fn pop_first(&self, keys: Vec<&str>) -> Result<Option<(String, String)>> {
-        for key in keys {
-            if let Some(value) = self.store().lpop(key, 1)?.pop() {
-                return Ok(Some((key.to_owned(), value)));
-            }
-        }
-        Ok(None)
-    }
-
     /// Apply a write command from the AOF or the leader, without replying.
     /// A command that fails is logged and skipped, as Redis ignores the error
     /// reply, so one bad command stops neither the load nor the link.
@@ -3171,7 +2973,7 @@ pub(crate) trait StoreCommands {
             Family::Connection(command) => connection_commands::replay(self, command, args)?,
             Family::Geo(command) => geo::replay(self, command, args)?,
             Family::Keyspace(command) => replay_keyspace(self, command, args)?,
-            Family::List(command) => replay_list(self, command, args)?,
+            Family::List(command) => lists::replay(self, command, args)?,
             Family::PubSub(_) | Family::Transactions(_) => false,
             Family::Server(command) => replay_server(self, command, args)?,
             Family::SortedSet(command) => sorted_sets::replay(self, command, args)?,
@@ -3223,41 +3025,6 @@ fn replay_keyspace<S: StoreCommands + ?Sized>(
         }
         KeyspaceCommand::Move => {
             store.handle_move(args)?;
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-/// Apply a write of Redis' `list` group from the AOF or the leader:
-/// `false` for a command of the group that is not a write.
-fn replay_list<S: StoreCommands + ?Sized>(
-    store: &S,
-    command: ListCommand,
-    args: &[Bytes],
-) -> Result<bool> {
-    match command {
-        ListCommand::LPush => {
-            store.handle_lpush(args)?;
-        }
-        ListCommand::RPush => {
-            store.handle_rpush(args)?;
-        }
-        ListCommand::LPop => {
-            // Older versions accepted, and so logged and relayed, any
-            // count `str::parse` takes, such as `+1` or `01`.
-            let count = match args.get(1) {
-                Some(arg) => usize::try_from(arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX),
-                None => 1,
-            };
-            store.store().lpop(args.bulk(0)?, count)?;
-        }
-        ListCommand::BLPop => {
-            // Older files and leaders sent BLPOP itself. Replaying must
-            // not block, and must not reject a timeout they accepted.
-            args.min_len(2)?;
-            let keys = args[..args.len() - 1].iter().map(arg_str);
-            store.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
         }
         _ => return Ok(false),
     }
