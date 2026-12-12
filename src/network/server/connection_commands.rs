@@ -577,6 +577,11 @@ impl Server {
             _ if silenced => return,
             response => response,
         };
+        // Not the replies of an `EXEC`, counted as it made them.
+        let exec_replies = command == Some(Command::Exec) && response.is_array();
+        if !exec_replies && !matches!(self.mode, ClientMode::Subscribed { .. }) {
+            self.unheld_reply_bytes += response.encoded_len();
+        }
         self.held.push((response, mark));
     }
 

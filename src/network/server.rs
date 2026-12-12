@@ -210,14 +210,16 @@ pub struct Server {
     in_exec: bool,
     /// Messages an `UNSUBSCRIBE` inside `EXEC` took, sent after its reply.
     exec_messages: Vec<u8>,
-    /// The bytes of the replies the `EXEC`s of this batch have gathered,
-    /// and of the messages taken into them, which Redis would have in the
-    /// output buffer already: until they are handed to the connection.
+    /// The bytes of the replies of this batch held to a subscription, from
+    /// `EXEC`s or moved in by a `SUBSCRIBE`, and of the messages taken into
+    /// them, which Redis would have in the output buffer already: until
+    /// they are handed to the connection.
     exec_reply_bytes: usize,
-    /// The bytes of the replies the running `EXEC` made while the client
-    /// was not subscribed, which a `SUBSCRIBE` later in it is charged,
-    /// as Redis checks them once the `EXEC` ends. Not one after it.
-    exec_unheld: usize,
+    /// The bytes of the replies of this batch made while the client was
+    /// not subscribed, which a subscription later in the batch is charged,
+    /// as Redis has them in the output buffer then: until they are handed
+    /// to the connection, which counts them itself.
+    unheld_reply_bytes: usize,
     /// The commands the current request ran, for `tot-cmds`: as Redis
     /// counts in `call`, not one refused before it runs, nor one queued
     /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
@@ -422,7 +424,7 @@ impl Server {
             in_exec: false,
             exec_messages: Vec::new(),
             exec_reply_bytes: 0,
-            exec_unheld: 0,
+            unheld_reply_bytes: 0,
             ran: 0,
             accepted: Rc::default(),
             hung_up: false,
@@ -647,6 +649,10 @@ impl Server {
                         // subscribed mode may still be marked so.
                         self.conn.state().set_subscribed(false);
                         self.conn.write_reply(&mut out).await?;
+                        // Handed over, so not charged to a subscription
+                        // after a refused sync.
+                        self.exec_reply_bytes = 0;
+                        self.unheld_reply_bytes = 0;
                         // A client that hung up may not have sent the
                         // elements it put back yet (see `propagate_returns`):
                         // they go out before this replica's feed starts, or
@@ -727,6 +733,7 @@ impl Server {
     /// the connection stays open.
     fn replies_handed_over(&mut self, subscribed_before: bool) -> Result<bool> {
         self.exec_reply_bytes = 0;
+        self.unheld_reply_bytes = 0;
         let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) else {
             return Ok(true);
         };

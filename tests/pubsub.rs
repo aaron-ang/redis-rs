@@ -226,6 +226,62 @@ async fn replies_in_exec_before_a_subscribe_it_ends_are_not_held_to_its_limit() 
     client.finish().await;
 }
 
+/// Have a client not read the reply to `GET big`, of `33 MiB`, sent with
+/// `commands`, which subscribe it, and return what it reads once it waits
+/// `wait`: until the server closes it, which fails if it does not.
+async fn read_after_reply_before_subscribe(commands: &[&[&str]], wait: Duration) -> Vec<u8> {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(33 * MIB);
+    assert_eq!(client.call(&["SET", "big", &value]).await, common::ok());
+    client.send_many(commands).await;
+    tokio::time::sleep(wait).await;
+    client.read_to_close().await.0
+}
+
+#[tokio::test]
+async fn a_reply_before_a_subscribe_in_the_batch_counts_toward_its_limit() {
+    // As Redis 8.12, which has the reply in the output buffer as the
+    // client subscribes, so `clientsCron` closes it.
+    let received = read_after_reply_before_subscribe(
+        &[&["GET", "big"], &["SUBSCRIBE", "a"]],
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
+async fn replies_of_an_exec_before_a_subscribe_count_toward_its_limit() {
+    // As Redis 8.12, as above, though the `EXEC` that made the reply
+    // ended before the client subscribed.
+    let received = read_after_reply_before_subscribe(
+        &[&["MULTI"], &["GET", "big"], &["EXEC"], &["SUBSCRIBE", "a"]],
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
+async fn replies_of_an_earlier_exec_count_toward_a_subscribe_in_a_later_one() {
+    // As Redis 8.12, which checks the limit as it adds the header of the
+    // second `EXEC`, so closes the client at once, without the replies.
+    let received = read_after_reply_before_subscribe(
+        &[
+            &["MULTI"],
+            &["GET", "big"],
+            &["EXEC"],
+            &["MULTI"],
+            &["SUBSCRIBE", "b"],
+            &["EXEC"],
+        ],
+        Duration::ZERO,
+    )
+    .await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+}
+
 #[tokio::test]
 async fn replies_of_an_earlier_exec_in_the_batch_count_toward_the_limit() {
     // As Redis 8.12, where the first `EXEC` reply is still in the output
@@ -276,16 +332,18 @@ async fn unsubscribe_names_each_channel_without_a_subscription() {
 async fn replies_from_before_a_subscription_are_not_held_to_its_limit_at_once() {
     // As Redis 8.12, which marks the client as a subscriber only after
     // the `SUBSCRIBE` replies, and so checks the limit later, against
-    // what the client has not read by then.
+    // what the client has not read by then. Each reply counts until all
+    // of it is written, so they are small enough for the client to read
+    // the first before that check.
     let port = common::start_server(None);
     let mut client = Client::connect(port).await;
-    let value = "x".repeat(20 * MIB);
+    let value = "x".repeat(7 * MIB / 2);
     assert_eq!(client.call(&["SET", "p", &value]).await, common::ok());
-    client
-        .send_many(&[&["GET", "p"], &["GET", "p"], &["SUBSCRIBE", "a"]])
-        .await;
+    let mut commands: Vec<&[&str]> = vec![&["GET", "p"]; 10];
+    commands.push(&["SUBSCRIBE", "a"]);
+    client.send_many(&commands).await;
     let reply = format!("${}\r\n{value}\r\n", value.len());
-    for _ in 0..2 {
+    for _ in 0..10 {
         // Compared without printing such a long value.
         assert!(client.read_exact(reply.len()).await == reply.as_bytes());
     }
