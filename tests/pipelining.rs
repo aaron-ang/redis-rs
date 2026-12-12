@@ -128,8 +128,8 @@ async fn test_get_inside_transaction_is_queued() {
 #[tokio::test]
 async fn test_protocol_error_after_valid_commands() {
     let mut client = Client::connect(common::start_server(None)).await;
-    // A valid PING followed by bytes that are not RESP.
-    client.raw_write(b"*1\r\n$4\r\nPING\r\n?garbage\r\n").await;
+    // A valid PING followed by an inline command with unbalanced quotes.
+    client.raw_write(b"*1\r\n$4\r\nPING\r\n\"garbage\r\n").await;
     // The server closes the connection after the error, so read to EOF.
     let (response, end) = client.read_to_close().await;
     end.unwrap();
@@ -138,6 +138,33 @@ async fn test_protocol_error_after_valid_commands() {
         response.starts_with("+PONG\r\n-ERR Protocol error"),
         "{response:?}"
     );
+}
+
+#[tokio::test]
+async fn inline_commands_run_as_in_redis() {
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .raw_write(b"PING\r\n\r\nSET k \"a b\"\nGET k\r\nECHO '\\'x'\r\n")
+        .await;
+    client
+        .expect_raw("+PONG\r\n+OK\r\n$3\r\na b\r\n$2\r\n'x\r\n")
+        .await;
+    // Redis skips the two bytes after a bulk string unread, and runs what
+    // follows as an inline command.
+    client.raw_write(b"*1\r\n$4\r\nPINGXXX\r\n").await;
+    client
+        .expect_raw("+PONG\r\n-ERR unknown command 'X'\r\n")
+        .await;
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn an_inline_command_too_big_is_a_protocol_error() {
+    let mut client = Client::connect(common::start_server(None)).await;
+    client.raw_write(&vec![b'a'; 64 * 1024 + 1]).await;
+    let (response, end) = client.read_to_close().await;
+    end.unwrap();
+    assert_eq!(response, b"-ERR Protocol error: too big inline request\r\n");
 }
 
 #[tokio::test]

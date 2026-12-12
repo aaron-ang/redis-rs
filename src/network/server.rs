@@ -981,12 +981,12 @@ impl Server {
             // replies added before it was a subscriber.
             let subscribed_before = self.subscriber.is_some();
             let mut out = std::mem::take(&mut self.response_buf);
-            let mut unrun: usize = requests.iter().map(|r| r.raw().len()).sum();
+            let mut unrun: usize = requests.iter().map(Request::wire_len).sum();
             for request in &requests {
                 let command = extract_command(request);
                 let known = command.as_ref().ok().copied();
                 self.start_request(known, request, unrun);
-                unrun -= request.raw().len();
+                unrun -= request.wire_len();
                 // Counted against the query buffer limit if it waits.
                 self.conn.set_unrun(unrun);
                 if !self

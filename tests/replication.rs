@@ -148,6 +148,14 @@ async fn wait_counts_a_replica_that_applied_the_write() {
 }
 
 #[tokio::test]
+async fn an_inline_write_reaches_the_replica_as_resp() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    leader.raw_write(b"SET k \"a b\"\r\n").await;
+    leader.expect_raw("+OK\r\n").await;
+    assert_eq!(wait_for_key(&mut replica, "k").await, bulk("a b"));
+}
+
+#[tokio::test]
 async fn wait_times_out_with_the_replicas_that_caught_up() {
     let (mut leader, _replica) = leader_and_replica().await;
     // Let unprompted ACKs arrive: they must not count as extra replicas.

@@ -3,6 +3,10 @@
 //! A request is a RESP array of bulk strings. Its arguments are `Bytes`
 //! slices of the connection's read buffer: parsing allocates nothing per
 //! argument and copies no argument data. Handlers copy only what they store.
+//!
+//! A client may also send an inline command, a line of arguments split as
+//! Redis' `sdssplitargs` splits them. Such a request is encoded as a RESP
+//! array of its own, so the frame passed on to the AOF and replicas is RESP.
 
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
@@ -23,6 +27,16 @@ const UNAUTHENTICATED_MAX_ARGS: usize = 10;
 /// Longest argument a client that has not authenticated may declare, as
 /// in Redis' `processMultibulkBuffer`.
 const UNAUTHENTICATED_MAX_BULK_LEN: usize = 16 * 1024;
+/// Longest inline command Redis waits for the end of, without a newline
+/// in the buffer: its `PROTO_INLINE_MAX_SIZE`.
+const PROTO_INLINE_MAX_SIZE: usize = 64 * 1024;
+/// Most bytes Redis reads from a client at a time: its `PROTO_IOBUF_LEN`.
+const PROTO_IOBUF_LEN: usize = 16 * 1024;
+/// Where Redis' newline search ends for an inline command that arrives at
+/// once, from the start of a read: Redis checks [`PROTO_INLINE_MAX_SIZE`]
+/// after each read, so it refuses the line once the reads that hold no
+/// newline buffer more than that.
+const INLINE_SEARCH_LEN: usize = (PROTO_INLINE_MAX_SIZE / PROTO_IOBUF_LEN + 1) * PROTO_IOBUF_LEN;
 /// Requests Redis parses in one go before it runs them, as its
 /// `lookahead` default. It checks each bulk length against the limit in
 /// force as it parses, so the requests parsed with a `CONFIG SET` keep the
@@ -34,8 +48,13 @@ const LOOKAHEAD: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// The complete RESP frame, as received. Forwarded as-is to the AOF and replicas.
+    /// The complete RESP frame, as received. Forwarded as-is to the AOF and
+    /// replicas. A client's inline command, or a frame of a client's whose
+    /// bulk strings do not all end with `\r\n`, is encoded anew.
     raw: Bytes,
+    /// Bytes the request took in the read buffer, which differ from
+    /// `raw`'s length where it was encoded anew.
+    wire_len: usize,
     /// Command name followed by its arguments.
     parts: SmallVec<[Bytes; INLINE_ARGS]>,
     /// Where the frame starts among the bytes consumed by its batch,
@@ -71,6 +90,12 @@ impl Request {
         self.offset
     }
 
+    /// Bytes the request took in the read buffer.
+    #[must_use]
+    pub fn wire_len(&self) -> usize {
+        self.wire_len
+    }
+
     pub(super) fn shift_offset(&mut self, by: usize) {
         self.offset += by;
     }
@@ -83,18 +108,41 @@ impl Request {
     #[must_use]
     pub fn detach(&self) -> Self {
         let mut requests = Vec::with_capacity(1);
-        split_requests(&mut BytesMut::from(&self.raw[..]), &mut requests)
+        let mut detached = split_requests(&mut BytesMut::from(&self.raw[..]), &mut requests)
             .ok()
             .and_then(|_| requests.pop())
-            .expect("a parsed frame parses again")
+            .expect("a parsed frame parses again");
+        detached.offset = self.offset;
+        detached.wire_len = self.wire_len;
+        detached
     }
 }
 
 /// Byte layout of one frame, relative to its start.
 struct Frame {
+    /// Bytes the frame takes in the buffer.
     len: usize,
-    /// `(start, end)` of each bulk string's data. Empty for `*0` and negative counts.
+    /// `(start, end)` of each bulk string's data. Empty for `*0`, negative
+    /// counts and empty lines.
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
+    /// The frame encoded anew, as RESP, which `parts` then index into.
+    encoded: Option<Bytes>,
+}
+
+impl Frame {
+    /// A frame of `len` bytes with nothing to run.
+    fn skipped(len: usize) -> Self {
+        Frame {
+            len,
+            parts: SmallVec::new(),
+            encoded: None,
+        }
+    }
+
+    /// The bytes `parts` index into, given those of the frame in the buffer.
+    fn bytes<'a>(&'a self, buffered: &'a [u8]) -> &'a [u8] {
+        self.encoded.as_deref().unwrap_or(buffered)
+    }
 }
 
 /// Progress through a frame that has not fully arrived, so the next read
@@ -114,6 +162,11 @@ struct Partial {
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
     /// Buffer length needed before parsing can progress.
     need: usize,
+    /// A bulk string was not followed by `\r\n`, which Redis does not
+    /// check: it skips the two bytes after it, whatever they are.
+    bad_terminator: bool,
+    /// Bytes of an inline command searched for its newline so far.
+    inline_scanned: usize,
 }
 
 /// Splits requests off a connection's read buffer, remembering how far it
@@ -137,19 +190,23 @@ pub struct RequestParser {
 struct Rules {
     /// Longest argument accepted, as Redis' `proto-max-bulk-len`.
     max_bulk_len: usize,
-    /// Reject lengths with leading zeros, as Redis does for clients, so
-    /// every frame forwarded as received is in canonical form.
-    canonical: bool,
+    /// A client's, rather than input the server trusts, its own AOF or its
+    /// leader. A client's parser:
+    /// - rejects lengths with leading zeros, as Redis does, and encodes
+    ///   anew a frame whose bulk strings do not all end with `\r\n`, so
+    ///   every frame forwarded is in canonical form;
+    /// - once a request that may change the limits is split off, stops at
+    ///   the end of Redis' [`LOOKAHEAD`], so those after it are parsed
+    ///   with the limits it leaves;
+    /// - accepts inline commands, where the other takes only an empty
+    ///   line, as Redis takes from its master to keep the link alive.
+    client: bool,
     /// The client has authenticated, or need not. Otherwise, as in Redis,
     /// a request may declare at most `UNAUTHENTICATED_MAX_ARGS` arguments
     /// of at most `UNAUTHENTICATED_MAX_BULK_LEN` bytes, and only one
     /// request is split off at a time, so a pipelined `AUTH` takes effect
     /// before the requests after it are parsed.
     authenticated: bool,
-    /// A client's: once a request that may change the limits is split
-    /// off, stop at the end of Redis' [`LOOKAHEAD`], so those after it are
-    /// parsed with the limits it leaves.
-    lookahead: bool,
 }
 
 impl Default for RequestParser {
@@ -161,9 +218,8 @@ impl Default for RequestParser {
             partial: Partial::default(),
             rules: Rules {
                 max_bulk_len: usize::MAX,
-                canonical: false,
+                client: false,
                 authenticated: true,
-                lookahead: false,
             },
             error: None,
             config_set_queued: false,
@@ -186,9 +242,8 @@ impl RequestParser {
             partial: Partial::default(),
             rules: Rules {
                 max_bulk_len,
-                canonical: true,
+                client: true,
                 authenticated: true,
-                lookahead: true,
             },
             error: None,
             config_set_queued: false,
@@ -239,8 +294,9 @@ impl RequestParser {
         loop {
             match parse_frame(&buf[consumed..], &mut self.partial, self.rules) {
                 Ok(Some(frame)) => {
-                    if self.rules.lookahead {
-                        self.note_limit_changes(&buf[consumed..consumed + frame.len], &frame);
+                    if self.rules.client {
+                        let bytes = frame.bytes(&buf[consumed..consumed + frame.len]);
+                        self.note_limit_changes(bytes, &frame);
                     }
                     consumed += frame.len;
                     has_request |= !frame.parts.is_empty();
@@ -274,13 +330,15 @@ impl RequestParser {
         for frame in frames {
             let end = start + frame.len;
             if !frame.parts.is_empty() {
+                let raw = frame.encoded.unwrap_or_else(|| chunk.slice(start..end));
                 out.push(Request {
-                    raw: chunk.slice(start..end),
                     parts: frame
                         .parts
                         .iter()
-                        .map(|&(from, to)| chunk.slice(start + from..start + to))
+                        .map(|&(from, to)| raw.slice(from..to))
                         .collect(),
+                    raw,
+                    wire_len: frame.len,
                     offset: start,
                 });
             }
@@ -342,8 +400,12 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
     let count = if let Some(count) = p.count {
         count
     } else {
-        // An empty line, as Redis skips for any client. A replica sends a
-        // bare `\n` to keep its link alive while it loads a snapshot.
+        if rules.client && buf.first().is_some_and(|&b| b != b'*') {
+            return parse_inline(buf, p);
+        }
+        // An empty line, as Redis skips for its master too. A replica
+        // sends a bare `\n` to keep its link alive while it loads a
+        // snapshot.
         let blank = match buf {
             [b'\n', ..] => Some(1),
             [b'\r', b'\n', ..] => Some(2),
@@ -351,21 +413,15 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
             _ => None,
         };
         if let Some(len) = blank {
-            return Ok(Some(Frame {
-                len,
-                parts: SmallVec::new(),
-            }));
+            return Ok(Some(Frame::skipped(len)));
         }
-        let Some((count, pos)) = parse_header(buf, 0, b'*', MAX_ARGS, rules.canonical)? else {
+        let Some((count, pos)) = parse_header(buf, 0, b'*', MAX_ARGS, rules.client)? else {
             return Ok(None);
         };
         let Some(count) = count else {
             // A null array, or any negative count: nothing to run, as
             // Redis skips it.
-            return Ok(Some(Frame {
-                len: pos,
-                parts: SmallVec::new(),
-            }));
+            return Ok(Some(Frame::skipped(pos)));
         };
         if count > UNAUTHENTICATED_MAX_ARGS && !rules.authenticated {
             return Err(ParseError("unauthenticated multibulk length"));
@@ -381,7 +437,7 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
             bulk
         } else {
             let Some((len, data)) =
-                parse_header(buf, p.pos, b'$', rules.max_bulk_len, rules.canonical)?
+                parse_header(buf, p.pos, b'$', rules.max_bulk_len, rules.client)?
             else {
                 return Ok(None);
             };
@@ -397,19 +453,182 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
             p.need = end + 2;
             return Ok(None);
         }
-        if &buf[end..end + 2] != b"\r\n" {
-            return Err(ParseError("invalid bulk string terminator"));
-        }
+        p.bad_terminator |= &buf[end..end + 2] != b"\r\n";
         p.parts.push((data, end));
         p.pos = end + 2;
         p.bulk = None;
     }
-    let frame = Frame {
+    let mut frame = Frame {
         len: p.pos,
         parts: std::mem::take(&mut p.parts),
+        encoded: None,
     };
+    // A client's frame is passed on in canonical form. One from the
+    // leader or the AOF is kept as it is, so a replica's offset counts
+    // the bytes its leader sent.
+    if p.bad_terminator && rules.client {
+        let (encoded, parts) = encode(frame.parts.iter().map(|&(from, to)| &buf[from..to]));
+        frame.encoded = Some(encoded);
+        frame.parts = parts;
+    }
     *p = Partial::default();
     Ok(Some(frame))
+}
+
+/// Continue parsing the inline command at the front of `buf`, as Redis'
+/// `processInlineBuffer` does. Returns `Ok(None)` until its newline is
+/// buffered. A line that holds no argument is skipped.
+fn parse_inline(buf: &[u8], p: &mut Partial) -> Result<Option<Frame>, ParseError> {
+    // Redis looks for the newline with `strchr`, which stops at a NUL, so
+    // a NUL before it leaves the command waiting until it is too big.
+    let scanned = p.inline_scanned;
+    let Some(newline) = buf[scanned..]
+        .iter()
+        .position(|&b| b == b'\n' || b == 0)
+        .map(|i| scanned + i)
+        .filter(|&i| buf[i] == b'\n')
+    else {
+        if buf.len() > PROTO_INLINE_MAX_SIZE {
+            return Err(ParseError("too big inline request"));
+        }
+        p.inline_scanned = buf[scanned..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(buf.len(), |i| scanned + i);
+        return Ok(None);
+    };
+    if newline >= INLINE_SEARCH_LEN {
+        return Err(ParseError("too big inline request"));
+    }
+    *p = Partial::default();
+    let line_end = if newline > 0 && buf[newline - 1] == b'\r' {
+        newline - 1
+    } else {
+        newline
+    };
+    let args = split_args(&buf[..line_end]).ok_or(ParseError("unbalanced quotes in request"))?;
+    if args.is_empty() {
+        return Ok(Some(Frame::skipped(newline + 1)));
+    }
+    let (encoded, parts) = encode(args.iter().map(Vec::as_slice));
+    Ok(Some(Frame {
+        len: newline + 1,
+        parts,
+        encoded: Some(encoded),
+    }))
+}
+
+/// Encode `args` as a RESP array of bulk strings. Returns it, with the
+/// `(start, end)` of each argument's data in it.
+fn encode<'a>(
+    args: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+) -> (Bytes, SmallVec<[(usize, usize); INLINE_ARGS]>) {
+    let data: usize = args.clone().map(<[u8]>::len).sum();
+    let mut out =
+        BytesMut::with_capacity(MAX_HEADER_LEN * (args.len() + 1) + data + 2 * args.len());
+    let mut parts = SmallVec::with_capacity(args.len());
+    out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+    for arg in args {
+        out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+        parts.push((out.len(), out.len() + arg.len()));
+        out.extend_from_slice(arg);
+        out.extend_from_slice(b"\r\n");
+    }
+    (out.freeze(), parts)
+}
+
+/// C's `isspace` in the C locale.
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// The value of an ASCII hex digit.
+fn hex_value(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        _ => b - b'A' + 10,
+    }
+}
+
+/// Split an inline command's line into arguments, as Redis'
+/// `sdssplitargs` does: arguments are separated by blanks, may be quoted
+/// with `"`, where C escapes and `\\xHH` apply, or with `'`, where only
+/// `\\'` does. Returns `None` for unbalanced quotes, or a closing quote
+/// that a blank does not follow. `line` holds no NUL, the end of the C
+/// string `sdssplitargs` reads.
+fn split_args(line: &[u8]) -> Option<Vec<Vec<u8>>> {
+    // As C reads the string: a NUL past its end.
+    let at = |i: usize| line.get(i).copied().unwrap_or(0);
+    let mut args = Vec::new();
+    let mut i = 0;
+    loop {
+        while at(i) != 0 && is_c_space(at(i)) {
+            i += 1;
+        }
+        if at(i) == 0 {
+            return Some(args);
+        }
+        let mut current = Vec::new();
+        let (mut in_double, mut in_single, mut done) = (false, false, false);
+        while !done {
+            let c = at(i);
+            if in_double {
+                if c == b'\\'
+                    && at(i + 1) == b'x'
+                    && at(i + 2).is_ascii_hexdigit()
+                    && at(i + 3).is_ascii_hexdigit()
+                {
+                    current.push(hex_value(at(i + 2)) * 16 + hex_value(at(i + 3)));
+                    i += 3;
+                } else if c == b'\\' && at(i + 1) != 0 {
+                    i += 1;
+                    current.push(match at(i) {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'b' => 0x08,
+                        b'a' => 0x07,
+                        other => other,
+                    });
+                } else if c == b'"' {
+                    if at(i + 1) != 0 && !is_c_space(at(i + 1)) {
+                        return None;
+                    }
+                    done = true;
+                } else if c == 0 {
+                    return None;
+                } else {
+                    current.push(c);
+                }
+            } else if in_single {
+                if c == b'\\' && at(i + 1) == b'\'' {
+                    i += 1;
+                    current.push(b'\'');
+                } else if c == b'\'' {
+                    if at(i + 1) != 0 && !is_c_space(at(i + 1)) {
+                        return None;
+                    }
+                    done = true;
+                } else if c == 0 {
+                    return None;
+                } else {
+                    current.push(c);
+                }
+            } else {
+                match c {
+                    b' ' | b'\n' | b'\r' | b'\t' | 0 => done = true,
+                    b'"' => in_double = true,
+                    b'\'' => in_single = true,
+                    _ => current.push(c),
+                }
+            }
+            if at(i) != 0 {
+                i += 1;
+            }
+        }
+        args.push(current);
+    }
 }
 
 const INVALID_BULK_LEN: &str = "invalid bulk length";
@@ -563,7 +782,6 @@ mod tests {
             &b"+PING\r\n"[..],
             b"*1\r\n:1\r\n",
             b"*1\r\n$-1\r\n",
-            b"*1\r\n$4\r\nPINGxx",
             b"*x\r\n",
         ] {
             assert!(split(input).0.is_err(), "{input:?}");
@@ -739,6 +957,157 @@ mod tests {
             unauthenticated().split(&mut buf, &mut out),
             Err(ParseError("unauthenticated bulk length"))
         );
+    }
+
+    /// Split `input` with a client's parser.
+    fn split_client(input: &[u8]) -> (Result<usize, ParseError>, Vec<Request>, BytesMut) {
+        let mut buf = BytesMut::from(input);
+        let mut out = Vec::new();
+        let result = RequestParser::new(usize::MAX).split(&mut buf, &mut out);
+        (result, out, buf)
+    }
+
+    fn argv(request: &Request) -> Vec<&[u8]> {
+        request.argv().iter().map(AsRef::as_ref).collect()
+    }
+
+    #[test]
+    fn a_client_may_send_inline_commands() {
+        let input = b"PING\r\nSET k  v\nGET k\r\n*1\r\n$4\r\nPING\r\n";
+        let (result, out, rest) = split_client(input);
+        assert_eq!(result, Ok(input.len()));
+        assert!(rest.is_empty());
+        assert_eq!(out.len(), 4);
+        assert_eq!(argv(&out[0]), [&b"PING"[..]]);
+        assert_eq!(argv(&out[1]), [&b"SET"[..], b"k", b"v"]);
+        assert_eq!(argv(&out[2]), [&b"GET"[..], b"k"]);
+        // Passed on as RESP, while offsets count the bytes received.
+        assert_eq!(
+            out[1].raw().as_ref(),
+            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+        );
+        assert_eq!(
+            out.iter()
+                .map(|r| (r.offset(), r.wire_len()))
+                .collect::<Vec<_>>(),
+            [(0, 6), (6, 9), (15, 7), (22, 14)]
+        );
+        assert_eq!(out[1].detach(), out[1]);
+    }
+
+    #[test]
+    fn inline_lines_without_arguments_are_skipped() {
+        let input = b"\n\r\n  \t\r\nPING\r\n";
+        let (result, out, _) = split_client(input);
+        assert_eq!(result, Ok(input.len()));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].offset(), 8);
+    }
+
+    #[test]
+    fn inline_arguments_split_as_sdssplitargs_does() {
+        for (line, args) in [
+            (&br#"a "b c" 'd e'"#[..], vec![&b"a"[..], b"b c", b"d e"]),
+            (
+                br#""\x41\x4a\x4" "\n\r\t\b\a\q\"""#,
+                vec![b"AJx4", b"\n\r\t\x08\x07q\""],
+            ),
+            (br"'it\'s' '\n'", vec![b"it's", b"\\n"]),
+            (br#"a"b c" d"#, vec![b"ab c", b"d"]),
+            (b"\"\" ''", vec![b"", b""]),
+            (b"a\x0bb\x0c c\xff", vec![b"a\x0bb\x0c", b"c\xff"]),
+            (b"\x0b a\r b", vec![b"a", b"b"]),
+        ] {
+            assert_eq!(
+                split_args(line).as_deref(),
+                Some(&args.iter().map(|a| a.to_vec()).collect::<Vec<_>>()[..]),
+                "{line:?}"
+            );
+        }
+        for line in [&br#""abc"#[..], br"'abc", br#""a"b"#, br"'a'b", br#""a\"#] {
+            assert_eq!(split_args(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn inline_errors_match_redis() {
+        let (result, out, _) = split_client(b"PING\r\nECHO \"a\r\n");
+        assert_eq!(result, Ok(6));
+        assert_eq!(out.len(), 1);
+        let (result, _, _) = split_client(b"ECHO \"a\r\n");
+        assert_eq!(result, Err(ParseError("unbalanced quotes in request")));
+        // Without a newline, the line may grow to Redis' limit.
+        let mut input = vec![b'a'; PROTO_INLINE_MAX_SIZE];
+        assert_eq!(split_client(&input).0, Ok(0));
+        input.push(b'a');
+        assert_eq!(
+            split_client(&input).0,
+            Err(ParseError("too big inline request"))
+        );
+        // With its newline, it may be as long as Redis' reads before the
+        // one past the limit hold.
+        let mut input = vec![b'a'; INLINE_SEARCH_LEN - 1];
+        input.push(b'\n');
+        let (result, out, _) = split_client(&input);
+        assert_eq!(result, Ok(INLINE_SEARCH_LEN));
+        assert_eq!(out[0].name().len(), INLINE_SEARCH_LEN - 1);
+        input.insert(0, b'a');
+        assert_eq!(
+            split_client(&input).0,
+            Err(ParseError("too big inline request"))
+        );
+        // A NUL hides the newline after it, as from Redis' `strchr`.
+        let (result, out, _) = split_client(b"PING\0\r\n");
+        assert_eq!(result, Ok(0));
+        assert_eq!(out, Vec::new());
+    }
+
+    #[test]
+    fn resumes_an_inline_command_split_across_reads() {
+        let input = b"SET k \"a b\"\r\nPING\n";
+        let mut parser = RequestParser::new(usize::MAX);
+        let mut buf = BytesMut::new();
+        let mut out = Vec::new();
+        for &byte in input {
+            buf.extend_from_slice(&[byte]);
+            parser.split(&mut buf, &mut out).unwrap();
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(argv(&out[0]), [&b"SET"[..], b"k", b"a b"]);
+        assert_eq!(argv(&out[1]), [&b"PING"[..]]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn only_a_client_parser_accepts_inline_commands() {
+        assert_eq!(split(b"PING\r\n").0, Err(ParseError("expected '*'")));
+        // But empty lines, as a leader keeps the link alive with.
+        assert_eq!(split(b"\n\r\n").0, Ok(3));
+    }
+
+    #[test]
+    fn the_two_bytes_after_a_bulk_are_skipped_unread() {
+        let input = b"*1\r\n$4\r\nPINGXXX\r\n";
+        let (result, out, _) = split_client(input);
+        assert_eq!(result, Ok(input.len()));
+        assert_eq!(out.len(), 2);
+        assert_eq!(argv(&out[0]), [&b"PING"[..]]);
+        // A client's frame is passed on in canonical form.
+        assert_eq!(out[0].raw().as_ref(), b"*1\r\n$4\r\nPING\r\n");
+        assert_eq!(out[0].wire_len(), b"*1\r\n$4\r\nPINGXX".len());
+        assert_eq!(argv(&out[1]), [&b"X"[..]]);
+        // The leader's is kept as sent, so offsets count its bytes.
+        let (result, out, _) = split(b"*1\r\n$4\r\nPINGXX");
+        assert_eq!(result, Ok(14));
+        assert_eq!(out[0].raw().as_ref(), b"*1\r\n$4\r\nPINGXX");
+    }
+
+    #[test]
+    fn an_inline_config_set_may_change_the_limits() {
+        let mut parser = RequestParser::new(usize::MAX);
+        let mut buf = BytesMut::from(&b"config set proto-max-bulk-len 1mb\r\n"[..]);
+        parser.split(&mut buf, &mut Vec::new()).unwrap();
+        assert!(parser.limits_may_change());
     }
 
     #[test]
