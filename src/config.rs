@@ -133,7 +133,8 @@ pub struct Config {
     pub latency: Rc<Latency>,
     /// `INFO commandstats`, and errors replied to the leader.
     pub commandstats: Rc<CommandStats>,
-    /// The bytes read from and written to sockets, for `INFO stats`.
+    /// The bytes read from and written to sockets, and the rates of those
+    /// and of the commands run, for `INFO stats`.
     pub net: Rc<NetStats>,
     /// The RDB saves, and their state.
     pub persistence: Rc<Persistence>,

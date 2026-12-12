@@ -253,3 +253,44 @@ async fn a_replica_counts_its_leaders_stream_as_replication() {
         "{info}"
     );
 }
+
+/// `instantaneous_ops_per_sec`, a whole number of commands a second,
+/// sampled as the traffic is, as Redis' `STATS_METRIC_COMMAND`.
+fn ops(info: &str) -> u64 {
+    field(info, "instantaneous_ops_per_sec").parse().unwrap()
+}
+
+#[tokio::test]
+async fn the_ops_rate_follows_the_commands_run() {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let (info, _) = info_stats(&mut client).await;
+    // Only `instantaneous_ops_per_sec` lies between, as in Redis.
+    let names: Vec<&str> = info
+        .split("\r\n")
+        .filter_map(|line| Some(line.split_once(':')?.0))
+        .collect();
+    let at = names
+        .iter()
+        .position(|&name| name == "total_commands_processed")
+        .unwrap();
+    assert_eq!(
+        names[at + 1..at + 3],
+        ["instantaneous_ops_per_sec", "total_net_input_bytes"],
+        "{info}"
+    );
+    // At most this `INFO`, if a sample came after it was counted.
+    assert!(ops(&info) < 20, "{info}");
+    // Enough commands, over enough samples, to show in the mean.
+    let pings: [&[&str]; 100] = [&["PING"]; 100];
+    for _ in 0..20 {
+        client.send_many(&pings).await;
+        client.replies(pings.len()).await;
+        sleep(Duration::from_millis(20)).await;
+    }
+    let (info, _) = info_stats(&mut client).await;
+    assert!(ops(&info) >= 20, "{info}");
+    assert_eq!(client.call(&["CONFIG", "RESETSTAT"]).await, ok());
+    let (info, _) = info_stats(&mut client).await;
+    assert!(ops(&info) < 20, "{info}");
+}

@@ -271,6 +271,9 @@ fn clients(config: &Config, info: &mut Info) {
         }
     }
     info.field("connected_clients", connected);
+    // Redis' count of cluster bus connections, which is none without
+    // cluster mode, as here.
+    info.field("cluster_connections", 0);
     info.field("maxclients", config.live.maxclients());
     info.field("blocked_clients", blocked);
     info.field("tracking_clients", config.tracker.clients());
@@ -291,8 +294,7 @@ fn stats(config: &Config, info: &mut Info) {
     let clients = &config.clients;
     info.field("total_connections_received", clients.connections());
     info.field("total_commands_processed", clients.commands_processed());
-    // Redis' `instantaneous_ops_per_sec` between, which this server does
-    // not track.
+    info.field("instantaneous_ops_per_sec", config.net.ops_per_sec());
     let net = config.net.totals();
     info.field("total_net_input_bytes", net.input);
     info.field("total_net_output_bytes", net.output);
