@@ -896,6 +896,8 @@ async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
     let mut by_count = Client::connect(port).await;
     let mut by_size = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
+    let by_count_id = by_count.id().await;
+    let by_size_id = by_size.id().await;
     by_count
         .send(&[
             "XREAD", "MAXCOUNT", "4", "BLOCK", "0", "STREAMS", "k", "j", "$", "$",
@@ -908,8 +910,10 @@ async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
         .await;
     // Read from `$`, a read that ran only after the transaction would wait
     // for later entries, and never reply: a reply proves the transaction
-    // woke the reader.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // woke the reader. So both must be blocked before it runs, which a
+    // fixed sleep does not ensure on a loaded machine.
+    writer.wait_until_blocked(by_count_id).await;
+    writer.wait_until_blocked(by_size_id).await;
     writer
         .send_many(&[
             &["MULTI"],
@@ -995,8 +999,9 @@ async fn xread_woken_fails_if_a_key_changed_type_meanwhile() {
     ];
     for read in reads {
         let mut reader = Client::connect(port).await;
+        let id = reader.id().await;
         reader.send(read).await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        writer.wait_until_blocked(id).await;
         assert_eq!(writer.call(&["SET", "a", "x"]).await, ok());
         assert_eq!(
             writer.call(&["XADD", "b", "1-1", "f", "v"]).await,
@@ -1008,10 +1013,11 @@ async fn xread_woken_fails_if_a_key_changed_type_meanwhile() {
     }
 
     let mut reader = Client::connect(port).await;
+    let id = reader.id().await;
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "b", "0", "0"])
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     assert_eq!(writer.call(&["SET", "a", "x"]).await, ok());
     assert_eq!(writer.call(&["DEL", "a"]).await, int(1));
     assert_eq!(
@@ -1036,6 +1042,7 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
     let port = common::start_server(None);
     let mut writer = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
+    let id = reader.id().await;
 
     // An entry before the start still runs the read again.
     assert_eq!(
@@ -1045,7 +1052,7 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "b", "999-0", "0"])
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     writer
         .send_many(&[
             &["MULTI"],
@@ -1063,7 +1070,7 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "999-0"])
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     assert_eq!(
         writer.call(&["XADD", "a", "3-1", "f", "v"]).await,
         bulk("3-1")
@@ -1084,7 +1091,7 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "a", "0"])
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     writer
         .send_many(&[
             &["MULTI"],
@@ -1117,10 +1124,11 @@ async fn xread_woken_is_served_right_after_the_xadd_that_woke_it() {
     let port = common::start_server(None);
     let mut writer = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
+    let id = reader.id().await;
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     writer
         .send_many(&[
             &["XADD", "s", "1-1", "f", "v"],
@@ -1134,14 +1142,11 @@ async fn xread_woken_is_served_right_after_the_xadd_that_woke_it() {
     );
 
     // `CLIENT UNBLOCK` in the same batch finds it served, not blocked.
-    let Value::Integer(id) = reader.call(&["CLIENT", "ID"]).await else {
-        panic!("CLIENT ID is not an integer");
-    };
-    let id = id.to_string();
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "$"])
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
+    let id = id.to_string();
     writer
         .send_many(&[
             &["XADD", "s", "2-1", "f", "v"],
