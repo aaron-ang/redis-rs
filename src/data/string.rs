@@ -123,6 +123,7 @@ impl Store {
         let old = entries.insert(Key::from(key), entry);
         drop(entries);
         self.notify_watchers(key);
+        self.dirtied(1);
         if let Some(old) = old {
             self.free_value(old.value);
         }
@@ -163,6 +164,7 @@ impl Store {
         if let Some(entry) = self.entries.borrow_mut().get_mut(key) {
             entry.raw = false;
         }
+        self.dirtied(1);
         Ok(n)
     }
 

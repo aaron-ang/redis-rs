@@ -18,6 +18,7 @@ pub enum Command {
     Append,
     Auth,
     BgRewriteAof,
+    BgSave,
     BLPop,
     Client,
     #[strum(serialize = "COMMAND")]
@@ -57,6 +58,7 @@ pub enum Command {
     IncrEx,
     Info,
     Keys,
+    LastSave,
     Latency,
     Lcs,
     LLen,
@@ -90,13 +92,16 @@ pub enum Command {
     ReplicaOf,
     Reset,
     Restore,
+    Role,
     RPush,
+    Save,
     Scan,
     Select,
     Set,
     SetEx,
     SetNx,
     SetRange,
+    Shutdown,
     SlaveOf,
     SlowLog,
     Sort,
@@ -107,6 +112,7 @@ pub enum Command {
     SubStr,
     SwapDb,
     Sync,
+    Time,
     Touch,
     Ttl,
     Type,
@@ -172,7 +178,7 @@ impl Command {
     pub fn may_block(self) -> bool {
         matches!(
             self,
-            Command::BLPop | Command::Wait | Command::WaitAof | Command::XRead
+            Command::BLPop | Command::Shutdown | Command::Wait | Command::WaitAof | Command::XRead
         )
     }
 }

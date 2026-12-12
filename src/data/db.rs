@@ -718,6 +718,9 @@ pub(super) struct Shared {
     pub(super) lru_clock: Cell<u32>,
     /// Drops large removed values off the command thread.
     pub(super) lazy_free: LazyFree,
+    /// Changes to the keyspace since the last save, counted as Redis
+    /// counts `server.dirty`: see [`Store::dirtied`].
+    pub(super) dirty: Cell<u64>,
 }
 
 impl Store {
@@ -1170,6 +1173,9 @@ impl Store {
             let Some(ahead) = ahead else {
                 return;
             };
+            // A change of its own: a save since the pop, which counted
+            // one, holds the list without the element.
+            self.dirtied(1);
             // Still open only if putting it back dropped no expired key,
             // whose `DEL` must then come before this change.
             let open = open.and(self.open_return(key));
@@ -1268,6 +1274,17 @@ impl Store {
         let outer = self.serving.replace(true);
         f();
         self.serving.set(outer);
+    }
+
+    /// Count `n` changes since the last save, as each Redis command adds
+    /// to `server.dirty`: a key for each one `DEL` removes, an element for
+    /// each one pushed or popped, a member for each one `ZADD` adds or
+    /// updates, and one for a `SET`, an expiry set or removed, an entry
+    /// appended, a key moved and so on. Keys dropped on expiry do not
+    /// count, nor does what a snapshot load brings.
+    pub(super) fn dirtied(&self, n: usize) {
+        let dirty = &self.shared.dirty;
+        dirty.set(dirty.get().saturating_add(n as u64));
     }
 
     /// Count a change to the keyspace (see [`Store::changes`]).
@@ -1551,6 +1568,7 @@ impl Store {
                 self.free_value(entry.value);
             }
         }
+        self.dirtied(removed);
         removed
     }
 
@@ -1719,6 +1737,7 @@ impl Store {
         if is_stream {
             dst.notify_stream_waiters(key);
         }
+        self.dirtied(1);
         true
     }
 
@@ -1728,6 +1747,8 @@ impl Store {
     fn empty(&self) -> Keyspace {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
         self.changed();
+        // Every key counts, expired or not, as Redis' `emptyData` counts.
+        self.dirtied(emptied.len());
         self.all_lists_changed();
         for (key, list) in self.watchers.borrow().iter() {
             if emptied.contains_key(key.as_str()) {
@@ -1794,6 +1815,7 @@ impl Store {
 
     pub fn set(&self, key: &str, value: Arc<[u8]>, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
+        self.dirtied(1);
         let entry = Entry::new(Value::String(value), expiry);
         entry.touch(self.lru_clock());
         let old = self.entries.borrow_mut().insert(Key::from(key), entry);
@@ -1812,6 +1834,7 @@ impl Store {
             }
             Ok((list.len(), true))
         })?;
+        self.dirtied(elements.len());
         self.mark_list_ready(key);
         Ok(i64::try_from(len).unwrap_or(i64::MAX))
     }
@@ -1880,6 +1903,7 @@ impl Store {
                 Ok((popped, changed))
             })?;
             if let Some(val) = popped {
+                self.dirtied(1);
                 return Ok(Some((key.to_owned(), val)));
             }
         }
@@ -1903,6 +1927,7 @@ impl Store {
             let changed = !result.is_empty();
             Ok((result, changed))
         })
+        .inspect(|popped| self.dirtied(popped.len()))
     }
 
     /// # Errors
@@ -1915,6 +1940,7 @@ impl Store {
             }
             Ok((list.len(), true))
         })?;
+        self.dirtied(elements.len());
         self.mark_list_ready(key);
         Ok(i64::try_from(len).unwrap_or(i64::MAX))
     }
@@ -2024,6 +2050,7 @@ impl Store {
         self.notify_watchers(from);
         entry.raw = entry.is_raw_string(from);
         self.add_moved(to, entry);
+        self.dirtied(1);
         Ok(true)
     }
 
@@ -2041,6 +2068,7 @@ impl Store {
         }
         entry.raw = entry.is_raw_string(from);
         into.add_moved(to, entry);
+        self.dirtied(1);
         true
     }
 
@@ -2179,6 +2207,7 @@ impl Store {
         };
         if set {
             self.notify_watchers(key);
+            self.dirtied(1);
         }
     }
 
@@ -2197,6 +2226,7 @@ impl Store {
             .is_some();
         if removed {
             self.notify_watchers(key);
+            self.dirtied(1);
         }
         removed
     }
@@ -2271,16 +2301,21 @@ impl Store {
         // As in Redis, where `*` reads `commandTimeSnapshot` and IIDs expire
         // by `server.mstime`, which a command sets to the same time.
         let now = self.now_ms();
+        // As in Redis, a duplicate counts as a change, though nothing is
+        // appended.
+        let duplicate = Cell::new(false);
         let add = |stream: &mut StreamRecord| {
             let clock = (!replaying).then_some(now);
             if let Some((pid, iid)) = idmp.filter(|_| entry_id == XAddId::Auto) {
                 if let Some(id) = stream.idmp_duplicate(pid, iid, clock) {
                     // As in Redis, a duplicate does not count as a change
                     // for `WATCH`.
+                    duplicate.set(true);
                     return Ok((Some(XAdded::Duplicate(id)), false));
                 }
                 if leader_duplicate {
                     stream.idmp_count_duplicate();
+                    duplicate.set(true);
                     return Ok((None, false));
                 }
             }
@@ -2297,6 +2332,10 @@ impl Store {
         } else {
             self.with_value_mut(key, add)?
         };
+        if duplicate.get() || matches!(added, Some(XAdded::New { .. })) {
+            // Entries trimmed by the same `XADD` do not count, as in Redis.
+            self.dirtied(1);
+        }
         if let Some(XAdded::New { .. }) = &added {
             if idmp.is_some() {
                 self.idmp_keys.borrow_mut().insert(Key::from(key));
@@ -2328,6 +2367,9 @@ impl Store {
             let (duration, max_size) = params?;
             Ok((Some(stream.idmp_configure(duration, max_size)), false))
         })?;
+        if changed == Some(true) {
+            self.dirtied(1);
+        }
         changed.ok_or_else(|| RedisError::NoSuchKey.into())
     }
 
@@ -2341,6 +2383,7 @@ impl Store {
             let changed = trimmed.deleted > 0;
             Ok((trimmed, changed))
         })
+        .inspect(|trimmed| self.dirtied(trimmed.deleted))
     }
 
     /// A plain `XADD`, with the ID as `XADD` spells it.
@@ -2823,11 +2866,12 @@ impl Store {
             let changed = done.added + done.updated > 0;
             Ok((done, changed))
         };
-        if rules.only == ZAddOnly::Existing {
+        let done = if rules.only == ZAddOnly::Existing {
             self.with_value_get_mut(key, add)
         } else {
             self.with_value_mut(key, add)
-        }
+        };
+        done.inspect(|done| self.dirtied(usize::try_from(done.added + done.updated).unwrap_or(0)))
     }
 
     /// # Errors
@@ -2883,6 +2927,7 @@ impl Store {
             let removed = s.remove(members);
             Ok((removed, removed > 0))
         })
+        .inspect(|&removed| self.dirtied(usize::try_from(removed).unwrap_or(0)))
     }
 
     /// # Errors

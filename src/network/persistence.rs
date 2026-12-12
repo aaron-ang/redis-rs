@@ -1,0 +1,533 @@
+//! Saving the dataset to the RDB file, with `SAVE` and `BGSAVE`, and the
+//! state `INFO` reports of it; and `SHUTDOWN`, which may save on its way.
+
+use std::{
+    cell::{Cell, RefCell},
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Context, Result};
+use tokio::{sync::Notify, time::Instant};
+
+use crate::config::Config;
+use crate::data::Databases;
+
+use super::server;
+
+/// How long a `BGSAVE SCHEDULE` waits after a failed `BGSAVE` before it
+/// tries again, as Redis' `CONFIG_BGSAVE_RETRY_DELAY`.
+const BGSAVE_RETRY_DELAY: i64 = 5;
+
+/// How often a `SHUTDOWN` waiting for replicas looks at them again, even
+/// if none acknowledges, as Redis' `serverCron` does on each run.
+const SHUTDOWN_CHECK: Duration = Duration::from_millis(100);
+
+/// Held while a finished save replaces the RDB file, so a `BGSAVE`
+/// killed before it renames cannot replace a later save's file.
+static RENAME: Mutex<()> = Mutex::new(());
+
+/// Numbers the temporary files saves write, so no two share one.
+static TEMP_FILES: AtomicU64 = AtomicU64::new(0);
+
+fn unix_secs() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The directory `path` is in: `.` for a bare file name.
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// A temporary file for a save to write, as Redis' `temp-<pid>.rdb`: in
+/// the directory of `rdb`, the file it replaces, so the rename stays on
+/// one filesystem.
+fn temp_path(rdb: &Path) -> PathBuf {
+    loop {
+        let n = TEMP_FILES.fetch_add(1, Ordering::Relaxed);
+        let name = format!("temp-{}-{n}.rdb", std::process::id());
+        // Never the file it replaces, which a `dbfilename` may name.
+        if rdb.file_name() != Some(name.as_ref()) {
+            return parent(rdb).join(name);
+        }
+    }
+}
+
+/// What Redis' forked child does for `BGSAVE`, and `SAVE` itself: write
+/// `rdb` to `temp`, fsync it, and rename it over `path`, so the file is
+/// always either the old save or the new. Unless `cancelled` is set
+/// before the rename.
+fn write_rdb(path: &Path, temp: &Path, rdb: &[u8], cancelled: &AtomicBool) -> Result<()> {
+    let written = (|| -> Result<()> {
+        // Created under the lock, so a kill either finds the file to
+        // remove or stops it being created.
+        let creating = RENAME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled.load(Ordering::Relaxed) {
+            bail!("Save cancelled");
+        }
+        // Created afresh, so a file or link left at the name is replaced,
+        // not written through.
+        let _ = fs::remove_file(temp);
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(temp)
+            .with_context(|| format!("Opening {} to save the RDB", temp.display()))?;
+        drop(creating);
+        file.write_all(rdb).context("Writing the RDB")?;
+        file.sync_all().context("Fsyncing the RDB")?;
+        let renaming = RENAME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled.load(Ordering::Relaxed) {
+            bail!("Save cancelled");
+        }
+        fs::rename(temp, path).context("Renaming the saved RDB")?;
+        drop(renaming);
+        // So the rename itself survives a crash, as Redis' `fsyncFileDir`.
+        File::open(parent(path))
+            .and_then(|dir| dir.sync_all())
+            .context("Fsyncing the RDB directory")
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    written
+}
+
+/// A `BGSAVE` under way.
+struct BgSave {
+    /// Which `BGSAVE` this is, so a killed one's result is ignored.
+    id: u64,
+    /// When it started, in Unix seconds, which Redis counts its time in.
+    started: i64,
+    /// The file it writes before renaming it.
+    temp: PathBuf,
+    /// Set to stop it, as Redis kills its child.
+    cancelled: Arc<AtomicBool>,
+    /// The changes since the last save when it took its snapshot: those it
+    /// saves.
+    dirty_at_start: u64,
+}
+
+/// What Redis keeps of its RDB saves: when the last one succeeded, how
+/// the last `BGSAVE` went, and the one under way.
+pub struct Persistence {
+    /// When the dataset was last saved, or the server started: `LASTSAVE`.
+    lastsave: Cell<i64>,
+    /// Whether the last `BGSAVE`, or successful `SAVE`, worked:
+    /// `rdb_last_bgsave_status`.
+    last_bgsave_ok: Cell<bool>,
+    /// How many seconds the last `BGSAVE` took, or -1 before any.
+    last_bgsave_secs: Cell<i64>,
+    running: RefCell<Option<BgSave>>,
+    next_id: Cell<u64>,
+    /// A `BGSAVE` waits to start once nothing else is written in the
+    /// background, as Redis' `rdb_bgsave_scheduled`.
+    scheduled: Cell<bool>,
+    /// When the last `BGSAVE` started, for the retry delay.
+    last_try: Cell<i64>,
+    /// Held to make each `BGSAVE` wait, off the command thread, before it
+    /// encodes: for tests.
+    hold: RefCell<Option<Arc<Mutex<()>>>>,
+}
+
+impl Default for Persistence {
+    fn default() -> Self {
+        Self {
+            lastsave: Cell::new(unix_secs()),
+            last_bgsave_ok: Cell::new(true),
+            last_bgsave_secs: Cell::new(-1),
+            running: RefCell::default(),
+            next_id: Cell::default(),
+            scheduled: Cell::default(),
+            last_try: Cell::default(),
+            hold: RefCell::default(),
+        }
+    }
+}
+
+impl Persistence {
+    /// Make each `BGSAVE` wait until `hold` is free before it encodes its
+    /// snapshot, so tests can hold one up.
+    pub fn hold_saves(&self, hold: Arc<Mutex<()>>) {
+        *self.hold.borrow_mut() = Some(hold);
+    }
+
+    #[must_use]
+    pub fn lastsave(&self) -> i64 {
+        self.lastsave.get()
+    }
+
+    #[must_use]
+    pub fn bgsave_in_progress(&self) -> bool {
+        self.running.borrow().is_some()
+    }
+
+    /// Save the dataset on the command thread, as Redis' `rdbSave`: on
+    /// success, the changes since the last save start again from 0.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be written.
+    pub fn save(&self, config: &Config) -> Result<()> {
+        let rdb = config.dbs.snapshot().into_rdb(&AtomicBool::new(false))?;
+        let path = config.dir.join(&config.dbfilename);
+        let temp = temp_path(&path);
+        write_rdb(&path, &temp, &rdb, &AtomicBool::new(false))?;
+        config.dbs.saved(config.dbs.dirty());
+        self.lastsave.set(unix_secs());
+        self.last_bgsave_ok.set(true);
+        Ok(())
+    }
+
+    /// Start a `BGSAVE` of the dataset as it is now. It is encoded and
+    /// written off the command thread, as Redis' forked child does. Count
+    /// it in `rdb_saves`.
+    pub fn start_bgsave(self: &Rc<Self>, config: &Config) {
+        let snapshot = config.dbs.snapshot();
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let path = config.dir.join(&config.dbfilename);
+        let temp = temp_path(&path);
+        *self.running.borrow_mut() = Some(BgSave {
+            id,
+            started: unix_secs(),
+            temp: temp.clone(),
+            cancelled: Arc::clone(&cancelled),
+            dirty_at_start: config.dbs.dirty(),
+        });
+        self.scheduled.set(false);
+        self.last_try.set(unix_secs());
+        config.replication.count_rdb_save();
+        let hold = self.hold.borrow().clone();
+        let this = Rc::clone(self);
+        let dbs = Rc::clone(&config.dbs);
+        tokio::task::spawn_local(async move {
+            let written = tokio::task::spawn_blocking(move || {
+                if let Some(hold) = hold {
+                    drop(hold.lock());
+                }
+                let rdb = snapshot.into_rdb(&cancelled)?;
+                write_rdb(&path, &temp, &rdb, &cancelled)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|written| written);
+            this.finish_bgsave(id, &dbs, &written);
+        });
+    }
+
+    /// Record how `BGSAVE` `id` went, as Redis' `backgroundSaveDoneHandler`,
+    /// unless it was killed.
+    fn finish_bgsave(&self, id: u64, dbs: &Databases, written: &Result<()>) {
+        let mut running = self.running.borrow_mut();
+        let Some(bgsave) = running.take_if(|bgsave| bgsave.id == id) else {
+            return;
+        };
+        self.last_bgsave_secs.set(unix_secs() - bgsave.started);
+        match written {
+            Ok(()) => {
+                dbs.saved(bgsave.dirty_at_start);
+                self.lastsave.set(unix_secs());
+                self.last_bgsave_ok.set(true);
+            }
+            Err(e) => {
+                eprintln!("Background saving error: {e:?}");
+                self.last_bgsave_ok.set(false);
+            }
+        }
+    }
+
+    /// Stop the `BGSAVE` under way, if any, as Redis' `killRDBChild`: it
+    /// leaves no file, and changes no status but its time.
+    pub fn kill_bgsave(&self) {
+        if let Some(bgsave) = self.running.borrow_mut().take() {
+            // Under the lock, so a save is either renamed already, as a
+            // Redis child killed after its rename, or never is, and its
+            // temporary file either exists to be removed or never will.
+            let renaming = RENAME
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bgsave.cancelled.store(true, Ordering::Relaxed);
+            // As Redis' `rdbRemoveTempFile`, so none is left if the server
+            // exits before the save stops.
+            let _ = fs::remove_file(&bgsave.temp);
+            drop(renaming);
+            self.last_bgsave_secs.set(unix_secs() - bgsave.started);
+        }
+    }
+
+    /// Have a `BGSAVE` start once it can (see
+    /// [`start_scheduled`](Self::start_scheduled)).
+    pub fn schedule(&self) {
+        self.scheduled.set(true);
+    }
+
+    /// Start a scheduled `BGSAVE` if nothing else is written in the
+    /// background, and the last one worked or was tried long enough ago,
+    /// as Redis' `serverCron` does.
+    pub fn start_scheduled(self: &Rc<Self>, config: &Config) {
+        // Nor once a `SHUTDOWN` has finished, as Redis has exited then.
+        if config.shutdown.exiting() {
+            return;
+        }
+        // Nor while an AOF rewrite runs, as Redis waits for its AOF child.
+        let rewriting = super::rewrite::in_progress(config);
+        let retry =
+            self.last_bgsave_ok.get() || unix_secs() - self.last_try.get() > BGSAVE_RETRY_DELAY;
+        if self.scheduled.get() && !self.bgsave_in_progress() && !rewriting && retry {
+            self.start_bgsave(config);
+        }
+    }
+
+    /// The persistence fields of `INFO`, from `rdb_changes_since_last_save`
+    /// to `rdb_current_bgsave_time_sec`, in Redis' order.
+    #[must_use]
+    pub fn info(&self, dbs: &Databases) -> String {
+        let current = self
+            .running
+            .borrow()
+            .as_ref()
+            .map_or(-1, |bgsave| unix_secs() - bgsave.started);
+        format!(
+            "rdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+             rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\n\
+             rdb_last_bgsave_time_sec:{}\r\nrdb_current_bgsave_time_sec:{current}\r\n",
+            dbs.dirty(),
+            u8::from(self.bgsave_in_progress()),
+            self.lastsave.get(),
+            if self.last_bgsave_ok.get() {
+                "ok"
+            } else {
+                "err"
+            },
+            self.last_bgsave_secs.get(),
+        )
+    }
+}
+
+/// The options of a `SHUTDOWN`.
+#[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ShutdownFlags {
+    pub nosave: bool,
+    pub save: bool,
+    pub now: bool,
+    pub force: bool,
+}
+
+/// As Redis' `shutdown-timeout` default.
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A `SHUTDOWN` in progress, as Redis' `shutdown_mstime` marks one that
+/// waits for replicas, and the server's exit.
+pub struct Shutdown {
+    /// How long a `SHUTDOWN` waits for lagging replicas: Redis'
+    /// `shutdown-timeout`. Zero does not wait.
+    timeout: Cell<Duration>,
+    /// Whether a `SHUTDOWN` waits for its replicas.
+    waiting: Cell<bool>,
+    /// Counts the waits ended, so the task of one ended stops.
+    ended: Cell<u64>,
+    /// Woken when a `SHUTDOWN` fails, or is aborted, so the clients that
+    /// sent it get the error.
+    failed: Notify,
+    /// Woken by `SHUTDOWN ABORT`, for the task that waits for replicas.
+    aborted: Notify,
+    /// Whether the server is to exit.
+    exiting: Cell<bool>,
+    exit: Notify,
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Shutdown {
+            timeout: Cell::new(DEFAULT_SHUTDOWN_TIMEOUT),
+            waiting: Cell::default(),
+            ended: Cell::default(),
+            failed: Notify::default(),
+            aborted: Notify::default(),
+            exiting: Cell::default(),
+            exit: Notify::default(),
+        }
+    }
+}
+
+impl Shutdown {
+    /// How long a `SHUTDOWN` waits for lagging replicas.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout.get()
+    }
+
+    /// Set how long a `SHUTDOWN` waits for lagging replicas, as
+    /// `shutdown-timeout`. One already waiting keeps its deadline, as in
+    /// Redis.
+    pub fn set_timeout(&self, timeout: Duration) {
+        self.timeout.set(timeout);
+    }
+
+    /// Shut down with `flags`, as Redis' `prepareForShutdown`. Complete
+    /// once the shutdown fails; once it succeeds, never, as the server
+    /// exits (see [`exited`](Self::exited)). A `SHUTDOWN` sent while one
+    /// waits for replicas joins it, whatever its flags.
+    pub async fn shut_down(self: &Rc<Self>, config: &Config, flags: ShutdownFlags) {
+        let failed = self.failed.notified();
+        tokio::pin!(failed);
+        failed.as_mut().enable();
+        if !self.waiting.get() {
+            let hub = &config.replication;
+            if !flags.now && !self.timeout().is_zero() && !hub.replicas_caught_up() {
+                self.wait_for_replicas(config, flags);
+            } else if let Err(e) = finish(config, flags) {
+                eprintln!("Errors trying to shut down the server: {e:?}");
+                return;
+            } else {
+                self.exit(config);
+            }
+        }
+        failed.await;
+    }
+
+    /// Pause writes and wait, in a task of its own, for every replica to
+    /// acknowledge what was written, or for the shutdown timeout to pass.
+    /// Then finish.
+    fn wait_for_replicas(self: &Rc<Self>, config: &Config, flags: ShutdownFlags) {
+        self.waiting.set(true);
+        let hub = Rc::clone(&config.replication);
+        // As in Redis, not while a `CLIENT PAUSE` holds writes, which the
+        // `GETACK` would be, and not on a replica, whose stream must stay its
+        // leader's byte for byte. Its replicas acknowledge on their own.
+        if config.role.is_leader() && !config.clients.holds(true) {
+            hub.request_acks();
+        }
+        config.clients.pause_for_shutdown(&config.dbs);
+        // A timeout past what an `Instant` holds never passes.
+        let deadline = Instant::now().checked_add(self.timeout());
+        let (this, config) = (Rc::clone(self), config.clone());
+        let wait = self.ended.get();
+        tokio::task::spawn_local(async move {
+            loop {
+                if this.ended.get() != wait {
+                    return;
+                }
+                // Elements put back meanwhile by clients that hung up go to
+                // the replicas before their acknowledgements count.
+                server::propagate_pending(&config);
+                if hub.replicas_caught_up() || deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                tokio::select! {
+                    () = hub.ack_received() => {}
+                    () = tokio::time::sleep(SHUTDOWN_CHECK) => {}
+                    () = this.aborted.notified() => {}
+                }
+            }
+            match finish(&config, flags) {
+                Ok(()) => this.exit(&config),
+                Err(e) => {
+                    eprintln!("Errors trying to shut down the server: {e:?}");
+                    this.cancel(&config);
+                }
+            }
+        });
+    }
+
+    /// End a shutdown that waits for replicas, as `SHUTDOWN ABORT` does.
+    /// Return whether there was one.
+    pub fn abort(&self, config: &Config) -> bool {
+        if !self.waiting.get() {
+            return false;
+        }
+        self.aborted.notify_waiters();
+        self.cancel(config);
+        true
+    }
+
+    /// As Redis' `cancelShutdown`: the clients that sent it get an error,
+    /// and writes go on.
+    fn cancel(&self, config: &Config) {
+        self.waiting.set(false);
+        self.ended.set(self.ended.get() + 1);
+        config.clients.end_shutdown_pause();
+        self.failed.notify_waiters();
+    }
+
+    /// Whether a `SHUTDOWN` has succeeded, so nothing else may run.
+    #[must_use]
+    pub fn exiting(&self) -> bool {
+        self.exiting.get()
+    }
+
+    /// Exit, with the follower and a `FAILOVER`'s wait stopped, so nothing
+    /// is received from a leader, or handed over to a replica, after the
+    /// shutdown saved.
+    fn exit(&self, config: &Config) {
+        config.role.failover.stop_watching();
+        config.role.stop_following();
+        self.exiting.set(true);
+        self.exit.notify_waiters();
+    }
+
+    /// Complete once a `SHUTDOWN` has succeeded and the server is to exit.
+    pub async fn exited(&self) {
+        let exit = self.exit.notified();
+        tokio::pin!(exit);
+        exit.as_mut().enable();
+        if !self.exiting.get() {
+            exit.await;
+        }
+    }
+}
+
+/// What Redis' `finishShutdown` does before it exits: stop a `BGSAVE`,
+/// write and fsync the AOF, and save if told to.
+fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
+    // Elements put back by clients that hung up, which other clients
+    // already saw, go to the AOF before its final flush.
+    server::propagate_pending(config);
+    config.persistence.kill_bgsave();
+    if let Some(aof) = &config.aof {
+        // The AOF does not hold the dataset until its restart after a full
+        // resync succeeds, as Redis' initial AOF rewrite.
+        if aof.restarting() || config.role.aof_stale() {
+            if !flags.force {
+                bail!("Writing initial AOF, can't exit");
+            }
+            eprintln!("Writing initial AOF. Exit anyway.");
+        }
+        // The AOF holds the dataset without it, as Redis kills its AOF
+        // child here. A restart, past the refusal only when forced, is
+        // stopped too, so it names no files once the server is done.
+        if aof.cancel_rewrite() || aof.cancel_restart() {
+            eprintln!("There is a child rewriting the AOF. Killing it!");
+        }
+        if let Err(e) = aof.flush_and_sync() {
+            eprintln!("Failed to fsync the AOF file: {e}");
+        }
+    } else if config.aof_rewrites.cancel() {
+        eprintln!("There is a child rewriting the AOF. Killing it!");
+    }
+    if flags.save {
+        if let Err(e) = config.persistence.save(config) {
+            if !flags.force {
+                return Err(e.context("Error trying to save the DB, can't exit"));
+            }
+            eprintln!("Error trying to save the DB. Exit anyway: {e:?}");
+        }
+    }
+    Ok(())
+}

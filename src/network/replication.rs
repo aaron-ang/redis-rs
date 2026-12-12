@@ -442,6 +442,9 @@ pub struct ReplicationHub {
     encoding_hold: Option<Arc<Mutex<()>>>,
 }
 
+/// `REPLCONF GETACK *`, which asks a replica to acknowledge its offset.
+const GETACK: &[u8] = b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n";
+
 impl Default for ReplicationHub {
     fn default() -> Self {
         Self::new(REPL_TIMEOUT)
@@ -938,6 +941,46 @@ impl ReplicationHub {
     #[must_use]
     pub fn rdb_saves(&self) -> usize {
         self.rdb_saves.get()
+    }
+
+    /// Count a save of the RDB file in `rdb_saves`, as Redis counts its
+    /// saves to disk with its snapshots for replicas.
+    pub fn count_rdb_save(&self) {
+        self.rdb_saves.set(self.rdb_saves.get() + 1);
+    }
+
+    /// The replicas whose snapshot has been sent, oldest first, each with
+    /// the address and port it listens at and the offset it acknowledged,
+    /// as `ROLE` lists them.
+    #[must_use]
+    pub fn online_replicas(&self) -> Vec<(String, i64, usize)> {
+        let replicas = self.replicas.borrow();
+        let mut online: Vec<_> = replicas
+            .iter()
+            .filter(|(_, replica)| replica.online)
+            .map(|(&id, replica)| {
+                let (ip, port) = replica.addr.clone();
+                (id, (ip, i64::from(port), replica.acked))
+            })
+            .collect();
+        online.sort_unstable_by_key(|&(id, _)| id);
+        online.into_iter().map(|(_, replica)| replica).collect()
+    }
+
+    /// Whether every replica has acknowledged the whole stream, so a
+    /// `SHUTDOWN` need not wait for any, as Redis' `isReadyToShutdown`.
+    #[must_use]
+    pub fn replicas_caught_up(&self) -> bool {
+        let offset = self.offset.get();
+        self.replicas
+            .borrow()
+            .values()
+            .all(|replica| replica.acked == offset)
+    }
+
+    /// Ask every replica to acknowledge its offset now, as `WAIT` does.
+    pub fn request_acks(&self) {
+        self.publish(GETACK);
     }
 
     /// Replicas connected, whether or not their snapshot has been sent:

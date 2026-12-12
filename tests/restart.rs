@@ -64,13 +64,59 @@ async fn start_with(dir: &Path, args: &[&str]) -> (Server, Client) {
     panic!("every port tried was taken before the server could bind it");
 }
 
+/// Start the binary in `dir` with neither `--dir` nor `--dbfilename`, and
+/// the AOF off, and connect to it, on another port if one is taken.
+async fn start_with_defaults(dir: &Path) -> (Server, Client) {
+    // The server's directory is its working one, as the OS names it.
+    let dir = dir.canonicalize().unwrap();
+    for _ in 0..5 {
+        let port = free_port();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
+        command
+            .args(["--port", &port.to_string()])
+            .current_dir(&dir);
+        if let Some(started) = try_spawn(port, command, &dir).await {
+            return started;
+        }
+    }
+    panic!("every port tried was taken before the server could bind it");
+}
+
+/// As Redis refuses it, a `dbfilename` that is a path stops the server
+/// before it starts: a save would rename over whatever file it names.
+#[test]
+fn a_dbfilename_that_is_a_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["sub/dump.rdb", "..\\dump.rdb"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+            .args(["--port", "0", "--dbfilename", name])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("dbfilename can't be a path, just a filename"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
 /// Start the binary on `port` and connect to it, or `None` if another
 /// process holds the port.
 async fn try_start(port: u16, dir: &Path, args: &[&str]) -> Option<(Server, Client)> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
+    command
         .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
         .arg(dir)
-        .args(args)
+        .args(args);
+    try_spawn(port, command, dir).await
+}
+
+/// Run `command`, a server on `port` whose directory is `dir`, and connect
+/// to it, or `None` if another process holds the port.
+async fn try_spawn(port: u16, mut command: Command, dir: &Path) -> Option<(Server, Client)> {
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -834,5 +880,21 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     for key in ["other", "cut", "bad"] {
         assert_eq!(conn.call(&["TYPE", key]).await, simple("none"), "{key}");
     }
+    conn.finish().await;
+}
+
+#[tokio::test]
+async fn a_restart_loads_what_shutdown_saved_to_the_default_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, mut conn) = start_with_defaults(dir.path()).await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    conn.send(&["SHUTDOWN", "SAVE"]).await;
+    let (read, _) = conn.read_to_close().await;
+    assert_eq!(String::from_utf8_lossy(&read), "");
+    assert!(server.0.wait().unwrap().success());
+    assert!(dir.path().join("dump.rdb").exists());
+
+    let (_server, mut conn) = start_with_defaults(dir.path()).await;
+    assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
     conn.finish().await;
 }

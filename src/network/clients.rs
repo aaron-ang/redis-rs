@@ -75,6 +75,9 @@ pub enum Blocked {
     Command,
     /// The end of a `CLIENT PAUSE`, which `CLIENT UNBLOCK` does not end.
     Paused,
+    /// A `SHUTDOWN` waiting for replicas, which `CLIENT UNBLOCK` does not
+    /// end either.
+    Shutdown,
 }
 
 /// A client's flags that `CLIENT LIST` shows, as Redis' `CLIENT_*` bits.
@@ -607,6 +610,10 @@ pub struct Clients {
     /// Writes wait for a `FAILOVER`, as Redis' `PAUSE_DURING_FAILOVER`:
     /// a pause of its own, which `CLIENT UNPAUSE` does not end.
     failover: Cell<bool>,
+    /// Writes wait while a `SHUTDOWN` waits for replicas, as Redis'
+    /// `PAUSE_DURING_SHUTDOWN`: a pause of its own, which `CLIENT UNPAUSE`
+    /// does not end either.
+    shutdown: Cell<bool>,
     /// The pause ended, or now holds fewer commands.
     pause_eased: Notify,
     /// The databases whose expiry the pause held, to be restored.
@@ -752,6 +759,20 @@ impl Clients {
         }
     }
 
+    /// Hold writes, and expiry, while a `SHUTDOWN` waits for replicas.
+    pub fn pause_for_shutdown(&self, dbs: &Rc<Databases>) {
+        self.shutdown.set(true);
+        self.hold_expiry(dbs);
+    }
+
+    /// End the pause of a `SHUTDOWN` that failed or was aborted. A `CLIENT
+    /// PAUSE` in effect stays.
+    pub fn end_shutdown_pause(&self) {
+        if self.shutdown.replace(false) {
+            self.eased();
+        }
+    }
+
     fn stop_timer(&self) {
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.abort();
@@ -776,12 +797,13 @@ impl Clients {
         Some(pause)
     }
 
-    /// What waits at `now`, for `CLIENT PAUSE` and `FAILOVER` together, as
-    /// Redis joins the actions each purpose pauses: writes for good while
-    /// a `FAILOVER` runs, and every command while a `CLIENT PAUSE ALL` does.
+    /// What waits at `now`, for `CLIENT PAUSE`, `FAILOVER` and `SHUTDOWN`
+    /// together, as Redis joins the actions each purpose pauses: writes
+    /// for good while a `FAILOVER` runs or a `SHUTDOWN` waits, and every
+    /// command while a `CLIENT PAUSE ALL` does.
     fn effective_pause(&self, now: Instant) -> Option<Pause> {
         let pause = self.current_pause(now);
-        if self.failover.get() {
+        if self.failover.get() || self.shutdown.get() {
             return Some(Pause {
                 end: None,
                 all: pause.is_some_and(|p| p.all),
@@ -812,7 +834,7 @@ impl Clients {
 
     /// A pause ended: once none is left, a leader's expiry deletes again.
     fn eased(&self) {
-        if !self.failover.get() && self.pause.get().is_none() {
+        if !self.failover.get() && !self.shutdown.get() && self.pause.get().is_none() {
             if let Some(dbs) = self.held_expiry.borrow_mut().take() {
                 if dbs.expiry_mode() == ExpiryMode::Hide {
                     dbs.set_expiry_mode(ExpiryMode::Drop);

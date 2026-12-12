@@ -69,6 +69,14 @@ impl Failover {
     pub fn in_progress(&self) -> bool {
         self.state.get() == FailoverState::InProgress
     }
+
+    /// Stop the task that waits for a replica to catch up, so it hands
+    /// over to none, as the process exit stops it in Redis.
+    pub(super) fn stop_watching(&self) {
+        if let Some(task) = self.task.borrow_mut().take() {
+            task.abort();
+        }
+    }
 }
 
 /// A `FAILOVER` request, as Redis' `failoverCommand` parses it.
