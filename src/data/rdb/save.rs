@@ -2,7 +2,8 @@
 //!
 //! Each value uses the simplest encoding that Redis still loads: plain
 //! strings, a list as quicklist nodes as Redis saves them, a sorted set
-//! with binary scores, and a stream as listpack nodes. The checksum is zero, which
+//! as the listpack Redis would hold it in, or else with binary scores, and
+//! a stream as listpack nodes. The checksum is zero, which
 //! Redis reads as "saved without a checksum" and does not verify.
 
 use std::borrow::Borrow;
@@ -15,7 +16,7 @@ use super::{
     AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, FREQ, IDLE, KEY_NOEVICT,
     QUICKLIST_NODE_PACKED, QUICKLIST_NODE_PLAIN, RDB_VERSION, REPL_STREAM_DB, SELECTDB,
     STREAM_ITEM_SAMEFIELDS, TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4,
-    TYPE_STRING, TYPE_ZSET_2,
+    TYPE_STRING, TYPE_ZSET_2, TYPE_ZSET_LISTPACK,
 };
 use crate::data::evict::Usage;
 use crate::data::idmp::Idmp;
@@ -24,6 +25,7 @@ use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
 use crate::data::string2ll;
 use crate::data::{Entry, Value};
+use crate::fpconv::d2string;
 
 /// Version 11 is the newest that every type written here belongs to, but
 /// for a stream with idempotent-producer state, which needs a type that
@@ -141,6 +143,7 @@ fn value_type(value: &Value) -> u8 {
     match value {
         Value::String(_) => TYPE_STRING,
         Value::List(_) => TYPE_LIST_QUICKLIST_2,
+        Value::SortedSet(set) if set.encoding() == "listpack" => TYPE_ZSET_LISTPACK,
         Value::SortedSet(_) => TYPE_ZSET_2,
         Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
         Value::Stream(_) => TYPE_STREAM_LISTPACKS,
@@ -237,9 +240,30 @@ fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
     Ok(())
 }
 
+/// A sorted set as Redis' `rdbSaveObject` saves one. A set Redis would
+/// hold as a listpack is that listpack, as type `TYPE_ZSET_LISTPACK`:
+/// each member, then its score as `d2string` prints it, in order, each
+/// stored as an integer if it reads as one, as `zzlInsertAt` stores them.
+/// So a score of -0, which a set loaded from an older listpack keeps, stays
+/// the text `-0`. Any other set is type `TYPE_ZSET_2`: its length, then
+/// each member and its binary score, from the last member to the first.
 fn write_sorted_set(w: &mut impl Write, set: &SortedSetRecord) -> Result<()> {
+    if set.encoding() == "listpack" {
+        let mut lp = Listpack::default();
+        for (member, score) in set.entries() {
+            for element in [member, d2string(score).as_bytes()] {
+                match as_integer(element) {
+                    Some(n) => lp.int(n),
+                    None => lp.string(element),
+                }
+            }
+        }
+        return write_string(w, &lp.finish()?);
+    }
     write_len(w, usize::try_from(set.len())?)?;
-    for (member, score) in set.entries() {
+    // From the highest score down, as Redis walks its set from the tail.
+    let entries: Vec<_> = set.entries().collect();
+    for (member, score) in entries.into_iter().rev() {
         write_string(w, member)?;
         w.write_all(&score.to_le_bytes())?;
     }

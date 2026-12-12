@@ -240,6 +240,12 @@ const OLD_LISTPACK: &str = "1114140000000400816e02822d3003816d02813102ff1100bec3
 /// The same with a 65-byte member in place of `m`.
 const OLD_LISTPACK_LONG: &str = "114055550000000400816e02822d3003e041787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787843813102ff11005c19148d84c40b3c";
 
+/// A listpack payload made by hand, with a listpack as Redis 7.0 and
+/// earlier wrote one: `n` at -0 as text and `m` at the integer 1, as their
+/// `zzlInsertAt` stored them. Redis 8.12 keeps the listpack as it is, so
+/// this is also its `DUMP` of the set it restores from this.
+const OLD_LISTPACK_INT: &str = "1113130000000400816e02822d3003816d020101ff11007a648ff4e66c4bb8";
+
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
@@ -315,4 +321,29 @@ async fn restore_keeps_a_listpack_payload_as_it_is() {
         (cmd(&["zscore", "q", "o"]), bulk("0")),
     ]);
     check(&mut c, &steps).await;
+}
+
+/// A listpack keeps a score of -0 as the text it was loaded as, so the set
+/// saves as that listpack: `DUMP` gives the payload back byte for byte,
+/// and the -0 survives `RESTORE` of that and `DEBUG RELOAD`.
+#[tokio::test]
+async fn a_listpack_keeps_minus_zero_through_dump_and_reload() {
+    let dir = tempdir().unwrap();
+    let mut c = Client::connect(start_debug_server_with_aof(dir.path().to_owned())).await;
+    let payload = unhex(OLD_LISTPACK_INT);
+    assert_eq!(restore(&mut c, "p", &payload).await, ok());
+    let dumped = dump(&mut c, "p").await;
+    assert_eq!(dumped, payload);
+    assert_eq!(restore(&mut c, "p2", &dumped).await, ok());
+    let mut steps = vec![(
+        cmd(&["zrange", "p", "0", "-1", "withscores"]),
+        array(vec![bulk("n"), bulk("-0"), bulk("m"), bulk("1")]),
+    )];
+    steps.extend(score_and_encoding("p", "-0", "listpack"));
+    steps.extend(score_and_encoding("p2", "-0", "listpack"));
+    steps.push((cmd(&["debug", "reload"]), ok()));
+    steps.extend(score_and_encoding("p", "-0", "listpack"));
+    steps.extend(score_and_encoding("p2", "-0", "listpack"));
+    check(&mut c, &steps).await;
+    assert_eq!(dump(&mut c, "p").await, payload);
 }
