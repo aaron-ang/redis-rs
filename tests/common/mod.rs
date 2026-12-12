@@ -417,11 +417,19 @@ impl Client {
         replies
     }
 
-    /// Read exactly `n` bytes.
+    /// Read exactly `n` bytes, failing once none arrive for
+    /// `REPLY_TIMEOUT`, so that a long read on a loaded machine has as long
+    /// as it keeps making progress.
     pub async fn read_exact(&mut self, n: usize) -> Vec<u8> {
-        let deadline = Instant::now() + REPLY_TIMEOUT;
+        self.read_exact_within(n, REPLY_TIMEOUT).await
+    }
+
+    /// Like [`read_exact`](Self::read_exact), failing only once no bytes
+    /// arrive for `limit`, for a reply that may take a while to start on a
+    /// loaded machine.
+    pub async fn read_exact_within(&mut self, n: usize, limit: Duration) -> Vec<u8> {
         while self.buf.len() < n {
-            self.fill(deadline).await;
+            self.fill(Instant::now() + limit).await;
         }
         self.buf.drain(..n).collect()
     }
@@ -440,7 +448,13 @@ impl Client {
     /// Read until `needle` appears, and return everything read up to and
     /// including it.
     pub async fn read_until(&mut self, needle: &[u8]) -> Vec<u8> {
-        let deadline = Instant::now() + REPLY_TIMEOUT;
+        self.read_until_within(needle, REPLY_TIMEOUT).await
+    }
+
+    /// Like [`read_until`](Self::read_until), failing only after `limit`,
+    /// for what may take a while to come on a loaded machine.
+    pub async fn read_until_within(&mut self, needle: &[u8], limit: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + limit;
         loop {
             if let Some(i) = self.buf.windows(needle.len()).position(|w| w == needle) {
                 return self.buf.drain(..i + needle.len()).collect();

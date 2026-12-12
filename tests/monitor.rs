@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use tokio::net::TcpListener;
@@ -29,6 +29,20 @@ async fn addr(client: &mut Client) -> String {
         .find_map(|field| field.strip_prefix("addr="))
         .unwrap()
         .to_owned()
+}
+
+/// Poll `CLIENT LIST` until it reports nothing unwritten to client `id`.
+async fn wait_for_omem_zero(admin: &mut Client, id: &str) {
+    for _ in 0..500 {
+        let Value::Bulk(list) = admin.call(&["CLIENT", "LIST", "ID", id]).await else {
+            panic!("CLIENT LIST did not reply with a bulk string");
+        };
+        if list.split_whitespace().any(|field| field == "omem=0") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("client {id} kept output unwritten");
 }
 
 /// The next line `monitor` is shown, without its time, which is checked
@@ -546,30 +560,42 @@ async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
-    // `WAIT` with no replica waits out its timeout, which gives the reads
-    // below time to take what was written before it, so that with I/O
-    // threads too, only what was held could still count.
+    // Neither `CLIENT LIST` nor `CLIENT UNBLOCK` is shown to monitors.
+    let mut admin = Client::connect(port).await;
+    let Value::Integer(id) = monitor.call(&["CLIENT", "ID"]).await else {
+        panic!("CLIENT ID did not reply with an integer");
+    };
+    let id = id.to_string();
+    next_line(&mut monitor).await;
+    // `WAIT` with no replica blocks until it is unblocked below, once the
+    // reads have taken what was written before it and the server counts
+    // none of it as unwritten, so that with I/O threads too, only what was
+    // held could still count.
     monitor
-        .send_many(&[
-            &["ECHO", &value],
-            &["WAIT", "1", "2000"],
-            &["SUBSCRIBE", "ch"],
-        ])
+        .send_many(&[&["ECHO", &value], &["WAIT", "1", "0"], &["SUBSCRIBE", "ch"]])
         .await;
     // Read by length, and compared without printing such a long value.
+    // On a loaded machine, taking in and quoting so long a value may hold
+    // up each reply for a while.
+    let limit = Duration::from_secs(30);
     let reply = format!("${}\r\n{value}\r\n", value.len());
-    assert!(monitor.read_exact(reply.len()).await == reply.as_bytes());
+    assert!(monitor.read_exact_within(reply.len(), limit).await == reply.as_bytes());
     // After the time, of a fixed width.
     let line = format!(" [0 {from}] \"ECHO\" \"{value}\"\r\n");
     let got = monitor
-        .read_exact("+1796974345.801727".len() + line.len())
+        .read_exact_within("+1796974345.801727".len() + line.len(), limit)
         .await;
     assert!(got.ends_with(line.as_bytes()));
+    wait_for_omem_zero(&mut admin, &id).await;
+    assert_eq!(admin.call(&["CLIENT", "UNBLOCK", &id]).await, int(1));
     assert_eq!(monitor.reply().await, int(0));
-    assert_eq!(
-        next_line(&mut monitor).await,
-        format!("[0 {from}] \"WAIT\" \"1\" \"2000\"")
-    );
+    // Its time is when it began to block, which on a loaded machine may be
+    // too long ago for `next_line`.
+    let Value::String(wait) = monitor.reply().await else {
+        panic!("a monitor line is a simple string");
+    };
+    let shown = format!(" [0 {from}] \"WAIT\" \"1\" \"0\"");
+    assert!(wait.ends_with(&shown), "{wait}");
     assert_eq!(
         monitor.reply().await,
         array(vec![bulk("subscribe"), bulk("ch"), int(1)])
