@@ -271,6 +271,34 @@ async fn replies_from_before_a_subscription_it_does_not_read_close_it() {
 }
 
 #[tokio::test]
+async fn a_paused_subscriber_gets_the_messages_published_before() {
+    // As Redis, which keeps writing to a paused client. A message the
+    // socket did not take once waited for the pause to end. A small
+    // receive buffer keeps what the kernel holds small.
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut client = subscribe(Client::from(stream), "a").await;
+    let message = "x".repeat(6 * MIB);
+    assert_eq!(admin.call(&["PUBLISH", "a", &message]).await, int(1));
+    let paused = Instant::now();
+    assert_eq!(
+        admin.call(&["CLIENT", "PAUSE", "3000", "ALL"]).await,
+        common::ok()
+    );
+    client.send(&["PING"]).await;
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("message"), bulk("a"), bulk(&message)])
+    );
+    assert!(paused.elapsed() < Duration::from_secs(2));
+    assert_eq!(client.reply().await, array(vec![bulk("pong"), bulk("")]));
+    admin.finish().await;
+}
+
+#[tokio::test]
 async fn a_command_that_may_block_does_not_free_a_subscriber_from_its_limit() {
     // As Redis 8.12, which closes the client with the replies still
     // unwritten. `BLPOP` once had the replies before it written, waiting
