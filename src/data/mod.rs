@@ -4,6 +4,7 @@ mod dump;
 pub(crate) mod idmp;
 mod lazy_free;
 mod list;
+mod memory;
 mod rank_tree;
 mod rdb;
 mod shard_map;

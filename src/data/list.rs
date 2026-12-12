@@ -18,7 +18,14 @@ type Chunk = VecDeque<String>;
 const LISTPACK_MAX: usize = 8192;
 
 /// A listpack's header and end marker.
-const LISTPACK_OVERHEAD: usize = 7;
+pub(super) const LISTPACK_OVERHEAD: usize = 7;
+
+/// The bytes Redis counts for a quicklist's own struct, as allocated.
+const QUICKLIST_SIZE: usize = 48;
+
+/// The bytes Redis counts for a `quicklistNode`, as allocated, apart from
+/// its listpack.
+const QUICKLIST_NODE_SIZE: usize = 40;
 
 /// What Redis' quicklist adds to an element's length to guess what it
 /// costs a node (`SIZE_ESTIMATE_OVERHEAD`).
@@ -46,20 +53,33 @@ pub(super) fn as_integer(text: &[u8]) -> Option<i64> {
 /// The bytes `element` takes in a listpack, as Redis' `lpInsert` encodes
 /// it: as an integer if it reads as one, else as a string, then the
 /// length of the two, backwards.
-fn listpack_entry_size(element: &str) -> usize {
-    let encoded = match as_integer(element.as_bytes()) {
-        Some(0..=127) => 1,
-        Some(-4096..=4095) => 2,
-        Some(-32_768..=32_767) => 3,
-        Some(-8_388_608..=8_388_607) => 4,
-        Some(n) if i32::try_from(n).is_ok() => 5,
-        Some(_) => 9,
-        None => match element.len() {
+pub(super) fn listpack_entry_size(element: &str) -> usize {
+    match as_integer(element.as_bytes()) {
+        Some(n) => listpack_int_size(n),
+        None => with_backlen(match element.len() {
             len @ 0..64 => 1 + len,
             len @ 64..4096 => 2 + len,
             len => 5 + len,
-        },
-    };
+        }),
+    }
+}
+
+/// The bytes the integer `n` takes in a listpack, as Redis'
+/// `lpAppendInteger` encodes it.
+pub(super) fn listpack_int_size(n: i64) -> usize {
+    with_backlen(match n {
+        0..=127 => 1,
+        -4096..=4095 => 2,
+        -32_768..=32_767 => 3,
+        -8_388_608..=8_388_607 => 4,
+        n if i32::try_from(n).is_ok() => 5,
+        _ => 9,
+    })
+}
+
+/// A listpack entry of `encoded` bytes, with its length after it,
+/// backwards, as Redis' `lpEncodeBacklen` writes it.
+fn with_backlen(encoded: usize) -> usize {
     let back = match encoded {
         0..=127 => 1,
         128..16_383 => 2,
@@ -199,6 +219,22 @@ impl ListRecord {
         match self.encoding {
             Encoding::Listpack(_) => "listpack",
             Encoding::Quicklist(_) => "quicklist",
+        }
+    }
+
+    /// The bytes Redis' `listTypeAllocSize` counts for this list: its
+    /// listpack, or its quicklist with each node and the node's listpack
+    /// or plain element.
+    pub(super) fn alloc_size(&self) -> usize {
+        match &self.encoding {
+            Encoding::Listpack(bytes) => LISTPACK_OVERHEAD + bytes,
+            Encoding::Quicklist(nodes) => {
+                QUICKLIST_SIZE
+                    + nodes
+                        .iter()
+                        .map(|node| QUICKLIST_NODE_SIZE + node.bytes)
+                        .sum::<usize>()
+            }
         }
     }
 

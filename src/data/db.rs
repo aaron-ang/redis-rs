@@ -152,7 +152,7 @@ impl Entry {
     /// integer, else `embstr` if it fits one cache line with its key, as
     /// Redis' `tryObjectEncoding` and `kvobjSet` decide, else `raw`. A
     /// string Redis made `raw` stays so (see [`Entry::raw`]).
-    fn string_encoding(&self, key: &str) -> &'static str {
+    pub(super) fn string_encoding(&self, key: &str) -> &'static str {
         let Value::String(value) = &self.value else {
             return "";
         };
@@ -1484,7 +1484,7 @@ impl Store {
 
     /// [`Store::live`] without counting an access, as Redis' lookups with
     /// `LOOKUP_NOTOUCH`, such as `TYPE`'s and `EXISTS`'s.
-    fn live_untouched(&self, key: &str) -> Option<Ref<'_, Entry>> {
+    pub(super) fn live_untouched(&self, key: &str) -> Option<Ref<'_, Entry>> {
         if self.expire_if_needed(key) {
             return None;
         }

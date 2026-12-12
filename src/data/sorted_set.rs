@@ -7,7 +7,12 @@ use std::sync::Arc;
 
 use ordered_float::OrderedFloat;
 
-use super::{rank_tree::RankTree, shard_map::ShardMap};
+use super::{
+    list::{listpack_entry_size, LISTPACK_OVERHEAD},
+    rank_tree::RankTree,
+    shard_map::ShardMap,
+};
+use crate::fpconv::d2string;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Entry {
@@ -79,6 +84,17 @@ const LISTPACK_MAX_ENTRIES: usize = 128;
 /// a sorted set Redis keeps as a listpack holds.
 const LISTPACK_MAX_VALUE: usize = 64;
 
+/// The fixed part of the estimate of a B+ tree set's bytes, as fitted to
+/// what Redis 8.12 counts. With [`BTREE_PAGE_PER_MEMBER`] for each member,
+/// it grows to at most [`BTREE_PAGES_MAX`], as Redis fills its first pages.
+const BTREE_BASE: usize = 600;
+const BTREE_PAGE_PER_MEMBER: usize = 64;
+const BTREE_PAGES_MAX: usize = 4096;
+
+/// The bytes a B+ tree set's member costs beyond its length: its score,
+/// and its slots in the tree and in the member index.
+const BTREE_MEMBER_OVERHEAD: usize = 12;
+
 #[derive(Clone, Default)]
 pub struct SortedSetRecord {
     by_score: RankTree<Entry>,
@@ -101,6 +117,31 @@ impl SortedSetRecord {
         } else {
             "listpack"
         }
+    }
+
+    /// The bytes Redis' `zsetAllocSize` counts for this set. A listpack's
+    /// are exact: each member, then its score as `d2string` prints it. A B+
+    /// tree's are estimated from the mean length of its first `samples`
+    /// members, or of all of them for 0, as Redis' layout cannot be
+    /// followed here.
+    pub(super) fn alloc_size(&self, samples: usize) -> usize {
+        let entries = self.by_score.iter_from(0);
+        if !self.btree {
+            return LISTPACK_OVERHEAD
+                + entries
+                    .map(|entry| {
+                        listpack_entry_size(&entry.member)
+                            + listpack_entry_size(&d2string(entry.score.0))
+                    })
+                    .sum::<usize>();
+        }
+        let len = self.by_score.len();
+        let take = if samples == 0 { len } else { samples.min(len) };
+        let sampled_len: usize = entries.take(take).map(|entry| entry.member.len()).sum();
+        let members = (sampled_len / take.max(1)).saturating_mul(len)
+            + (sampled_len % take.max(1)) * len / take.max(1)
+            + len * BTREE_MEMBER_OVERHEAD;
+        (BTREE_BASE + len * BTREE_PAGE_PER_MEMBER).min(BTREE_PAGES_MAX) + members
     }
 
     /// Convert as Redis does before a `ZADD` of `pairs` score-member
