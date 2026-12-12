@@ -205,6 +205,25 @@ async fn total_commands_processed_counts_commands_that_ran() {
     client.finish().await;
 }
 
+/// Without cluster mode, as Redis 8.12 with `cluster-enabled no`: no
+/// cluster bus connections, right after `connected_clients`.
+#[tokio::test]
+async fn clients_section_shows_no_cluster_connections() {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let reply = info(&mut client, &["clients"]).await;
+    let names: Vec<&str> = reply
+        .split("\r\n")
+        .filter_map(|line| Some(line.split_once(':')?.0))
+        .collect();
+    assert_eq!(
+        names[..3],
+        ["connected_clients", "cluster_connections", "maxclients"],
+        "{reply}"
+    );
+    assert_eq!(number(&reply, "cluster_connections"), 0, "{reply}");
+}
+
 #[tokio::test]
 async fn clients_section_counts_blocked_clients() {
     let port = common::start_server(None);
