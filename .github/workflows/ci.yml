@@ -54,8 +54,11 @@ jobs:
         io-threads: [1, 4]
     env:
       REDIS_RS_TEST_IO_THREADS: ${{ matrix.io-threads }}
-      # tests/differential_fuzz.rs compares replies with this Redis.
+      # tests/differential_fuzz.rs compares replies with this Redis. A fixed
+      # seed runs the same sequences every time, rather than ones the clock
+      # picks.
       REDIS_RS_REFERENCE_SERVER: /usr/bin/redis-server
+      REDIS_RS_FUZZ_SEED: 1
     steps:
       - uses: actions/checkout@v7
       - name: Install the reference Redis 8.12
