@@ -207,7 +207,10 @@ async fn startup_replaces_a_stale_file_and_shutdown_removes_the_socket() {
     std::fs::write(&path, "stale").unwrap();
     let _tcp = start(dir.path(), path.to_str().unwrap(), 0).await;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !std::fs::metadata(&path).unwrap().file_type().is_socket() {
+    // The path is briefly missing between the server removing the stale
+    // file and binding the socket in its place.
+    let replaced = || std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket());
+    while !replaced() {
         assert!(
             Instant::now() < deadline,
             "the stale file was never replaced"

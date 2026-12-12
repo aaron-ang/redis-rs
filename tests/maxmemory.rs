@@ -837,10 +837,14 @@ async fn only_blessed_keys_left_are_tolerated_up_to_a_quarter_over() {
     assert!(client.replies(1500).await.iter().all(|r| *r == int(1)));
     assert_eq!(client.call(&["SET", "other", "v"]).await, ok());
     assert!(surviving(&mut client, "k", 1500).await < 1500);
-    assert_eq!(
-        surviving(&mut client, "k", 2000).await - surviving(&mut client, "k", 1500).await,
-        500
-    );
+    // The keys still blessed all survive. They are counted alone: any
+    // command may evict first, as Redis' `processCommand` does, so all the
+    // keys less the others, counted by two commands, is off by what the
+    // second evicted.
+    let blessed: Vec<String> = (1500..2000).map(|n| format!("k:{n}")).collect();
+    let mut exists = vec!["EXISTS"];
+    exists.extend(blessed.iter().map(String::as_str));
+    assert_eq!(client.call(&exists).await, int(500));
     client.finish().await;
 }
 
