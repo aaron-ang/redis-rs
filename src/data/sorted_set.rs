@@ -247,10 +247,20 @@ impl SortedSetRecord {
         self.by_score.iter_from(0).map(|e| &*e.member)
     }
 
-    /// The members from index `start` to `end` inclusive, where negative
-    /// indices count from the end. As in Redis, a start before the first
-    /// member is clamped to it, but an end before it selects nothing.
+    /// The members of `range_with_scores`, without their scores.
+    #[cfg(test)]
     pub fn range(&self, start: i64, end: i64) -> Vec<String> {
+        self.range_with_scores(start, end)
+            .into_iter()
+            .map(|(member, _)| member)
+            .collect()
+    }
+
+    /// The members from index `start` to `end` inclusive, with their
+    /// scores, where negative indices count from the end. As in Redis, a
+    /// start before the first member is clamped to it, but an end before
+    /// it selects nothing.
+    pub fn range_with_scores(&self, start: i64, end: i64) -> Vec<(String, f64)> {
         let len = i64::try_from(self.by_score.len()).unwrap_or(i64::MAX);
         let from_end = |idx: i64| {
             if idx < 0 {
@@ -271,7 +281,7 @@ impl SortedSetRecord {
         self.by_score
             .iter_from(start)
             .take(count)
-            .map(|e| String::from(&*e.member))
+            .map(|e| (String::from(&*e.member), e.score.into_inner()))
             .collect()
     }
 
@@ -370,14 +380,14 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<String>> {
+    pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<(String, f64)>> {
         let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
-        Ok(sorted_set.range(start, end))
+        Ok(sorted_set.range_with_scores(start, end))
     }
 
     /// # Errors

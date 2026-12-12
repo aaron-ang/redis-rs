@@ -734,11 +734,11 @@ const UNIX_SECONDS: &[&str] = &["1", FUTURE_SECONDS];
 const UNIX_MILLIS: &[&str] = &["1", "4000000000000"];
 const DBS: &[&str] = &["0", "1", "2"];
 
-/// Whether to generate options that redis-rs does not implement yet, all
-/// tracked in #10, each of which fails with an arity error:
+/// Whether to generate options that redis-rs does not implement yet:
 ///
-/// - `ZRANGE` with `BYSCORE`, `BYLEX`, `REV`, `LIMIT` or `WITHSCORES`;
-/// - `ZRANK` with `WITHSCORE`.
+/// - `ZRANGE` with `BYSCORE`, `BYLEX` or `REV`, a syntax error, and so
+///   `LIMIT`, which needs one of the first two;
+/// - `ZRANK` with `WITHSCORE`, an arity error.
 fn known_gaps() -> bool {
     static GAPS: OnceLock<bool> = OnceLock::new();
     *GAPS.get_or_init(|| std::env::var_os("REDIS_RS_FUZZ_KNOWN_GAPS").is_some_and(|v| v == "1"))
@@ -1033,7 +1033,7 @@ fn zset_command(rng: &mut Rng) -> Vec<String> {
                     rng.pick(&["1", "2", "-1"]),
                 ]));
             }
-            if known_gaps() && rng.chance(30) {
+            if rng.chance(30) {
                 c.push("WITHSCORES".into());
             }
             c
