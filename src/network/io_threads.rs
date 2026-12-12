@@ -31,6 +31,7 @@ use tokio::{
 use crate::config::Live;
 
 use super::connection::{self, ClientState, Connection, OutputBufferLimit, QueryBufferLimit};
+use super::net_stats::NetClass;
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError, Proto, Value};
@@ -103,6 +104,8 @@ enum ToSocket {
     TrackReads(Arc<AtomicU64>),
     /// See [`Reader::set_waiting`](connection::Reader::set_waiting).
     Waiting(Option<usize>),
+    /// Count the bytes written after those queued before as this.
+    CountWrites(NetClass),
 }
 
 /// From an I/O thread to the command thread.
@@ -750,6 +753,19 @@ impl ConnWriter<'_> {
             ConnWriter::Threaded(conn) => conn.push(bytes.to_vec()).await,
         }
     }
+
+    /// Count the bytes written after those written or queued before as
+    /// `class` in `INFO stats`.
+    ///
+    /// # Errors
+    /// Returns an error if the connection is closed.
+    pub fn count_writes_as(&mut self, class: NetClass) -> Result<()> {
+        match self {
+            ConnWriter::Direct(writer) => writer.count_writes_as(class),
+            ConnWriter::Threaded(conn) => conn.send(ToSocket::CountWrites(class))?,
+        }
+        Ok(())
+    }
 }
 
 impl ThreadedConn {
@@ -1258,6 +1274,10 @@ async fn write_queued(
                 let written = watch_stall(writer.write_all(&bytes), stalled, reply_written).await;
                 written_out(unwritten, bytes.len());
                 written
+            }
+            ToSocket::CountWrites(class) => {
+                writer.count_writes_as(class);
+                Ok(())
             }
             // Handled as they arrive, never queued.
             ToSocket::Credit | ToSocket::TrackReads(_) | ToSocket::Waiting(_) => Ok(()),

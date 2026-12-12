@@ -291,10 +291,24 @@ fn stats(config: &Config, info: &mut Info) {
     let clients = &config.clients;
     info.field("total_connections_received", clients.connections());
     info.field("total_commands_processed", clients.commands_processed());
-    // Redis' traffic fields between, which this server does not track.
+    // Redis' `instantaneous_ops_per_sec` between, which this server does
+    // not track.
+    let net = config.net.totals();
+    info.field("total_net_input_bytes", net.input);
+    info.field("total_net_output_bytes", net.output);
+    info.field("total_net_repl_input_bytes", net.repl_input);
+    info.field("total_net_repl_output_bytes", net.repl_output);
+    // As Redis, which divides each rate as a `float`.
+    #[allow(clippy::cast_precision_loss)]
+    let [input, output, repl_input, repl_output] =
+        config.net.rates().map(|rate| fixed2(rate as f32 / 1024.0));
+    info.field("instantaneous_input_kbps", input);
+    info.field("instantaneous_output_kbps", output);
+    info.field("instantaneous_input_repl_kbps", repl_input);
+    info.field("instantaneous_output_repl_kbps", repl_output);
     info.field("rejected_connections", clients.rejected());
-    // Redis' expiry statistics come after the traffic and sync fields this
-    // server does not track, and before `pubsub_channels`.
+    // Redis' expiry statistics come after the sync fields this server does
+    // not track, and before `pubsub_channels`.
     active_expire::info(config, info);
     maxmemory::info_stats(config, info);
     info.field("pubsub_channels", config.pubsub.channels());
