@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use tokio::task::AbortHandle;
@@ -37,10 +38,24 @@ pub struct LeaderLink {
     /// continues the stream to take up again.
     client: RefCell<Option<Rc<Client>>>,
     clients: Rc<Clients>,
+    /// The connection attempts since the link was last synced, or since
+    /// `REPLICAOF`, and since `REPLICAOF` alone, as Redis'
+    /// `master_current_sync_attempts` and `master_total_sync_attempts`.
+    attempts: Cell<(u64, u64)>,
+    /// The Unix time in seconds the synced link went up, while it is.
+    up_since: Cell<Option<i64>>,
+    /// The Unix time in seconds the last synced link went down, as
+    /// Redis' `repl_down_since`: kept across `REPLICAOF` to another
+    /// leader, none until a link has synced.
+    down_since: Cell<Option<i64>>,
+    /// While a snapshot comes, its length, once the leader has sent it,
+    /// and the bytes of it read so far, as Redis' `repl_transfer_size`
+    /// and `repl_transfer_read`.
+    transfer: Cell<(Option<u64>, u64)>,
 }
 
 impl LeaderLink {
-    fn new(clients: &Rc<Clients>, client: Option<Rc<Client>>) -> Self {
+    fn new(clients: &Rc<Clients>, client: Option<Rc<Client>>, down_since: Option<i64>) -> Self {
         Self {
             up: Cell::new(false),
             heard: Arc::default(),
@@ -49,7 +64,74 @@ impl LeaderLink {
             read_base: Cell::new(None),
             client: RefCell::new(client),
             clients: Rc::clone(clients),
+            attempts: Cell::new((0, 0)),
+            up_since: Cell::new(None),
+            down_since: Cell::new(down_since),
+            transfer: Cell::new((None, 0)),
         }
+    }
+
+    /// Start a connection attempt, as Redis' `connectWithMaster`.
+    pub(super) fn connecting(&self) {
+        let (current, total) = self.attempts.get();
+        self.attempts.set((current + 1, total + 1));
+        self.state.set(LinkState::Connecting);
+    }
+
+    /// Start receiving the leader's snapshot, its length not yet known.
+    pub(super) fn syncing(&self) {
+        self.transfer.set((None, 0));
+        self.state.set(LinkState::Sync);
+    }
+
+    /// Note the length of the snapshot coming, and the bytes of it read.
+    pub(super) fn transferred(&self, size: u64, read: u64) {
+        self.transfer.set((Some(size), read));
+    }
+
+    /// Mark the link synced and open.
+    pub(super) fn went_up(&self) {
+        self.up.set(true);
+        self.state.set(LinkState::Connected);
+        self.down_since.set(None);
+        self.up_since.set(Some(unix_secs()));
+    }
+
+    /// Mark the link waiting to connect again. A synced link that goes
+    /// down notes when, and starts its count of attempts again, as Redis'
+    /// `replicationHandleMasterDisconnection`.
+    pub(super) fn went_down(&self) {
+        if self.up.replace(false) {
+            self.down_since.set(Some(unix_secs()));
+            self.attempts.set((0, self.attempts.get().1));
+        }
+        self.up_since.set(None);
+        self.state.set(LinkState::Connect);
+    }
+
+    /// The connection attempts since the link last synced, and in all.
+    #[must_use]
+    pub fn attempts(&self) -> (u64, u64) {
+        self.attempts.get()
+    }
+
+    /// How many seconds ago the synced link went up, while it is.
+    #[must_use]
+    pub fn up_for(&self) -> Option<i64> {
+        self.up_since.get().map(|since| unix_secs() - since)
+    }
+
+    /// How many seconds ago the last synced link went down, if one has.
+    #[must_use]
+    pub fn down_for(&self) -> Option<i64> {
+        self.down_since.get().map(|since| unix_secs() - since)
+    }
+
+    /// The length of the snapshot coming, once known, and the bytes of
+    /// it read.
+    #[must_use]
+    pub fn transfer(&self) -> (Option<u64>, u64) {
+        self.transfer.get()
     }
 
     /// List the client the synced link runs as, over the connection at
@@ -93,6 +175,12 @@ impl LeaderLink {
         let base = self.read_base.get()?;
         Some(base.wrapping_add(self.read.load(Ordering::Relaxed)))
     }
+}
+
+/// The Unix time in seconds, as Redis' `server.unixtime`.
+fn unix_secs() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Where a replica's link to its leader is, as Redis' `repl_state` shows
@@ -210,7 +298,7 @@ impl Role {
             return false;
         };
         following.task.abort();
-        following.link.up.set(false);
+        following.link.went_down();
         // Gone at once, as Redis frees its master client, though the
         // follower task is dropped only once it runs again.
         following.link.close_client();
@@ -227,7 +315,7 @@ impl Role {
 pub fn start_following(config: &Config) -> Result<()> {
     if let Some(replicaof) = config.replicaof.as_deref() {
         let (host, port) = parse_replicaof(replicaof)?;
-        follow(config, host, port, None);
+        follow(config, host, port, None, None);
     }
     Ok(())
 }
@@ -261,12 +349,14 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     // As Redis keeps its cached master as it moves to another leader, or
     // makes one for a leader that may continue its own stream, for the
     // link to the new one to take up if it continues the stream.
-    let cached = match old_link {
+    let cached = match &old_link {
         Some(link) => link.client.borrow_mut().take(),
         None => role
             .psync_replid()
             .map(|_| config.clients.new_master(Peer::default())),
     };
+    // As Redis keeps `repl_down_since` from one leader to the next.
+    let down_since = old_link.and_then(|link| link.down_since.get());
     for client in config.clients.all() {
         client.unblock(Unblock::RoleChange);
     }
@@ -277,7 +367,7 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     for store in config.dbs.iter() {
         store.end_returns();
     }
-    follow(config, host.to_owned(), port, cached);
+    follow(config, host.to_owned(), port, cached, down_since);
     true
 }
 
@@ -335,13 +425,20 @@ pub(super) fn restart_stale_aof(config: &Config) {
 }
 
 /// Start the follower task for the leader at `host` and `port`, whose
-/// link may take up `cached`, the client the last leader's ran as.
-fn follow(config: &Config, host: String, port: u16, cached: Option<Rc<Client>>) {
+/// link may take up `cached`, the client the last leader's ran as, and
+/// went down at the Unix time `down_since`, if it did.
+fn follow(
+    config: &Config,
+    host: String,
+    port: u16,
+    cached: Option<Rc<Client>>,
+    down_since: Option<i64>,
+) {
     config.replication.become_replica();
     // Expired keys stay until the leader's `DEL`, as in Redis. Set before
     // any client runs again, rather than once the task starts.
     config.clients.set_role_expiry(false, &config.dbs);
-    let link = Rc::new(LeaderLink::new(&config.clients, cached));
+    let link = Rc::new(LeaderLink::new(&config.clients, cached, down_since));
     let follower = Follower::new(config, (host.clone(), port), Rc::clone(&link));
     let task = tokio::task::spawn_local(follower.run()).abort_handle();
     *config.role.following.borrow_mut() = Some(Following {

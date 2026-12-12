@@ -3030,3 +3030,220 @@ async fn a_replica_without_a_link_reports_its_cached_offsets_or_one() {
     replica.finish().await;
     leader.finish().await;
 }
+
+/// The fields of a replica's `INFO replication` about its link, in order:
+/// those after `role` and before `connected_slaves`.
+async fn link_fields(replica: &mut Client) -> Vec<(String, String)> {
+    let Value::Bulk(info) = replica.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    info.lines()
+        .skip_while(|l| !l.starts_with("role:"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("connected_slaves:"))
+        .map(|l| {
+            let (name, value) = l.split_once(':').expect("a field");
+            (name.to_owned(), value.to_owned())
+        })
+        .collect()
+}
+
+/// The names of `fields`, and the value of the one named `name`.
+fn names(fields: &[(String, String)]) -> Vec<&str> {
+    fields.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+fn value<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
+    let found = fields.iter().find(|(n, _)| n == name);
+    &found.unwrap_or_else(|| panic!("{name} in {fields:?}")).1
+}
+
+/// Whether `seconds`, a count of seconds since something the test just
+/// did, is no more than a loaded machine may take past it.
+fn recent(seconds: &str) -> bool {
+    (0..=5).contains(&seconds.parse::<i64>().unwrap())
+}
+
+/// Poll the replica until `done` holds for its link's fields, and return
+/// them.
+async fn wait_for_link_fields(
+    replica: &mut Client,
+    done: impl Fn(&[(String, String)]) -> bool,
+) -> Vec<(String, String)> {
+    for _ in 0..POLLS {
+        let fields = link_fields(replica).await;
+        if done(&fields) {
+            return fields;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    panic!("never reached: {:?}", link_fields(replica).await);
+}
+
+/// The fields every replica reports first, and those of its sync attempts
+/// that follow them, as Redis 8.12 orders them.
+const LINK_FIELDS: [&str; 11] = [
+    "master_host",
+    "master_port",
+    "master_link_status",
+    "master_last_io_seconds_ago",
+    "master_sync_in_progress",
+    "slave_read_repl_offset",
+    "slave_repl_offset",
+    "replica_full_sync_buffer_size",
+    "replica_full_sync_buffer_peak",
+    "master_current_sync_attempts",
+    "master_total_sync_attempts",
+];
+
+const TRANSFER_FIELDS: [&str; 5] = [
+    "master_sync_total_bytes",
+    "master_sync_read_bytes",
+    "master_sync_left_bytes",
+    "master_sync_perc",
+    "master_sync_last_io_seconds_ago",
+];
+
+/// As Redis 8.12: a replica counts each attempt to connect to its leader,
+/// reports the progress of the snapshot only while it comes, with a length
+/// of -1 until the leader sends it, says how long its synced link has been
+/// up, and, once one went down, how long ago, starting its count of
+/// attempts again.
+#[tokio::test]
+async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
+    // A port nothing listens on yet, so the first attempts fail.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let replica_port = common::start_server(Some(port));
+    let mut replica = Client::connect(replica_port).await;
+    let mut expected = LINK_FIELDS.to_vec();
+    expected.push("master_link_down_since_seconds");
+    let fields = wait_for_link_fields(&mut replica, |f| {
+        value(f, "master_total_sync_attempts")
+            .parse::<u64>()
+            .unwrap()
+            >= 2
+    })
+    .await;
+    assert_eq!(names(&fields), expected);
+    let attempts = value(&fields, "master_total_sync_attempts");
+    assert_eq!(value(&fields, "master_current_sync_attempts"), attempts);
+    assert_eq!(value(&fields, "replica_full_sync_buffer_size"), "0");
+    assert_eq!(value(&fields, "replica_full_sync_buffer_peak"), "0");
+    // No link has gone down, as none has synced.
+    assert_eq!(value(&fields, "master_link_down_since_seconds"), "-1");
+
+    let leader = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let mut conn = Client::from(leader.accept().await.unwrap().0);
+    conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n")
+        .await;
+    let fields =
+        wait_for_link_fields(&mut replica, |f| value(f, "master_sync_in_progress") == "1").await;
+    let attempts = value(&fields, "master_total_sync_attempts").to_owned();
+    assert_eq!(value(&fields, "master_current_sync_attempts"), attempts);
+    let mut expected = LINK_FIELDS.to_vec();
+    expected.extend(TRANSFER_FIELDS);
+    expected.push("master_link_down_since_seconds");
+    assert_eq!(names(&fields), expected);
+    for (name, before_length) in [
+        ("master_sync_total_bytes", "-1"),
+        ("master_sync_read_bytes", "0"),
+        ("master_sync_left_bytes", "-1"),
+        // Redis divides by the -1 too.
+        ("master_sync_perc", "-0.00"),
+    ] {
+        assert_eq!(value(&fields, name), before_length, "{name}");
+    }
+    assert!(recent(value(&fields, "master_sync_last_io_seconds_ago")));
+
+    let half = RDB.len() / 2;
+    let mut first = format!("${}\r\n", RDB.len()).into_bytes();
+    first.extend(&RDB[..half]);
+    conn.raw_write(&first).await;
+    let read = half.to_string();
+    let fields =
+        wait_for_link_fields(&mut replica, |f| value(f, "master_sync_read_bytes") == read).await;
+    assert_eq!(names(&fields), expected);
+    let total = RDB.len().to_string();
+    let left = (RDB.len() - half).to_string();
+    let share = |n: usize| f64::from(u32::try_from(n).unwrap());
+    let perc = format!("{:.2}", share(half) / share(RDB.len()) * 100.0);
+    assert_eq!(value(&fields, "master_sync_total_bytes"), total);
+    assert_eq!(value(&fields, "master_sync_left_bytes"), left);
+    assert_eq!(value(&fields, "master_sync_perc"), perc);
+
+    conn.raw_write(&RDB[half..]).await;
+    let fields =
+        wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;
+    let mut expected = LINK_FIELDS.to_vec();
+    expected.extend(["master_link_up_since_seconds", "master_client_io_thread"]);
+    assert_eq!(names(&fields), expected);
+    assert_eq!(value(&fields, "master_sync_in_progress"), "0");
+    assert!(recent(value(&fields, "master_link_up_since_seconds")));
+    assert_eq!(value(&fields, "master_client_io_thread"), "0");
+    assert_eq!(value(&fields, "master_current_sync_attempts"), attempts);
+    assert_eq!(value(&fields, "master_total_sync_attempts"), attempts);
+
+    // The replica connects again at once, its count of attempts started
+    // again from that one, and the link down since then.
+    drop(conn);
+    let _again = leader.accept().await.unwrap();
+    let total: u64 = attempts.parse::<u64>().unwrap() + 1;
+    let fields = wait_for_link_fields(&mut replica, |f| {
+        value(f, "master_total_sync_attempts") == total.to_string()
+    })
+    .await;
+    let mut expected = LINK_FIELDS.to_vec();
+    expected.push("master_link_down_since_seconds");
+    assert_eq!(names(&fields), expected);
+    assert_eq!(value(&fields, "master_current_sync_attempts"), "1");
+    assert!(recent(value(&fields, "master_link_down_since_seconds")));
+    replica.finish().await;
+}
+
+/// As Redis keeps `repl_down_since` when a replica moves to another
+/// leader, and forgets it once the replica is a leader: a link that went
+/// down stays down since then, and each leader's attempts are counted
+/// from none.
+#[tokio::test]
+async fn a_replica_keeps_when_its_link_went_down_until_it_leads() {
+    let (leader, mut replica) = leader_and_replica().await;
+    let fields = link_fields(&mut replica).await;
+    assert_eq!(value(&fields, "master_link_status"), "up");
+    assert_eq!(value(&fields, "master_total_sync_attempts"), "1");
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port().to_string();
+    assert_eq!(
+        replica
+            .call(&["REPLICAOF", "127.0.0.1", &silent_port])
+            .await,
+        ok()
+    );
+    let _conn = silent.accept().await.unwrap();
+    let fields = wait_for_link_fields(&mut replica, |f| {
+        value(f, "master_total_sync_attempts") == "1"
+    })
+    .await;
+    assert_eq!(value(&fields, "master_current_sync_attempts"), "1");
+    assert!(recent(value(&fields, "master_link_down_since_seconds")));
+
+    assert_eq!(replica.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    assert_eq!(
+        replica
+            .call(&["REPLICAOF", "127.0.0.1", &silent_port])
+            .await,
+        ok()
+    );
+    let _conn = silent.accept().await.unwrap();
+    let fields = wait_for_link_fields(&mut replica, |f| {
+        value(f, "master_total_sync_attempts") == "1"
+    })
+    .await;
+    assert_eq!(value(&fields, "master_link_down_since_seconds"), "-1");
+    leader.finish().await;
+    replica.finish().await;
+}

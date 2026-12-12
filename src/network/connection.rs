@@ -599,11 +599,13 @@ impl Connection {
     }
 
     /// Read an RDB transfer from a leader: `$<len>\r\n` and `len` bytes,
-    /// with no trailing CRLF. Bytes after it stay buffered.
+    /// with no trailing CRLF. Bytes after it stay buffered. `progress` is
+    /// told `len` and the bytes of the transfer read, once the header is
+    /// read and after each read from the socket.
     ///
     /// # Errors
     /// Returns an error if the connection closes or the header is invalid.
-    pub async fn read_rdb(&mut self) -> Result<Bytes> {
+    pub async fn read_rdb(&mut self, mut progress: impl FnMut(u64, u64)) -> Result<Bytes> {
         let header = self.read_line().await?;
         let len = header
             .strip_prefix('$')
@@ -613,9 +615,15 @@ impl Connection {
             "Diskless RDB transfers are not supported"
         );
         let len: usize = len.parse().context("Invalid RDB transfer length")?;
+        let mut report = |buffered: usize| {
+            let read = buffered.min(len);
+            progress(len as u64, read as u64);
+        };
+        report(self.input.buffer.len());
         while self.input.buffer.len() < len {
             self.input.buffer.reserve(len - self.input.buffer.len());
             self.fill_buffer().await?;
+            report(self.input.buffer.len());
         }
         Ok(self.input.buffer.split_to(len).freeze())
     }
