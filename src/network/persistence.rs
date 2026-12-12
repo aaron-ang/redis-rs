@@ -799,6 +799,12 @@ impl Shutdown {
     /// the process exits with a failure.
     pub fn panic(&self, config: &Config, reason: &'static str) {
         eprintln!("Guru Meditation: {reason}");
+        self.fail_fast(config, reason);
+    }
+
+    /// Exit at once, as [`panic`](Self::panic) does, but without its
+    /// report, as Redis exits where it has logged why already.
+    pub fn fail_fast(&self, config: &Config, reason: &'static str) {
         self.panicked.set(Some(reason));
         self.exit(config);
     }

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use tokio::{net::TcpStream, time};
 
 use crate::config::{Config, DisklessLoad};
-use crate::data::{Databases, ExpiryMode, Snapshot};
+use crate::data::{BadHeader, Corrupt, Databases, ExpiryMode, Snapshot};
 use crate::network::resp::Value;
 use crate::types::Command;
 
@@ -164,6 +164,8 @@ impl Follower {
         loop {
             match self.replicate().await {
                 Ok(()) => {}
+                // The server is exiting, so the follower ends with it.
+                Err(_) if self.config.shutdown.exiting() => return,
                 Err(e) => match e.downcast_ref::<PsyncRefused>() {
                     Some(refused) => eprintln!("{refused}; retrying"),
                     None => eprintln!("Lost the link to the leader: {e:?}"),
@@ -932,7 +934,9 @@ impl Follower {
     /// dataset, so a sync that fails leaves it empty, unless it swaps the
     /// snapshot in once loaded, which keeps the dataset as it was until
     /// then. Clients are served meanwhile, rather than refused with
-    /// `-LOADING` or kept waiting as Redis does.
+    /// `-LOADING` or kept waiting as Redis does. A snapshot that fails to
+    /// load may stop the server instead: see
+    /// [`load_failed`](Self::load_failed).
     async fn load_snapshot(&mut self, leader: &mut Connection) -> Result<Option<usize>> {
         let mode = self.config.live.repl_diskless_load();
         let diskless = match mode {
@@ -952,9 +956,17 @@ impl Follower {
             received.install(&path)?;
             let loaded = fs::read(&path)
                 .with_context(|| format!("Reading {}", path.display()))
-                .and_then(|rdb| self.dbs.load_rdb(&rdb))
+                .and_then(|rdb| {
+                    self.dbs
+                        .load_rdb(&rdb)
+                        .map_err(|e| self.load_failed(e, true))
+                })
                 .context("Failed trying to load the MASTER synchronization DB from disk");
-            if self.config.live.rdb_del_sync_files() && !self.config.live.saves() {
+            // As Redis exits before it would remove the file.
+            if self.config.live.rdb_del_sync_files()
+                && !self.config.live.saves()
+                && !self.config.shutdown.exiting()
+            {
                 println!(
                     "Removing the RDB file obtained from the master. \
                     This replica has persistence disabled"
@@ -979,7 +991,10 @@ impl Follower {
         let rdb = leader
             .read_rdb(len, |size, read| link.transferred(size, read))
             .await?;
-        let stream_db = self.dbs.load_rdb(&rdb)?;
+        let stream_db = self
+            .dbs
+            .load_rdb(&rdb)
+            .map_err(|e| self.load_failed(e, false))?;
         if swap {
             self.hub.attach_to_new_leader();
         }
@@ -987,6 +1002,27 @@ impl Follower {
         // dataset without a save.
         self.dbs.dirtied(1);
         Ok(stream_db)
+    }
+
+    /// Log `e`, the error the snapshot of a full sync failed to load with,
+    /// and stop the server where Redis' `rdbReportError` exits. Return
+    /// `e`, so the replica syncs again otherwise.
+    ///
+    /// - Loaded from the RDB file, if `from_disk`: on any error but a
+    ///   header Redis refuses before it reads on.
+    /// - Loaded as it arrives: only on a corrupt snapshot, rather than one
+    ///   cut short, which Redis takes for a broken connection.
+    fn load_failed(&self, e: anyhow::Error, from_disk: bool) -> anyhow::Error {
+        const TERMINATING: &str = "Terminating server after rdb file reading failure.";
+        if from_disk && e.downcast_ref::<BadHeader>().is_none() {
+            eprintln!("Internal error in RDB reading -> {e:#}");
+        } else if !from_disk && e.downcast_ref::<Corrupt>().is_some() {
+            eprintln!("Internal error in RDB reading -> {e:#}. Failure loading rdb format");
+        } else {
+            return e;
+        }
+        self.config.shutdown.fail_fast(&self.config, TERMINATING);
+        e
     }
 
     /// What Redis does before it loads the snapshot of a full sync, and,

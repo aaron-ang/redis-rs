@@ -30,7 +30,14 @@ static TABLE: [u64; 256] = {
 /// The checksum of `bytes`, as Redis' `crc64(0, bytes, len)`.
 #[must_use]
 pub(super) fn crc64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |crc, &b| {
+    update(0, bytes)
+}
+
+/// The checksum of the bytes `crc` is the checksum of, then `bytes`, as
+/// Redis' `crc64(crc, bytes, len)`.
+#[must_use]
+pub(super) fn update(crc: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(crc, |crc, &b| {
         TABLE[usize::from(u8::try_from(crc & 0xff).unwrap_or_default() ^ b)] ^ (crc >> 8)
     })
 }
@@ -54,5 +61,6 @@ mod tests {
             deserunt mollit anim id est laborum.\0";
         assert_eq!(crc64(li), 0xc779_4709_e696_83b3);
         assert_eq!(crc64(b""), 0);
+        assert_eq!(update(crc64(b"1234"), b"56789"), crc64(b"123456789"));
     }
 }
