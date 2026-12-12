@@ -30,7 +30,8 @@ const SOFT_LIMIT_CHECK: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct PubSub {
-    channels: RefCell<HashMap<String, Vec<Rc<Outbox>>>>,
+    /// Keyed by name, which may be any bytes, as in Redis.
+    channels: RefCell<HashMap<Vec<u8>, Vec<Rc<Outbox>>>>,
     /// Those of the clients in `MONITOR` mode, in the order they entered it.
     monitors: RefCell<Vec<Rc<Outbox>>>,
     /// Where each client's output limits are read.
@@ -83,7 +84,7 @@ impl PubSub {
     /// many there are. As in Redis, one closed for its output limit gets
     /// nothing, but is counted until its connection has gone.
     #[must_use]
-    pub fn publish(&self, channel: &str, message: &str) -> usize {
+    pub fn publish(&self, channel: &[u8], message: &[u8]) -> usize {
         let channels = self.channels.borrow();
         let Some(outboxes) = channels.get(channel) else {
             return 0;
@@ -91,8 +92,8 @@ impl PubSub {
         let mut encoded = Vec::new();
         let reply = Value::Array(vec![
             Value::Bulk("message".into()),
-            Value::Bulk(channel.into()),
-            Value::Bulk(message.into()),
+            Value::BufBulk(channel.to_vec()),
+            Value::BufBulk(message.to_vec()),
         ]);
         encode_into(&reply, &mut encoded);
         let encoded = Bytes::from(encoded);
@@ -121,15 +122,15 @@ impl PubSub {
         }
     }
 
-    fn subscribe(&self, channel: &str, outbox: &Rc<Outbox>) {
+    fn subscribe(&self, channel: &[u8], outbox: &Rc<Outbox>) {
         self.channels
             .borrow_mut()
-            .entry(channel.to_owned())
+            .entry(channel.to_vec())
             .or_default()
             .push(Rc::clone(outbox));
     }
 
-    fn unsubscribe(&self, channel: &str, outbox: &Rc<Outbox>) {
+    fn unsubscribe(&self, channel: &[u8], outbox: &Rc<Outbox>) {
         let mut channels = self.channels.borrow_mut();
         if let Some(outboxes) = channels.get_mut(channel) {
             outboxes.retain(|other| !Rc::ptr_eq(other, outbox));
@@ -382,7 +383,7 @@ pub struct Subscriber {
     pubsub: Rc<PubSub>,
     output: Output,
     /// In the order a bare `UNSUBSCRIBE` lists them.
-    channels: Vec<String>,
+    channels: Vec<Vec<u8>>,
 }
 
 impl Subscriber {
@@ -405,14 +406,14 @@ impl Subscriber {
     }
 
     /// Subscribe to `channel`, unless already subscribed.
-    pub fn subscribe(&mut self, channel: &str) {
+    pub fn subscribe(&mut self, channel: &[u8]) {
         if !self.channels.iter().any(|c| c == channel) {
             self.pubsub.subscribe(channel, &self.output.0);
-            self.channels.push(channel.to_owned());
+            self.channels.push(channel.to_vec());
         }
     }
 
-    pub fn unsubscribe(&mut self, channel: &str) {
+    pub fn unsubscribe(&mut self, channel: &[u8]) {
         if let Some(i) = self.channels.iter().position(|c| c == channel) {
             self.channels.swap_remove(i);
             self.pubsub.unsubscribe(channel, &self.output.0);
@@ -420,7 +421,7 @@ impl Subscriber {
     }
 
     #[must_use]
-    pub fn channels(&self) -> &[String] {
+    pub fn channels(&self) -> &[Vec<u8>] {
         &self.channels
     }
 }
@@ -547,7 +548,7 @@ mod tests {
             Some(Box::new(move || unwritten.get())),
             None,
         );
-        subscriber.subscribe("ch");
+        subscriber.subscribe(b"ch");
         subscriber
     }
 
@@ -563,12 +564,12 @@ mod tests {
         assert!(timeout(Duration::from_millis(1), &mut closed)
             .await
             .is_err());
-        assert_eq!(pubsub.publish("ch", "a"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"a"), 1);
         assert!(timeout(Duration::from_millis(1), &mut closed)
             .await
             .is_err());
         unwritten.set(SOFT_LIMIT);
-        assert_eq!(pubsub.publish("ch", "b"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"b"), 1);
         let start = Instant::now();
         timeout(Duration::from_secs(62), &mut closed)
             .await
@@ -577,10 +578,10 @@ mod tests {
         drop(closed);
         assert!(subscriber.is_closed());
         // Counted until its connection drops it, but sent nothing.
-        assert_eq!(pubsub.publish("ch", "c"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"c"), 1);
         assert_eq!(subscriber.take(), Vec::<bytes::Bytes>::new());
         drop(subscriber);
-        assert_eq!(pubsub.publish("ch", "d"), 0);
+        assert_eq!(pubsub.publish(b"ch", b"d"), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -588,7 +589,7 @@ mod tests {
         let pubsub = Rc::new(PubSub::default());
         let unwritten = Rc::new(Cell::new(SOFT_LIMIT));
         let subscriber = subscriber(&pubsub, &unwritten);
-        assert_eq!(pubsub.publish("ch", "a"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"a"), 1);
         let start = Instant::now();
         // Each wait ends before a check is due, as one does when a write
         // completes, and nothing more is published.
@@ -604,7 +605,7 @@ mod tests {
         let pubsub = Rc::new(PubSub::default());
         let unwritten = Rc::new(Cell::new(SOFT_LIMIT));
         let subscriber = subscriber(&pubsub, &unwritten);
-        assert_eq!(pubsub.publish("ch", "a"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"a"), 1);
         let closed = subscriber.closed();
         tokio::pin!(closed);
         assert!(timeout(Duration::from_secs(30), &mut closed).await.is_err());
@@ -613,7 +614,7 @@ mod tests {
         unwritten.set(0);
         assert!(timeout(Duration::from_secs(5), &mut closed).await.is_err());
         unwritten.set(SOFT_LIMIT);
-        assert_eq!(pubsub.publish("ch", "b"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"b"), 1);
         assert!(timeout(Duration::from_secs(50), &mut closed).await.is_err());
         assert!(!subscriber.is_closed());
     }
@@ -647,9 +648,9 @@ mod tests {
             Some(Box::new(move || reported.get())),
             Some(&monitor),
         );
-        subscriber.subscribe("ch");
+        subscriber.subscribe(b"ch");
         pubsub.feed_monitors(&Bytes::from_static(b"+a\r\n"));
-        assert_eq!(pubsub.publish("ch", "b"), 1);
+        assert_eq!(pubsub.publish(b"ch", b"b"), 1);
         pubsub.feed_monitors(&Bytes::from_static(b"+c\r\n"));
         assert_eq!(
             monitor.take_all(),
@@ -669,7 +670,7 @@ mod tests {
         let pubsub = Rc::new(PubSub::default());
         let monitor = Monitor::new(Rc::clone(&pubsub), None, None);
         let mut subscriber = Subscriber::new(Rc::clone(&pubsub), None, Some(&monitor));
-        subscriber.subscribe("ch");
+        subscriber.subscribe(b"ch");
         let line = Bytes::from(vec![b'x'; HARD_LIMIT]);
         pubsub.feed_monitors(&line);
         assert!(monitor.is_closed());
@@ -682,19 +683,19 @@ mod tests {
         let unwritten = Rc::new(Cell::new(0));
         let first = subscriber(&pubsub, &unwritten);
         let half = "x".repeat(HARD_LIMIT / 2 + 1);
-        assert_eq!(pubsub.publish("ch", &half), 1);
+        assert_eq!(pubsub.publish(b"ch", half.as_bytes()), 1);
         let held = first.take_all().len();
         drop(first);
         let second = subscriber(&pubsub, &unwritten);
         second.hold(held);
-        assert_eq!(pubsub.publish("ch", &half), 1);
+        assert_eq!(pubsub.publish(b"ch", half.as_bytes()), 1);
         assert!(second.is_closed());
         drop(second);
         // Once the batch is written, they no longer count.
         let third = subscriber(&pubsub, &unwritten);
         third.hold(held);
         third.replies_written();
-        assert_eq!(pubsub.publish("ch", &half), 1);
+        assert_eq!(pubsub.publish(b"ch", half.as_bytes()), 1);
         assert!(!third.is_closed());
     }
 }
