@@ -87,7 +87,12 @@ impl Server {
             }
             KeyspaceCommand::Keys => self.handle_keys(args)?.into(),
             KeyspaceCommand::Migrate => {
-                let migrated = handle_migrate(self.store(), args)?;
+                let tls = self.config.tls.migrate_config();
+                let migrated = handle_migrate(
+                    self.store(),
+                    args,
+                    tls.as_ref().map(Option::as_ref).map_err(|&e| e),
+                )?;
                 // As Redis, the keys moved are propagated as deleted.
                 call.propagate = (!migrated.deleted.is_empty())
                     .then(|| Cow::Owned(del_frame(&migrated.deleted)));

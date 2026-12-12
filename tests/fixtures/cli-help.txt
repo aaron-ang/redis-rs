@@ -23,6 +23,10 @@ Options:
           The TLS versions to allow, as Redis' `tls-protocols`, such as "TLSv1.2 TLSv1.3"; empty for both
       --tls-ciphersuites <TLS_CIPHERSUITES>
           The TLS 1.3 cipher suites to allow, split at colons, as Redis' `tls-ciphersuites`; empty for every one
+      --tls-replication <TLS_REPLICATION>
+          Whether to connect to the leader over TLS, as Redis' `tls-replication`
+      --tls-cluster <TLS_CLUSTER>
+          Whether MIGRATE connects to its target over TLS, as Redis' `tls-cluster`, which has no cluster bus to secure here
       --replicaof <REPLICAOF>
 
       --dir <DIR>

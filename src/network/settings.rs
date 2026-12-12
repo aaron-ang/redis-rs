@@ -357,6 +357,9 @@ fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) ->
                 TlsField::AuthClients => TlsValue::AuthClients(AuthClients::from_index(
                     one_of(&AuthClients::NAMES, value).map_err(fail)?,
                 )),
+                TlsField::Replication | TlsField::Cluster => {
+                    TlsValue::Bool(yes_no(value).map_err(fail)?)
+                }
                 // As Redis keeps an empty one as none. A name that is not
                 // UTF-8 is refused, where Redis takes any bytes, rather
                 // than changed into one that names another file.
@@ -587,8 +590,12 @@ mod tests {
                 Set::UnsignedMemory(_) => vec![u64::MAX.to_string(), "0".to_owned()],
                 // Only the value it has: turning the AOF on needs a server's
                 // runtime and directory, which the integration tests have.
-                // `tls-port` too, whose context needs files.
-                Set::Toggle(_) | Set::Tls(TlsField::Port) => vec![(setting.get)(&config)],
+                // `tls-port`, `tls-replication` and `tls-cluster` too, whose
+                // context needs files.
+                Set::Toggle(_)
+                | Set::Tls(TlsField::Port | TlsField::Replication | TlsField::Cluster) => {
+                    vec![(setting.get)(&config)]
+                }
                 // Any file or list while TLS is off, which only the
                 // integration tests turn on.
                 Set::Tls(TlsField::AuthClients) => {
