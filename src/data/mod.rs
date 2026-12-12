@@ -7,6 +7,7 @@ mod keyspace;
 mod lazy_free;
 mod list;
 mod memory;
+mod object;
 mod rank_tree;
 mod rdb;
 mod shard_map;
