@@ -23,8 +23,9 @@ use crate::geo::{decode, get_distance};
 use crate::pattern::string_match;
 use crate::types::{RedisError, XReadBlockType};
 
+use super::dataset_digest::{self, Sha};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
-use super::list::{as_integer, ListRecord};
+use super::list::{as_integer, ListRecord, QuicklistStats};
 use super::rdb;
 use super::shard_map::ShardMap;
 use super::sorted_set::{NanScore, SortedSetRecord, ZAddOnly, ZAddOutcome, ZAddRules, ZAdded};
@@ -59,6 +60,19 @@ pub enum Value {
     Stream(Arc<StreamRecord>),
     List(Arc<ListRecord>),
     SortedSet(Arc<SortedSetRecord>),
+}
+
+/// What `DEBUG OBJECT` reports of a value (see [`Store::debug_object`]).
+pub struct DebugObject {
+    /// As `OBJECT ENCODING` names it.
+    pub encoding: &'static str,
+    /// The bytes of the value in an RDB file, after its type byte.
+    pub serialized_len: usize,
+    /// The [`Store::lru_clock`] when the key was last looked up.
+    pub lru: u32,
+    pub idle_seconds: u64,
+    /// For a quicklist, its nodes (see [`QuicklistStats`]).
+    pub quicklist: Option<QuicklistStats>,
 }
 
 pub struct Entry {
@@ -801,17 +815,71 @@ impl Store {
                 .collect(),
         );
         self.free_entries(old);
-        self.loaded();
-        self.changed();
-        self.all_lists_changed();
         for watch in self.watchers.borrow().values().flatten() {
             watch.dirty.set(true);
         }
-        self.wake_loaded_waiters();
+        self.after_load();
+    }
+
+    /// Add the keys of a snapshot to those this database holds, as Redis'
+    /// `DEBUG RELOAD NOFLUSH` loads an RDB file over the dataset: with
+    /// `replace`, a key in both takes the loaded value, as with `MERGE`.
+    ///
+    /// # Errors
+    /// Returns an error, changing nothing, if a key is in both and
+    /// `replace` is not set: Redis' loader stops on a duplicate key.
+    ///
+    /// Only the keys loaded count as modified, for watchers, waiters and
+    /// popped elements, and as just accessed: the others did not change.
+    pub(super) fn merge_entries(
+        &self,
+        loaded: HashMap<String, Entry>,
+        replace: bool,
+    ) -> Result<()> {
+        let mut keys = Vec::with_capacity(loaded.len());
+        {
+            let mut entries = self.entries.borrow_mut();
+            if !replace {
+                if let Some(key) = loaded.keys().find(|key| entries.contains_key(key)) {
+                    bail!("duplicate key '{key}' in database {}", self.index);
+                }
+            }
+            let clock = self.lru_clock();
+            let mut replaced = Vec::new();
+            for (key, entry) in loaded {
+                self.touch_watchers(&key, false);
+                entry.touch(clock);
+                keys.push(key.clone());
+                if let Some(old) = entries.insert(Key::from(key), entry) {
+                    replaced.push(old.value);
+                }
+            }
+            drop(entries);
+            for value in replaced {
+                self.free_value(value);
+            }
+        }
+        self.track_loaded_idmp_keys();
+        self.changed();
+        for key in &keys {
+            self.list_changed(key);
+        }
+        self.signal_waiters_on(&keys);
+        Ok(())
+    }
+
+    /// What a database needs once keys were loaded into it: they count as
+    /// changed for propagation and blocked readers.
+    fn after_load(&self) {
+        self.loaded();
+        self.changed();
+        self.all_lists_changed();
+        self.signal_loaded_waiters();
     }
 
     /// Replace this database's keys with those of database 0 in an RDB
-    /// file (see [`Databases::load_rdb`]).
+    /// file, then serve the readers blocked on keys it loaded (see
+    /// [`Databases::load_rdb`]).
     ///
     /// # Errors
     /// Returns an error if the RDB cannot be parsed; the store is unchanged.
@@ -819,17 +887,19 @@ impl Store {
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let (mut dbs, stream_db) = rdb::load_dbs(rdb)?;
         self.replace_entries(dbs.remove(&0).unwrap_or_default());
+        self.serve_blocked_lists();
         Ok(stream_db)
     }
 
-    /// Wake readers blocked on keys a snapshot just loaded, as Redis'
-    /// `dbAdd` signals each key it loads as ready.
-    fn wake_loaded_waiters(&self) {
+    /// Signal readers blocked on keys a snapshot just loaded, as Redis'
+    /// `dbAdd` signals each key it loads as ready. They are served later,
+    /// by [`Store::serve_blocked_lists`], as once the command or the whole
+    /// transaction that loaded it has run.
+    fn signal_loaded_waiters(&self) {
         let lists: Vec<String> = self.list_waiters.borrow().keys().cloned().collect();
         for key in lists {
             self.mark_list_ready(&key);
         }
-        self.serve_blocked_lists();
         // Every waited key is signalled: one the snapshot did not load as a
         // stream is missing or of another type, which the woken reader
         // skips, as Redis skips a ready key of the wrong type.
@@ -837,7 +907,54 @@ impl Store {
         for key in keys {
             self.notify_stream_waiters(&key);
         }
-        self.serve_blocked_streams();
+    }
+
+    /// Signal readers blocked on `keys`, which were just loaded over the
+    /// dataset, as Redis' `dbAdd` signals each key it loads as ready. They
+    /// are served later, as [`Store::signal_loaded_waiters`] says.
+    fn signal_waiters_on(&self, keys: &[String]) {
+        for key in keys {
+            if self.list_waiters.borrow().contains_key(key.as_str()) {
+                self.mark_list_ready(key);
+            }
+        }
+        for key in keys {
+            if self.stream_waiters.borrow().contains_key(key.as_str()) {
+                self.notify_stream_waiters(key);
+            }
+        }
+    }
+
+    /// Add this database to a `DEBUG DIGEST` of every database, as Redis'
+    /// `computeDatasetDigest` does: an empty one adds nothing; otherwise
+    /// its index is mixed in, so the same keys in another database differ,
+    /// then the digest of each key and its value is xored in. Keys that
+    /// have expired but are still held count too.
+    pub fn add_to_digest(&self, digest: &mut Sha) {
+        let entries = self.entries.borrow();
+        if entries.len() == 0 {
+            return;
+        }
+        let index = u32::try_from(self.index).unwrap_or(u32::MAX);
+        dataset_digest::mix(digest, &index.to_be_bytes());
+        for (key, entry) in entries.iter() {
+            let mut pair = Sha::default();
+            dataset_digest::mix(&mut pair, key.as_bytes());
+            dataset_digest::mix_value(&mut pair, entry);
+            dataset_digest::xor(digest, &pair);
+        }
+    }
+
+    /// The `DEBUG DIGEST-VALUE` of `key`: the digest of its value alone,
+    /// or all zeros if it is absent. A key that has expired but is still
+    /// held counts, as Redis looks it up without expiring it.
+    #[must_use]
+    pub fn value_digest(&self, key: &str) -> Sha {
+        let mut digest = Sha::default();
+        if let Some(entry) = self.entries.borrow().get(key) {
+            dataset_digest::mix_value(&mut digest, entry);
+        }
+        digest
     }
 
     /// This database's keys as they are now, as a leader sends on a full
@@ -2163,6 +2280,48 @@ impl Store {
     pub fn object_idletime(&self, key: &str) -> Option<u64> {
         let entry = self.live_untouched(key)?;
         Some(self.idle_seconds(&entry))
+    }
+
+    /// What `DEBUG OBJECT` reports of the value at `key`, or `None` if it
+    /// is absent or has expired. Not an access.
+    ///
+    /// # Errors
+    /// Returns an error if a stream ID does not fit the RDB format.
+    pub fn debug_object(&self, key: &str) -> Result<Option<DebugObject>> {
+        let Some(entry) = self.live_untouched(key) else {
+            return Ok(None);
+        };
+        let encoding = match &entry.value {
+            Value::String(_) => entry.string_encoding(key),
+            Value::List(list) => list.encoding(),
+            Value::SortedSet(set) => set.encoding(),
+            Value::Stream(_) => "stream",
+        };
+        // A `DUMP` payload is the RDB value after its type byte, then a
+        // 2-byte version and an 8-byte checksum.
+        let serialized_len = rdb::dump(&entry.value)?.len().saturating_sub(11);
+        let quicklist = match &entry.value {
+            Value::List(list) => list.quicklist_stats(),
+            _ => None,
+        };
+        Ok(Some(DebugObject {
+            encoding,
+            serialized_len,
+            lru: entry.lru(),
+            idle_seconds: self.idle_seconds(&entry),
+            quicklist,
+        }))
+    }
+
+    /// The nodes of the list at `key` as Redis would hold them, each as its
+    /// number of elements and whether it is plain, or `None` if `key` holds
+    /// no list. Not an access.
+    #[must_use]
+    pub fn list_layout(&self, key: &str) -> Option<Vec<(usize, bool)>> {
+        match &self.live_untouched(key)?.value {
+            Value::List(list) => Some(list.node_layout()),
+            _ => None,
+        }
     }
 
     /// Whether `key` exists and has not expired, as `OBJECT` looks it up:

@@ -62,6 +62,56 @@ pub struct AclUser {
     pub passwords: Vec<String>,
 }
 
+/// Who may run a protected command, as Redis' `enable-debug-command` and
+/// `enable-module-command` say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtectedAction {
+    /// No one, as by default.
+    #[default]
+    No,
+    /// Every client.
+    Yes,
+    /// Clients on a Unix socket or the loopback address.
+    Local,
+}
+
+impl ProtectedAction {
+    /// The value as `CONFIG GET` shows it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ProtectedAction::No => "no",
+            ProtectedAction::Yes => "yes",
+            ProtectedAction::Local => "local",
+        }
+    }
+
+    /// Whether a client, `local` or not, may run the command, as Redis'
+    /// `allowProtectedAction`.
+    #[must_use]
+    pub fn allows(self, local: bool) -> bool {
+        match self {
+            ProtectedAction::No => false,
+            ProtectedAction::Yes => true,
+            ProtectedAction::Local => local,
+        }
+    }
+}
+
+impl std::str::FromStr for ProtectedAction {
+    type Err = String;
+
+    /// `yes`, `no` or `local`, in any case, as Redis reads the option.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "no" => Ok(ProtectedAction::No),
+            "yes" => Ok(ProtectedAction::Yes),
+            "local" => Ok(ProtectedAction::Local),
+            _ => Err(format!("expected 'yes', 'no' or 'local', got '{s}'")),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AofOptions {
     pub appendonly: Option<bool>,
@@ -107,6 +157,10 @@ pub struct Config {
     pub persistence: Rc<Persistence>,
     /// A `SHUTDOWN` in progress, and how long one waits for replicas.
     pub shutdown: Rc<Shutdown>,
+    /// Who may run `DEBUG`.
+    pub enable_debug_command: ProtectedAction,
+    /// Who may run `MODULE LOAD`, `LOADEX` and `UNLOAD`.
+    pub enable_module_command: ProtectedAction,
 }
 
 impl Config {
@@ -157,6 +211,8 @@ impl Config {
             latency: Rc::default(),
             persistence: Rc::default(),
             shutdown: Rc::default(),
+            enable_debug_command: ProtectedAction::default(),
+            enable_module_command: ProtectedAction::default(),
         }
     }
 }

@@ -60,6 +60,7 @@ use super::slowlog::Logged;
 use super::sort::handle_sort;
 
 mod connection_commands;
+mod debug;
 mod server_commands;
 
 use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
@@ -821,7 +822,9 @@ impl Server {
         let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
             || matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let response = match command {
-            Ok(command) => match check_arity(command, args) {
+            Ok(command) => match check_arity(command, args)
+                .and_then(|()| self.check_protected(command, args))
+            {
                 // The transaction's time holds for the commands in it.
                 Ok(()) if self.in_exec => {
                     let (result, run) =
@@ -1074,6 +1077,7 @@ impl Server {
                     reply.into()
                 }
                 Command::DbSize => self.handle_db_size().into(),
+                Command::Debug => self.handle_debug(args)?,
                 Command::Del | Command::Unlink => {
                     let reply = self.handle_del(args)?;
                     // As in Redis, a write that changed nothing is not propagated.
@@ -1188,6 +1192,7 @@ impl Server {
                     Value::Integer(i64::from(moved)).into()
                 }
                 Command::Multi => self.handle_multi().into(),
+                Command::Module => Self::handle_module(args)?.into(),
                 Command::Object => self.handle_object(args)?.into(),
                 Command::Persist => {
                     let removed = self.store().persist(args.bulk(0)?);

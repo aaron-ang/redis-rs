@@ -26,6 +26,15 @@ pub struct Peer {
     pub fd: i32,
 }
 
+impl Peer {
+    /// Whether the client connected over the loopback address, as Redis'
+    /// `islocalClient` decides who `local` lets run a protected command.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.addr.starts_with("127.") || self.addr.starts_with("[::1]:")
+    }
+}
+
 /// How a client reads in `CLIENT LIST TYPE` and `CLIENT KILL TYPE`, as
 /// Redis' `getClientType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

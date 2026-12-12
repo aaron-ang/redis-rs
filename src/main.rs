@@ -15,7 +15,7 @@ use tokio::{net::TcpListener, task::LocalSet};
 
 use redis_rs::{
     serve, start_following, AofOptions, AofReplayer, AofWriter, AppendFsync, Config, Databases,
-    InputLimits, ReplicationHub, DEFAULT_DATABASES,
+    InputLimits, ProtectedAction, ReplicationHub, DEFAULT_DATABASES,
 };
 
 const PORT: u16 = 6379;
@@ -98,6 +98,16 @@ struct Args {
     /// `shutdown-timeout`, or 0 not to wait.
     #[arg(long, value_parser = clap::value_parser!(u64).range(0..=u64::from(u32::MAX >> 1)))]
     shutdown_timeout: Option<u64>,
+
+    /// Who may run `DEBUG`: `no` (the default), `yes`, or `local` for
+    /// clients on the loopback address, as Redis' `enable-debug-command`.
+    #[arg(long, default_value = "no")]
+    enable_debug_command: ProtectedAction,
+
+    /// Who may run `MODULE LOAD`, `LOADEX` and `UNLOAD`, as Redis'
+    /// `enable-module-command`.
+    #[arg(long, default_value = "no")]
+    enable_module_command: ProtectedAction,
 
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
@@ -266,6 +276,8 @@ fn setup_config(args: Args) -> Result<Config> {
     if let Some(timeout) = args.shutdown_timeout {
         config.shutdown.set_timeout(Duration::from_secs(timeout));
     }
+    config.enable_debug_command = args.enable_debug_command;
+    config.enable_module_command = args.enable_module_command;
     let hub = ReplicationHub::default();
     let backlog_size = args.repl_backlog_size.unwrap_or(hub.backlog_size());
     let backlog_ttl = args
