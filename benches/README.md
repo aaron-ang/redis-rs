@@ -85,3 +85,25 @@ The Redis graph uses the `redis-server` on `PATH`. Packaged builds are usually s
 ### Redis
 
 ![Redis Flamegraph](../assets/flamegraph-redis-server.svg)
+
+## CodSpeed
+
+`benches/server.rs` and `benches/rdb.rs` are [divan](https://github.com/nvzqz/divan) benchmarks that [CodSpeed](https://codspeed.io) runs on every pull request and every push to `master` (see `.github/workflows/codspeed.yml`), to catch regressions before merge.
+
+- `server`: pipelined `GET`s and `SET`s of 1 KiB values at depths 1, 10 and 100, and a pipeline of common commands, sent over TCP to a server started in the benchmark process. They cover request parsing, command execution and reply encoding.
+- `rdb`: encoding a dataset of strings, lists and sorted sets to RDB, and loading it back.
+
+Run them locally with plain divan:
+
+```bash
+cargo bench --bench server --bench rdb
+```
+
+Or measure them as CI does, with [`cargo-codspeed`](https://codspeed.io/docs/benchmarks/rust/divan) and the [CodSpeed CLI](https://codspeed.io/docs/cli):
+
+```bash
+cargo codspeed build -m simulation
+codspeed run -m simulation -- cargo codspeed run
+```
+
+CPU simulation counts the instructions both threads run and leaves out the time spent in system calls, such as the socket reads and writes, so CodSpeed flags the `server` benchmarks as dominated by system calls. Their results still track the CPU work the server does per command.

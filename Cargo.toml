@@ -42,9 +42,18 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 cc = "1.2"
 
 [dev-dependencies]
+divan = { version = "6.1.0", package = "codspeed-divan-compat" }
 futures = "0.3.32"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 resp = "1.0.3"
 stateright = "0.31.0"
 tempfile = "3.27"
 tokio = { version = "1.50.0", features = ["test-util"] }
+
+[[bench]]
+name = "server"
+harness = false
+
+[[bench]]
+name = "rdb"
+harness = false
