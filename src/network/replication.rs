@@ -1231,6 +1231,10 @@ impl ReplicationHub {
     /// `acknowledges`, it is not dropped for keeping silent, as Redis does
     /// not time out a `CLIENT_PRE_PSYNC` replica.
     ///
+    /// `written` hears the length of each piece of the stream the
+    /// connection takes, as Redis counts the stream, but not the snapshot,
+    /// in the bytes written to a replica.
+    ///
     /// # Errors
     /// Returns an error if writing to the replica fails, if it sends
     /// nothing for the replica timeout, or if the hub drops it.
@@ -1241,6 +1245,7 @@ impl ReplicationHub {
         feed: ReplicaFeed,
         aof: Option<&AofWriter>,
         acknowledges: bool,
+        written: impl Fn(usize),
     ) -> Result<()> {
         if let Some(replica) = self.replicas.borrow_mut().get_mut(&id) {
             // Like Redis, which counts only online replicas for `WAIT`.
@@ -1248,7 +1253,9 @@ impl ReplicationHub {
         }
         // Its snapshot is encoded, so no replica may join it any more.
         self.drop_stale_sync();
-        let result = self.forward(conn, id, feed, aof, acknowledges).await;
+        let result = self
+            .forward(conn, id, feed, aof, acknowledges, written)
+            .await;
         self.unregister(id);
         result
     }
@@ -1260,6 +1267,7 @@ impl ReplicationHub {
         feed: ReplicaFeed,
         aof: Option<&AofWriter>,
         acknowledges: bool,
+        written: impl Fn(usize),
     ) -> Result<()> {
         let ReplicaFeed { mut rx, state } = feed;
         let (mut reader, mut writer) = conn.split();
@@ -1296,8 +1304,11 @@ impl ReplicationHub {
                 }
                 // Each piece is counted until the connection has it, for
                 // the limits and `omem`, which then counts it as unwritten.
-                self.write_in_pieces(&mut writer, &msg, |len| state.taken(len))
-                    .await?;
+                self.write_in_pieces(&mut writer, &msg, |len| {
+                    state.taken(len);
+                    written(len);
+                })
+                .await?;
             }
             Ok(())
         };

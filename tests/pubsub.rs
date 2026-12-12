@@ -65,6 +65,50 @@ async fn a_subscriber_that_falls_behind_loses_no_messages() {
     publisher.finish().await;
 }
 
+/// Bytes written to a client, and how long it has been idle, as another
+/// client's `CLIENT LIST` shows them.
+async fn net_out_and_idle(client: &mut Client, name: &str) -> (String, String) {
+    let common::Value::Bulk(list) = client.call(&["CLIENT", "LIST"]).await else {
+        panic!("CLIENT LIST is not a bulk reply");
+    };
+    let line = list
+        .lines()
+        .find(|line| line.split_whitespace().any(|f| f == format!("name={name}")))
+        .unwrap_or_else(|| panic!("no client {name} in {list}"));
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+            .to_owned()
+    };
+    (field("tot-net-out"), field("idle"))
+}
+
+#[tokio::test]
+async fn messages_count_toward_the_bytes_written_to_a_subscriber() {
+    let port = common::start_server(None);
+    let mut sub = Client::connect(port).await;
+    assert_eq!(sub.call(&["CLIENT", "SETNAME", "sub"]).await, common::ok());
+    let mut sub = subscribe(sub, "ch").await;
+    let mut publisher = Client::connect(port).await;
+    // Idle long enough that a message must reset it, as in Redis.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    for _ in 0..3 {
+        assert_eq!(publisher.call(&["PUBLISH", "ch", "hello"]).await, int(1));
+    }
+    for _ in 0..3 {
+        assert_eq!(sub.reply().await, message("ch", "hello"));
+    }
+    // As Redis 8.12 shows: 5 bytes for `+OK`, 31 for the subscription,
+    // and 36 for each message.
+    assert_eq!(
+        net_out_and_idle(&mut publisher, "sub").await,
+        ("144".to_owned(), "0".to_owned())
+    );
+    finish_subscriber(sub, "ch").await;
+    publisher.finish().await;
+}
+
 #[tokio::test]
 async fn a_subscriber_is_refused_other_commands_by_their_full_name() {
     let port = common::start_server(None);

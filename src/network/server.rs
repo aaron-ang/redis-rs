@@ -450,6 +450,7 @@ impl Server {
         eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let reply = Value::Error(format!("ERR {parse_error}"));
+            self.client.replied(encoded_len(&reply));
             if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
                 // Its limit still closes a subscriber that does not read.
                 tokio::select! {
@@ -669,6 +670,7 @@ impl Server {
                         // Waiting for the socket, behind what the client
                         // owes, as the sync writes past the connection's
                         // buffer.
+                        self.client.replied(out.len());
                         self.conn.write_reply_waiting(&mut out).await?;
                         // Handed over, so not charged to a subscription
                         // after a refused sync.
@@ -779,6 +781,9 @@ impl Server {
             if !output.is_closed() {
                 let messages = output.take();
                 if !messages.is_empty() {
+                    // Counted as written, as Redis counts every byte it
+                    // writes to a client, which also makes it not idle.
+                    self.client.replied(messages.iter().map(Bytes::len).sum());
                     self.conn.write_now(&messages)?;
                 }
                 return Ok(true);
