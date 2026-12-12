@@ -561,6 +561,148 @@ async fn a_failed_bgsave_reports_its_status() {
     client.finish().await;
 }
 
+/// As Redis' `shared.bgsaveerr`.
+const BGSAVE_ERROR: &str = "MISCONF Redis is configured to save RDB snapshots, but it's \
+    currently unable to persist to disk. Commands that may modify the data set are disabled, \
+    because this instance is configured to report errors during writes if RDB snapshotting \
+    fails (stop-writes-on-bgsave-error option). Please check the Redis logs for details about \
+    the RDB error.";
+
+/// While the last BGSAVE failed and a `save` rule is set, writes and
+/// PING are refused, as Redis' `stop-writes-on-bgsave-error` refuses them,
+/// until a save works or the setting or the rules are taken away.
+#[tokio::test]
+async fn a_failed_bgsave_stops_writes_while_save_rules_are_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let port = common::start_server_in(None, missing.clone());
+    let mut client = Client::connect(port).await;
+    assert_eq!(
+        client.call(&["BGSAVE"]).await,
+        simple("Background saving started")
+    );
+    wait_for_info(&mut client, "rdb_last_bgsave_status", "err").await;
+    // Without a `save` rule, as the test servers start, writes go on.
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+
+    assert_eq!(
+        client.call(&["CONFIG", "SET", "save", "3600 1"]).await,
+        ok()
+    );
+    for command in [
+        &["SET", "k", "v"][..],
+        &["DEL", "k"],
+        &["FLUSHALL"],
+        &["PING"],
+        &["PING", "x"],
+    ] {
+        assert_eq!(client.call(command).await, err(BGSAVE_ERROR), "{command:?}");
+    }
+    assert_eq!(client.call(&["GET", "k"]).await, bulk("v"));
+    assert_eq!(
+        client
+            .call(&["CONFIG", "GET", "stop-writes-on-bgsave-error"])
+            .await,
+        array(vec![bulk("stop-writes-on-bgsave-error"), bulk("yes")])
+    );
+    // A write refused in a transaction discards it; reads queue.
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["GET", "k"]).await, simple("QUEUED"));
+    assert_eq!(client.call(&["SET", "k", "w"]).await, err(BGSAVE_ERROR));
+    assert_eq!(
+        client.call(&["EXEC"]).await,
+        err("EXECABORT Transaction discarded because of previous errors.")
+    );
+    assert_eq!(client.call(&["MULTI"]).await, ok());
+    assert_eq!(client.call(&["GET", "k"]).await, simple("QUEUED"));
+    assert_eq!(client.call(&["EXEC"]).await, array(vec![bulk("v")]));
+    // Subscribed, PING is refused too.
+    let mut subscriber = Client::connect(port).await;
+    subscriber.call(&["SUBSCRIBE", "ch"]).await;
+    assert_eq!(subscriber.call(&["PING"]).await, err(BGSAVE_ERROR));
+    subscriber.call(&["UNSUBSCRIBE"]).await;
+    subscriber.finish().await;
+
+    for (setting, off, on) in [
+        ("stop-writes-on-bgsave-error", "no", "yes"),
+        ("save", "", "3600 1"),
+    ] {
+        assert_eq!(client.call(&["CONFIG", "SET", setting, off]).await, ok());
+        assert_eq!(client.call(&["SET", "k", "w"]).await, ok(), "{setting}");
+        assert_eq!(client.call(&["CONFIG", "SET", setting, on]).await, ok());
+        assert_eq!(client.call(&["SET", "k", "w"]).await, err(BGSAVE_ERROR));
+    }
+
+    // A save that works lets writes through again.
+    std::fs::create_dir(&missing).unwrap();
+    assert_eq!(
+        client.call(&["BGSAVE"]).await,
+        simple("Background saving started")
+    );
+    wait_for_info(&mut client, "rdb_last_bgsave_status", "ok").await;
+    assert_eq!(client.call(&["SET", "k", "x"]).await, ok());
+    assert_eq!(client.call(&["PING"]).await, simple("PONG"));
+    client.finish().await;
+}
+
+/// As Redis' `processCommand` panics its master client's write while
+/// `writeCommandsDeniedByDiskError` gives the RDB error: a replica whose
+/// last `BGSAVE` failed, with a `save` rule, exits on its leader's write,
+/// unless `replica-ignore-disk-write-errors` is set.
+#[tokio::test]
+async fn a_replica_whose_bgsave_failed_exits_on_its_leaders_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let (replica, served) =
+        common::start_replica_in_watched(leader_port, dir.path().join("missing"));
+    let mut reader = Client::connect(replica).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
+    wait_for_key(&mut reader, "a", "1").await;
+    assert_eq!(
+        reader.call(&["BGSAVE"]).await,
+        simple("Background saving started")
+    );
+    wait_for_info(&mut reader, "rdb_last_bgsave_status", "err").await;
+    for setting in [
+        &["save", "3600 1"][..],
+        &["replica-ignore-disk-write-errors", "yes"],
+    ] {
+        let mut command = vec!["CONFIG", "SET"];
+        command.extend_from_slice(setting);
+        assert_eq!(reader.call(&command).await, ok());
+    }
+    assert_eq!(reader.call(&["PING"]).await, err(BGSAVE_ERROR));
+
+    // Ignored, the write is applied.
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    wait_for_key(&mut reader, "b", "2").await;
+
+    assert_eq!(
+        reader
+            .call(&["CONFIG", "SET", "replica-ignore-disk-write-errors", "no"])
+            .await,
+        ok()
+    );
+    assert_eq!(leader.call(&["SET", "c", "3"]).await, ok());
+    let (_, end) = reader.read_to_close().await;
+    assert!(end.is_ok(), "{end:?}");
+    assert_eq!(
+        served.await.unwrap(),
+        Err("Replica was unable to write command to disk.".to_owned())
+    );
+    leader.finish().await;
+}
+
+/// Wait until `reader`, a replica, shows `value` for `key`.
+async fn wait_for_key(reader: &mut Client, key: &str, value: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", key]).await != bulk(value) {
+        assert!(Instant::now() < deadline, "the replica never applied {key}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Inside a transaction, BGSAVE is scheduled, and runs after it, as in
 /// Redis. SAVE and SHUTDOWN are refused there.
 #[tokio::test]

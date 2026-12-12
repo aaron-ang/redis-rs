@@ -287,6 +287,16 @@ impl Persistence {
         }
     }
 
+    /// Whether writes are refused because the last `BGSAVE` failed, as
+    /// Redis refuses them with `stop-writes-on-bgsave-error` while a
+    /// `save` rule is set.
+    #[must_use]
+    pub fn refuses_writes(&self, config: &Config) -> bool {
+        !self.last_bgsave_ok.get()
+            && config.live.stop_writes_on_bgsave_error()
+            && config.live.saves()
+    }
+
     /// Start a `BGSAVE` if a `save` rule asks for one, as Redis'
     /// `serverCron` does while nothing is written in the background: once
     /// the rule's changes are unsaved, its seconds have passed since the
@@ -558,6 +568,52 @@ impl Shutdown {
             exit.await;
         }
     }
+}
+
+/// Shut down on `SIGTERM` or `SIGINT` as a `SHUTDOWN` with no options
+/// does, as Redis' `sigShutdownHandler` has its cron do: saving if a
+/// `save` rule is set, and waiting for lagging replicas. A shutdown that
+/// fails leaves the server running. A second `SIGINT` while one from a
+/// signal is under way exits at once, with status 1, as Redis does.
+///
+/// # Errors
+/// Returns an error if the handlers cannot be installed.
+pub fn shut_down_on_signals(config: &Config) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let config = config.clone();
+    // Whether a shutdown a signal asked for is under way: Redis'
+    // `shutdown_asap`.
+    let asked = Rc::new(Cell::new(false));
+    tokio::task::spawn_local(async move {
+        loop {
+            let name = tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt.recv() => "SIGINT",
+            };
+            // Once a shutdown has succeeded, Redis has exited.
+            if config.shutdown.exiting() {
+                continue;
+            }
+            if asked.get() && name == "SIGINT" {
+                eprintln!("You insist... exiting now.");
+                // As Redis' `rdbRemoveTempFile`.
+                config.persistence.kill_bgsave();
+                std::process::exit(1);
+            }
+            eprintln!("Received {name} scheduling shutdown...");
+            asked.set(true);
+            let (asked, config) = (Rc::clone(&asked), config.clone());
+            tokio::task::spawn_local(async move {
+                let shutdown = Rc::clone(&config.shutdown);
+                // Complete only once the shutdown fails, or is aborted.
+                shutdown.shut_down(&config, ShutdownFlags::default()).await;
+                asked.set(false);
+            });
+        }
+    });
+    Ok(())
 }
 
 /// What Redis' `finishShutdown` does before it exits: stop a `BGSAVE`,

@@ -131,6 +131,16 @@ pub enum RedisError {
     ExecAbort,
     #[error("MISCONF Errors writing to the AOF file: {0}")]
     AofWrite(String),
+    /// As Redis' `shared.bgsaveerr`, while `stop-writes-on-bgsave-error`
+    /// refuses writes.
+    #[error(
+        "MISCONF Redis is configured to save RDB snapshots, but it's currently unable to \
+        persist to disk. Commands that may modify the data set are disabled, because this \
+        instance is configured to report errors during writes if RDB snapshotting fails \
+        (stop-writes-on-bgsave-error option). Please check the Redis logs for details about \
+        the RDB error."
+    )]
+    BgsaveError,
     /// Raised by a handler, which does not know its command's name.
     /// `Server::execute` turns it into `WrongArity`.
     #[error("ERR wrong number of arguments")]
