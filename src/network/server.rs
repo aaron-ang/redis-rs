@@ -669,6 +669,11 @@ impl Server {
                     Response::Replicate(psync) => {
                         // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
+                        // Waiting for the socket, behind what an earlier
+                        // subscriber owes, as the sync writes past the
+                        // connection's buffer: a client that left
+                        // subscribed mode may still be marked so.
+                        self.conn.state().set_subscribed(false);
                         self.conn.write_reply(&mut out).await?;
                         // A client that hung up may not have sent the
                         // elements it put back yet (see `propagate_returns`):

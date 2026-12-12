@@ -364,6 +364,33 @@ async fn a_client_that_unsubscribes_blocks_though_it_owes_output() {
 }
 
 #[tokio::test]
+async fn a_client_that_unsubscribes_and_syncs_gets_its_output_first() {
+    // The sync writes past the connection's buffer, so what a subscriber
+    // still owes must be written before it, or the two interleave.
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut client = subscribe(Client::from(stream), "a").await;
+    let message = "x".repeat(6 * MIB);
+    assert_eq!(admin.call(&["PUBLISH", "a", &message]).await, int(1));
+    client
+        .send_many(&[&["UNSUBSCRIBE", "a"], &["PSYNC", "?", "-1"]])
+        .await;
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("message"), bulk("a"), bulk(&message)])
+    );
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("unsubscribe"), bulk("a"), int(0)])
+    );
+    client.expect_raw("+FULLRESYNC ").await;
+    admin.finish().await;
+}
+
+#[tokio::test]
 async fn a_paused_subscriber_that_sends_too_much_is_closed_though_it_owes_output() {
     // As before it was written to while it waits: a full read-ahead
     // buffer still closes it, though its output waits for it to read.
