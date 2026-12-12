@@ -10,6 +10,7 @@ use std::{
 
 use tokio::{sync::Notify, time::Instant};
 
+use super::OutputLimit;
 use crate::data::{Databases, ExpiryMode};
 
 /// The Redis release whose replies this server gives, as `HELLO` reports.
@@ -170,6 +171,10 @@ pub struct Client {
     argv_mem: Cell<usize>,
     /// Bytes written or queued for the socket that it has not taken.
     unwritten: Box<dyn Fn() -> usize>,
+    /// When the output was first seen at or past the normal soft limit,
+    /// since which it has stayed there, as Redis'
+    /// `obuf_soft_limit_reached_time`.
+    output_soft_since: Cell<Option<Instant>>,
     /// The full name of the last command looked up, as `client|list`.
     last_command: Cell<Option<&'static str>>,
     tracking: RefCell<Tracking>,
@@ -432,6 +437,42 @@ impl Client {
             unregister();
         }
         self.kill.notify_one();
+    }
+
+    /// Close the client if it is a normal one whose output, with `adding`
+    /// bytes of replies about to be handed to its connection, is past
+    /// `limit`, the normal class's, as Redis'
+    /// `closeClientOnOutputBufferLimitReached`, and return whether it is.
+    /// A subscriber or monitor is held to its limit with its messages, and
+    /// a replica by the replication hub. A leader link, which Redis holds
+    /// to the normal limit too, is sent no replies, so it is never past it.
+    /// As Redis checks a client's output
+    /// only once it outgrows the fixed reply buffer, output that fits in
+    /// it counts as none.
+    pub fn check_output_limit(&self, limit: &OutputLimit, adding: usize, now: Instant) -> bool {
+        if self.killed.get() {
+            return true;
+        }
+        if self.client_type() != ClientType::Normal || self.has(flag::MONITOR) {
+            // Its time past the soft limit starts over once it is normal.
+            self.output_soft_since.set(None);
+            return false;
+        }
+        let pending = (self.unwritten)() + adding;
+        let pending = if pending > REPLY_BUFFER_SIZE {
+            pending
+        } else {
+            0
+        };
+        if !limit.exceeded(pending, &self.output_soft_since, now) {
+            return false;
+        }
+        eprintln!(
+            "Client id={} addr={} scheduled to be closed ASAP for overcoming of output buffer limits.",
+            self.id, self.peer.borrow().addr
+        );
+        self.kill();
+        true
     }
 
     /// How [`kill`](Self::kill) removes a replica from the replication
@@ -799,6 +840,7 @@ impl Clients {
             qbuf: Cell::new(0),
             argv_mem: Cell::new(0),
             unwritten,
+            output_soft_since: Cell::new(None),
             last_command: Cell::new(None),
             tracking: RefCell::default(),
             net_in: Cell::new(0),
@@ -817,6 +859,23 @@ impl Clients {
             unblock_notify: Notify::new(),
             ready_check: RefCell::new(None),
         })
+    }
+
+    /// Check every normal client against `limit`, as Redis' `clientsCron`
+    /// does, so one that stays past the soft limit, or is past a limit just
+    /// lowered, is closed though it gets no more replies.
+    pub fn check_output_limits(&self, limit: &OutputLimit) {
+        if limit.hard == 0 && limit.soft == 0 {
+            // No limit, so none is past one, should one be set later.
+            for client in self.by_id.borrow().values() {
+                client.output_soft_since.set(None);
+            }
+            return;
+        }
+        let now = Instant::now();
+        for client in self.all() {
+            client.check_output_limit(limit, 0, now);
+        }
     }
 
     /// Remove a client that closed or was killed. Removing one already

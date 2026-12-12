@@ -845,3 +845,122 @@ fn client_output_buffer_limit_is_read_at_startup() {
         "{stderr}"
     );
 }
+
+/// What a new client that sends `commands` at once gets, with the normal
+/// limit `limit`: `None` if it is closed before any reply, as Redis frees
+/// it without them, else the bytes it reads within a while.
+async fn under_normal_limit(port: u16, limit: &str, commands: &[&[&str]]) -> Option<usize> {
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["CONFIG", "SET", OBUF, limit]).await, ok());
+    let mut client = Client::connect(port).await;
+    client.send_many(commands).await;
+    let mut received = 0;
+    loop {
+        let read = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.read_some(Duration::from_secs(60)),
+        );
+        match read.await {
+            // Open, with everything read.
+            Err(_) => return Some(received),
+            Ok(Ok(0) | Err(_)) => {
+                assert_eq!(received, 0, "closed after some replies");
+                return None;
+            }
+            Ok(Ok(n)) => received += n,
+        }
+    }
+}
+
+/// A normal client is held to the normal limit as Redis 8.12 holds it, as
+/// a batch's replies are added, before any is written: output that fits
+/// in the 16 KiB reply buffer counts as none, and past it all counts.
+#[tokio::test]
+async fn the_normal_limit_closes_a_client_as_redis_does() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    for (key, len) in [("k10", 10_000), ("k100", 100_000)] {
+        assert_eq!(c.call(&["SET", key, &"x".repeat(len)]).await, ok());
+    }
+    let get10: &[&str] = &["GET", "k10"];
+    for (limit, commands, expected) in [
+        ("normal 1kb 0 0", vec![&["GET", "k100"][..]], None),
+        ("normal 20kb 0 0", vec![get10], Some(10_010)),
+        ("normal 20kb 0 0", vec![get10; 3], None),
+        ("normal 100 0 0", vec![get10], Some(10_010)),
+        ("normal 100 0 0", vec![&["PING"][..]], Some(7)),
+        ("normal 16384 0 0", vec![get10; 2], None),
+        ("normal 3500 0 0", vec![get10; 2], None),
+        ("normal 0 0 0", vec![get10; 3], Some(30_030)),
+    ] {
+        assert_eq!(
+            under_normal_limit(port, limit, &commands).await,
+            expected,
+            "{limit} {}",
+            commands.len()
+        );
+    }
+    c.finish().await;
+}
+
+/// The normal clients `INFO` counts.
+async fn connected_clients(c: &mut Client) -> usize {
+    info_field(c, "clients", "connected_clients")
+        .await
+        .parse()
+        .unwrap()
+}
+
+/// Wait for `INFO` to count `n` clients, and return how long it took.
+async fn until_clients(c: &mut Client, n: usize) -> Duration {
+    let start = tokio::time::Instant::now();
+    while connected_clients(c).await != n {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "never {n} clients"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    start.elapsed()
+}
+
+/// A normal client that stays past the soft limit for longer than its
+/// seconds is closed, though it sends nothing more, as Redis'
+/// `clientsCron` closes it.
+#[tokio::test]
+async fn the_normal_soft_limit_closes_a_client_that_stays_past_it() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "k", &"x".repeat(100_000)]).await, ok());
+    assert_eq!(
+        c.call(&["CONFIG", "SET", OBUF, "normal 0 1mb 1"]).await,
+        ok()
+    );
+    let mut client = slow_reader(port).await;
+    // Accepted, so it is counted before it is closed.
+    until_clients(&mut c, 2).await;
+    client.send_many(&[&["GET", "k"][..]; 64]).await;
+    let waited = until_clients(&mut c, 1).await;
+    assert!(waited > Duration::from_millis(900), "{waited:?}");
+    c.finish().await;
+}
+
+/// A normal limit lowered below what an idle client has waiting closes
+/// it, as Redis' `clientsCron` checks every client.
+#[tokio::test]
+async fn a_lowered_normal_limit_closes_an_idle_client() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "k", &"x".repeat(100_000)]).await, ok());
+    let mut client = slow_reader(port).await;
+    until_clients(&mut c, 2).await;
+    client.send_many(&[&["GET", "k"][..]; 64]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(connected_clients(&mut c).await, 2);
+    assert_eq!(
+        c.call(&["CONFIG", "SET", OBUF, "normal 1mb 0 0"]).await,
+        ok()
+    );
+    until_clients(&mut c, 1).await;
+    c.finish().await;
+}

@@ -12,7 +12,10 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use resp::Value;
-use tokio::{net::TcpListener, time::Duration};
+use tokio::{
+    net::TcpListener,
+    time::{Duration, Instant},
+};
 
 use crate::commands::{CommandSpec, Family};
 use crate::config::Config;
@@ -31,6 +34,7 @@ use super::io_threads::{ClientConn, IoThreads};
 use super::latency::Latency;
 use super::maxmemory::{self, Evicted};
 use super::memory;
+use super::output_limit::ClientClass;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::reply::Reply;
 use super::request::Request;
@@ -338,9 +342,10 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         .abort_handle(),
     );
     // As Redis' serverCron at its default `hz`: the databases' key clock
-    // ticks, eviction catches up with a lowered `maxmemory`, and a
-    // `BGSAVE` a `save` rule asks for, or one scheduled, starts once it
-    // can.
+    // ticks, eviction catches up with a lowered `maxmemory`, normal
+    // clients are held to their output limit, as `clientsCron` holds
+    // them, and a `BGSAVE` a `save` rule asks for, or one scheduled,
+    // starts once it can.
     let cron = config.clone();
     let _cron = AbortOnDrop(
         tokio::task::spawn_local(async move {
@@ -349,6 +354,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 ticks.tick().await;
                 cron.dbs.db(0).update_lru_clock();
                 maxmemory::cron(&cron);
+                cron.clients
+                    .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
                 let persistence = Rc::clone(&cron.persistence);
                 persistence.start_automatic(&cron);
                 persistence.start_scheduled(&cron);
@@ -601,7 +608,7 @@ impl Server {
             // As at the end of a batch: the replies are handed over without
             // waiting for the socket, and a subscriber's are held to its
             // limit, which Redis checks with them still unwritten.
-            if !self.ready_to_hand_over()? {
+            if !self.ready_to_hand_over(out.len())? {
                 return Ok(false);
             }
             self.client.replied(out.len());
@@ -738,7 +745,7 @@ impl Server {
             // Before the batch ends, so the next is parsed with the
             // limits for a client that has authenticated, or not.
             self.conn.state().set_authenticated(self.authenticated);
-            if !self.ready_to_hand_over()? {
+            if !self.ready_to_hand_over(out.len())? {
                 return Ok(());
             }
             self.client.replied(out.len());
@@ -755,13 +762,25 @@ impl Server {
         Ok(())
     }
 
-    /// Before replies are handed to the connection. Return whether the
-    /// connection stays open, as it does not once closed for its output
-    /// limit while the batch ran, as a subscriber in `EXEC` can be: freed,
-    /// as Redis frees it, without the replies.
-    fn ready_to_hand_over(&mut self) -> Result<bool> {
+    /// Before `replies` bytes of replies are handed to the connection.
+    /// Return whether the connection stays open, as it does not once
+    /// closed for its output limit while the batch ran, as a subscriber in
+    /// `EXEC` can be, or by these replies: freed, as Redis frees it,
+    /// without them.
+    fn ready_to_hand_over(&mut self, replies: usize) -> Result<bool> {
         if queued_output(&self.mode, self.monitor.as_ref()).is_some_and(Output::is_closed) {
             self.forward_messages(&Event::Closed)?;
+            return Ok(false);
+        }
+        // As Redis checks a normal client's limit as it adds the replies a
+        // batch makes, all before it writes any: one closed is freed
+        // without them.
+        let limit = self.config.live.output_limit(ClientClass::Normal);
+        if self
+            .client
+            .check_output_limit(&limit, replies, Instant::now())
+        {
+            self.conn.abort();
             return Ok(false);
         }
         Ok(true)
