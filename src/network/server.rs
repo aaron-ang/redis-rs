@@ -107,6 +107,9 @@ enum Response {
     Messages(Vec<u8>, Box<Response>),
     /// One array of replies, for EXEC.
     Array(Vec<Response>),
+    /// The replies of an `EXEC` that began while `CLIENT REPLY` dropped
+    /// replies, without the array header Redis dropped then.
+    Unframed(Vec<Response>),
     /// The reply of a command inside EXEC that appended to the AOF.
     Logged(Box<Response>),
     /// The reply of a `SUBSCRIBE` or `UNSUBSCRIBE` inside EXEC, which
@@ -148,36 +151,13 @@ impl From<Value> for Response {
 }
 
 impl Response {
-    /// Whether this is an `EXEC` reply, an array, perhaps with messages
-    /// after it.
+    /// Whether this is an `EXEC` reply, an array with or without its
+    /// header, perhaps with messages after it.
     fn is_array(&self) -> bool {
         match self {
-            Response::Array(_) => true,
+            Response::Array(_) | Response::Unframed(_) => true,
             Response::Then(reply, _) => reply.is_array(),
             _ => false,
-        }
-    }
-
-    /// What Redis still sends of an `EXEC` reply while `CLIENT REPLY`
-    /// drops replies: the replies of the `SUBSCRIBE` and `UNSUBSCRIBE` in
-    /// it, which it pushes, and the messages after it.
-    fn pushed_only(self) -> Response {
-        match self {
-            Response::Pushed(reply) => *reply,
-            Response::Then(reply, messages) => {
-                Response::Then(Box::new(reply.pushed_only()), messages)
-            }
-            Response::Array(replies) => Response::Many(
-                replies
-                    .into_iter()
-                    .flat_map(|reply| match reply.pushed_only() {
-                        Response::Many(values) => values,
-                        Response::Value(value) => vec![value],
-                        _ => Vec::new(),
-                    })
-                    .collect(),
-            ),
-            _ => Response::Many(Vec::new()),
         }
     }
 
@@ -195,6 +175,7 @@ impl Response {
             Response::Array(replies) => {
                 header_len(replies.len()) + replies.iter().map(Response::encoded_len).sum::<usize>()
             }
+            Response::Unframed(replies) => replies.iter().map(Response::encoded_len).sum(),
             Response::Logged(reply) | Response::Pushed(reply) => reply.encoded_len(),
             Response::Replicate(_) => 0,
         }
@@ -223,6 +204,11 @@ impl Response {
             }
             Response::Array(replies) => {
                 out.push_array_header(replies.len());
+                for reply in replies {
+                    reply.encode(out, aof_error);
+                }
+            }
+            Response::Unframed(replies) => {
                 for reply in replies {
                     reply.encode(out, aof_error);
                 }
@@ -799,8 +785,8 @@ impl Server {
         for (response, mark) in self.held.drain(..) {
             let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {
-                // An `EXEC`, the only command that replies `Array`: only
-                // the replies in it that appended.
+                // An `EXEC`, the only command that replies `Array` or
+                // `Unframed`: only the replies in it that appended.
                 Some(error) if unwritten && response.is_array() => {
                     response.encode(out, Some(error));
                 }
@@ -1461,8 +1447,10 @@ impl Server {
         })
     }
 
-    /// Run a command `EXEC` queued, counting it as it ends.
-    async fn run_queued(&mut self, cmd: &Request) -> Response {
+    /// Run a command `EXEC` queued, counting it as it ends. Return its
+    /// reply, none if `CLIENT REPLY` drops it, and whether it appended to
+    /// the AOF.
+    async fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
         self.log.logged = false;
         let command = extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
@@ -1478,13 +1466,19 @@ impl Server {
             reply if pubsub => Response::Pushed(Box::new(reply)),
             reply => reply,
         };
+        // As Redis checks the mode as it adds each reply, so a
+        // `CLIENT REPLY` in `EXEC` applies to the replies after it.
+        let sent = !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_));
+        let logged = self.log.logged;
+        if !sent {
+            return (no_reply(), logged);
+        }
         // As Redis adds the reply to the output buffer, and checks the
         // limit of a subscribed client then, before a later command in
-        // `EXEC` can end the subscription. Not a reply `CLIENT REPLY`
-        // drops, nor one made while not subscribed, which Redis does not
-        // hold to the limit of a later subscription.
-        let counted = !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_));
-        if let (true, ClientMode::Subscribed { subscriber }) = (counted, &self.mode) {
+        // `EXEC` can end the subscription. Not one made while not
+        // subscribed, which Redis does not hold to the limit of a later
+        // subscription.
+        if let ClientMode::Subscribed { subscriber } = &self.mode {
             let bytes = reply.encoded_len();
             self.exec_reply_bytes += bytes;
             subscriber.hold(bytes);
@@ -1492,10 +1486,10 @@ impl Server {
         }
         // Marked per command, so a failed AOF flush errors only the
         // replies of the commands that appended to it.
-        if self.log.logged {
-            Response::Logged(Box::new(reply))
+        if logged {
+            (Response::Logged(Box::new(reply)), true)
         } else {
-            reply
+            (reply, false)
         }
     }
 
@@ -1551,10 +1545,13 @@ impl Server {
                 // What `begin_exec` sends for others, before the block,
                 // marks no reply: none of the commands below made it.
                 self.log.begin_exec(&self.config);
+                // As Redis adds the header before the replies, so drops it
+                // if `CLIENT REPLY` drops replies as the `EXEC` begins.
+                let framed = !self.reply_mode.silenced();
                 let mut any_logged = false;
                 for cmd in &commands {
-                    let reply = self.run_queued(cmd).await;
-                    any_logged |= matches!(reply, Response::Logged(_));
+                    let (reply, logged) = self.run_queued(cmd).await;
+                    any_logged |= logged;
                     replies.push(reply);
                 }
                 // The `EXEC` reply waits on the block, which `end_exec`
@@ -1573,7 +1570,11 @@ impl Server {
                     messages.extend(subscriber.take_all());
                 }
                 self.exec_reply_bytes += messages.len();
-                let reply = Response::Array(replies);
+                let reply = if framed {
+                    Response::Array(replies)
+                } else {
+                    Response::Unframed(replies)
+                };
                 if messages.is_empty() {
                     return Ok(reply);
                 }
