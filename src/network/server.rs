@@ -484,6 +484,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 let (config, threads) = (config.clone(), Rc::clone(&threads));
                 let cap = tls.handshake_timeout();
                 let accepted = SystemTime::now();
+                let accepted_at = Instant::now();
                 tokio::task::spawn_local(async move {
                     let shutdown = Rc::clone(&config.shutdown);
                     let handshake = tokio::select! {
@@ -498,7 +499,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                             let stream = TlsStream::from(stream).into();
                             // Counted as a client from here on.
                             drop(pending);
-                            serve_client(&config, threads.as_ref().as_ref(), stream, peer);
+                            let threads = threads.as_ref().as_ref();
+                            serve_client(&config, threads, stream, peer, accepted_at);
                             return;
                         }
                         Ok(Err(e)) => e.to_string(),
@@ -550,13 +552,26 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         if !maxclients::admit(&config, Some(&stream)) {
             continue;
         }
-        serve_client(&config, threads.as_ref().as_ref(), stream, peer);
+        serve_client(
+            &config,
+            threads.as_ref().as_ref(),
+            stream,
+            peer,
+            Instant::now(),
+        );
     }
 }
 
-/// Serve a client just accepted, on an I/O thread if there are some, in
-/// a task of its own.
-fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, peer: Peer) {
+/// Serve a client accepted at `accepted`, on an I/O thread if there are
+/// some, in a task of its own. Its age and idle time count from then, as
+/// Redis makes a TLS client before its handshake.
+fn serve_client(
+    config: &Config,
+    threads: Option<&IoThreads>,
+    stream: Stream,
+    peer: Peer,
+    accepted: Instant,
+) {
     let addr = &peer.addr;
     println!("Accepted new connection from {addr}");
     // As Redis' `clientSetDefaultAuth`: a client starts authenticated
@@ -564,6 +579,7 @@ fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, pe
     // socket is read, which an I/O thread may start at once.
     let authenticated = !config.acl.auth_required();
     let state = Arc::new(ClientState::new(authenticated));
+    state.idle_for(accepted.elapsed());
     let conn = match threads {
         Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
             Ok(conn) => conn,
@@ -580,6 +596,7 @@ fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, pe
     };
     // Registered now, so the next connection accepted counts it.
     let mut server = Server::new(config.clone(), conn, peer);
+    server.client.accepted_at(accepted);
     tokio::task::spawn_local(async move {
         if let Err(e) = server.handle_conn().await {
             eprintln!("Error handling connection: {e:?}");

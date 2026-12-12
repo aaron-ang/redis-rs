@@ -129,6 +129,12 @@ const WITH_CERT: Offer<'static> = Offer {
 /// A TLS client to `port`, trusting the CA in `certs`, once its handshake
 /// is done, or the handshake's error.
 async fn try_tls(certs: &Certs, port: u16, offer: &Offer<'_>) -> std::io::Result<Client> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    try_tls_over(certs, tcp, offer).await
+}
+
+/// [`try_tls`], over `tcp`, already connected.
+async fn try_tls_over(certs: &Certs, tcp: TcpStream, offer: &Offer<'_>) -> std::io::Result<Client> {
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     if let Some(name) = offer.tls13_suite {
@@ -158,7 +164,6 @@ async fn try_tls(certs: &Certs, port: u16, offer: &Offer<'_>) -> std::io::Result
             .unwrap(),
         None => builder.with_no_client_auth(),
     };
-    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
     let stream = TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await?;
@@ -1015,11 +1020,6 @@ async fn timeout_closes_an_idle_tls_client_and_a_stalled_handshake() {
     let mut trickled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
     let since = Instant::now();
 
-    let (read, end) = idle.read_to_close().await;
-    assert_eq!(read, b"");
-    assert!(end.is_ok(), "{end:?}");
-    assert!(idle_since.elapsed() > Duration::from_millis(900));
-
     // The start of a ClientHello, a byte at a time, never finished.
     let trickle = tokio::spawn(async move {
         let hello = [
@@ -1039,6 +1039,12 @@ async fn timeout_closes_an_idle_tls_client_and_a_stalled_handshake() {
         }
         panic!("the trickled handshake was kept open");
     });
+
+    let (read, end) = idle.read_to_close().await;
+    assert_eq!(read, b"");
+    assert!(end.is_ok(), "{end:?}");
+    assert!(idle_since.elapsed() > Duration::from_millis(900));
+
     let mut buf = [0; 16];
     let read = tokio::time::timeout(Duration::from_secs(10), stalled.read(&mut buf))
         .await
@@ -1051,4 +1057,39 @@ async fn timeout_closes_an_idle_tls_client_and_a_stalled_handshake() {
     );
     trickle.await.unwrap();
     assert!(since.elapsed() < Duration::from_millis(4000));
+}
+
+/// A TLS client's age and idle time count from its accept, not from the
+/// end of its handshake, as Redis makes the client at the accept: one
+/// whose handshake ends late is closed for `timeout` as if made then.
+#[tokio::test]
+async fn a_tls_client_is_idle_from_its_accept() {
+    let certs = Certs::new();
+    let (mut tcp, tls_port) = start_tls_with(&certs, redis_rs::AuthClients::Yes, |config| {
+        config.tls.set_handshake_timeout(Duration::from_secs(60));
+    })
+    .await;
+    assert_eq!(tcp.call(&["CONFIG", "SET", "timeout", "2"]).await, ok());
+    let socket = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let accepted = Instant::now();
+    sleep(Duration::from_millis(1500)).await;
+    let mut c = try_tls_over(&certs, socket, &WITH_CERT).await.unwrap();
+    // Read from another client, so this one sends nothing.
+    let Value::Bulk(list) = tcp.call(&["CLIENT", "LIST"]).await else {
+        panic!("CLIENT LIST replied with no text");
+    };
+    let line = list
+        .lines()
+        .find(|line| line.contains(&format!("laddr=127.0.0.1:{tls_port} ")))
+        .unwrap_or_else(|| panic!("{list}"));
+    assert!(line.contains(" age=1 "), "{line}");
+    // Closed past two whole seconds from the accept, so within three; from
+    // the end of the handshake it would last past three and a half.
+    let (read, _) = c.read_to_close().await;
+    assert_eq!(read, b"");
+    let closed = accepted.elapsed();
+    assert!(
+        closed < Duration::from_millis(3400),
+        "closed after {closed:?}"
+    );
 }

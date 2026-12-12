@@ -126,6 +126,14 @@ impl ClientState {
         }
     }
 
+    /// Bytes last came from or went to the socket `ago`, as for a TLS
+    /// client whose handshake, which counts for nothing, began then.
+    pub fn idle_for(&self, ago: Duration) {
+        let ago = u64::try_from(ago.as_nanos()).unwrap_or(u64::MAX);
+        self.last_io
+            .store(clock().saturating_sub(ago), Ordering::Relaxed);
+    }
+
     /// Bytes came from or went to the socket now.
     fn touch(&self) {
         self.last_io.store(clock(), Ordering::Relaxed);

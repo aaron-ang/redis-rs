@@ -162,7 +162,7 @@ pub struct Client {
     peer: RefCell<Peer>,
     /// The I/O thread that reads the client, or 0 for the command thread.
     io_thread: usize,
-    created: Instant,
+    created: Cell<Instant>,
     last_interaction: Cell<Instant>,
     name: RefCell<Option<String>>,
     lib_name: RefCell<Option<String>>,
@@ -302,7 +302,7 @@ impl Client {
 
     #[must_use]
     pub fn age_secs(&self) -> u64 {
-        self.created.elapsed().as_secs()
+        self.created.get().elapsed().as_secs()
     }
 
     /// Whether the client has been idle past `timeout` seconds at `now`:
@@ -326,6 +326,14 @@ impl Client {
             Some(since_io) => idle.min(since_io()),
             None => idle,
         }
+    }
+
+    /// The client's connection was accepted at `at`, before it was made, as
+    /// for a TLS client after its handshake: Redis makes the client at the
+    /// accept, so its age and idle time count from there.
+    pub fn accepted_at(&self, at: Instant) {
+        self.created.set(at);
+        self.last_interaction.set(at);
     }
 
     /// The client sent or was sent something now, as Redis'
@@ -994,7 +1002,7 @@ impl Clients {
             id,
             peer: RefCell::new(peer),
             io_thread,
-            created: now,
+            created: Cell::new(now),
             last_interaction: Cell::new(now),
             name: RefCell::default(),
             lib_name: RefCell::default(),
