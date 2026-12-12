@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::alloc;
 use crate::config::Config;
-use crate::data::{snapshots_alive, EvictionPool, Policy};
+use crate::data::{snapshots_alive, Classes, EvictionPool, Policy};
 
 use super::info::Info;
 use super::server::propagate_evicted;
@@ -331,6 +331,8 @@ fn evict_round(config: &Config) -> Round {
             continue;
         };
         let measured = before.saturating_sub(used_memory());
+        // As Redis, after it measured what the deletion freed.
+        config.dbs.db(db).notify(Classes::EVICTED, "evicted", &key);
         // A value freed in the background, or that a snapshot still holds,
         // frees nothing yet: it counts as `MEMORY USAGE` estimates it.
         // Otherwise `size` is 0, and what the allocator saw is all.

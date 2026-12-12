@@ -193,13 +193,22 @@ impl Store {
                 let read = serve
                     .starts
                     .iter()
-                    .map(|(key, start)| Ok((key.as_str(), *start, self.read_stream_in_place(key)?)))
+                    .map(|(key, start)| {
+                        let stream = self.read_stream_in_place(key)?;
+                        if stream.is_none() {
+                            // As the `XREAD` Redis runs again to serve it.
+                            self.notify_miss(key);
+                        }
+                        Ok((key.as_str(), *start, stream))
+                    })
                     .collect::<Result<Vec<_>>>()
                     .map(|streams| {
-                        Self::read_streams_after(streams, serve.limits)
-                            .into_iter()
-                            .map(|(key, value)| (key.to_owned(), value))
-                            .collect::<Vec<_>>()
+                        Self::read_streams_after(streams, serve.limits, |key| {
+                            self.notify_miss(key);
+                        })
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect::<Vec<_>>()
                     });
                 if read.as_ref().is_ok_and(Vec::is_empty) {
                     continue;
@@ -327,7 +336,7 @@ impl Store {
             .map(|(key, start)| Ok((key.as_str(), *start, self.peek_stream(key)?)))
             .collect::<Result<Vec<_>>>()
             .map_or(true, |streams| {
-                !Self::read_streams_after(streams, ready.serve.limits).is_empty()
+                !Self::read_streams_after(streams, ready.serve.limits, |_| {}).is_empty()
             })
     }
 
@@ -369,7 +378,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
     fn stream_to_read(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
-        match self.live(key).as_deref() {
+        match self.read(key).as_deref() {
             Some(Entry {
                 value: Value::Stream(stream),
                 ..
@@ -382,10 +391,13 @@ impl Store {
     /// The entries of each `(key, start, stream)` in `streams` after its
     /// start, in order, within `limits`, leaving out streams that are
     /// missing or have no entry after their start. Once the reply is full,
-    /// no further stream is taken from `streams`.
+    /// no further stream is taken from `streams`. Each missing stream
+    /// taken is given to `miss`, for a read to report it as Redis' second
+    /// lookup of each key does.
     fn read_streams_after<'k>(
         streams: impl IntoIterator<Item = (&'k str, StreamEntryId, Option<Arc<StreamRecord>>)>,
         limits: XReadLimits,
+        mut miss: impl FnMut(&str),
     ) -> Vec<(&'k str, StreamValue)> {
         let mut budget = XReadBudget::new(limits);
         let mut res = Vec::new();
@@ -394,6 +406,9 @@ impl Store {
             let Some((key, start, stream)) = streams.next() else {
                 break;
             };
+            if stream.is_none() {
+                miss(key);
+            }
             if let Some(found) = stream.and_then(|s| s.entries_after(key, start, &mut budget)) {
                 res.push((key, found));
             }
@@ -485,7 +500,7 @@ impl Store {
             found.push((key, start, stream));
         }
 
-        let mut res = Self::read_streams_after(found, limits);
+        let mut res = Self::read_streams_after(found, limits, |key| self.notify_miss(key));
         if block_option == XReadBlockType::NoWait || !res.is_empty() {
             return Ok(res);
         }
@@ -543,7 +558,7 @@ impl Store {
                         .iter()
                         .map(|&(key, start)| Ok((key, start, self.stream_to_read(key)?)))
                         .collect::<Result<Vec<_>>>()?;
-                    res = Self::read_streams_after(streams, limits);
+                    res = Self::read_streams_after(streams, limits, |key| self.notify_miss(key));
                     if !res.is_empty() {
                         break;
                     }

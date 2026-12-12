@@ -71,6 +71,8 @@ Options:
           How many times a second background tasks such as the active expire cycle run, as Redis' `hz`: kept from 1 to 500
       --active-expire-effort <ACTIVE_EXPIRE_EFFORT>
           How hard the active expire cycle works to drop expired keys, as Redis' `active-expire-effort`: from 1 to 10
+      --notify-keyspace-events <NOTIFY_KEYSPACE_EVENTS>
+          The keyspace notifications to publish, as Redis' `notify-keyspace-events`: a class character for each, such as `KEA`
   -h, --help
           Print help
   -V, --version

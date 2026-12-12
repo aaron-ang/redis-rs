@@ -241,6 +241,8 @@ pub(super) fn handle_migrate(store: &Store, args: &[Bytes]) -> Result<Migrated> 
             continue;
         };
         let Some(expiry) = store.expiry(key) else {
+            // As Redis' `lookupKeyRead`.
+            store.notify_miss(key);
             continue;
         };
         if let Some(dump) = store.dump(key)? {

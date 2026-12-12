@@ -16,7 +16,9 @@ use tokio::{net::TcpListener, time::Duration};
 
 use crate::commands::{CommandSpec, Family};
 use crate::config::Config;
-use crate::data::{idmp, string2ll, BlockedClient, Databases, ListEffect, Store};
+use crate::data::{
+    idmp, keyspace_messages, string2ll, BlockedClient, Classes, Databases, ListEffect, Store,
+};
 use crate::types::{quotable, Command, QuotedArgs, RedisError};
 
 use super::active_expire::{self, Cycle};
@@ -355,6 +357,17 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         .abort_handle(),
     );
     let _active_expire = AbortOnDrop(active_expire::spawn_cron(config.clone()));
+    // Keyspace notifications of the classes turned on go to the
+    // subscribers of their channels.
+    let (live, pubsub) = (Arc::clone(&config.live), Rc::clone(&config.pubsub));
+    config.dbs.set_notify_sink(Rc::new(
+        move |class: Classes, event: &str, key: &str, db: usize| {
+            let classes = live.notify_keyspace_events();
+            for (channel, message) in keyspace_messages(classes, class, event, key, db) {
+                let _ = pubsub.publish(&channel, message);
+            }
+        },
+    ));
     // `MEMORY STATS` reports what was allocated once set up.
     memory::note_startup();
     // A replica passes on its leader's pings rather than sending its own,
