@@ -642,9 +642,9 @@ async fn a_blocked_blpop_gets_the_error_of_its_pop() {
     let port = start(&sink, AppendFsync::Always);
     let mut blocked = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
-    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "k", "0"]).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
 
     sink.allow(0);
     assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, err(MISCONF));
@@ -675,11 +675,11 @@ async fn a_blocked_blpop_keeps_a_logged_pop_when_a_later_write_fails() {
     let port = start(&sink, AppendFsync::Always);
     let mut blocked = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
-    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    let id = blocked.id().await;
     blocked
         .send_many(&[&["BLPOP", "k", "0"], &["SET", "b", "2"]])
         .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
 
     let logged = [
         select(0),
@@ -710,6 +710,7 @@ async fn a_blocked_blpop_keeps_a_logged_pop_after_an_expiry_del() {
         let mut blocked = Client::connect(port).await;
         let mut writer = Client::connect(port).await;
         expired_keys(&mut blocked, &["k"]).await;
+        let id = blocked.id().await;
         let before = sink.contents();
 
         let del = frame(&["DEL", "k"]);
@@ -717,7 +718,7 @@ async fn a_blocked_blpop_keeps_a_logged_pop_after_an_expiry_del() {
         blocked
             .send_many(&[&["BLPOP", "k", "0"], &["SET", "b", "2"]])
             .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        writer.wait_until_blocked(id).await;
 
         let rest = [frame(&["RPUSH", "k", "a"]), frame(&["LPOP", "k"])].concat();
         sink.allow(if del_written_first {
@@ -838,12 +839,16 @@ async fn a_timed_out_blpop_keeps_its_reply_once_its_expiry_del_is_written() {
     let mut blocked = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
     expired_keys(&mut blocked, &["k"]).await;
+    let id = blocked.id().await;
 
     sink.allow(0);
+    // Waiting for it to block, not a fixed sleep, orders the block before
+    // the flush below. The timeout leaves ample room for that flush and
+    // the `allow(0)` after it to come first, even on a loaded machine.
     blocked
-        .send_many(&[&["BLPOP", "k", "0.3"], &["SET", "b", "2"]])
+        .send_many(&[&["BLPOP", "k", "1"], &["SET", "b", "2"]])
         .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     sink.allow(usize::MAX);
     assert_eq!(writer.call(&["SET", "x", "1"]).await, ok());
     sink.allow(0);
@@ -923,11 +928,12 @@ async fn a_blpop_gets_its_element_once_its_expiry_del_is_written() {
     let mut blocked = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
     expired_keys(&mut blocked, &["k"]).await;
+    let id = blocked.id().await;
 
     sink.allow(0);
     let attempted = sink.writes();
     blocked.send(&["BLPOP", "k", "0"]).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     // Its `DEL` failed before it blocked.
     assert!(sink.writes() > attempted);
     sink.allow(usize::MAX);
@@ -1136,12 +1142,15 @@ async fn an_always_replica_gives_a_woken_xread_the_error() {
     )
     .await;
 
-    // From ID 0, so the reply is the entry, or the error, even if the
-    // XREAD reaches the replica only after the entry does.
+    // From ID 0, so the reply is the error even if the XREAD ran only
+    // after the entry arrived. Waiting for it to block makes the failing
+    // read the woken one, which is what this test is about.
+    let id = reader.id().await;
+    let mut observer = Client::connect(reader.peer_port()).await;
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "0"])
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    observer.wait_until_blocked(id).await;
     sink.allow(0);
     assert_eq!(
         leader.call(&["XADD", "s", "1-1", "f", "v"]).await,
@@ -1151,6 +1160,7 @@ async fn an_always_replica_gives_a_woken_xread_the_error() {
     sink.allow(usize::MAX);
     leader.finish().await;
     reader.finish().await;
+    observer.finish().await;
 }
 
 #[tokio::test]
