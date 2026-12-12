@@ -656,11 +656,15 @@ async fn a_replica_whose_bgsave_failed_exits_on_its_leaders_write() {
     let dir = tempfile::tempdir().unwrap();
     let leader_port = common::start_server(None);
     let mut leader = Client::connect(leader_port).await;
-    let (replica, served) =
-        common::start_replica_in_watched(leader_port, dir.path().join("missing"));
+    // The full sync writes its snapshot there; the BGSAVE after fails once
+    // it is gone.
+    let missing = dir.path().join("missing");
+    std::fs::create_dir(&missing).unwrap();
+    let (replica, served) = common::start_replica_in_watched(leader_port, missing.clone());
     let mut reader = Client::connect(replica).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
     wait_for_key(&mut reader, "a", "1").await;
+    std::fs::remove_dir_all(&missing).unwrap();
     assert_eq!(
         reader.call(&["BGSAVE"]).await,
         simple("Background saving started")
@@ -1068,7 +1072,8 @@ async fn a_replica_saves_on_its_leaders_flushall() {
     let mut leader = Client::connect(leader).await;
     assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
-    assert!(!dir.path().join("dump.rdb").exists());
+    // Written by the full sync, before the SET.
+    std::fs::remove_file(dir.path().join("dump.rdb")).unwrap();
     assert_eq!(leader.call(&["FLUSHALL"]).await, ok());
     assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
     assert!(dir.path().join("dump.rdb").exists());

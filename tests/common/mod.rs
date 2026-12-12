@@ -293,6 +293,11 @@ fn start_thread(
             // `FLUSHALL` writes no RDB file in the working directory
             // unless a test sets one.
             config.live.set_save_rules(Vec::new());
+            // A directory of its own, removed once it stops, for the RDB
+            // file a replica writes for each full sync, unless a test sets
+            // one.
+            let dir = tempfile::tempdir().unwrap();
+            config.dir = dir.path().to_path_buf();
             setup(&mut config);
             start_following(&config).unwrap();
             let run = async {
@@ -310,6 +315,7 @@ fn start_thread(
                 () = run => {}
                 _ = stop => {}
             }
+            drop(dir);
         });
     });
     port

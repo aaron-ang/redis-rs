@@ -48,9 +48,8 @@ pub struct Live {
     /// `stop-writes-on-bgsave-error`: whether writes are refused while the
     /// last `BGSAVE` failed and a `save` rule is set.
     stop_writes_on_bgsave_error: AtomicBool,
-    /// `rdb-del-sync-files`, which Redis uses to remove the RDB files a
-    /// sync wrote on a server without persistence. Replication here writes
-    /// none, so there is nothing for it to remove.
+    /// `rdb-del-sync-files`: whether a replica without `save` rules
+    /// removes the RDB file a full sync wrote once it has loaded it.
     rdb_del_sync_files: AtomicBool,
     /// `shutdown-on-sigint`: the flags a SIGINT shuts down with, as
     /// [`ShutdownFlags::bits`] gives them.
@@ -58,6 +57,46 @@ pub struct Live {
     /// `shutdown-on-sigterm`: the flags a SIGTERM shuts down with, as
     /// [`ShutdownFlags::bits`] gives them.
     shutdown_on_sigterm: AtomicU8,
+    /// `repl-diskless-load`, as [`DisklessLoad::ALL`] numbers it.
+    repl_diskless_load: AtomicU8,
+}
+
+/// `repl-diskless-load`: how a replica loads the snapshot of a full sync,
+/// as Redis' `REPL_DISKLESS_LOAD_*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisklessLoad {
+    /// Written to the RDB file, then loaded from it.
+    Disabled,
+    /// As `Flushdb` while the dataset is empty, otherwise as `Disabled`.
+    OnEmptyDb,
+    /// Read from the socket into memory, and swapped in for the dataset
+    /// only once it has loaded, which stays as it was if the sync fails.
+    Swapdb,
+    /// Read from the socket into memory and loaded, once the dataset is
+    /// flushed.
+    Flushdb,
+}
+
+impl DisklessLoad {
+    /// In Redis' order, which its error lists them in.
+    pub const ALL: [DisklessLoad; 4] =
+        [Self::Disabled, Self::OnEmptyDb, Self::Swapdb, Self::Flushdb];
+    /// The names `CONFIG SET` takes, in the order of [`DisklessLoad::ALL`].
+    pub const NAMES: [&'static str; 4] = ["disabled", "on-empty-db", "swapdb", "flushdb"];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    /// The mode named `name`, in any case.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(name))
+            .map(|i| Self::ALL[i])
+    }
 }
 
 /// One class's output limits, each read on its own: a check that runs
@@ -210,6 +249,7 @@ impl Default for Live {
             rdb_del_sync_files: AtomicBool::new(false),
             shutdown_on_sigint: AtomicU8::new(0),
             shutdown_on_sigterm: AtomicU8::new(0),
+            repl_diskless_load: AtomicU8::new(DisklessLoad::Disabled as u8),
         }
     }
 }
@@ -422,6 +462,17 @@ impl Live {
     pub fn set_shutdown_on_sigterm(&self, flags: ShutdownFlags) {
         self.shutdown_on_sigterm
             .store(flags.bits(), Ordering::Relaxed);
+    }
+
+    /// `repl-diskless-load`, which the next full sync takes.
+    #[must_use]
+    pub fn repl_diskless_load(&self) -> DisklessLoad {
+        DisklessLoad::ALL[usize::from(self.repl_diskless_load.load(Ordering::Relaxed))]
+    }
+
+    /// Set `repl-diskless-load`.
+    pub fn set_repl_diskless_load(&self, mode: DisklessLoad) {
+        self.repl_diskless_load.store(mode as u8, Ordering::Relaxed);
     }
 
     /// Whether any `save` rule is set: Redis' `saveparamslen > 0`.

@@ -597,27 +597,37 @@ impl Connection {
         }
     }
 
-    /// Read an RDB transfer from a leader: `$<len>\r\n` and `len` bytes,
-    /// with no trailing CRLF. Bytes after it stay buffered. `progress` is
-    /// told `len` and the bytes of the transfer read, once the header is
-    /// read and after each read from the socket.
+    /// Read the header of an RDB transfer from a leader, `$<len>\r\n`, and
+    /// return `len`, the bytes of the snapshot that follow it, with no
+    /// trailing CRLF.
     ///
     /// # Errors
     /// Returns an error if the connection closes or the header is invalid.
-    pub async fn read_rdb(&mut self, mut progress: impl FnMut(u64, u64)) -> Result<Bytes> {
+    pub async fn read_rdb_len(&mut self) -> Result<usize> {
         let header = self.read_line().await?;
         let len = header
             .strip_prefix('$')
             .context("Expected an RDB transfer")?;
         ensure!(
             !len.starts_with("EOF:"),
-            "Diskless RDB transfers are not supported"
+            "EOF-marked ($EOF:) RDB transfers are not supported"
         );
-        let len: usize = len.parse().context("Invalid RDB transfer length")?;
-        let mut report = |buffered: usize| {
-            let read = buffered.min(len);
-            progress(len as u64, read as u64);
-        };
+        len.parse().context("Invalid RDB transfer length")
+    }
+
+    /// Read the `len` bytes of an RDB transfer whose header
+    /// [`Connection::read_rdb_len`] read. Bytes after it stay buffered.
+    /// `progress` is told `len` and the bytes of the transfer read, at once
+    /// and after each read from the socket.
+    ///
+    /// # Errors
+    /// Returns an error if the connection closes first.
+    pub async fn read_rdb(
+        &mut self,
+        len: usize,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<Bytes> {
+        let mut report = |buffered: usize| progress(len as u64, buffered.min(len) as u64);
         report(self.input.buffer.len());
         while self.input.buffer.len() < len {
             self.input.buffer.reserve(len - self.input.buffer.len());
@@ -625,6 +635,35 @@ impl Connection {
             report(self.input.buffer.len());
         }
         Ok(self.input.buffer.split_to(len).freeze())
+    }
+
+    /// Write the `len` bytes of an RDB transfer whose header
+    /// [`Connection::read_rdb_len`] read to `file` as they arrive, as
+    /// Redis' `readSyncBulkPayload` writes them to its temporary file.
+    /// Bytes after it stay buffered. `progress` is told as by
+    /// [`Connection::read_rdb`].
+    ///
+    /// # Errors
+    /// Returns an error if the connection closes first, or a write fails.
+    pub async fn copy_rdb(
+        &mut self,
+        len: usize,
+        file: &mut impl std::io::Write,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
+        let mut left = len;
+        loop {
+            let part = left.min(self.input.buffer.len());
+            file.write_all(&self.input.buffer[..part])
+                .context("Writing the RDB received from the leader")?;
+            self.input.buffer.advance(part);
+            left -= part;
+            progress(len as u64, (len - left) as u64);
+            if left == 0 {
+                return Ok(());
+            }
+            self.fill_buffer().await?;
+        }
     }
 
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
