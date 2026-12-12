@@ -34,6 +34,7 @@ use super::clients::{self, flag, Blocked, Client, Peer, Unblock};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
 use super::latency::Latency;
+use super::loading::Loading;
 use super::maxclients;
 use super::maxmemory::{self, Evicted};
 use super::memory;
@@ -323,7 +324,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         None
     });
     // The AOF reaches the offsets of the stream, for `WAITAOF` and `FACK`.
-    // Set before any task runs, so no write goes untracked.
+    // Set before any task runs, so no write goes untracked. The AOF of
+    // startup, set once loaded, is tracked by `load_at_startup`.
     if let Some(aof) = config.aof.writer() {
         let hub = Rc::clone(&config.replication);
         aof.track_offset(move || hub.offset());
@@ -341,6 +343,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 let mut ticks = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     ticks.tick().await;
+                    if config.loading.active() {
+                        continue;
+                    }
                     if let Some(aof) = config.aof.writer() {
                         let _ = aof.check();
                     }
@@ -355,12 +360,15 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     let _aof_rewrite = AbortOnDrop(rewrite::spawn_cron(config.clone()));
     // As Redis' serverCron, on leaders and replicas alike: expired IDMP
     // IIDs go even from streams no one writes.
-    let dbs = Rc::clone(&config.dbs);
+    let (dbs, loading) = (Rc::clone(&config.dbs), Rc::clone(&config.loading));
     let _idmp_expiry = AbortOnDrop(
         tokio::task::spawn_local(async move {
             let mut ticks = tokio::time::interval(Duration::from_secs(1));
             loop {
                 ticks.tick().await;
+                if loading.active() {
+                    continue;
+                }
                 dbs.expire_idmp(idmp::now_ms());
             }
         })
@@ -377,6 +385,11 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
             loop {
                 ticks.tick().await;
+                // None of it while a dataset loads, as Redis' `serverCron`
+                // does not run then: no save of a dataset half loaded.
+                if cron.loading.active() {
+                    continue;
+                }
                 cron.dbs.db(0).update_lru_clock();
                 maxmemory::cron(&cron);
                 cron.clients
@@ -491,7 +504,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                         // A shutdown first, should both be ready at once.
                         biased;
                         () = shutdown.exited() => return,
-                        expired = handshake_expired(&config.live, accepted, cap) => Err(expired),
+                        expired = handshake_expired(&config.live, &config.loading, accepted, cap) => Err(expired),
                         handshake = acceptor.accept(stream.into()) => Ok(handshake),
                     };
                     let failure = match handshake {
@@ -622,13 +635,20 @@ const HANDSHAKE_CHECK: Duration = Duration::from_millis(100);
 /// accept, as nothing it reads during the handshake counts as activity.
 /// With no `timeout`, Redis never closes it; this server closes it after
 /// `cap` instead, so a peer cannot hold a socket for ever. `timeout` is
-/// read at each check, as a `CONFIG SET` may change it meanwhile.
-async fn handshake_expired(live: &Live, accepted: SystemTime, cap: Duration) -> Expired {
+/// read at each check, as a `CONFIG SET` may change it meanwhile. Nor
+/// does `timeout` close one while a dataset loads, as the cron that
+/// closes idle clients does not run then.
+async fn handshake_expired(
+    live: &Live,
+    loading: &Loading,
+    accepted: SystemTime,
+    cap: Duration,
+) -> Expired {
     let started = Instant::now();
     loop {
         let timeout = live.timeout();
         let wait = if timeout > 0 {
-            if clients::idle_past(accepted, SystemTime::now(), timeout) {
+            if !loading.active() && clients::idle_past(accepted, SystemTime::now(), timeout) {
                 return Expired::Idle;
             }
             HANDSHAKE_CHECK
@@ -1358,8 +1378,10 @@ impl Server {
         // when over `maxmemory`, and one that may grow the dataset is
         // refused if not enough could be, queued or not. Those an `EXEC`
         // runs were judged with it.
+        // None while a dataset loads, as Redis' `isSafeToPerformEvictions`.
         if !self.in_exec
             && self.config.maxmemory.limit() != 0
+            && !self.config.loading.active()
             && maxmemory::perform_evictions(&self.config) == Evicted::Fail
             && self.denies_oom(command, args)
         {
@@ -1385,6 +1407,14 @@ impl Server {
         if self.refused_to_monitor(command, args) {
             let error = anyhow::anyhow!("ERR Replica can't interact with the keyspace");
             return Err(self.refuse(command, request, error));
+        }
+
+        // As Redis' `processCommand`, while a dataset loads, a command
+        // flagged neither `loading` nor, while it loads asynchronously,
+        // `no_async_loading` is refused, and an `EXEC` so for the
+        // commands it queued. Those an `EXEC` runs were judged with it.
+        if !self.in_exec && self.refused_while_loading(command, args) {
+            return Err(self.refuse(command, request, RedisError::Loading.into()));
         }
 
         // As in Redis, `QUIT` and `RESET` run at once inside `MULTI`.
@@ -1566,6 +1596,33 @@ impl Server {
                 .iter()
                 .any(|cmd| extract_command(cmd).is_ok_and(|command| command.writes(cmd.args()))),
             ClientMode::Normal => false,
+        }
+    }
+
+    /// Whether `command` with `args` is refused while a dataset loads, as
+    /// Redis' `processCommand` judges it: without the `loading` flag, or,
+    /// while it loads asynchronously, with `no_async_loading`, it or, for
+    /// an `EXEC`, any command it queued.
+    fn refused_while_loading(&self, command: Command, args: &[Bytes]) -> bool {
+        let loading = &self.config.loading;
+        let refused: fn(&CommandSpec) -> bool = if loading.refuses() {
+            |spec| !spec.has_flag("loading")
+        } else if loading.is_async() {
+            |spec| spec.has_flag("no_async_loading")
+        } else {
+            return false;
+        };
+        if refused(running_spec(command, args)) {
+            return true;
+        }
+        match &self.mode {
+            ClientMode::Transaction {
+                queued_commands, ..
+            } if command == Command::Exec => queued_commands.iter().any(|request| {
+                extract_command(request)
+                    .is_ok_and(|queued| refused(running_spec(queued, request.args())))
+            }),
+            _ => false,
         }
     }
 
@@ -2497,6 +2554,27 @@ mod tests {
                 .collect::<VecDeque<_>>(),
             expiry: None,
         }
+    }
+
+    /// A TLS handshake idle past `timeout` is not closed while a dataset
+    /// loads, as Redis' cron, which would close it, does not run then;
+    /// once loaded, it is.
+    #[tokio::test(start_paused = true)]
+    async fn timeout_closes_no_handshake_while_loading() {
+        let live = Live::default();
+        live.set_timeout(1);
+        let loading = Rc::new(Loading::default());
+        let accepted = SystemTime::now() - Duration::from_secs(10);
+        let cap = Duration::from_secs(3600);
+        let guard = loading.start(0, false);
+        let expired = handshake_expired(&live, &loading, accepted, cap);
+        tokio::pin!(expired);
+        tokio::select! {
+            _ = &mut expired => panic!("closed while loading"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+        drop(guard);
+        assert!(matches!(expired.await, Expired::Idle));
     }
 
     fn resp(parts: &[&str]) -> Vec<u8> {

@@ -88,8 +88,12 @@ const STREAM_ITEM_SAMEFIELDS: i64 = 1 << 1;
 /// the snapshot was taken, as Redis writes it.
 const REPL_STREAM_DB: &[u8] = b"repl-stream-db";
 
+/// The aux field that holds the memory the server that wrote the snapshot
+/// used, which Redis reports while it loads.
+const USED_MEM: &[u8] = b"used-mem";
+
 /// The keys of each database that holds any, by index.
-pub(super) type Databases = BTreeMap<usize, HashMap<Key, Entry>>;
+pub(crate) type Databases = BTreeMap<usize, HashMap<Key, Entry>>;
 
 /// Read an RDB snapshot and return the keys of database 0, unstamped.
 #[cfg(test)]
@@ -106,38 +110,109 @@ pub(super) fn load_dbs<R: Read>(
     r: R,
     mut stamp: impl FnMut(&Entry, Option<i64>, Option<u8>),
 ) -> Result<(Databases, Option<usize>)> {
-    let mut r = Checksummed { inner: r, crc: 0 };
-    let mut header = [0; 9];
-    r.read_exact(&mut header)?;
-    let version = std::str::from_utf8(&header[MAGIC.len()..])
-        .ok()
-        .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|digits| digits.parse::<u16>().ok());
-    let Some(version) = version.filter(|_| header.starts_with(MAGIC)) else {
-        let header = String::from_utf8_lossy(&header);
-        bail!(BadHeader(format!("Not an RDB file: {header}")));
-    };
-    if !(1..=RDB_VERSION).contains(&version) {
-        bail!(BadHeader(format!(
-            "Can't handle RDB format version {version}"
-        )));
+    let mut loader = Loader::new(r)?;
+    while loader.step(&mut stamp)? != Step::Done {}
+    Ok(loader.finish())
+}
+
+/// What one [`Loader::step`] read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A key, kept or skipped.
+    Key,
+    /// An opcode that is not a key, such as an aux field.
+    Other,
+    /// The end of the snapshot, its checksum checked.
+    Done,
+}
+
+/// An RDB snapshot read a step at a time, as [`load_dbs`] reads it, so
+/// its caller may do other work between steps, as Redis' `rdbLoad`
+/// processes events while it loads.
+pub(crate) struct Loader<R> {
+    r: Checksummed<R>,
+    version: u16,
+    dbs: Databases,
+    db: usize,
+    stream_db: Option<usize>,
+    expiry: Option<SystemTime>,
+    no_evict: bool,
+    idle: Option<i64>,
+    freq: Option<u8>,
+    used_mem: Option<u64>,
+}
+
+impl<R: Read> Loader<R> {
+    /// Read the header of the snapshot `r` holds.
+    ///
+    /// # Errors
+    /// Returns a [`BadHeader`] if it is not RDB, or of a version this
+    /// server cannot read, or an error if it cannot be read.
+    pub(crate) fn new(r: R) -> Result<Self> {
+        let mut r = Checksummed {
+            inner: r,
+            crc: 0,
+            read: 0,
+        };
+        let mut header = [0; 9];
+        r.read_exact(&mut header)?;
+        let version = std::str::from_utf8(&header[MAGIC.len()..])
+            .ok()
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u16>().ok());
+        let Some(version) = version.filter(|_| header.starts_with(MAGIC)) else {
+            let header = String::from_utf8_lossy(&header);
+            bail!(BadHeader(format!("Not an RDB file: {header}")));
+        };
+        if !(1..=RDB_VERSION).contains(&version) {
+            bail!(BadHeader(format!(
+                "Can't handle RDB format version {version}"
+            )));
+        }
+        Ok(Self {
+            r,
+            version,
+            dbs: Databases::new(),
+            db: 0,
+            stream_db: None,
+            expiry: None,
+            no_evict: false,
+            idle: None,
+            freq: None,
+            used_mem: None,
+        })
     }
 
-    let mut dbs = Databases::new();
-    let mut db = 0;
-    let mut stream_db = None;
-    let mut expiry = None;
-    let mut no_evict = false;
-    let mut idle = None;
-    let mut freq = None;
-    loop {
+    /// The bytes read so far, the header's among them.
+    pub(crate) fn read_bytes(&self) -> u64 {
+        self.r.read
+    }
+
+    /// The memory the server that wrote the snapshot used, as its
+    /// `used-mem` aux field says, once read.
+    pub(crate) fn used_mem(&self) -> Option<u64> {
+        self.used_mem
+    }
+
+    /// Read the next opcode, and the key it starts, if any, which is
+    /// passed to `stamp` as [`load_dbs`] passes it.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be read or parsed, holds
+    /// data the store cannot hold, or its checksum does not match.
+    pub(crate) fn step(
+        &mut self,
+        mut stamp: impl FnMut(&Entry, Option<i64>, Option<u8>),
+    ) -> Result<Step> {
+        let r = &mut self.r;
         match r.read_u8()? {
             // As Redis, which has written a checksum since version 5, and
             // writes zero for none.
             EOF => {
-                if version >= 5 {
+                if self.version >= 5 {
                     let expected = r.crc;
                     let stored = r.inner.read_u64::<LittleEndian>()?;
+                    r.read += 8;
                     if stored != 0 && stored != expected {
                         eprintln!(
                             "Wrong RDB checksum expected: ({expected:x}) but got ({stored:x}). \
@@ -146,45 +221,49 @@ pub(super) fn load_dbs<R: Read>(
                         bail!(Corrupt("RDB CRC error"));
                     }
                 }
-                return Ok((dbs, stream_db));
+                return Ok(Step::Done);
             }
-            SELECTDB => db = read_len(&mut r)?,
+            SELECTDB => self.db = read_len(r)?,
             RESIZEDB => {
-                read_len(&mut r)?;
-                read_len(&mut r)?;
+                read_len(r)?;
+                read_len(r)?;
             }
             AUX => {
-                let key = read_bytes(&mut r)?;
-                let value = read_bytes(&mut r)?;
+                let key = read_bytes(r)?;
+                let value = read_bytes(r)?;
                 if key == REPL_STREAM_DB {
                     // Redis writes -1 when no stream database is known.
-                    stream_db = std::str::from_utf8(&value)
+                    self.stream_db = std::str::from_utf8(&value)
                         .ok()
                         .and_then(|db| db.parse().ok());
+                } else if key.eq_ignore_ascii_case(USED_MEM) {
+                    self.used_mem = std::str::from_utf8(&value)
+                        .ok()
+                        .and_then(|n| n.parse().ok());
                 }
             }
             SLOT_INFO => {
                 for _ in 0..3 {
-                    read_len(&mut r)?;
+                    read_len(r)?;
                 }
             }
             // As in Redis, which reads both as signed, a time before 1970
             // has passed, and a millisecond time of -1 is no expiry.
             EXPIRETIME_MS => {
                 let ms = r.read_i64::<LittleEndian>()?;
-                expiry = (ms != -1).then(|| unix_time(Duration::from_millis, ms));
+                self.expiry = (ms != -1).then(|| unix_time(Duration::from_millis, ms));
             }
             EXPIRETIME => {
                 let secs = r.read_i32::<LittleEndian>()?;
-                expiry = Some(unix_time(Duration::from_secs, secs.into()));
+                self.expiry = Some(unix_time(Duration::from_secs, secs.into()));
             }
             // Eviction hints, which apply to the next key. As in Redis,
             // which reads the idle time into a signed number, one past
             // its range counts as none.
-            IDLE => idle = i64::try_from(read_u64(&mut r)?).ok(),
-            FREQ => freq = Some(r.read_u8()?),
+            IDLE => self.idle = i64::try_from(read_u64(r)?).ok(),
+            FREQ => self.freq = Some(r.read_u8()?),
             // `BLESS SET key NO-EVICT`, for the next key.
-            KEY_NOEVICT => no_evict = true,
+            KEY_NOEVICT => self.no_evict = true,
             FUNCTION2 | FUNCTION_PRE_GA => {
                 bail!("RDB holds functions, which redis-rs does not support")
             }
@@ -193,12 +272,12 @@ pub(super) fn load_dbs<R: Read>(
             }
             HASH_TEMPLATE => bail!("RDB holds hashes, which redis-rs does not support"),
             value_type => {
-                let key = Key::from(read_bytes(&mut r)?);
-                let value = read_value(&mut r, value_type)
+                let key = Key::from(read_bytes(r)?);
+                let value = read_value(r, value_type)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
-                let expiry = expiry.take();
-                let no_evict = std::mem::take(&mut no_evict);
-                let (idle, freq) = (idle.take(), freq.take());
+                let expiry = self.expiry.take();
+                let no_evict = std::mem::take(&mut self.no_evict);
+                let (idle, freq) = (self.idle.take(), self.freq.take());
                 // Redis never keeps an empty list or sorted set, and skips one on load.
                 let empty = match &value {
                     Value::List(list) => list.is_empty(),
@@ -209,10 +288,18 @@ pub(super) fn load_dbs<R: Read>(
                     let mut entry = Entry::new(value, expiry);
                     entry.no_evict = no_evict;
                     stamp(&entry, idle, freq);
-                    dbs.entry(db).or_default().insert(key, entry);
+                    self.dbs.entry(self.db).or_default().insert(key, entry);
                 }
+                return Ok(Step::Key);
             }
         }
+        Ok(Step::Other)
+    }
+
+    /// The keys of every database, and the database the `repl-stream-db`
+    /// aux field names, if any, as [`load_dbs`] returns them.
+    pub(crate) fn finish(self) -> (Databases, Option<usize>) {
+        (self.dbs, self.stream_db)
     }
 }
 
@@ -236,12 +323,15 @@ pub struct Corrupt(&'static str);
 struct Checksummed<R> {
     inner: R,
     crc: u64,
+    /// The bytes read through it.
+    read: u64,
 }
 
 impl<R: Read> Read for Checksummed<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.crc = crc64::update(self.crc, &buf[..n]);
+        self.read += n as u64;
         Ok(n)
     }
 }

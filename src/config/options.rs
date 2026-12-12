@@ -50,7 +50,13 @@ pub(crate) struct Setting {
     pub(crate) names: &'static [&'static str],
     pub(crate) get: fn(&Config) -> String,
     pub(crate) set: Set,
+    /// Whether only its exact name finds it, as Redis' `HIDDEN_CONFIG`:
+    /// a `CONFIG GET` pattern never matches it.
+    pub(crate) hidden: bool,
 }
+
+/// The options Redis flags `HIDDEN_CONFIG`, its test hooks among them.
+const HIDDEN: &[&str] = &["key-load-delay", "loading-process-events-interval-bytes"];
 
 /// How `CONFIG SET` changes a setting. Every argument is checked before
 /// any is applied, so a `CONFIG SET` that fails changes nothing.
@@ -150,6 +156,9 @@ where
             .long(name)
             .value_name(name.to_ascii_uppercase().replace('-', "_"))
             .help(self.help)
+            // A value such as `-5`, as `key-load-delay` takes, is a value,
+            // not a flag.
+            .allow_negative_numbers(true)
             .value_parser((self.parser)());
         match self.default {
             Some(default) => arg.default_value(default),
@@ -1222,6 +1231,60 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["loading-process-events-interval-bytes"],
+        flag: Some(&Flag {
+            help: Some(
+                "How many bytes of a dataset load before clients are served again, as \
+                Redis' `loading-process-events-interval-bytes`: from 1024 to `INT_MAX`",
+            ),
+            default: None,
+            parser: || value_parser!(u64).range(1024..=u64::from(i32::MAX.unsigned_abs())),
+            apply: |config, bytes| config.live.set_loading_process_events_interval_bytes(bytes),
+        }),
+        runtime: Some(Runtime {
+            get: |config| {
+                config
+                    .live
+                    .loading_process_events_interval_bytes()
+                    .to_string()
+            },
+            set: Set::Integer {
+                min: 1024,
+                max: i32::MAX as i64,
+                apply: |config, n| {
+                    config
+                        .live
+                        .set_loading_process_events_interval_bytes(n.unsigned_abs());
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["key-load-delay"],
+        flag: Some(&Flag {
+            help: Some(
+                "Microseconds to wait after each key a dataset load reads, or, if \
+                negative, one microsecond once in that many keys, as Redis' test hook \
+                `key-load-delay`: from `INT_MIN` to `INT_MAX`",
+            ),
+            default: None,
+            parser: || value_parser!(i32),
+            apply: |config, delay| config.live.set_key_load_delay(delay),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.key_load_delay().to_string(),
+            set: Set::Integer {
+                min: i32::MIN as i64,
+                max: i32::MAX as i64,
+                apply: |config, n| {
+                    config
+                        .live
+                        .set_key_load_delay(i32::try_from(n).unwrap_or(0));
+                },
+            },
+        }),
+    },
+    ConfigOption {
         names: &["repl-ping-replica-period", "repl-ping-slave-period"],
         flag: Some(&Flag {
             help: Some(
@@ -1678,6 +1741,7 @@ pub(crate) fn settings() -> &'static [Setting] {
                     names: option.names,
                     get: runtime.get,
                     set: runtime.set,
+                    hidden: HIDDEN.contains(&option.names[0]),
                 })
             })
             .collect();
@@ -1711,21 +1775,17 @@ fn command() -> Command {
 impl Config {
     /// The config the command line `args` asks for, its first item the
     /// program's name: each flag given, or with a default, applied in
-    /// turn, then the RDB file loaded unless the AOF is on, which alone
-    /// holds the dataset then and is loaded later. On a bad flag, or
+    /// turn, with no dataset loaded yet (see
+    /// [`load_at_startup`](crate::load_at_startup)). On a bad flag, or
     /// `--help` or `--version`, print as clap does and exit.
     ///
     /// # Errors
     /// Returns an error if the ACL users cannot be loaded (see
-    /// [`Config::load_acl`]), or the RDB file cannot be read or parsed.
+    /// [`Config::load_acl`]).
     pub fn from_args(args: impl IntoIterator<Item = impl Into<OsString>>) -> Result<Self> {
         let matches = command().get_matches_from(join_user_words(args));
         let config = Self::from_matches(&matches);
         config.load_acl()?;
-        if !config.aof.enabled() {
-            let path = config.dir.join(&config.dbfilename);
-            config.dbs.load_file(&path, config.replicaof.is_none())?;
-        }
         Ok(config)
     }
 
@@ -2210,6 +2270,8 @@ mod tests {
             ("timeout", "30", "30"),
             ("repl-diskless-load", "SWAPDB", "swapdb"),
             ("tracking-table-max-keys", "5", "5"),
+            ("loading-process-events-interval-bytes", "1024", "1024"),
+            ("key-load-delay", "-5", "-5"),
             ("repl-ping-replica-period", "7", "7"),
             ("repl-timeout", "33", "33"),
             // Less than 16 KiB counts as 16 KiB.

@@ -138,7 +138,9 @@ async fn rdb_del_sync_files_removes_the_snapshot_without_save_rules() {
 /// leader cuts halfway, after a first that loaded: the files in its
 /// directory after the first, while the second is under way, and after
 /// it, its `DBSIZE` before and after, and its changes since the last save
-/// after the first.
+/// after the first. While it is under way: its `INFO` `loading` and
+/// `async_loading`, and its replies to `GET str`, from the first sync's
+/// dataset, and to `REPLICAOF`, refused while a load is asynchronous.
 struct Cut {
     first: Vec<String>,
     changes: String,
@@ -146,6 +148,42 @@ struct Cut {
     after: Vec<String>,
     before: Value,
     left: Value,
+    loading: (String, String),
+    get: Value,
+    replicaof: Option<Value>,
+}
+
+/// Accept the replica's next connection to the fake leader on `leader`,
+/// and send a full resync with half the fixture snapshot. Return the
+/// connection once the replica `c` reports it has read that half: one
+/// that receives the snapshot to disk has written it to a temporary file,
+/// and one that flushes its dataset first has flushed it.
+async fn send_half(leader: &TcpListener, c: &mut Client) -> Client {
+    let mut conn = accept(leader).await;
+    let mut burst = FULLRESYNC.to_vec();
+    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    burst.extend(&RDB[..RDB.len() / 2]);
+    conn.raw_write(&burst).await;
+    let half = (RDB.len() / 2).to_string();
+    let start = Instant::now();
+    while field(c, "replication", "master_sync_read_bytes").await != half {
+        assert!(start.elapsed() < Duration::from_secs(10), "never read");
+        sleep(Duration::from_millis(20)).await;
+    }
+    conn
+}
+
+/// `INFO` persistence's `loading` and `async_loading` of `c`.
+async fn loading_state(c: &mut Client) -> (String, String) {
+    (
+        field(c, "persistence", "loading").await,
+        field(c, "persistence", "async_loading").await,
+    )
+}
+
+/// The `-LOADING` error.
+fn loading_error() -> Value {
+    common::err("LOADING Redis is loading the dataset in memory")
 }
 
 async fn cut_transfer(mode: &str) -> Cut {
@@ -156,21 +194,17 @@ async fn cut_transfer(mode: &str) -> Cut {
     let changes = field(&mut c, "persistence", "rdb_changes_since_last_save").await;
     drop(conn);
 
-    let mut conn = accept(&leader).await;
-    let mut burst = FULLRESYNC.to_vec();
-    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
-    burst.extend(&RDB[..RDB.len() / 2]);
-    conn.raw_write(&burst).await;
-    // Under way once the replica has read the half sent: one that
-    // receives the snapshot to disk has written it to a temporary file, and
-    // one that flushes its dataset first has flushed it.
-    let half = (RDB.len() / 2).to_string();
-    let start = Instant::now();
-    while field(&mut c, "replication", "master_sync_read_bytes").await != half {
-        assert!(start.elapsed() < Duration::from_secs(10), "never read");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let conn = send_half(&leader, &mut c).await;
     let during = files(dir.path());
+    let loading = loading_state(&mut c).await;
+    let get = c.call(&["GET", "str"]).await;
+    // Only while a load refuses it, which would otherwise follow a leader
+    // that is not there.
+    let replicaof = if loading == ("0".into(), "0".into()) {
+        None
+    } else {
+        Some(c.call(&["REPLICAOF", "127.0.0.1", "1"]).await)
+    };
     drop(conn);
     // Down once the replica has seen the cut.
     let start = Instant::now();
@@ -190,6 +224,9 @@ async fn cut_transfer(mode: &str) -> Cut {
         after,
         before,
         left,
+        loading,
+        get,
+        replicaof,
     }
 }
 
@@ -206,6 +243,9 @@ async fn a_cut_transfer_to_disk_keeps_the_dataset() {
     assert_eq!(cut.after, ["dump.rdb"]);
     assert_ne!(cut.before, int(0));
     assert_eq!(cut.left, cut.before);
+    // Not loading until all of it has arrived, as in Redis.
+    assert_eq!(cut.loading, ("0".into(), "0".into()));
+    assert_eq!(cut.get, common::bulk("hello"));
 }
 
 /// `flushdb`: the dataset is flushed before the snapshot is read, so a
@@ -220,6 +260,10 @@ async fn a_cut_flushdb_transfer_leaves_the_dataset_empty() {
     assert_eq!(cut.after, Vec::<String>::new());
     assert_ne!(cut.before, int(0));
     assert_eq!(cut.left, int(0));
+    // Loading from the flush, as in Redis.
+    assert_eq!(cut.loading, ("1".into(), "0".into()));
+    assert_eq!(cut.get, loading_error());
+    assert_eq!(cut.replicaof, Some(loading_error()));
 }
 
 /// `swapdb`: the snapshot replaces the dataset only once it has loaded,
@@ -234,6 +278,11 @@ async fn a_cut_swapdb_transfer_keeps_the_dataset() {
     assert_eq!(cut.after, Vec::<String>::new());
     assert_ne!(cut.before, int(0));
     assert_eq!(cut.left, cut.before);
+    // Loading asynchronously, serving the old dataset, as Redis does with
+    // a snapshot of the same history: the first sync's replication ID.
+    assert_eq!(cut.loading, ("0".into(), "1".into()));
+    assert_eq!(cut.get, common::bulk("hello"));
+    assert_eq!(cut.replicaof, Some(loading_error()));
 }
 
 /// `on-empty-db`: the first sync, onto an empty dataset, loads as it
@@ -250,6 +299,87 @@ async fn on_empty_db_loads_as_it_arrives_only_onto_an_empty_dataset() {
     assert_eq!(cut.after, Vec::<String>::new());
     assert_ne!(cut.before, int(0));
     assert_eq!(cut.left, cut.before);
+    assert_eq!(cut.loading, ("0".into(), "0".into()));
+    assert_eq!(cut.get, common::bulk("hello"));
+}
+
+/// The first sync of a replica in `mode`, cut halfway, while it loads as
+/// it arrives: its `INFO` `loading` and `async_loading`, and its reply to
+/// `GET`.
+async fn first_sync_while_loading(mode: &str) -> ((String, String), Value) {
+    let (leader, _dir, mut c) = replica(&[("repl-diskless-load", mode)]).await;
+    let conn = send_half(&leader, &mut c).await;
+    let state = loading_state(&mut c).await;
+    let get = c.call(&["GET", "str"]).await;
+    drop(conn);
+    c.finish().await;
+    (state, get)
+}
+
+/// A swap of a snapshot of another history, as a first sync's, refuses
+/// clients while it loads, as Redis' does: its old dataset is of no use.
+#[tokio::test]
+async fn a_swapdb_load_of_another_history_refuses_clients() {
+    let (state, get) = first_sync_while_loading("swapdb").await;
+    assert_eq!(state, ("1".into(), "0".into()));
+    assert_eq!(get, loading_error());
+}
+
+/// `on-empty-db` onto an empty dataset loads as `flushdb` does.
+#[tokio::test]
+async fn on_empty_db_loading_onto_an_empty_dataset_refuses_clients() {
+    let (state, get) = first_sync_while_loading("on-empty-db").await;
+    assert_eq!(state, ("1".into(), "0".into()));
+    assert_eq!(get, loading_error());
+}
+
+/// `disabled`: loading from the file once all of it has arrived, slowed
+/// by `key-load-delay`, refuses clients, and `INFO` shows how far it has
+/// got, as Redis does; then the snapshot serves them.
+#[tokio::test]
+async fn a_load_from_the_rdb_file_refuses_clients_until_loaded() {
+    let (leader, _dir, mut c) = replica(&[
+        ("key-load-delay", "200000"),
+        ("loading-process-events-interval-bytes", "1024"),
+    ])
+    .await;
+    let mut conn = accept(&leader).await;
+    let mut burst = FULLRESYNC.to_vec();
+    burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
+    burst.extend(RDB);
+    conn.raw_write(&burst).await;
+    // Pipelined, so both are served at the same yield. Polled until the
+    // first yield of the load, with later ones still to come, each after
+    // a key's delay.
+    let start = Instant::now();
+    let (info, get) = loop {
+        c.send_many(&[&["INFO", "persistence"], &["GET", "str"]])
+            .await;
+        let [Value::Bulk(info), get] = <[Value; 2]>::try_from(c.replies(2).await).unwrap() else {
+            panic!("INFO is a bulk string");
+        };
+        if info.contains("loading:1\r\n") {
+            break (info, get);
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "never loading");
+        sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(get, loading_error());
+    assert!(
+        info.contains(&format!("loading_total_bytes:{}\r\n", RDB.len())),
+        "{info}"
+    );
+    while field(&mut c, "persistence", "loading").await != "0" {
+        assert!(start.elapsed() < Duration::from_secs(30), "never loaded");
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(c.call(&["GET", "str"]).await, common::bulk("hello"));
+    assert_eq!(
+        field(&mut c, "persistence", "loading_total_bytes").await,
+        ""
+    );
+    drop(conn);
+    c.finish().await;
 }
 
 /// A replica run as the binary, of a fake leader, so its exit status and

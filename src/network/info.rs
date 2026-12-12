@@ -261,12 +261,12 @@ fn clients(config: &Config, info: &mut Info) {
 }
 
 fn persistence(config: &Config, info: &mut Info) {
-    // Nothing loads while the server answers commands.
-    info.field("loading", 0);
-    info.field("async_loading", 0);
+    config.loading.info_state(info);
     config.persistence.info(&config.dbs, info);
     info.field("rdb_saves", config.replication.rdb_saves());
     rewrite::info(config, info);
+    // As Redis, after the AOF's fields.
+    config.loading.info_progress(info);
 }
 
 fn stats(config: &Config, info: &mut Info) {
