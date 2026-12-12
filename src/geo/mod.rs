@@ -1,3 +1,3 @@
 mod geocode;
 
-pub use geocode::{decode, encode, get_distance, is_valid_coordinate};
+pub use geocode::{decode_score, encode, get_distance, is_geohash_score, is_valid_coordinate};
