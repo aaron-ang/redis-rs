@@ -34,6 +34,7 @@ pub use evict::{EvictionPool, Policy, Victim};
 pub use key::Key;
 pub use list::{set_packed_threshold, Element};
 pub use notify::{messages as keyspace_messages, Classes, Invalidation, INVALID_CLASSES};
+pub use rdb::{lzf_compress, lzf_decompress};
 pub(crate) use rdb::{BadHeader, Corrupt, Step};
 pub use sort::SortSource;
 pub use sorted_set::{

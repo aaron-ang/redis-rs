@@ -110,7 +110,10 @@ pub(super) fn read_exact<R: Read>(r: &mut R, len: usize) -> Result<Vec<u8>> {
 /// Each control byte starts either a literal run (`000LLLLL`: copy `L + 1`
 /// bytes) or a back-reference (`LLLOOOOO`, plus one length byte when
 /// `LLL == 7` and one offset byte: copy `L + 2` bytes from `O + 1` back).
-pub(super) fn lzf_decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
+///
+/// # Errors
+/// Returns an error if `input` is corrupt or does not hold `len` bytes.
+pub fn lzf_decompress(input: &[u8], len: usize) -> Result<Vec<u8>> {
     const CORRUPT: &str = "Corrupt LZF-compressed RDB string";
     // `len` comes from the file, so let the buffer grow rather than trust it.
     let mut out = Vec::new();

@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     io::BufReader,
     net::TcpListener as StdTcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -439,6 +439,22 @@ impl Client {
             .await
             .unwrap()
             .into()
+    }
+
+    /// A client on the Unix socket at `path`, once the server listens on it.
+    pub async fn connect_unix(path: &Path) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(stream) = UnixStream::connect(path).await {
+                return stream.into();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never listened on {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Send one command without reading its reply.

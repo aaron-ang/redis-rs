@@ -2190,7 +2190,14 @@ mod tests {
         fn lines(text: &str) -> Vec<&str> {
             text.lines().map(str::trim_end).collect()
         }
-        let help = command().render_help().to_string();
+        // Laid out as the binary prints it, each help on the line after
+        // its flag and unwrapped, whether or not clap's `wrap_help` is on,
+        // as the benchmarks' divan turns it on in test builds.
+        let help = command()
+            .term_width(0)
+            .next_line_help(true)
+            .render_help()
+            .to_string();
         assert_eq!(
             lines(&help),
             lines(include_str!("../../tests/fixtures/cli-help.txt"))
