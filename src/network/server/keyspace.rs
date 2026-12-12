@@ -29,6 +29,14 @@ impl Server {
     ) -> Result<Response> {
         let args = call.args;
         Ok(match command {
+            KeyspaceCommand::Bless => {
+                let (reply, changed) = self.handle_bless(args)?;
+                // As in Redis, only a change counts as a write.
+                if !changed {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
             KeyspaceCommand::Copy => {
                 let (reply, copied) = self.handle_copy(args)?;
                 if !copied {
@@ -272,6 +280,71 @@ impl Server {
 
 /// The keyspace writes `Server`, `Follower` and the AOF load share.
 trait KeyspaceWrites: StoreCommands {
+    // BLESS SET | CLEAR key NO-EVICT, BLESS GET key, or
+    // BLESS SCAN cursor NO-EVICT [COUNT count], as Redis' `blessCommand`.
+    // The table checked the subcommand and its arity, but not for a
+    // command replayed from the AOF or the leader. Returns the reply and
+    // whether a key's flag changed.
+    fn handle_bless(&self, args: &[Bytes]) -> Result<(Value, bool)> {
+        let store = self.store();
+        args.min_len(2)?;
+        let subcommand = &args[0];
+        if is_option(subcommand, b"get") {
+            let key = arg_str(&args[1])?;
+            let blessed = store.blessed(key).ok_or(RedisError::NoSuchKey)?;
+            let flags = if blessed {
+                vec![Value::Bulk("NO-EVICT".to_owned())]
+            } else {
+                Vec::new()
+            };
+            return Ok((Value::Array(flags), false));
+        }
+        args.min_len(3)?;
+        if is_option(subcommand, b"scan") {
+            let cursor =
+                parse_cursor(&args[1]).ok_or_else(|| anyhow::anyhow!("ERR invalid cursor"))?;
+            // Only NO-EVICT is a flag today, and it must be named.
+            if !is_option(&args[2], b"no-evict") {
+                bail!(RedisError::SyntaxError);
+            }
+            // A ball-park default, as for `SCAN`'s own in Redis.
+            let mut count = 1024;
+            match &args[3..] {
+                [] => {}
+                [option, n] if is_option(option, b"count") => {
+                    let n = std::str::from_utf8(n)
+                        .ok()
+                        .and_then(crate::data::string2ll)
+                        .ok_or(RedisError::InvalidInteger)?;
+                    if n < 1 {
+                        bail!(
+                            "ERR value is out of range, value must between 1 and 9223372036854775807"
+                        );
+                    }
+                    count = usize::try_from(n).unwrap_or(usize::MAX);
+                }
+                _ => bail!(RedisError::SyntaxError),
+            }
+            let (next, keys) = store.scan_blessed(cursor, count);
+            let reply = Value::Array(vec![
+                Value::Bulk(next.to_string()),
+                Value::Array(keys.into_iter().map(Value::Bulk).collect()),
+            ]);
+            return Ok((reply, false));
+        }
+        // SET or CLEAR, the others the table knows.
+        let no_evict = is_option(subcommand, b"set");
+        if !no_evict && !is_option(subcommand, b"clear") {
+            bail!("ERR unknown BLESS subcommand");
+        }
+        if !is_option(&args[2], b"no-evict") {
+            bail!(RedisError::SyntaxError);
+        }
+        let key = arg_str(&args[1])?;
+        let changed = store.bless(key, no_evict).ok_or(RedisError::NoSuchKey)?;
+        Ok((Value::Integer(changed.into()), changed))
+    }
+
     // DEL key [key ...]
     fn handle_del(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(1)?;
@@ -417,6 +490,9 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
         }
         KeyspaceCommand::Rename | KeyspaceCommand::RenameNx => {
             store.handle_rename(args, command == KeyspaceCommand::RenameNx)?;
+        }
+        KeyspaceCommand::Bless => {
+            store.handle_bless(args)?;
         }
         KeyspaceCommand::Copy => {
             store.handle_copy(args)?;

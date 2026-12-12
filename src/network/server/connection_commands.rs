@@ -518,7 +518,7 @@ impl Server {
         }
         // Kept for the command to reply with, as Redis refuses it before
         // it checks for a pause.
-        self.refused = self.check_writable(command).err();
+        self.refused = self.check_writable(command, args).err();
         self.refused.is_none().then_some(may_replicate)
     }
 

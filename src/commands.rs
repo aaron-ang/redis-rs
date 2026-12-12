@@ -327,6 +327,25 @@ mod tests {
         assert!(lookup(b"").is_none());
     }
 
+    /// A command with subcommands writes as the subcommand it runs does,
+    /// so `BLESS SET` and `BLESS CLEAR` propagate, and `BLESS GET` not.
+    #[test]
+    fn a_subcommand_writes_by_its_own_flag() {
+        assert!(!Command::Bless.is_write());
+        for (args, writes) in [
+            (&["set", "k", "NO-EVICT"][..], true),
+            (&["CLEAR", "k", "NO-EVICT"], true),
+            (&["get", "k"], false),
+            (&["scan", "0", "NO-EVICT"], false),
+            (&["bogus"], false),
+            (&[], false),
+        ] {
+            assert_eq!(Command::Bless.writes(args), writes, "{args:?}");
+        }
+        assert!(Command::Set.writes(&["k", "v"]));
+        assert!(!Command::Get.writes(&["k"]));
+    }
+
     #[test]
     fn write_flag_matches_the_commands_that_propagate() {
         let writes: Vec<Command> = Command::VARIANTS

@@ -112,6 +112,7 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
     let mut db = 0;
     let mut stream_db = None;
     let mut expiry = None;
+    let mut no_evict = false;
     loop {
         match r.read_u8()? {
             // The checksum that follows is not verified.
@@ -149,7 +150,8 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
             // Eviction hints, which apply to the next key.
             IDLE => drop(read_len(&mut r)?),
             FREQ => drop(r.read_u8()?),
-            KEY_NOEVICT => {}
+            // `BLESS SET key NO-EVICT`, for the next key.
+            KEY_NOEVICT => no_evict = true,
             FUNCTION2 | FUNCTION_PRE_GA => {
                 bail!("RDB holds functions, which redis-rs does not support")
             }
@@ -162,6 +164,7 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
                 let value = read_value(&mut r, value_type)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = expiry.take();
+                let no_evict = std::mem::take(&mut no_evict);
                 // Redis never keeps an empty list or sorted set, and skips one on load.
                 let empty = match &value {
                     Value::List(list) => list.is_empty(),
@@ -169,9 +172,9 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
                     _ => false,
                 };
                 if !empty {
-                    dbs.entry(db)
-                        .or_default()
-                        .insert(key, Entry::new(value, expiry));
+                    let mut entry = Entry::new(value, expiry);
+                    entry.no_evict = no_evict;
+                    dbs.entry(db).or_default().insert(key, entry);
                 }
             }
         }

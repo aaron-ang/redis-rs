@@ -697,7 +697,7 @@ impl Follower {
             // server does not have is refused, and the stream stays in its
             // database.
             Command::Select => self.handle_select(request.args()),
-            command if command.is_write() => {
+            command if command.writes(request.args()) => {
                 // Writes from the leader find keys as the leader did; it
                 // sends a `DEL` for each key that expired there.
                 let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
