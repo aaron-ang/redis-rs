@@ -2423,3 +2423,48 @@ async fn a_replica_neither_applies_nor_logs_a_command_of_the_wrong_arity() {
     assert!(!has(b"lone"));
     replica.finish().await;
 }
+
+/// The `omem` `CLIENT LIST` shows for the only replica.
+async fn replica_omem(client: &mut Client) -> usize {
+    let Value::Bulk(list) = client.call(&["CLIENT", "LIST", "TYPE", "replica"]).await else {
+        panic!("CLIENT LIST failed");
+    };
+    let field = list.split(' ').find_map(|f| f.strip_prefix("omem="));
+    field.expect("no replica listed").parse().unwrap()
+}
+
+/// As Redis counts the replication buffer a replica has yet to take in its
+/// `omem`, the stream queued for a replica that stopped reading shows there,
+/// and in `MEMORY STATS`' `clients.slaves`.
+#[tokio::test]
+async fn a_replica_that_stops_reading_shows_its_queued_stream_in_omem() {
+    const VALUE: usize = 1024 * 1024;
+    const WRITES: usize = 48;
+    let leader_port = common::start_server(None);
+    // Reads no more, so the stream piles up on the leader once the
+    // sockets' buffers are full.
+    let _replica = fake_replica(leader_port).await;
+    let mut client = Client::connect(leader_port).await;
+    let value = "x".repeat(VALUE);
+    for i in 0..WRITES {
+        assert_eq!(client.call(&["SET", &format!("k{i}"), &value]).await, ok());
+    }
+    // The replica never reads, so its socket's buffers do not grow to take
+    // anywhere near half of it.
+    let omem = replica_omem(&mut client).await;
+    assert!(omem >= VALUE * WRITES / 2, "omem={omem}");
+    let Value::Array(stats) = client.call(&["MEMORY", "STATS"]).await else {
+        panic!("MEMORY STATS failed");
+    };
+    let slaves = stats
+        .iter()
+        .position(|field| *field == bulk("clients.slaves"))
+        .map(|i| stats[i + 1].clone());
+    let Some(Value::Integer(slaves)) = slaves else {
+        panic!("no clients.slaves");
+    };
+    assert!(
+        usize::try_from(slaves).unwrap() >= omem,
+        "clients.slaves={slaves}"
+    );
+}

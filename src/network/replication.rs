@@ -106,6 +106,17 @@ struct FeedState {
 }
 
 impl FeedState {
+    /// Note that the connection has taken `len` more of the queued bytes.
+    /// Once what is left is under the soft limit, its time starts over, as
+    /// Redis' `clientsCron` resets it on seeing the buffer below the limit.
+    fn taken(&self, len: usize) {
+        let queued = self.queued.get() - len;
+        self.queued.set(queued);
+        if queued < REPLICA_LIMIT.soft {
+            self.soft_since.set(None);
+        }
+    }
+
     /// Interrupt the replica's task, which then fails with `reason`.
     fn drop_replica(&self, reason: &'static str) {
         self.reason.set(reason);
@@ -132,6 +143,13 @@ impl ReplicaFeed {
     /// so that it syncs again, with the error to end its task with.
     pub async fn dropped(&self) -> anyhow::Error {
         self.state.dropped().await
+    }
+
+    /// A check of how many bytes are queued for this replica and not yet
+    /// written to its connection.
+    pub fn queued_check(&self) -> Box<dyn Fn() -> usize> {
+        let state = Rc::clone(&self.state);
+        Box::new(move || state.queued.get())
     }
 }
 
@@ -621,6 +639,17 @@ impl ReplicationHub {
     /// # Errors
     /// Returns an error if the write fails or stalls.
     pub async fn write_to_replica(&self, conn: &mut ConnWriter<'_>, bytes: &[u8]) -> Result<()> {
+        self.write_in_pieces(conn, bytes, |_| ()).await
+    }
+
+    /// [`write_to_replica`](Self::write_to_replica), calling `taken` with
+    /// the length of each piece once the connection has it.
+    async fn write_in_pieces(
+        &self,
+        conn: &mut ConnWriter<'_>,
+        bytes: &[u8],
+        mut taken: impl FnMut(usize),
+    ) -> Result<()> {
         /// Small enough that a reading replica finishes each piece well
         /// within the timeout.
         const PIECE: usize = 64 * 1024;
@@ -629,6 +658,7 @@ impl ReplicationHub {
                 bail!("Replica timed out: it took nothing for {:?}", self.timeout);
             };
             written?;
+            taken(piece.len());
         }
         Ok(())
     }
@@ -1199,8 +1229,10 @@ impl ReplicationHub {
                 if let Some(aof) = aof {
                     aof.until_written().await;
                 }
-                state.queued.set(state.queued.get() - msg.len());
-                self.write_to_replica(&mut writer, &msg).await?;
+                // Each piece is counted until the connection has it, for
+                // the limits and `omem`, which then counts it as unwritten.
+                self.write_in_pieces(&mut writer, &msg, |len| state.taken(len))
+                    .await?;
             }
             Ok(())
         };
@@ -1672,6 +1704,25 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         hub.publish(b"y");
         assert_eq!(hub.num_replicas(), 0);
+        drop(feed);
+    }
+
+    /// A replica whose queue drains below the soft limit has its time
+    /// past it start over, so one that keeps catching up is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_that_drains_below_the_soft_limit_starts_its_time_over() {
+        let hub = ReplicationHub::default();
+        let (_, feed) = hub.register([], 0);
+        let write = vec![b'x'; 1024 * 1024];
+        for _ in 0..64 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        feed.state.taken(write.len());
+        hub.publish(&write);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 1);
         drop(feed);
     }
 

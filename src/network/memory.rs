@@ -173,16 +173,24 @@ impl Overhead {
     fn read(config: &Config) -> Self {
         let allocator = Allocator::read();
         let (mut replicas, mut normal, mut unshared, mut clients) = (0, 0, 0, 0);
+        // The stream queued for replicas is mostly one copy they all share,
+        // as Redis' replication buffer is: counted once, as the most any
+        // replica has yet to take. Approximate, as what a replica starts
+        // with comes from the backlog, shared with it, or from the writes
+        // kept for a snapshot, which only the replicas joining it share.
+        let mut stream = 0;
         for client in config.clients.all() {
             let memory = client.memory();
             if client.client_type() == ClientType::Replica {
-                replicas += memory.total;
+                replicas += memory.total - memory.replica_queued;
+                stream = stream.max(memory.replica_queued);
             } else {
                 normal += memory.total;
                 unshared += memory.omem;
                 clients += 1;
             }
         }
+        replicas += stream;
         let (mut dbs, mut lut, mut keys) = (Vec::new(), 0, 0);
         // Redis lists a database while its table is allocated, which can
         // outlast its keys; here only one holding keys is listed.
