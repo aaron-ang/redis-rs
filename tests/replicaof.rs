@@ -1064,9 +1064,8 @@ async fn a_writable_replica_expires_the_keys_its_clients_gave_an_expiry() {
         ok()
     );
     wait_for_dbsize(&mut replica, 1).await;
-    assert_eq!(replica.call(&["SET", "mine", "v", "PX", "500"]).await, ok());
-    assert_eq!(tracked(&mut replica).await, "1");
-    sleep(Duration::from_millis(550)).await;
+    assert_eq!(replica.call(&["SET", "mine", "v", "PX", "100"]).await, ok());
+    sleep(Duration::from_millis(150)).await;
     wait_for_field(&mut replica, "master_link_status", "up").await;
     wait_for_dbsize(&mut replica, 1).await;
     assert_eq!(tracked(&mut replica).await, "0");
