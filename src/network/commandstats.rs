@@ -2,7 +2,8 @@
 //! command ran, how long it took, and how often it was refused or failed,
 //! as Redis' `call()` and `rejectCommand` count them; and `INFO errorstats`
 //! and `total_error_replies`: the error replies, by code, as Redis'
-//! `afterErrorReply` counts them.
+//! `afterErrorReply` counts them; and the `slowlog_commands_` fields: the
+//! commands put in the slow log, server-wide.
 
 use std::{
     cell::{Cell, RefCell},
@@ -35,9 +36,7 @@ struct Stat {
     rejected: u64,
     failed: u64,
     /// Calls put in the slow log, their total and longest time.
-    slowlog_count: u64,
-    slowlog_usec_sum: u64,
-    slowlog_usec_max: u64,
+    slowlog: Slowlogged,
 }
 
 /// Whole microseconds, as Redis adds `ustime()` differences.
@@ -66,6 +65,25 @@ pub struct CommandStats {
     /// Whether more than [`ERROR_CODES`] codes stopped the counting by
     /// code, as Redis' `errors_enabled` cleared.
     errors_disabled: Cell<bool>,
+    /// Every command put in the slow log, as Redis' `stat_slowlog_count`,
+    /// `stat_slowlog_time_us_sum` and `stat_slowlog_time_us_max`.
+    slowlogged: Cell<Slowlogged>,
+}
+
+/// Commands put in the slow log: how many, their total and longest time.
+#[derive(Clone, Copy, Default)]
+struct Slowlogged {
+    count: u64,
+    usec_sum: u64,
+    usec_max: u64,
+}
+
+impl Slowlogged {
+    fn add(&mut self, usec: u64) {
+        self.count += 1;
+        self.usec_sum += usec;
+        self.usec_max = self.usec_max.max(usec);
+    }
 }
 
 impl CommandStats {
@@ -88,14 +106,15 @@ impl CommandStats {
     }
 
     /// The command named `name` was put in the slow log, taking
-    /// `duration`, as Redis' `slowlogPushCurrentCommand` counts it.
+    /// `duration`, as Redis' `slowlogPushCurrentCommand` counts it, for
+    /// the command and the whole server.
     pub fn slowlogged(&self, name: &'static str, duration: Duration) {
-        let mut stats = self.stats.borrow_mut();
-        let stat = stats.entry(name).or_default();
         let usec = micros(duration);
-        stat.slowlog_count += 1;
-        stat.slowlog_usec_sum += usec;
-        stat.slowlog_usec_max = stat.slowlog_usec_max.max(usec);
+        let mut stats = self.stats.borrow_mut();
+        stats.entry(name).or_default().slowlog.add(usec);
+        let mut all = self.slowlogged.get();
+        all.add(usec);
+        self.slowlogged.set(all);
     }
 
     /// The command named `name` failed without this counting it as
@@ -173,6 +192,16 @@ impl CommandStats {
         self.total_errors.set(0);
         self.errors.borrow_mut().clear();
         self.errors_disabled.set(false);
+        self.slowlogged.take();
+    }
+
+    /// The `slowlog_commands_` fields of `INFO stats`, as Redis'
+    /// `genRedisInfoString` writes them.
+    pub(super) fn slowlog_info(&self, info: &mut Info) {
+        let all = self.slowlogged.get();
+        info.field("slowlog_commands_count", all.count);
+        info.field("slowlog_commands_time_ms_max", millis(all.usec_max));
+        info.field("slowlog_commands_time_ms_sum", millis(all.usec_sum));
     }
 
     /// The `errorstat_` fields, one for each code counted, as Redis'
@@ -196,14 +225,14 @@ impl CommandStats {
                 stat.usec as f32 / stat.calls as f32
             };
             // The slow log counts only once one is logged, as Redis.
-            let slowlog = if stat.slowlog_count == 0 {
+            let slowlog = if stat.slowlog.count == 0 {
                 String::new()
             } else {
                 format!(
                     ",slowlog_count={},slowlog_time_ms_sum={},slowlog_time_ms_max={}",
-                    stat.slowlog_count,
-                    millis(stat.slowlog_usec_sum),
-                    millis(stat.slowlog_usec_max)
+                    stat.slowlog.count,
+                    millis(stat.slowlog.usec_sum),
+                    millis(stat.slowlog.usec_max)
                 )
             };
             info.field(
