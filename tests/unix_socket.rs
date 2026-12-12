@@ -21,18 +21,6 @@ async fn start(dir: &Path, unixsocket: &str, perm: u32) -> Client {
     Client::connect(port).await
 }
 
-/// A client on the Unix socket at `path`, once the server listens on it.
-async fn connect(path: &Path) -> Client {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
-            return stream.into();
-        }
-        assert!(Instant::now() < deadline, "never listened on {path:?}");
-        sleep(Duration::from_millis(5)).await;
-    }
-}
-
 fn text(value: Value) -> String {
     match value {
         Value::Bulk(text) | Value::String(text) => text,
@@ -81,7 +69,7 @@ async fn config_get_shows_the_socket_and_set_refuses_it() {
     let path = socket_path(&dir);
     let shown = path.to_str().unwrap();
     let mut tcp = start(dir.path(), shown, 0o700).await;
-    let mut unix = connect(&path).await;
+    let mut unix = Client::connect_unix(&path).await;
     assert_eq!(
         tcp.call(&["CONFIG", "GET", "unixsocket"]).await,
         array(vec![bulk("unixsocket"), bulk(shown)])
@@ -126,7 +114,7 @@ async fn socket_clients_show_as_redis_shows_them() {
     let path = socket_path(&dir);
     let shown = path.to_str().unwrap();
     let mut tcp = start(dir.path(), shown, 0).await;
-    let mut unix = connect(&path).await;
+    let mut unix = Client::connect_unix(&path).await;
     let addr = format!("{shown}:0");
     let line = text(unix.call(&["CLIENT", "INFO"]).await);
     assert_eq!(field(&line, "addr"), addr);
@@ -163,7 +151,7 @@ async fn client_kill_finds_socket_clients_by_addr_and_laddr() {
     let addr = format!("{}:0", path.to_str().unwrap());
     let mut tcp = start(dir.path(), path.to_str().unwrap(), 0).await;
     for filter in ["ADDR", "LADDR"] {
-        let mut unix = connect(&path).await;
+        let mut unix = Client::connect_unix(&path).await;
         assert_eq!(unix.call(&["PING"]).await, Value::String("PONG".into()));
         assert_eq!(tcp.call(&["CLIENT", "KILL", filter, &addr]).await, int(1));
         let (_, closed) = unix.read_to_close().await;
@@ -171,7 +159,7 @@ async fn client_kill_finds_socket_clients_by_addr_and_laddr() {
         wait_for_socket_clients(&mut tcp, &addr, 0).await;
     }
     // The old form, and the address without its port, which no client has.
-    let mut unix = connect(&path).await;
+    let mut unix = Client::connect_unix(&path).await;
     assert_eq!(unix.call(&["PING"]).await, Value::String("PONG".into()));
     assert_eq!(
         tcp.call(&["CLIENT", "KILL", path.to_str().unwrap()]).await,
@@ -182,7 +170,7 @@ async fn client_kill_finds_socket_clients_by_addr_and_laddr() {
     closed.unwrap();
     wait_for_socket_clients(&mut tcp, &addr, 0).await;
     // `SKIPME` spares the caller on the socket, as on TCP.
-    let mut unix = connect(&path).await;
+    let mut unix = Client::connect_unix(&path).await;
     assert_eq!(unix.call(&["CLIENT", "KILL", "ADDR", &addr]).await, int(0));
     unix.finish().await;
 }
@@ -191,7 +179,7 @@ async fn client_kill_finds_socket_clients_by_addr_and_laddr() {
 async fn a_relative_socket_is_in_dir_and_shown_as_given() {
     let dir = short_dir();
     let _tcp = start(dir.path(), "rel.sock", 0).await;
-    let mut unix = connect(&dir.path().join("rel.sock")).await;
+    let mut unix = Client::connect_unix(&dir.path().join("rel.sock")).await;
     let line = text(unix.call(&["CLIENT", "INFO"]).await);
     assert_eq!(field(&line, "addr"), "rel.sock:0");
     assert_eq!(
@@ -217,7 +205,7 @@ async fn startup_replaces_a_stale_file_and_shutdown_removes_the_socket() {
         );
         sleep(Duration::from_millis(5)).await;
     }
-    let mut unix = connect(&path).await;
+    let mut unix = Client::connect_unix(&path).await;
     unix.send(&["SHUTDOWN", "NOSAVE"]).await;
     let (_, closed) = unix.read_to_close().await;
     closed.unwrap();

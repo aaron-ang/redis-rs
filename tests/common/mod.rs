@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     io::BufReader,
     net::TcpListener as StdTcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -263,6 +263,26 @@ thread_local! {
     static SERVERS: RefCell<Vec<oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The config each server here starts with, before its test's changes:
+/// for the server on `port`, a replica of the server on `leader_port` if
+/// given, its files in `dir`.
+pub fn server_config(port: u16, leader_port: Option<u16>, dir: &Path) -> Config {
+    let dbs = Rc::new(Databases::default());
+    let mut config = Config::new(
+        port,
+        None,
+        None,
+        AofOptions::default(),
+        dbs,
+        leader_port.map(|p| format!("127.0.0.1 {p}")),
+    );
+    // No `save` rules, as `--save ""`, so a `SHUTDOWN` or `FLUSHALL`
+    // writes no RDB file in the working directory unless a test sets one.
+    config.live.set_save_rules(Vec::new());
+    config.dir = dir.to_path_buf();
+    config
+}
+
 /// [`start`], which keeps running the server's tasks after `serve`
 /// returns if `kept`, and sends what it returned to `served`, if given.
 fn start_thread(
@@ -281,24 +301,11 @@ fn start_thread(
         let runtime = redis_rs::command_runtime().unwrap();
         LocalSet::new().block_on(&runtime, async move {
             let listener = TcpListener::from_std(listener).unwrap();
-            let dbs = Rc::new(Databases::default());
-            let mut config = Config::new(
-                port,
-                None,
-                None,
-                AofOptions::default(),
-                dbs,
-                leader_port.map(|p| format!("127.0.0.1 {p}")),
-            );
-            // No `save` rules, as `--save ""`, so a `SHUTDOWN` or
-            // `FLUSHALL` writes no RDB file in the working directory
-            // unless a test sets one.
-            config.live.set_save_rules(Vec::new());
             // A directory of its own, removed once it stops, for the RDB
             // file a replica writes for each full sync, unless a test sets
             // one.
             let dir = tempfile::tempdir().unwrap();
-            config.dir = dir.path().to_path_buf();
+            let mut config = server_config(port, leader_port, dir.path());
             setup(&mut config);
             start_following(&config).unwrap();
             let run = async {
@@ -439,6 +446,22 @@ impl Client {
             .await
             .unwrap()
             .into()
+    }
+
+    /// A client on the Unix socket at `path`, once the server listens on it.
+    pub async fn connect_unix(path: &Path) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(stream) = UnixStream::connect(path).await {
+                return stream.into();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never listened on {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Send one command without reading its reply.

@@ -1,0 +1,43 @@
+name: CodSpeed
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  # Lets CodSpeed run the benchmarks on earlier commits, to fill in the
+  # history a new pull request is compared against.
+  workflow_dispatch:
+
+concurrency:
+  group: codspeed-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  benchmarks:
+    name: Run benchmarks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # for actions/checkout
+      id-token: write # for OIDC authentication with CodSpeed
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up the Rust toolchain, cache and cargo-codspeed
+        uses: moonrepo/setup-rust@v1
+        with:
+          channel: stable
+          cache-target: release
+          bins: cargo-codspeed
+
+      - name: Build the benchmarks
+        run: cargo codspeed build
+
+      # CPU simulation counts instructions and cache misses on a simulated
+      # CPU, so results do not depend on the shared runner's load. It leaves
+      # out system calls, so the benchmarks measure in-process work.
+      - name: Run the benchmarks
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: simulation
+          run: cargo codspeed run

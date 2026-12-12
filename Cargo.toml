@@ -42,9 +42,40 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 cc = "1.2"
 
 [dev-dependencies]
+# CodSpeed's drop-in for divan: plain divan under `cargo bench`, measured
+# under `cargo codspeed`.
+divan = { package = "codspeed-divan-compat", version = "6.1.0" }
 futures = "0.3.32"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 resp = "1.0.3"
 stateright = "0.31.0"
 tempfile = "3.27"
 tokio = { version = "1.50.0", features = ["test-util"] }
+
+[[bench]]
+name = "fpconv"
+harness = false
+
+[[bench]]
+name = "keyspace"
+harness = false
+
+[[bench]]
+name = "lzf"
+harness = false
+
+[[bench]]
+name = "pipeline"
+harness = false
+
+[[bench]]
+name = "rdb"
+harness = false
+
+[[bench]]
+name = "reply"
+harness = false
+
+[[bench]]
+name = "request"
+harness = false

@@ -15,6 +15,9 @@ mod save;
 #[cfg(test)]
 pub(super) use save::save;
 pub(super) use save::{dump, save_dbs};
+// For the benchmarks in `benches/lzf.rs`, through `redis_rs::bench`.
+pub use encoding::lzf_decompress;
+pub use lzf::compress as lzf_compress;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;

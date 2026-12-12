@@ -91,7 +91,8 @@ fn match_len(input: &[u8], r: usize, ip: usize, maxlen: usize) -> usize {
 
 /// `input` compressed into at most `out_len` bytes, as Redis'
 /// `lzf_compress`, or `None` if it does not fit.
-pub(super) fn compress(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
+#[must_use]
+pub fn compress(input: &[u8], out_len: usize) -> Option<Vec<u8>> {
     if input.is_empty() || out_len == 0 {
         return None;
     }
