@@ -156,4 +156,4 @@ REDIS_RS_REFERENCE_SERVER=/path/to/redis-server REDIS_RS_FUZZ_CASES=2000 REDIS_R
     cargo test --test differential_fuzz -- --nocapture
 ```
 
-A failure prints the seed of each failing case, so `REDIS_RS_FUZZ_SEED=<seed> REDIS_RS_FUZZ_CASES=1` reruns it alone. The module documentation lists the other settings and the replies it treats as equal.
+A failure prints the seed of each failing case, so the same command with `REDIS_RS_FUZZ_SEED=<seed> REDIS_RS_FUZZ_CASES=1` reruns it alone. Without `REDIS_RS_FUZZ_CASES`, the run is a 200-case smoke test. The module documentation lists the other settings, and `equivalent` in the same file lists the replies it treats as equal.

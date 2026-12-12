@@ -22,11 +22,12 @@
 //! ```
 //!
 //! - `REDIS_RS_FUZZ_CASES`: how many sequences to run. The default, 200,
-//!   is a smoke run of about a second; set it higher for a real search.
+//!   is a smoke run; set it higher for a real search.
 //! - `REDIS_RS_FUZZ_SEED`: the seed of the first case (default: from the
 //!   clock, printed). Case `i` uses seed `REDIS_RS_FUZZ_SEED + i`, so a
 //!   failing case reruns alone with its printed seed and
-//!   `REDIS_RS_FUZZ_CASES=1`.
+//!   `REDIS_RS_FUZZ_CASES=1`, plus `REDIS_RS_FUZZ_KNOWN_GAPS=1` if the
+//!   failing run had it, since it changes what a seed generates.
 //! - `REDIS_RS_FUZZ_MAX_MISMATCHES`: how many distinct mismatches to
 //!   shrink and report before failing (default 1).
 //! - `REDIS_RS_FUZZ_KNOWN_GAPS=1`: also generate the options redis-rs is
@@ -108,7 +109,12 @@ fn differential_fuzz_against_reference_redis() {
                 mismatch.report(&sequence)
             ),
         };
-        reports.push(format!("seed {seed}:\n{report}"));
+        let gaps = if known_gaps() {
+            " (with REDIS_RS_FUZZ_KNOWN_GAPS=1)"
+        } else {
+            ""
+        };
+        reports.push(format!("seed {seed}{gaps}:\n{report}"));
         if reports.len() >= max_mismatches {
             break;
         }
@@ -243,7 +249,10 @@ impl Servers {
                 .or_default() += 1;
             let got = redis_rs.call(command);
             if got == Reply::Closed && !self.redis_rs_answers() {
-                // Its thread has ended, so there is nothing left to stop.
+                // A server that panicked keeps answering on new
+                // connections. One that does not is either gone or hung;
+                // the harness has no handle to stop it, so it is left
+                // behind and a new one takes its place.
                 self.redis_rs.set(common::start_server(None));
             }
             if let Some(signature) = transaction.difference(command, &expected, &got) {
@@ -433,7 +442,8 @@ impl fmt::Debug for Reply {
 /// What the shrinker keeps while it removes commands, and what tells
 /// distinct mismatches apart: the name of the command whose replies differ
 /// (for `EXEC`, of the first queued command whose replies differ), and the
-/// kinds of its two replies.
+/// kinds of its two replies. One mismatch is not a pair of kinds:
+/// `("RANDOMKEY", "bulk", "no such key")`, for a key that does not exist.
 type Signature = (String, String, String);
 
 /// The first command in a sequence whose replies differ.
@@ -458,7 +468,8 @@ impl Mismatch {
     }
 }
 
-/// `command` as redis-cli would take it.
+/// `command` on one line, with arguments that are empty or hold spaces or
+/// quotes in Rust string syntax.
 fn quote(command: &[String]) -> String {
     command
         .iter()
@@ -609,7 +620,8 @@ fn equivalent(command: &[String], expected: &Reply, got: &Reply) -> bool {
                 && e.abs_diff(*g) <= 250
         }
         // A random key: only whether the database is empty is fixed.
-        // `Servers::run` checks that redis-rs' key exists.
+        // `Servers::run` checks that redis-rs' key exists, but only outside
+        // a transaction: a RANDOMKEY inside `EXEC` is not checked.
         ("RANDOMKEY", Reply::Bulk(e), Reply::Bulk(g)) => e.is_some() == g.is_some(),
         // KEYS lists keys in hash table order, which Redis leaves
         // unspecified.
@@ -754,7 +766,8 @@ fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|&p| p.to_owned()).collect()
 }
 
-/// A random sequence of up to 40 commands. Transactions are generated as
+/// A random sequence of up to 40 commands, plus the `MULTI`, `EXEC` and
+/// `DISCARD` around them. Transactions are generated as
 /// `MULTI`, its commands and `EXEC` or `DISCARD`, each its own entry, so
 /// the shrinker can drop any of them.
 fn generate(rng: &mut Rng) -> Vec<Vec<String>> {
@@ -1042,7 +1055,8 @@ fn zset_command(rng: &mut Rng) -> Vec<String> {
     }
 }
 
-/// Stream IDs are always explicit: `*` would put the clock in the reply.
+/// Stream IDs always have an explicit millisecond part: `*` would put the
+/// clock in the reply.
 fn stream_id(rng: &mut Rng) -> String {
     match rng.below(6) {
         0 => format!("{}-*", rng.range(0, 5)),
@@ -1350,6 +1364,74 @@ fn only_the_listed_differences_count_as_equal() {
         &keys(&["a", "b"]),
         &keys(&["b", "a"])
     ));
+    // SCAN: the same cursor and the same keys in any order.
+    let scan = |cursor: &str, ks: &[&str]| {
+        Reply::Array(Some(vec![
+            Reply::Bulk(Some(cursor.as_bytes().to_vec())),
+            keys(ks),
+        ]))
+    };
+    assert!(equivalent(
+        &cmd("SCAN 0 COUNT 100"),
+        &scan("0", &["a", "b"]),
+        &scan("0", &["b", "a"])
+    ));
+    assert!(!equivalent(
+        &cmd("SCAN 0 COUNT 100"),
+        &scan("0", &["a"]),
+        &scan("3", &["a"])
+    ));
+    // RANDOMKEY and OBJECT ENCODING: any value, but not nil for a value.
+    let bulk = |b: &str| Reply::Bulk(Some(b.as_bytes().to_vec()));
+    assert!(equivalent(&cmd("RANDOMKEY"), &bulk("a"), &bulk("b")));
+    assert!(!equivalent(
+        &cmd("RANDOMKEY"),
+        &bulk("a"),
+        &Reply::Bulk(None)
+    ));
+    assert!(equivalent(
+        &cmd("OBJECT ENCODING k"),
+        &bulk("listpack"),
+        &bulk("quicklist")
+    ));
+    assert!(!equivalent(
+        &cmd("OBJECT ENCODING k"),
+        &bulk("listpack"),
+        &Reply::Bulk(None)
+    ));
+}
+
+#[test]
+fn exec_replies_are_compared_by_the_rule_of_each_queued_command() {
+    let cmd = |s: &str| args(&s.split(' ').collect::<Vec<_>>());
+    let mut transaction = Transaction::default();
+    let ok = |s: &str| Reply::Simple(s.into());
+    transaction.track(&cmd("MULTI"), &ok("OK"));
+    transaction.track(&cmd("TTL k1"), &ok("QUEUED"));
+    transaction.track(&cmd("GET k1"), &ok("QUEUED"));
+    let exec = |ttl: i64, value: &str| {
+        Reply::Array(Some(vec![
+            Reply::Integer(ttl),
+            Reply::Bulk(Some(value.as_bytes().to_vec())),
+        ]))
+    };
+    let exec_command = cmd("EXEC");
+    // A far-future TTL may be a second off inside EXEC as well.
+    assert_eq!(
+        transaction.difference(
+            &exec_command,
+            &exec(2_000_000_000, "v"),
+            &exec(1_999_999_999, "v")
+        ),
+        None
+    );
+    // The signature names the queued command, not EXEC.
+    assert_eq!(
+        transaction.difference(&exec_command, &exec(5, "v"), &exec(5, "w")),
+        Some(("GET".into(), "bulk".into(), "bulk".into()))
+    );
+    transaction.track(&exec_command, &exec(5, "v"));
+    assert!(transaction.queued.is_none());
 }
 
 #[test]
