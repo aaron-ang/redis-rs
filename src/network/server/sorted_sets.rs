@@ -141,10 +141,18 @@ trait SortedSetWrites: StoreCommands {
         if incr && pairs.len() > 2 {
             bail!("ERR INCR option supports a single increment-element pair")
         }
-        // Parse every pair first, so bad input changes nothing.
-        let members = pairs
-            .chunks(2)
-            .map(|pair| Ok((float_arg(&pair[0])?, arg_str(&pair[1])?)))
+        // Parse every pair first, so bad input changes nothing: every
+        // score before any member, as Redis reads the scores before it
+        // looks at the members.
+        let scores = pairs
+            .iter()
+            .step_by(2)
+            .map(|score| float_arg(score))
+            .collect::<Result<Vec<_>>>()?;
+        let members = scores
+            .into_iter()
+            .zip(pairs.iter().skip(1).step_by(2))
+            .map(|(score, member)| Ok((score, arg_str(member)?)))
             .collect::<Result<Vec<_>>>()?;
         let rules = ZAddRules {
             only: zadd_only(nx, xx),
