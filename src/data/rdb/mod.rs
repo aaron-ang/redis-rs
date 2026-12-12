@@ -379,7 +379,7 @@ fn read_stream_node(
     // them once in the listpack: copying them per entry would let a small
     // node of long names and short entries load into a large allocation.
     let master_fields = (0..next()?.to_int()?)
-        .map(|_| Ok(Arc::<str>::from(next()?.into_utf8()?)))
+        .map(|_| Ok(Arc::<[u8]>::from(next()?.into_bytes())))
         .collect::<Result<Vec<_>>>()?;
     ensure!(
         next()?.to_int()? == 0,
@@ -400,13 +400,13 @@ fn read_stream_node(
         let fields = if flags & STREAM_ITEM_SAMEFIELDS == 0 {
             let mut fields = Vec::new();
             for _ in 0..next()?.to_int()? {
-                fields.push((next()?.into_utf8()?.into(), next()?.into_utf8()?));
+                fields.push((next()?.into_bytes().into(), next()?.into_bytes().into()));
             }
             fields
         } else {
             let mut fields = Vec::with_capacity(master_fields.len());
             for field in &master_fields {
-                fields.push((Arc::clone(field), next()?.into_utf8()?));
+                fields.push((Arc::clone(field), next()?.into_bytes().into()));
             }
             fields
         };
@@ -636,7 +636,9 @@ mod tests {
         assert_eq!(ids.len(), 10);
         assert!(!ids.contains(&"1700000000003-0".to_string()));
         let owned = |kv: &[(&str, &str)]| -> StreamFields {
-            kv.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+            kv.iter()
+                .map(|&(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
+                .collect()
         };
         let (_, last) = all.iter().last().unwrap();
         assert_eq!(*last, owned(&[("other", "field")]));

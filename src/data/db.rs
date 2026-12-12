@@ -1230,11 +1230,11 @@ pub(super) mod tests {
         let leader = Store::default();
         for id in ["1-1", "2-1"] {
             leader
-                .add_stream_entry("s", id, vec![("f".into(), "v".into())])
+                .add_stream_entry("s", id, vec![(b"f"[..].into(), b"v"[..].into())])
                 .unwrap();
         }
         leader
-            .add_stream_entry("t", "1-1", vec![("f".into(), "v".into())])
+            .add_stream_entry("t", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         leader.rpush("l", &["a"]).unwrap();
         leader.set("str", Arc::from(&b"v"[..]), None);
@@ -1423,7 +1423,7 @@ pub(super) mod tests {
             |store| assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new()),
             |store| {
                 store
-                    .add_stream_entry("k", "*", vec![("f".into(), "v".into())])
+                    .add_stream_entry("k", "*", vec![(b"f"[..].into(), b"v"[..].into())])
                     .unwrap();
             },
         ];
@@ -1511,7 +1511,7 @@ pub(super) mod tests {
             .zadd("z", &[(1.0, &b"m"[..]), (2.0, &b"n"[..])])
             .unwrap();
         store
-            .add_stream_entry("x", "1-1", vec![("f".into(), "v".into())])
+            .add_stream_entry("x", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         store.set("gone", Arc::from(&b"v"[..]), None);
         let before = dump(
@@ -1525,7 +1525,7 @@ pub(super) mod tests {
         store.zadd("z", &[(3.0, &b"m"[..])]).unwrap();
         store.zrem("z", &[&b"n"[..]]).unwrap();
         store
-            .add_stream_entry("x", "2-1", vec![("f".into(), "w".into())])
+            .add_stream_entry("x", "2-1", vec![(b"f"[..].into(), b"w"[..].into())])
             .unwrap();
         store.del(&["gone"]);
         store.set("new", Arc::from(&b"v"[..]), None);
@@ -1704,7 +1704,7 @@ pub(super) mod tests {
             .collect();
         store.zadd("zset", &members).unwrap();
         for i in 1..=1_000_000 {
-            let fields = vec![("field".into(), "value".to_owned())];
+            let fields = vec![(b"field"[..].into(), b"value"[..].into())];
             store
                 .add_stream_entry("stream", &format!("{i}-1"), fields)
                 .unwrap();
@@ -1721,7 +1721,7 @@ pub(super) mod tests {
         eprintln!("first write to a shared sorted set: {:?}", start.elapsed());
         let start = Instant::now();
         store
-            .add_stream_entry("stream", "*", vec![("f".into(), "v".to_owned())])
+            .add_stream_entry("stream", "*", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         eprintln!("first write to a shared stream: {:?}", start.elapsed());
         let start = Instant::now();

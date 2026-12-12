@@ -622,7 +622,7 @@ mod tests {
         let store = Rc::new(Store::default());
         let add = |key, id| {
             store
-                .add_stream_entry(key, id, vec![("f".into(), "v".into())])
+                .add_stream_entry(key, id, vec![(b"f"[..].into(), b"v"[..].into())])
                 .unwrap();
         };
         add("s", "1-1");
@@ -694,7 +694,7 @@ mod tests {
     async fn a_reader_woken_by_a_snapshot_stays_registered() {
         let leader = Store::default();
         leader
-            .add_stream_entry("s", "1-1", vec![("f".into(), "v".into())])
+            .add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
@@ -720,7 +720,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 assert!(!read.is_finished());
                 store
-                    .add_stream_entry("s", "6-1", vec![("f".into(), "v".into())])
+                    .add_stream_entry("s", "6-1", vec![(b"f"[..].into(), b"v"[..].into())])
                     .unwrap();
                 let read = tokio::time::timeout(Duration::from_secs(1), read)
                     .await
@@ -738,7 +738,7 @@ mod tests {
     async fn a_reader_woken_by_a_snapshot_is_served_what_it_loaded() {
         let leader = Store::default();
         leader
-            .add_stream_entry("s", "1-1", vec![("f".into(), "v".into())])
+            .add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
@@ -774,7 +774,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_xread_wakes_once_its_stream_is_created() {
         let store = Rc::new(Store::default());
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let add = |key, id| {
             store.add_stream_entry(key, id, fields()).unwrap();
         };
@@ -875,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn woken_xread_reads_the_store_again() {
         let store = Rc::new(Store::default());
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let add = |key, id| {
             store.add_stream_entry(key, id, fields()).unwrap();
         };
@@ -969,7 +969,7 @@ mod tests {
 
     fn add_entry(store: &Store, key: &str, id: &str) {
         store
-            .add_stream_entry(key, id, vec![("f".into(), "v".to_owned())])
+            .add_stream_entry(key, id, vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
     }
 
@@ -1167,7 +1167,7 @@ mod tests {
         let store = Rc::new(Store::default());
         store.shared.lru_clock.set(100);
         store
-            .add_stream_entry("t", "1-1", vec![("f".into(), "v".into())])
+            .add_stream_entry("t", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -1189,7 +1189,7 @@ mod tests {
                 store.entries.borrow()["t"].touch(95);
                 assert_eq!(store.object_idletime("t"), Some(5));
                 store
-                    .add_stream_entry("s", "1-1", vec![("f".into(), "v".into())])
+                    .add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
                     .unwrap();
                 store.serve_blocked_lists();
                 assert_eq!(store.object_idletime("t"), Some(0));

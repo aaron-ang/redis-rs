@@ -234,10 +234,11 @@ trait StreamWrites: StoreCommands {
         // ID, then that fields and values pair up, then `0-0`, and only
         // then the key's type.
         args.min_len(4)?;
-        let args_str = args.bulks_from(0)?;
-        let key = args_str[0];
-        let parsed = AddTrimArgs::parse(&args_str, true, obey)?;
-        let fields = args_str.get(parsed.id_pos + 1..).unwrap_or_default();
+        let key = args.bulk(0)?;
+        // Fields and values may be any bytes, as in Redis.
+        let args_bytes: Vec<&[u8]> = args.iter().map(|arg| &arg[..]).collect();
+        let parsed = AddTrimArgs::parse(&args_bytes, true, obey)?;
+        let fields = args_bytes.get(parsed.id_pos + 1..).unwrap_or_default();
         let entry_id = match parsed.id {
             Some(id) if fields.len() >= 2 && fields.len() % 2 == 0 => id,
             _ => bail!(RedisError::InvalidArgument),
@@ -247,21 +248,17 @@ trait StreamWrites: StoreCommands {
         }
         let values = fields
             .chunks(2)
-            .map(|pair| (pair[0].into(), pair[1].to_string()))
+            .map(|pair| (pair[0].into(), pair[1].into()))
             .collect();
         let auto_iid;
         let idmp = match &parsed.idmp {
             Some(IdmpArg {
                 pid,
                 iid: Some(iid),
-            }) => Some((pid.as_bytes(), iid.as_bytes())),
+            }) => Some((&pid[..], &iid[..])),
             Some(IdmpArg { pid, iid: None }) => {
-                auto_iid = idmp::auto_iid(
-                    fields
-                        .chunks(2)
-                        .map(|pair| (pair[0].as_bytes(), pair[1].as_bytes())),
-                );
-                Some((pid.as_bytes(), &auto_iid[..]))
+                auto_iid = idmp::auto_iid(fields.chunks(2).map(|pair| (pair[0], pair[1])));
+                Some((&pid[..], &auto_iid[..]))
             }
             None => None,
         };
@@ -317,12 +314,13 @@ trait StreamWrites: StoreCommands {
     // The reply, and what to propagate: nothing if nothing was removed.
     fn handle_xtrim(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
         args.min_len(3)?;
-        let args_str = args.bulks_from(0)?;
-        let parsed = AddTrimArgs::parse(&args_str, false, obey)?;
+        let key = args.bulk(0)?;
+        let args_bytes: Vec<&[u8]> = args.iter().map(|arg| &arg[..]).collect();
+        let parsed = AddTrimArgs::parse(&args_bytes, false, obey)?;
         let Some(trim) = parsed.trim else {
             bail!(RedisError::XTrimWithoutStrategy)
         };
-        let trimmed = self.store().xtrim(args_str[0], &trim)?;
+        let trimmed = self.store().xtrim(key, &trim)?;
         // An obeyed write is not propagated again, so needs no frame.
         let frame = (trimmed.deleted > 0 && !obey).then(|| {
             let replace = if trim.approx {
@@ -345,7 +343,7 @@ fn build_stream_entry_list(entries: &StreamValue) -> Vec<Value> {
             let field_values = fields
                 .iter()
                 .flat_map(|(field, value)| {
-                    vec![Value::Bulk(field.to_string()), Value::Bulk(value.clone())]
+                    [field, value].map(|bytes| Value::BufBulk(bytes.to_vec()))
                 })
                 .collect();
             Value::Array(vec![
