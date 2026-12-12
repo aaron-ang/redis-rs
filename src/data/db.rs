@@ -18,6 +18,7 @@ use compact_str::CompactString;
 use super::evict::KeyClock;
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
+use super::notify::Classes;
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
@@ -351,6 +352,8 @@ pub(super) struct Shared {
     /// The Unix seconds [`Shared::lru_clock`] was last cut from, for the
     /// minutes an LFU key keeps.
     pub(super) unix_secs: Cell<u64>,
+    /// The keyspace notifications turned on, and where they go.
+    pub(super) notifier: super::notify::Notifier,
 }
 
 impl Store {
@@ -684,6 +687,7 @@ impl Store {
         self.touch_watchers(key, true);
         let expired = &self.shared.expired_keys;
         expired.set(expired.get() + 1);
+        self.notify(Classes::EXPIRED, "expired", key);
     }
 
     /// Whether `key` holds an entry that has expired. Only a leader
@@ -722,6 +726,25 @@ impl Store {
         Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()
     }
 
+    /// [`Store::live`] for a read, which reports a missing key, as Redis'
+    /// `lookupKeyRead` does with a `keymiss` event.
+    pub(super) fn read(&self, key: &str) -> Option<Ref<'_, Entry>> {
+        let entry = self.live(key);
+        if entry.is_none() {
+            self.notify_miss(key);
+        }
+        entry
+    }
+
+    /// [`Store::live_untouched`] for a read, as [`Store::read`].
+    pub(super) fn read_untouched(&self, key: &str) -> Option<Ref<'_, Entry>> {
+        let entry = self.live_untouched(key);
+        if entry.is_none() {
+            self.notify_miss(key);
+        }
+        entry
+    }
+
     /// See [`Store::lru_clock`]: `LRU_CLOCK_MAX` in Redis.
     pub(super) const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
 
@@ -747,7 +770,15 @@ impl Store {
     /// each counts as an access for `OBJECT IDLETIME`.
     #[must_use]
     pub fn touch(&self, keys: &[&str]) -> usize {
-        keys.iter().filter(|key| self.live(key).is_some()).count()
+        keys.iter().filter(|key| self.read(key).is_some()).count()
+    }
+
+    /// Whether `key` exists and has not expired, looked up for a write, as
+    /// Redis' `lookupKeyWrite`: a key found counts as an access, and a
+    /// missing one is not reported as a `keymiss`.
+    #[must_use]
+    pub fn holds(&self, key: &str) -> bool {
+        self.live(key).is_some()
     }
 
     /// `EXISTS`: how many of `keys` exist and have not expired, counting a
@@ -755,7 +786,7 @@ impl Store {
     #[must_use]
     pub fn exists(&self, keys: &[&str]) -> usize {
         keys.iter()
-            .filter(|key| self.live_untouched(key).is_some())
+            .filter(|key| self.read_untouched(key).is_some())
             .count()
     }
 
@@ -775,6 +806,7 @@ impl Store {
                 // only its drop.
                 if !self.expired(&entry) {
                     self.notify_watchers(key);
+                    self.notify(Classes::GENERIC, "del", key);
                     removed += 1;
                 } else if self.expiry_mode() != ExpiryMode::Ignore {
                     // As Redis expires the key first: its `DEL` reaches
@@ -964,7 +996,7 @@ impl Store {
 
     #[must_use]
     pub fn type_(&self, key: &str) -> String {
-        let Some(entry) = self.live_untouched(key) else {
+        let Some(entry) = self.read_untouched(key) else {
             return "none".into();
         };
         entry.value.type_name().into()
@@ -1012,6 +1044,7 @@ impl Store {
         };
         if set {
             self.notify_watchers(key);
+            self.notify(Classes::GENERIC, "expire", key);
             self.dirtied(1);
         }
     }
@@ -1031,6 +1064,7 @@ impl Store {
             .is_some();
         if removed {
             self.notify_watchers(key);
+            self.notify(Classes::GENERIC, "persist", key);
             self.dirtied(1);
         }
         removed

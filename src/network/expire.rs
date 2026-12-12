@@ -182,6 +182,8 @@ pub(super) fn pexpireat_frame(args: &[Bytes], when: i64) -> Vec<u8> {
 /// never below 0. Seconds are rounded to the nearest.
 pub(super) fn ttl(store: &Store, key: &str, millis: bool, absolute: bool) -> i64 {
     let Some(expiry) = store.expiry_untouched(key) else {
+        // As Redis' `lookupKeyReadWithFlags`.
+        store.notify_miss(key);
         return -2;
     };
     let Some(expiry) = expiry else {

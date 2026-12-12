@@ -95,7 +95,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
     let options = restore_options(&args[3..])?;
     // As Redis' `lookupKeyWrite`, an expired key is dropped here, and a
     // live one counts as an access even though it is refused.
-    if !options.replace && store.touch(&[key]) > 0 {
+    if !options.replace && store.holds(key) {
         bail!(RedisError::BusyKey);
     }
     let ttl = parse_ll(&args[1])?;
@@ -114,7 +114,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
         ),
     };
     let value = load_dump(payload)?;
-    let replaced = options.replace && store.exists(&[key]) > 0;
+    let replaced = options.replace && store.object_exists(key);
     if expire_at.is_some_and(|at| !obey && at <= now_ms(store)) {
         // As Redis, which stores nothing, deleting the key it replaces,
         // and propagates that `DEL`, if any.

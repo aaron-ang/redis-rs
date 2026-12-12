@@ -16,6 +16,7 @@ use anyhow::{bail, Result};
 use crate::types::RedisError;
 
 use super::db::{Store, Value};
+use super::notify::Classes;
 
 /// The most elements a chunk holds. A first write after a snapshot copies
 /// a pointer per chunk and the elements of one chunk, so this balances the
@@ -570,13 +571,17 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn rpush(&self, key: &str, elements: &[impl AsRef<[u8]>]) -> Result<i64> {
-        let len = self.with_value_mut(key, |list: &mut ListRecord| {
-            list.before_push(elements.iter().map(AsRef::as_ref));
-            for element in elements {
-                list.push_back(Element::from(element.as_ref()));
-            }
-            Ok((list.len(), true))
-        })?;
+        let len = self.with_value_mut(
+            key,
+            Some((Classes::LIST, "rpush")),
+            |list: &mut ListRecord| {
+                list.before_push(elements.iter().map(AsRef::as_ref));
+                for element in elements {
+                    list.push_back(Element::from(element.as_ref()));
+                }
+                Ok((list.len(), true))
+            },
+        )?;
         self.dirtied(elements.len());
         self.mark_list_ready(key);
         Ok(i64::try_from(len).unwrap_or(i64::MAX))
@@ -585,33 +590,41 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<Element>> {
-        self.with_value_get_mut(key, |list: &mut ListRecord| {
-            // The count is the client's, so it must not size the buffer.
-            let count = count.min(list.len());
-            let mut result = Vec::with_capacity(count);
-            for _ in 0..count {
-                if let Some(val) = list.pop_front() {
-                    result.push(val);
-                } else {
-                    break;
+        self.with_value_get_mut(
+            key,
+            Some((Classes::LIST, "lpop")),
+            |list: &mut ListRecord| {
+                // The count is the client's, so it must not size the buffer.
+                let count = count.min(list.len());
+                let mut result = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if let Some(val) = list.pop_front() {
+                        result.push(val);
+                    } else {
+                        break;
+                    }
                 }
-            }
-            let changed = !result.is_empty();
-            Ok((result, changed))
-        })
+                let changed = !result.is_empty();
+                Ok((result, changed))
+            },
+        )
         .inspect(|popped| self.dirtied(popped.len()))
     }
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lpush(&self, key: &str, elements: &[impl AsRef<[u8]>]) -> Result<i64> {
-        let len = self.with_value_mut(key, |list: &mut ListRecord| {
-            list.before_push(elements.iter().map(AsRef::as_ref));
-            for element in elements {
-                list.push_front(Element::from(element.as_ref()));
-            }
-            Ok((list.len(), true))
-        })?;
+        let len = self.with_value_mut(
+            key,
+            Some((Classes::LIST, "lpush")),
+            |list: &mut ListRecord| {
+                list.before_push(elements.iter().map(AsRef::as_ref));
+                for element in elements {
+                    list.push_front(Element::from(element.as_ref()));
+                }
+                Ok((list.len(), true))
+            },
+        )?;
         self.dirtied(elements.len());
         self.mark_list_ready(key);
         Ok(i64::try_from(len).unwrap_or(i64::MAX))
@@ -620,7 +633,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<Element>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(Vec::new());
         };
         let Value::List(list) = &entry.value else {
@@ -644,7 +657,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn llen(&self, key: &str) -> Result<i64> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(0);
         };
         let Value::List(list) = &entry.value else {

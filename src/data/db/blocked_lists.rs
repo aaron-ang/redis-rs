@@ -14,6 +14,12 @@ use tokio::{
 use crate::data::list::{Element, ListRecord};
 
 use super::Store;
+use crate::data::notify::Classes;
+use crate::data::store_access::Event;
+
+/// What putting a popped element back reports, as the `LPUSH` it reaches
+/// replicas and the AOF as.
+const PUT_BACK: Event = (Classes::LIST, "lpush");
 
 /// Blocked `BLPOP`s on one key, by the ID of each, oldest first.
 pub(super) type ListWaiters = VecDeque<Rc<ListWaiter>>;
@@ -482,7 +488,9 @@ impl Store {
                     }
                     Ok((copies, true))
                 };
-                self.with_value_get_mut(key, put_back).ok().flatten()
+                self.with_value_get_mut(key, Some(PUT_BACK), put_back)
+                    .ok()
+                    .flatten()
             };
             let Some(ahead) = ahead else {
                 return;
@@ -600,9 +608,9 @@ impl Store {
             Ok((true, true))
         };
         let pushed = if create {
-            self.with_value_mut(key, push)
+            self.with_value_mut(key, Some(PUT_BACK), push)
         } else {
-            self.with_value_get_mut(key, push)
+            self.with_value_get_mut(key, Some(PUT_BACK), push)
         };
         pushed.unwrap_or(false)
     }
@@ -700,11 +708,15 @@ impl Store {
     /// Pop from the first non-empty list of `keys`, in order.
     fn pop_first(&self, keys: &[&str]) -> Result<Option<(String, Element)>> {
         for &key in keys {
-            let popped = self.with_value_get_mut(key, |list: &mut ListRecord| {
-                let popped = list.pop_front();
-                let changed = popped.is_some();
-                Ok((popped, changed))
-            })?;
+            let popped = self.with_value_get_mut(
+                key,
+                Some((Classes::LIST, "lpop")),
+                |list: &mut ListRecord| {
+                    let popped = list.pop_front();
+                    let changed = popped.is_some();
+                    Ok((popped, changed))
+                },
+            )?;
             if let Some(val) = popped {
                 self.dirtied(1);
                 return Ok(Some((key.to_owned(), val)));

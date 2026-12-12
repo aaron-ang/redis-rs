@@ -12,7 +12,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::commands::StringCommand;
-use crate::data::{string2ll, Current, Store, Ttl};
+use crate::data::{string2ll, Classes, Current, Store, Ttl};
 use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
 
@@ -384,6 +384,10 @@ impl<'a> SetCommand<'a> {
         // One lookup decides the command, so the key cannot expire
         // between a condition that found it and the write.
         let current = store.current(self.key);
+        if self.options.get && matches!(current, Current::Missing) {
+            // Redis looks the key up again to read it.
+            store.notify_miss(self.key);
+        }
         let old = match &current {
             Current::String(value) if self.options.get => Some(Arc::clone(value)),
             Current::Other if self.options.get => bail!(RedisError::WrongType),
@@ -423,7 +427,12 @@ impl<'a> SetCommand<'a> {
             None if self.options.keep_ttl => Ttl::Keep,
             None => Ttl::Clear,
         };
-        store.store_string(self.key, self.value.into(), ttl);
+        let replaced = store.store_string(self.key, self.value.into(), ttl);
+        store.notify_stored(self.key, replaced, "string");
+        store.notify(Classes::STRING, "set", self.key);
+        if expiry.is_some() {
+            store.notify(Classes::GENERIC, "expire", self.key);
+        }
         Ok((old, SetOutcome::Stored(expiry)))
     }
 
@@ -553,7 +562,12 @@ impl<'a> MSetEx<'a> {
                 // the condition did, which an LFU count sees twice.
                 store.looked_up_again(key);
             }
-            store.store_string(key, value.into(), ttl);
+            let replaced = store.store_string(key, value.into(), ttl);
+            store.notify_stored(key, replaced, "string");
+            if matches!(ttl, Ttl::At(_)) {
+                store.notify(Classes::GENERIC, "expire", key);
+            }
+            store.notify(Classes::STRING, "set", key);
         }
         Ok(Some(ttl))
     }
@@ -624,7 +638,9 @@ pub(super) fn mset(store: &Store, args: &[Bytes], nx: bool) -> Result<bool> {
         return Ok(false);
     }
     for (key, value) in pairs {
-        store.store_string(key, value.into(), Ttl::Clear);
+        let replaced = store.store_string(key, value.into(), Ttl::Clear);
+        store.notify_stored(key, replaced, "string");
+        store.notify(Classes::STRING, "set", key);
     }
     Ok(true)
 }
@@ -723,7 +739,13 @@ pub(super) fn incr_by_float(store: &Store, args: &[Bytes]) -> Result<(Arc<[u8]>,
     let key = args.bulk(0)?;
     let current = number_at(store, key)?;
     let value: Arc<[u8]> = long_double::incr_by_float(current.as_deref(), &args[1])?.into();
-    store.store_string(key, Arc::clone(&value), Ttl::Keep);
+    if store
+        .store_string(key, Arc::clone(&value), Ttl::Keep)
+        .is_none()
+    {
+        store.notify(Classes::NEW, "new", key);
+    }
+    store.notify(Classes::STRING, "incrbyfloat", key);
     let propagate = Propagate::Frame(frame([&b"SET"[..], key.as_bytes(), &value, b"KEEPTTL"]));
     Ok((value, propagate))
 }
@@ -953,6 +975,10 @@ impl<'a> IncrEx<'a> {
     fn run(&self, store: &Store, delete_past: bool) -> Result<(Value, Propagate)> {
         let current = number_at(store, self.key)?;
         let (result, stored) = self.add(current.as_deref())?;
+        let event = match result {
+            IncrExResult::Int { .. } => "incrby",
+            IncrExResult::Float { .. } => "incrbyfloat",
+        };
         let reply = match result {
             IncrExResult::Int { value, delta } => {
                 Value::Array(vec![Value::Integer(value), Value::Integer(delta)])
@@ -993,7 +1019,17 @@ impl<'a> IncrEx<'a> {
                 .into_iter()
                 .chain(tail.iter().map(Vec::as_slice)),
         );
-        store.store_string(self.key, stored.into(), ttl);
+        if store.store_string(self.key, stored.into(), ttl).is_none() {
+            store.notify(Classes::NEW, "new", self.key);
+        }
+        store.notify(Classes::STRING, event, self.key);
+        match expiry {
+            ExpiryChange::At { .. } => store.notify(Classes::GENERIC, "expire", self.key),
+            ExpiryChange::Persist if has_expiry => {
+                store.notify(Classes::GENERIC, "persist", self.key);
+            }
+            _ => {}
+        }
         Ok((reply, Propagate::Frame(propagate)))
     }
 }

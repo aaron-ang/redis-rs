@@ -8,6 +8,7 @@ use std::{fs, io, path::Path, rc::Rc};
 use anyhow::{ensure, Result};
 
 use super::db::{ExpiryMode, ListEffects, Live, Shared, Snapshot, Store};
+use super::notify::Sink;
 use super::rdb;
 
 /// The number of databases Redis has by default (its `databases` config).
@@ -334,6 +335,12 @@ impl Databases {
         self.db(a).swap_with(self.db(b));
         // One change, even swapping a database with itself, as in Redis.
         self.db(a).dirtied(1);
+    }
+
+    /// Send keyspace notifications to `sink`, which publishes those of the
+    /// classes turned on.
+    pub fn set_notify_sink(&self, sink: Sink) {
+        self.shared.notifier.set_sink(sink);
     }
 
     /// How many keys expired and were dropped, lazily or by the active

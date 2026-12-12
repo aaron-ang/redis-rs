@@ -7,7 +7,7 @@ use resp::Value;
 
 use crate::config::options::{lookup, settings, Set, Setting};
 use crate::config::{parse_save_rules, Config, SaveRule};
-use crate::data::string2ll;
+use crate::data::{string2ll, Classes, INVALID_CLASSES};
 use crate::network::{parse_output_limits, ClientClass, OutputLimit};
 use crate::pattern::string_match;
 use crate::types::quotable;
@@ -23,6 +23,7 @@ enum Checked {
     Enum(usize, fn(&Config, usize)),
     OutputLimits(Vec<(ClientClass, OutputLimit)>),
     SaveRules(Vec<SaveRule>, fn(&Config, Vec<SaveRule>)),
+    Classes(Classes, fn(&Config, Classes)),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -121,54 +122,7 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
         // As Redis names the setting itself here, not as it was given.
         let fail = |reason: String| set_failed(setting.names[0], &reason);
         let value = &pair[1];
-        checked.push(match setting.set {
-            Set::Integer { min, max, apply } => {
-                let n = std::str::from_utf8(value)
-                    .ok()
-                    .and_then(string2ll)
-                    .ok_or_else(|| {
-                        fail("argument couldn't be parsed into an integer".to_owned())
-                    })?;
-                Checked::Integer(within(n, min, max).map_err(fail)?, apply)
-            }
-            Set::Memory { min, max, apply } => {
-                let n = memtoull(value)
-                    .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
-                // As Redis reads the amount into a `long long`.
-                #[allow(clippy::cast_possible_wrap)]
-                let n = n as i64;
-                Checked::Integer(within(n, min, max).map_err(fail)?, apply)
-            }
-            Set::Bool(apply) => Checked::Bool(yes_no(value).map_err(fail)?, apply),
-            Set::Toggle(apply) => Checked::Toggle(yes_no(value).map_err(fail)?, apply),
-            Set::UnsignedMemory(apply) => {
-                let bytes = memtoull(value)
-                    .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
-                Checked::Unsigned(bytes, apply)
-            }
-            Set::Enum { values, apply } => {
-                let Some(i) = values
-                    .iter()
-                    .position(|name| value.eq_ignore_ascii_case(name.as_bytes()))
-                else {
-                    bail!(fail(format!(
-                        "argument(s) must be one of the following: {}",
-                        values.join(", ")
-                    )));
-                };
-                Checked::Enum(i, apply)
-            }
-            Set::OutputLimits => Checked::OutputLimits(
-                parse_output_limits(&split_at_spaces(value))
-                    .map_err(|reason| fail(reason.to_owned()))?,
-            ),
-            Set::SaveRules(apply) => {
-                let rules = parse_save_rules(&split_at_spaces(value))
-                    .ok_or_else(|| fail("Invalid save parameters".to_owned()))?;
-                Checked::SaveRules(rules, apply)
-            }
-            Set::Refused(_) => unreachable!("refused above"),
-        });
+        checked.push(check(setting, value, fail)?);
     }
     for (value, setting) in checked.iter().zip(&settings) {
         if let Checked::Toggle(on, apply) = *value {
@@ -186,6 +140,7 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
             Checked::OutputLimits(limits) => config.set_output_limits(&limits),
             Checked::SaveRules(rules, apply) => apply(config, rules),
             Checked::Toggle(..) => {}
+            Checked::Classes(classes, apply) => apply(config, classes),
         }
     }
     Ok(Value::String("OK".to_owned()))
@@ -211,6 +166,65 @@ fn yes_no(value: &[u8]) -> Result<bool, String> {
     } else {
         Err("argument must be 'yes' or 'no'".to_owned())
     }
+}
+
+/// `value` checked as `setting` takes it, or the error `fail` makes of
+/// Redis' reason it is refused.
+fn check(
+    setting: &Setting,
+    value: &[u8],
+    fail: impl Fn(String) -> anyhow::Error,
+) -> Result<Checked> {
+    Ok(match setting.set {
+        Set::Integer { min, max, apply } => {
+            let n = std::str::from_utf8(value)
+                .ok()
+                .and_then(string2ll)
+                .ok_or_else(|| fail("argument couldn't be parsed into an integer".to_owned()))?;
+            Checked::Integer(within(n, min, max).map_err(fail)?, apply)
+        }
+        Set::Memory { min, max, apply } => {
+            let n = memtoull(value)
+                .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
+            // As Redis reads the amount into a `long long`.
+            #[allow(clippy::cast_possible_wrap)]
+            let n = n as i64;
+            Checked::Integer(within(n, min, max).map_err(fail)?, apply)
+        }
+        Set::Bool(apply) => Checked::Bool(yes_no(value).map_err(fail)?, apply),
+        Set::Toggle(apply) => Checked::Toggle(yes_no(value).map_err(fail)?, apply),
+        Set::UnsignedMemory(apply) => {
+            let bytes = memtoull(value)
+                .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
+            Checked::Unsigned(bytes, apply)
+        }
+        Set::Enum { values, apply } => {
+            let Some(i) = values
+                .iter()
+                .position(|name| value.eq_ignore_ascii_case(name.as_bytes()))
+            else {
+                bail!(fail(format!(
+                    "argument(s) must be one of the following: {}",
+                    values.join(", ")
+                )));
+            };
+            Checked::Enum(i, apply)
+        }
+        Set::OutputLimits => Checked::OutputLimits(
+            parse_output_limits(&split_at_spaces(value))
+                .map_err(|reason| fail(reason.to_owned()))?,
+        ),
+        Set::SaveRules(apply) => {
+            let rules = parse_save_rules(&split_at_spaces(value))
+                .ok_or_else(|| fail("Invalid save parameters".to_owned()))?;
+            Checked::SaveRules(rules, apply)
+        }
+        Set::Classes(apply) => Checked::Classes(
+            Classes::parse(value).ok_or_else(|| fail(INVALID_CLASSES.to_owned()))?,
+            apply,
+        ),
+        Set::Refused(_) => unreachable!("refused above"),
+    })
 }
 
 /// `n`, if it is in `min..=max`, or Redis' reason it is not.
@@ -347,6 +361,7 @@ mod tests {
                         .to_owned(),
                 ],
                 Set::SaveRules(_) => vec![String::new(), "3600 1 300 100 60 10000".to_owned()],
+                Set::Classes(_) => vec!["KEA".to_owned(), String::new()],
                 Set::Refused(reason) => {
                     let before = shown(&config, name);
                     // A value it does not have, so a wrongly applied one shows.
@@ -374,6 +389,8 @@ mod tests {
                     ("hz", "0") => "1".to_owned(),
                     ("hz", _) => "500".to_owned(),
                     ("repl-backlog-size", "1") => "16384".to_owned(),
+                    // Shown as Redis' `keyspaceEventsFlagsToString` writes it.
+                    ("notify-keyspace-events", "KEA") => "AKE".to_owned(),
                     _ => value,
                 };
                 assert_eq!(shown(&config, name), pair(name, &value), "{name}");

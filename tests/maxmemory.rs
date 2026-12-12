@@ -573,6 +573,51 @@ async fn a_lowered_limit_is_evicted_down_to() {
     client.finish().await;
 }
 
+/// Each eviction publishes `evicted`, the `e` class of keyspace
+/// notifications, as Redis' `deleteEvictedKeyAndPropagate` does.
+#[tokio::test]
+async fn each_eviction_publishes_evicted() {
+    let (server, mut client) = start(&["--maxmemory-policy", "allkeys-random"]).await;
+    assert_eq!(
+        client
+            .call(&["CONFIG", "SET", "notify-keyspace-events", "Ee"])
+            .await,
+        ok()
+    );
+    let mut subscriber = Client::connect(server.port).await;
+    assert_eq!(
+        subscriber
+            .call(&["SUBSCRIBE", "__keyevent@0__:evicted"])
+            .await,
+        common::array(vec![
+            bulk("subscribe"),
+            bulk("__keyevent@0__:evicted"),
+            int(1)
+        ])
+    );
+    limit_to(&mut client, 1_000_000).await;
+    fill(&mut client, "k", 2000, None).await;
+    let evicted = info_u64(&mut client, "evicted_keys").await;
+    assert!(evicted > 0);
+    let mut keys = std::collections::HashSet::new();
+    for _ in 0..evicted {
+        let Value::Array(message) = subscriber.reply().await else {
+            panic!("not a message");
+        };
+        assert_eq!(message[1], bulk("__keyevent@0__:evicted"));
+        let Value::Bulk(key) = &message[2] else {
+            panic!("no key in {message:?}");
+        };
+        assert!(key.starts_with("k:"), "{key}");
+        assert!(keys.insert(key.clone()), "{key} evicted twice");
+    }
+    assert_eq!(
+        client.call(&["EXISTS", keys.iter().next().unwrap()]).await,
+        int(0)
+    );
+    client.finish().await;
+}
+
 /// No key is evicted while clients are paused, as Redis' eviction waits
 /// out a pause like any write: not before a command, nor from the cron.
 /// Once the pause ends, the cron evicts down to the limit.

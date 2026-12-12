@@ -16,7 +16,7 @@ use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use crate::config::{
     parse_save_rules, save_rules_text, AofOptions, Config, ProtectedAction, SaveRule,
 };
-use crate::data::{idmp, Databases, Policy};
+use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
     memtoull, parse_output_limits, AppendFsync, ClientClass, InputLimits, ReplicationHub,
 };
@@ -87,6 +87,9 @@ pub(crate) enum Set {
     /// `save`'s rules, as Redis' `setConfigSaveOption` reads them from
     /// the value split at each space.
     SaveRules(fn(&Config, Vec<SaveRule>)),
+    /// Keyspace notification classes, as `notify-keyspace-events` names
+    /// them (see [`Classes::parse`]).
+    Classes(fn(&Config, Classes)),
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
 }
@@ -905,6 +908,25 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["notify-keyspace-events"],
+        flag: Some(&Flag {
+            help: Some(
+                "The keyspace notifications to publish, as Redis' `notify-keyspace-events`: \
+                a class character for each, such as `KEA`",
+            ),
+            default: None,
+            parser: || {
+                StringValueParser::new()
+                    .try_map(|value| Classes::parse(value.as_bytes()).ok_or(INVALID_CLASSES))
+            },
+            apply: |config, classes| config.live.set_notify_keyspace_events(classes),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.notify_keyspace_events().to_string(),
+            set: Set::Classes(|config, classes| config.live.set_notify_keyspace_events(classes)),
+        }),
+    },
+    ConfigOption {
         names: &["latency-monitor-threshold"],
         flag: None,
         runtime: Some(Runtime {
@@ -1411,6 +1433,7 @@ mod tests {
             // Kept from 1 to 500, as Redis' `updateHZ` keeps it.
             ("hz", "1000", "500"),
             ("active-expire-effort", "4", "4"),
+            ("notify-keyspace-events", "KEA", "AKE"),
         ];
         let flags: Vec<&str> = OPTIONS
             .iter()

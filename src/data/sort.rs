@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 
 use super::db::{Store, Value};
 use super::list::{Element, ListRecord};
+use super::notify::Classes;
 use super::sorted_set::SortedSetRecord;
 use crate::types::RedisError;
 
@@ -17,7 +18,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
     pub fn sort_source(&self, key: &str) -> Result<Option<SortSource>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(None);
         };
         match &entry.value {
@@ -31,7 +32,7 @@ impl Store {
     /// holds another type, as `SORT` looks up a pattern's key.
     #[must_use]
     pub fn sort_lookup(&self, key: &str) -> Option<Arc<[u8]>> {
-        match &self.live(key)?.value {
+        match &self.read(key)?.value {
             Value::String(value) => Some(Arc::clone(value)),
             _ => None,
         }
@@ -46,14 +47,16 @@ impl Store {
         // As Redis' `setKey`, a key replaced counts as accessed by its
         // lookup and keeps its clock.
         let old = self.live(key).map(|entry| entry.lru());
-        self.restore(key, Value::List(Arc::new(list)), None, None, None);
+        let replaced = self.put_restored(key, Value::List(Arc::new(list)), None, None, None);
         if let Some(lru) = old {
             if let Some(entry) = self.entries.borrow().get(key) {
                 self.stamp_replacing(entry, || Some(lru));
             }
         }
+        self.notify_stored(key, replaced, "list");
+        self.notify(Classes::LIST, "sortstore", key);
         // A change for each element stored, as Redis counts, the first
-        // counted by `restore`.
+        // counted by `put_restored`.
         self.dirtied(stored.saturating_sub(1));
     }
 }

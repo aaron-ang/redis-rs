@@ -7,6 +7,7 @@ use crate::pattern::string_match;
 use crate::types::RedisError;
 
 use super::db::{Entry, ExpiryMode, Key, Store, Value};
+use super::notify::Classes;
 
 impl Entry {
     /// Whether this entry, at `key`, is a string Redis holds as `raw`: one
@@ -65,6 +66,9 @@ impl Store {
             dst.notify_stream_waiters(key);
         }
         self.dirtied(1);
+        dst.notify(Classes::NEW, "new", key);
+        self.notify(Classes::GENERIC, "move_from", key);
+        dst.notify(Classes::GENERIC, "move_to", key);
         true
     }
 
@@ -128,8 +132,15 @@ impl Store {
         };
         self.notify_watchers(from);
         entry.raw = entry.is_raw_string(from);
-        self.add_moved(to, entry);
+        let new = entry.value.type_name();
+        let old = self.add_moved(to, entry);
         self.dirtied(1);
+        self.notify(Classes::NEW, "new", to);
+        self.notify(Classes::GENERIC, "rename_from", from);
+        self.notify(Classes::GENERIC, "rename_to", to);
+        if let Some(old) = old {
+            self.notify_overwritten(to, old, new);
+        }
         Ok(true)
     }
 
@@ -139,15 +150,22 @@ impl Store {
     /// value until either is written, as every stored container is
     /// copy-on-write.
     pub fn copy(&self, from: &str, into: &Store, to: &str, replace: bool) -> bool {
-        let Some(mut entry) = self.live(from).map(|entry| entry.clone()) else {
+        // As Redis' `copyCommand`, which reads the source.
+        let Some(mut entry) = self.read(from).map(|entry| entry.clone()) else {
             return false;
         };
         if into.live(to).is_some() && !replace {
             return false;
         }
         entry.raw = entry.is_raw_string(from);
-        into.add_moved(to, entry);
+        let new = entry.value.type_name();
+        let old = into.add_moved(to, entry);
         self.dirtied(1);
+        into.notify(Classes::NEW, "new", to);
+        into.notify(Classes::GENERIC, "copy_to", to);
+        if let Some(old) = old {
+            into.notify_overwritten(to, old, new);
+        }
         true
     }
 
@@ -156,7 +174,8 @@ impl Store {
     /// blocked on the key for its type, and a stream with IDMP IIDs is
     /// tracked under its new name. Watchers of `key` count it modified.
     /// Its clock starts anew, as Redis' `initObjectLRUOrLFU` starts it.
-    fn add_moved(&self, key: &str, entry: Entry) {
+    /// Returns the type of the value it replaced, if any.
+    fn add_moved(&self, key: &str, entry: Entry) -> Option<&'static str> {
         self.stamp_new(&entry);
         let (list, stream, idmp) = match &entry.value {
             Value::List(_) => (true, false, false),
@@ -168,9 +187,11 @@ impl Store {
             _ => (false, false, false),
         };
         let old = self.entries.borrow_mut().insert(Key::from(key), entry);
-        if let Some(old) = old {
+        let replaced = old.map(|old| {
+            let replaced = old.value.type_name();
             self.free_value(old.value);
-        }
+            replaced
+        });
         self.notify_watchers(key);
         if idmp {
             self.idmp_keys.borrow_mut().insert(Key::from(key));
@@ -181,6 +202,7 @@ impl Store {
         if stream {
             self.notify_stream_waiters(key);
         }
+        replaced
     }
 
     /// `SCAN`: visit keys from `cursor`, as [`ShardMap::scan`] does, until
