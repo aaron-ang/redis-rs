@@ -7,6 +7,22 @@ Options:
           A Unix socket to accept clients on too, relative to `dir` unless absolute, as Redis' `unixsocket`; empty for none
       --unixsocketperm <UNIXSOCKETPERM>
           The Unix socket's permissions, in octal, as Redis' `unixsocketperm`: from 0, which leaves them as the umask makes them, to 777
+      --tls-port <TLS_PORT>
+          A port to accept TLS clients on, as Redis' `tls-port`: from 0, for none, to 65535
+      --tls-cert-file <TLS_CERT_FILE>
+          The server's TLS certificate chain, in PEM, as Redis' `tls-cert-file`
+      --tls-key-file <TLS_KEY_FILE>
+          The private key of its certificate, in PEM, as Redis' `tls-key-file`
+      --tls-ca-cert-file <TLS_CA_CERT_FILE>
+          The CA certificates, in PEM, that TLS clients' certificates are checked against, as Redis' `tls-ca-cert-file`
+      --tls-ca-cert-dir <TLS_CA_CERT_DIR>
+          A directory of more of them, as Redis' `tls-ca-cert-dir`
+      --tls-auth-clients <TLS_AUTH_CLIENTS>
+          Whether a TLS client must show a certificate the CA signed (yes), may (optional) or is not asked for one (no), as Redis' `tls-auth-clients`
+      --tls-protocols <TLS_PROTOCOLS>
+          The TLS versions to allow, as Redis' `tls-protocols`, such as "TLSv1.2 TLSv1.3"; empty for both
+      --tls-ciphersuites <TLS_CIPHERSUITES>
+          The TLS 1.3 cipher suites to allow, split at colons, as Redis' `tls-ciphersuites`; empty for every one
       --replicaof <REPLICAOF>
 
       --dir <DIR>

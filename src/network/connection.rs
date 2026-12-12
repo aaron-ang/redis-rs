@@ -152,6 +152,14 @@ pub struct Connection {
     unsent: Unsent,
 }
 
+impl Drop for Connection {
+    /// Send a TLS client `close_notify` before its socket closes, as
+    /// Redis' `connTLSClose` does.
+    fn drop(&mut self) {
+        self.stream.close_notify();
+    }
+}
+
 /// The output of a [`Connection`] the socket would not take yet.
 #[derive(Default)]
 struct Unsent {
@@ -319,7 +327,8 @@ pub struct Writer<'a> {
 }
 
 /// Write `unsent` as the socket takes it, keeping what it counts up to
-/// date. Cancel-safe: what was written is gone from `unsent`.
+/// date, then what a TLS stream holds of it. Cancel-safe: what was
+/// written is gone from `unsent`.
 async fn write_unsent(write: &mut (impl AsyncWrite + Unpin), unsent: &mut Unsent) -> Result<()> {
     while !unsent.is_empty() {
         let slices: SmallVec<[IoSlice<'_>; 64]> = unsent
@@ -335,6 +344,7 @@ async fn write_unsent(write: &mut (impl AsyncWrite + Unpin), unsent: &mut Unsent
         }
         unsent.advance(n);
     }
+    write.flush().await?;
     Ok(())
 }
 
@@ -470,7 +480,7 @@ impl Connection {
     /// writes the replies the socket did not take before, as Redis keeps
     /// writing to a client that is blocked or paused. Cancel-safe.
     pub async fn closed(&mut self) {
-        while !self.unsent.is_empty() && !self.read_ahead_full() {
+        while self.has_unsent() && !self.read_ahead_full() {
             let (mut read, mut write) = self.stream.split();
             let written = write_unsent(&mut write, &mut self.unsent);
             let failed = tokio::select! {
@@ -495,7 +505,7 @@ impl Connection {
     /// Returns an error if the connection closes or fails, or for malformed
     /// RESP (after the requests before it have been returned).
     pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
-        while !self.unsent.is_empty() {
+        while self.has_unsent() {
             self.input.output_pending = true;
             let (mut read, mut write) = self.stream.split();
             let written = write_unsent(&mut write, &mut self.unsent);
@@ -509,6 +519,12 @@ impl Connection {
         }
         self.input.output_pending = false;
         self.input.read_requests(&mut self.stream, out).await
+    }
+
+    /// Whether replies wait for the socket: in `unsent`, or encrypted and
+    /// held by a TLS stream, which only a write or flush sends.
+    fn has_unsent(&self) -> bool {
+        !self.unsent.is_empty() || self.stream.tls_pending()
     }
 
     /// Write the replies the socket did not take before, waiting as long
@@ -669,6 +685,7 @@ impl Connection {
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.flush_unsent().await?;
         self.stream.write_all(bytes).await?;
+        self.stream.flush().await?;
         Ok(())
     }
 
@@ -727,7 +744,12 @@ impl Input {
         // Reclaims consumed space at the front before growing, once the
         // previous batch's requests (which share that memory) are dropped.
         self.buffer.reserve(READ_BUFFER_SIZE);
-        let mut read = stream.read_buf(&mut self.buffer).await?;
+        let mut read = match stream.read_buf(&mut self.buffer).await {
+            // A TLS peer that closes without a `close_notify`, as most do,
+            // has closed as any other.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            read => read?,
+        };
         if read == 0 {
             bail!("Connection closed")
         }
@@ -1035,6 +1057,7 @@ impl Writer<'_> {
     /// Returns an error if the connection fails.
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.stream.write_all(bytes).await?;
+        self.stream.flush().await?;
         Ok(())
     }
 
@@ -1058,6 +1081,7 @@ impl Writer<'_> {
         if let Some(bytes) = reply.as_contiguous() {
             if bytes.len() <= PROTO_REPLY_CHUNK_BYTES {
                 self.stream.write_all(bytes).await?;
+                self.stream.flush().await?;
                 written(bytes.len());
                 return Ok(());
             }
@@ -1080,13 +1104,16 @@ impl Writer<'_> {
                 written(part);
             }
         }
+        self.stream.flush().await?;
         Ok(())
     }
 }
 
+/// Write `reply`, then flush what a TLS stream holds of it.
 async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<()> {
     if let Some(bytes) = reply.as_contiguous() {
         stream.write_all(bytes).await?;
+        stream.flush().await?;
         return Ok(());
     }
     let mut slices = reply.io_slices();
@@ -1098,6 +1125,7 @@ async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> R
         }
         IoSlice::advance_slices(&mut remaining, n);
     }
+    stream.flush().await?;
     Ok(())
 }
 
@@ -1134,6 +1162,120 @@ mod tests {
         unsent.advance(1);
         assert_eq!(counted(&unsent), 0);
         assert!(unsent.is_empty());
+    }
+
+    /// Make `stream`'s socket buffer small, so a test fills it quickly.
+    fn shrink(stream: &TcpStream, option: libc::c_int) {
+        use std::os::fd::AsRawFd;
+        let size: libc::c_int = 4096;
+        // SAFETY: a valid socket, and an option of the size given.
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::from_ref(&size).cast(),
+                libc::socklen_t::try_from(std::mem::size_of_val(&size)).unwrap(),
+            )
+        };
+        assert_eq!(set, 0);
+    }
+
+    /// A TLS connection, its socket's buffers small, and the TLS client
+    /// to it.
+    async fn tls_pair() -> (Connection, tokio_rustls::client::TlsStream<TcpStream>) {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        shrink(&stream, libc::SO_SNDBUF);
+        shrink(&peer, libc::SO_RCVBUF);
+        let accept = tokio_rustls::TlsAcceptor::from(Arc::new(server)).accept(stream.into());
+        let connect = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("localhost").unwrap(), peer);
+        let (stream, peer) = tokio::join!(accept, connect);
+        let stream = tokio_rustls::TlsStream::from(stream.unwrap());
+        (Connection::new(stream), peer.unwrap())
+    }
+
+    /// Replies a TLS stream encrypted and holds, as the socket took none
+    /// of them, are written while the connection reads, as those in
+    /// `unsent` are: the client waits for them before it sends more.
+    #[tokio::test]
+    async fn replies_a_tls_stream_holds_are_written_while_it_reads() {
+        use tokio::io::AsyncReadExt;
+        let (mut conn, mut peer) = tls_pair().await;
+        let reply = Bytes::from(vec![b'x'; 1024]);
+        let mut written = 0;
+        // Until the socket is full and the last reply is held whole.
+        while !(conn.unsent.is_empty() && conn.stream.tls_pending()) {
+            assert!(conn.unsent.is_empty(), "the socket took part of a reply");
+            conn.write_now(std::slice::from_ref(&reply)).unwrap();
+            written += reply.len();
+        }
+        let read = async {
+            let mut got = vec![0; written];
+            peer.read_exact(&mut got).await.unwrap();
+            peer.write_all(PING).await.unwrap();
+            peer.flush().await.unwrap();
+        };
+        let mut out = Vec::new();
+        let ((), requests) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(read, conn.read_requests(&mut out))
+        })
+        .await
+        .expect("the held replies were never written");
+        requests.unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    /// A write through the writing end, as an I/O thread writes, is done
+    /// only once the TLS stream holds none of it.
+    #[tokio::test]
+    async fn a_write_flushes_what_the_tls_stream_holds() {
+        use tokio::io::AsyncReadExt;
+        let (mut conn, mut peer) = tls_pair().await;
+        let reply = Bytes::from(vec![b'x'; 1024]);
+        let mut written = 0;
+        while !conn.stream.tls_pending() {
+            conn.write_now(std::slice::from_ref(&reply)).unwrap();
+            written += reply.len();
+        }
+        assert!(conn.unsent.is_empty());
+        let mut got = vec![0; written + 1];
+        let (_, mut writer) = conn.split();
+        let (written, read) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(writer.write_all(b"y"), peer.read_exact(&mut got))
+        })
+        .await
+        .expect("the held bytes were never written");
+        written.unwrap();
+        read.unwrap();
     }
 
     /// Parse the next request of a client that has not authenticated, and

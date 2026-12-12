@@ -21,7 +21,7 @@ use crate::config::{
 use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
     memory_or_percent, memory_or_percent_text, memtoull, parse_output_limits, AppendFsync,
-    ClientClass, InputLimits, ReplicationHub, ShutdownFlags,
+    AuthClients, ClientClass, InputLimits, ReplicationHub, ShutdownFlags, TlsField,
 };
 
 /// One option.
@@ -111,6 +111,11 @@ pub(crate) enum Set {
     /// The flags of a signal's shutdown, as [`ShutdownFlags::parse`]
     /// reads them from the value split at each space.
     ShutdownFlags(fn(&Config, ShutdownFlags)),
+    /// A `tls-*` setting, stored with no I/O: see
+    /// [`Tls::store`](crate::network::Tls::store). Each but
+    /// `tls-auth-clients` is wrapped in [`Set::Applied`], whose apply
+    /// builds the context again or binds the listener again.
+    Tls(TlsField),
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
 }
@@ -487,6 +492,167 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: Some(Runtime {
             get: |config| format!("{:o}", config.unixsocketperm),
             set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["tls-port"],
+        flag: Some(&Flag {
+            help: Some(
+                "A port to accept TLS clients on, as Redis' `tls-port`: from 0, for none, \
+                to 65535",
+            ),
+            default: None,
+            parser: || value_parser!(u16),
+            apply: |config, port| config.tls.settings_mut().port = port,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.tls.settings().port.to_string(),
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::Port),
+                apply: |config| config.tls.apply_port(),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-cert-file"],
+        flag: Some(&Flag {
+            help: Some("The server's TLS certificate chain, in PEM, as Redis' `tls-cert-file`"),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, value| config.tls.settings_mut().cert_file = non_empty(value),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.tls.settings().cert_file.clone().unwrap_or_default(),
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::CertFile),
+                apply: |config| config.tls.apply_context(),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-key-file"],
+        flag: Some(&Flag {
+            help: Some("The private key of its certificate, in PEM, as Redis' `tls-key-file`"),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, value| config.tls.settings_mut().key_file = non_empty(value),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.tls.settings().key_file.clone().unwrap_or_default(),
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::KeyFile),
+                apply: |config| config.tls.apply_context(),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-ca-cert-file"],
+        flag: Some(&Flag {
+            help: Some(
+                "The CA certificates, in PEM, that TLS clients' certificates are checked \
+                against, as Redis' `tls-ca-cert-file`",
+            ),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, value| config.tls.settings_mut().ca_cert_file = non_empty(value),
+        }),
+        runtime: Some(Runtime {
+            get: |config| {
+                config
+                    .tls
+                    .settings()
+                    .ca_cert_file
+                    .clone()
+                    .unwrap_or_default()
+            },
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::CaCertFile),
+                apply: |config| config.tls.apply_context(),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-ca-cert-dir"],
+        flag: Some(&Flag {
+            help: Some("A directory of more of them, as Redis' `tls-ca-cert-dir`"),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, value| config.tls.settings_mut().ca_cert_dir = non_empty(value),
+        }),
+        runtime: Some(Runtime {
+            get: |config| {
+                config
+                    .tls
+                    .settings()
+                    .ca_cert_dir
+                    .clone()
+                    .unwrap_or_default()
+            },
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::CaCertDir),
+                apply: |config| config.tls.apply_context(),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-auth-clients"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether a TLS client must show a certificate the CA signed (yes), may \
+                (optional) or is not asked for one (no), as Redis' `tls-auth-clients`",
+            ),
+            default: None,
+            parser: || parse_auth_clients,
+            apply: |config, auth| config.tls.settings_mut().auth_clients = auth,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.tls.settings().auth_clients.name().to_owned(),
+            set: Set::Tls(TlsField::AuthClients),
+        }),
+    },
+    ConfigOption {
+        names: &["tls-protocols"],
+        flag: Some(&Flag {
+            help: Some(
+                "The TLS versions to allow, as Redis' `tls-protocols`, such as \
+                \"TLSv1.2 TLSv1.3\"; empty for both",
+            ),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, value| config.tls.settings_mut().protocols = non_empty(value),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.tls.settings().protocols.clone().unwrap_or_default(),
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::Protocols),
+                apply: |config| config.tls.apply_list(TlsField::Protocols),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-ciphersuites"],
+        flag: Some(&Flag {
+            help: Some(
+                "The TLS 1.3 cipher suites to allow, split at colons, as Redis' \
+                `tls-ciphersuites`; empty for every one",
+            ),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, value| config.tls.settings_mut().ciphersuites = non_empty(value),
+        }),
+        runtime: Some(Runtime {
+            get: |config| {
+                config
+                    .tls
+                    .settings()
+                    .ciphersuites
+                    .clone()
+                    .unwrap_or_default()
+            },
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::Ciphersuites),
+                apply: |config| config.tls.apply_list(TlsField::Ciphersuites),
+            },
         }),
     },
     ConfigOption {
@@ -1492,6 +1658,20 @@ impl Config {
     }
 }
 
+/// An empty file name or list as none, as Redis keeps its `tls-*` ones.
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// `tls-auth-clients`' mode, in any case.
+fn parse_auth_clients(s: &str) -> Result<AuthClients, String> {
+    AuthClients::NAMES
+        .iter()
+        .position(|name| s.eq_ignore_ascii_case(name))
+        .map(AuthClients::from_index)
+        .ok_or_else(|| format!("expected one of {}", AuthClients::NAMES.join(", ")))
+}
+
 /// `yes` or `no`, in any case, as Redis reads a boolean option.
 fn parse_yes_no(s: &str) -> Result<bool, String> {
     match s.to_ascii_lowercase().as_str() {
@@ -1897,6 +2077,18 @@ mod tests {
             ("port", "7000", ""),
             ("unixsocket", "/tmp/redis.sock", "/tmp/redis.sock"),
             ("unixsocketperm", "0770", "770"),
+            ("tls-port", "6380", "6380"),
+            ("tls-cert-file", "server.crt", "server.crt"),
+            ("tls-key-file", "server.key", "server.key"),
+            ("tls-ca-cert-file", "ca.crt", "ca.crt"),
+            ("tls-ca-cert-dir", "certs", "certs"),
+            ("tls-auth-clients", "OPTIONAL", "optional"),
+            ("tls-protocols", "TLSv1.3", "TLSv1.3"),
+            (
+                "tls-ciphersuites",
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_AES_128_GCM_SHA256",
+            ),
             ("replicaof", "127.0.0.1 7001", ""),
             ("dir", "/var/data", "/var/data"),
             ("dbfilename", "x.rdb", "x.rdb"),

@@ -17,5 +17,6 @@ pub use data::{Databases, ExpiryMode, Store, XReadLimits, DEFAULT_DATABASES};
 pub use network::replication_decide;
 pub use network::{
     command_runtime, serve, shut_down_on_signals, start_following, AofReplayer, AofSink, AofWriter,
-    AppendFsync, InputLimits, PubSub, ReplicaType, ReplicationHub, Request, Role, Server,
+    AppendFsync, AuthClients, InputLimits, PubSub, ReplicaType, ReplicationHub, Request, Role,
+    Server,
 };
