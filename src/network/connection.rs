@@ -257,6 +257,8 @@ struct Input {
     skipped: usize,
     /// Set to [`clock`] whenever bytes arrive, once tracked.
     heard: Option<Arc<AtomicU64>>,
+    /// Counts the bytes that arrive, once counted.
+    read_count: Option<Arc<AtomicU64>>,
     /// See [`InputLimits::query_buffer`].
     query_buffer: usize,
     /// Where `proto-max-bulk-len` is read before each parse, for a
@@ -376,6 +378,7 @@ impl Connection {
                 parser,
                 skipped: 0,
                 heard: None,
+                read_count: None,
                 query_buffer: limits.query_buffer,
                 live: None,
                 state,
@@ -451,6 +454,12 @@ impl Connection {
     /// batch, for [`set_waiting`](Self::set_waiting) to count.
     pub fn set_unrun(&mut self, unrun: usize) {
         self.input.unrun = unrun;
+    }
+
+    /// The bytes read and not yet returned by `read_requests`.
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.input.buffer.len() + self.input.skipped
     }
 
     /// Complete once the peer closes the connection or it fails, keeping
@@ -672,6 +681,9 @@ impl Input {
         let mut read = stream.read_buf(&mut self.buffer).await?;
         if read == 0 {
             bail!("Connection closed")
+        }
+        if let Some(count) = &self.read_count {
+            count.fetch_add(read as u64, Ordering::Relaxed);
         }
         if !self.state.authenticated() {
             while read > 0 {
@@ -961,6 +973,11 @@ impl Reader<'_> {
     /// ones that make no request, such as a keepalive newline.
     pub fn track_reads(&mut self, heard: Arc<AtomicU64>) {
         self.input.heard = Some(heard);
+    }
+
+    /// From now on, add to `count` the bytes that arrive.
+    pub fn count_reads(&mut self, count: Arc<AtomicU64>) {
+        self.input.read_count = Some(count);
     }
 }
 

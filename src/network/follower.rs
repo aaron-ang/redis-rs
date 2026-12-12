@@ -1,11 +1,13 @@
 use std::cell::Cell;
 use std::future::Future;
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use resp::Value;
 use tokio::{net::TcpStream, time};
 
@@ -16,6 +18,7 @@ use crate::types::Command;
 use super::aof::{AofWriter, AppendFsync};
 use super::args::check_arity;
 use super::block::Block;
+use super::clients::{Blocked, Client, Peer};
 use super::connection::Connection;
 use super::failover;
 use super::io_threads::clock;
@@ -70,6 +73,11 @@ pub struct Follower {
     /// the furthest offset this replica may acknowledge. `None` once
     /// every byte appended is written (see `flush_aof`).
     unwritten_from: Cell<Option<usize>>,
+    /// The client the synced link runs as, while it is open.
+    client: Option<Rc<Client>>,
+    /// Whether the last link synced, and its AOF restart, if any, did not
+    /// fail, so that once it is lost the next is tried at once.
+    synced: bool,
     /// For a `FAILOVER` to end once the leader replies to `PSYNC`.
     config: Config,
 }
@@ -125,13 +133,18 @@ impl Follower {
             transaction: None,
             exec_log: None,
             unwritten_from: Cell::new(owed.then_some(0)),
+            client: None,
+            synced: false,
             config: config.clone(),
         }
     }
 
     /// Replicate the leader until the task is cancelled, as `REPLICAOF`
-    /// does. Whenever the link fails or closes, connect again a second
-    /// later and resync, as a Redis replica does. Clients keep reading the
+    /// does. Whenever the link fails or closes, connect again and resync,
+    /// as a Redis replica does: at once if the link had synced, as Redis'
+    /// `replicationHandleMasterDisconnection` reconnects, so the leader's
+    /// backlog is less likely to have moved on, and otherwise a second
+    /// later, as its replication cron retries. Clients keep reading the
     /// store meanwhile.
     pub(super) async fn run(mut self) {
         let _link_down = LinkDownOnDrop(Rc::clone(&self.link));
@@ -145,7 +158,9 @@ impl Follower {
             }
             self.link.up.set(false);
             self.link.state.set(LinkState::Connect);
-            time::sleep(RECONNECT_DELAY).await;
+            if !std::mem::take(&mut self.synced) {
+                time::sleep(RECONNECT_DELAY).await;
+            }
         }
     }
 
@@ -190,6 +205,15 @@ impl Follower {
             .peer_addr()
             .context("Reading the leader's address")?
             .to_string();
+        // How `CLIENT LIST` shows the link once it syncs.
+        let peer = Peer {
+            addr: self.leader_peer.clone(),
+            laddr: stream
+                .local_addr()
+                .context("Reading the link's own address")?
+                .to_string(),
+            fd: stream.as_raw_fd(),
+        };
         let mut leader = Connection::new(stream);
         self.link.state.set(LinkState::Handshake);
         // Any byte is progress, even the newlines a Redis leader sends
@@ -204,6 +228,7 @@ impl Follower {
             }
         };
         let mut restart = None;
+        let continued = resynced.is_none();
         if let Some(replid) = resynced {
             // A rewrite that began before the snapshot came is cancelled,
             // as Redis' `restartAOFAfterSYNC` kills its rewrite child, and
@@ -232,7 +257,20 @@ impl Follower {
         // replicas may sync from it meanwhile.
         self.link.up.set(true);
         self.link.state.set(LinkState::Connected);
+        self.synced = true;
+        // From here the link runs as a client, as Redis' master client,
+        // created once the sync is done. What it has read past the sync
+        // is buffered, so it has read up to the end of that.
+        leader.split().0.count_reads(Arc::clone(&self.link.read));
+        let read = self.received() + leader.buffered();
+        let client =
+            self.link
+                .open_client(peer, continued, u64::try_from(read).unwrap_or(u64::MAX));
+        client.set_db(self.hub.stream_db());
+        self.client = Some(client);
         let result = self.stream(&mut leader, &mut restart).await;
+        self.client = None;
+        self.link.close_client();
         if let Some((replid, files)) = restart {
             // The link is gone, though the restart may take a while yet.
             self.link.up.set(false);
@@ -263,12 +301,15 @@ impl Follower {
         self.link.heard.store(clock(), Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
+        let client = Rc::clone(self.client.as_ref().expect("the link's client is open"));
         loop {
             tokio::select! {
                 // What arrived is read before the deadline is checked, as
                 // Redis reads before its cron runs. The ACK comes first, so
                 // a busy stream cannot hold it off.
                 biased;
+                // As Redis frees its master client at `CLIENT KILL`.
+                () = client.killed() => bail!("The link was killed by CLIENT KILL"),
                 _ = ack.tick() => self.ack(leader).await?,
                 written = restarted(restart) => {
                     if let Some((replid, _)) = restart.take() {
@@ -277,9 +318,21 @@ impl Follower {
                 }
                 read = leader.read_requests(&mut requests) => {
                     let consumed = read?;
+                    client.batch_read(requests.len(), consumed);
                     let start = self.received();
                     let mut result = Ok(());
                     for request in &requests {
+                        // As the request is in Redis' master client's
+                        // query buffer, with those after it, while it waits
+                        // and runs.
+                        let argv_mem = request.name().len()
+                            + request.args().iter().map(Bytes::len).sum::<usize>();
+                        let known = server::extract_command(request).ok();
+                        client.start_command(
+                            server::full_name(known, request.args()),
+                            argv_mem,
+                            consumed - request.offset(),
+                        );
                         // As Redis postpones its master client like any
                         // other: what the leader sent after waits too, and
                         // nothing of it is applied, passed on or
@@ -297,10 +350,18 @@ impl Follower {
                         // resync after a failure later in the batch asks
                         // for the rest, and applies none of it twice.
                         result = self.process_request(leader, request).await;
+                        client.end_command(0);
+                        client.set_db(self.hub.stream_db());
+                        client.set_multi(
+                            self.transaction
+                                .as_ref()
+                                .map(|t| (t.queued.len(), t.bytes.len())),
+                        );
                         if result.is_err() {
                             break;
                         }
                     }
+                    client.end_batch();
                     // Even if the link fails, the writes applied are logged.
                     self.flush_aof();
                     result?;
@@ -352,6 +413,7 @@ impl Follower {
             if matches!(command, Ok(Command::Exec)) {
                 self.feed_monitors(Command::Exec, request);
             }
+            // Not counted as run, as Redis' `call` does not run it.
             match (&command, &mut self.transaction) {
                 // As Redis' `execCommandAbort`: the block ends, unapplied.
                 (Ok(Command::Exec), Some(_)) => {
@@ -377,7 +439,10 @@ impl Follower {
             // a block it is answered at once, where Redis would queue it
             // and answer at `EXEC`. The offset is the same either way, and
             // leaders send none inside a block.
-            (Ok(Command::ReplConf), _) => self.ack(leader).await?,
+            (Ok(Command::ReplConf), _) => {
+                self.ack(leader).await?;
+                self.count_commands(1);
+            }
             (Ok(Command::Multi), None) => {
                 self.transaction = Some(Transaction::default());
                 runs = Some(Command::Multi);
@@ -389,7 +454,7 @@ impl Follower {
                     self.exec(&transaction, &name);
                     self.dbs.end_leader_command()
                 };
-                self.feed_monitors(command, request);
+                self.ran(command, request);
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
                 self.serve_woken_readers(woke).await;
@@ -425,7 +490,7 @@ impl Follower {
             }
         }
         if let Some(command) = runs {
-            self.feed_monitors(command, request);
+            self.ran(command, request);
         }
         // Without yielding since the command was applied, so a snapshot
         // taken for a replica of this one holds exactly the stream up to the
@@ -493,14 +558,18 @@ impl Follower {
     ) -> Result<()> {
         let clients = Rc::clone(&self.config.clients);
         let hub = Rc::clone(&self.hub);
+        let client = Rc::clone(self.client.as_ref().expect("the link's client is open"));
         // Read on past the read-ahead limit, as the link has no query
         // buffer limit, as Redis exempts its master client.
         leader.set_waiting(true);
+        // As `CLIENT LIST` shows Redis' master client while it is paused.
+        client.set_blocked(Some(Blocked::Paused));
         let waited = async {
             loop {
                 tokio::select! {
                     biased;
                     () = clients.until_released(may_replicate) => return Ok(()),
+                    () = client.killed() => bail!("The link was killed by CLIENT KILL"),
                     _ = ack.tick() => self.ack(leader).await?,
                     written = restarted(restart) => {
                         if let Some((replid, _)) = restart.take() {
@@ -516,6 +585,7 @@ impl Follower {
         }
         .await;
         leader.set_waiting(false);
+        client.set_blocked(None);
         waited
     }
 
@@ -566,7 +636,7 @@ impl Follower {
                     let name = String::from_utf8_lossy(request.name());
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
-                self.feed_monitors(command, request);
+                self.ran(command, request);
             }
         }
         if let (Some(block), Some(aof)) = (self.exec_log.take(), self.aof()) {
@@ -604,6 +674,21 @@ impl Follower {
             command,
             request,
         );
+    }
+
+    /// `request`, a `command` from the leader, ran: monitors see it, and
+    /// the link's client counts it, as Redis' `call` does.
+    fn ran(&self, command: Command, request: &Request) {
+        self.feed_monitors(command, request);
+        self.count_commands(1);
+    }
+
+    /// Count `n` commands run by the link's client, for its `tot-cmds` and
+    /// `INFO`'s `total_commands_processed`.
+    fn count_commands(&self, n: usize) {
+        if let Some(client) = &self.client {
+            client.count_commands(n);
+        }
     }
 
     fn apply(&mut self, command: Command, request: &Request) -> Result<()> {
@@ -779,6 +864,12 @@ impl Follower {
     /// the old dataset must be restarted by another full resync, never
     /// extended by a partial one. A failure drops the link, as above.
     fn finish_aof_restart(&mut self, replid: String, written: Result<()>) -> Result<()> {
+        if written.is_err() {
+            // The next full resync waits the usual second, so a lasting
+            // fault, such as a full disk, does not pull snapshot after
+            // snapshot.
+            self.synced = false;
+        }
         written.context("Cannot start the AOF from the leader's snapshot")?;
         self.role.set_psync_replid(Some(replid));
         Ok(())
@@ -950,6 +1041,7 @@ impl Drop for LinkDownOnDrop {
     fn drop(&mut self) {
         self.0.up.set(false);
         self.0.state.set(LinkState::Connect);
+        self.0.close_client();
     }
 }
 

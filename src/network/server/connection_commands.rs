@@ -271,8 +271,7 @@ impl Server {
                 if !known {
                     bail!("ERR No such user '{}'", error_text(value))
                 }
-                // Every client here is the default user, as `ACL WHOAMI` says.
-                filter.no_user = &**value != b"default";
+                filter.user = Some(value);
             } else if is_option(option, b"skipme") {
                 filter.skipme = if is_option(value, b"yes") {
                     true
@@ -718,7 +717,10 @@ pub(super) fn allowed_when_subscribed(command: Command) -> bool {
 
 /// The command's full name as Redis' `lastcmd` holds it, such as
 /// `client|list`, or `None` for a command or subcommand Redis lacks.
-pub(super) fn full_name(command: Option<Command>, args: &[Bytes]) -> Option<&'static str> {
+pub(in crate::network) fn full_name(
+    command: Option<Command>,
+    args: &[Bytes],
+) -> Option<&'static str> {
     let command = command?;
     match args.first() {
         Some(sub) if command.has_subcommands() => command.subcommand(sub).map(|s| s.name),
@@ -758,8 +760,10 @@ struct KillFilter<'a> {
     kind: Option<ClientType>,
     id: Option<u64>,
     max_age: Option<u64>,
-    /// `USER` names a user no client is authenticated as.
-    no_user: bool,
+    /// The user `USER` names. Every client here is the default user, as
+    /// `ACL WHOAMI` says, but for a replica's leader link, which runs as
+    /// none, as Redis' master client.
+    user: Option<&'a [u8]>,
     skipme: bool,
 }
 
@@ -772,7 +776,9 @@ impl KillFilter<'_> {
                 .is_none_or(|laddr| laddr == peer.laddr.as_bytes())
             && self.kind.is_none_or(|kind| kind == client.client_type())
             && self.id.is_none_or(|id| id == client.id)
-            && !self.no_user
+            && self
+                .user
+                .is_none_or(|user| user == b"default" && !client.has(flag::MASTER))
             && self.max_age.is_none_or(|age| client.age_secs() >= age)
     }
 }

@@ -679,3 +679,46 @@ async fn bgsave_waits_for_a_running_rewrite() {
     wait_for_info(&mut conn, "rdb_bgsave_in_progress", "0").await;
     assert!(dir.path().join("dump.rdb").exists());
 }
+
+/// A replica's link killed while the AOF restart after its full resync
+/// runs waits for the restart, which lets the next link continue the
+/// stream, so it takes up the same master client, at once, rather than
+/// pull another snapshot.
+#[tokio::test]
+// The lock is what holds up the restart, on another thread.
+#[allow(clippy::await_holding_lock)]
+async fn a_master_client_killed_during_the_aof_restart_continues_once_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    assert_eq!(leader.call(&["SET", "k", "1"]).await, simple("OK"));
+    let hold = Arc::new(Mutex::new(()));
+    let restart_held = hold.lock().unwrap();
+    let port = common::start_replica_with_aof_restart_held(
+        leader_port,
+        dir.path().to_owned(),
+        Arc::clone(&hold),
+    );
+    let mut replica = Client::connect(port).await;
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    let Value::Bulk(line) = replica.call(&["CLIENT", "LIST", "TYPE", "MASTER"]).await else {
+        panic!("CLIENT LIST is not a bulk string");
+    };
+    let id = line.split(' ').next().unwrap().to_owned();
+    assert!(id.starts_with("id="), "{line}");
+    assert_eq!(
+        replica.call(&["CLIENT", "KILL", "TYPE", "MASTER"]).await,
+        int(1)
+    );
+    wait_for_info(&mut replica, "master_link_status", "down").await;
+    let released = std::time::Instant::now();
+    drop(restart_held);
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    // Sooner than the second a failed attempt waits.
+    assert!(released.elapsed() < Duration::from_millis(900));
+    let Value::Bulk(line) = replica.call(&["CLIENT", "LIST", "TYPE", "MASTER"]).await else {
+        panic!("CLIENT LIST is not a bulk string");
+    };
+    assert!(line.starts_with(&format!("{id} ")), "{line}");
+    assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
+}

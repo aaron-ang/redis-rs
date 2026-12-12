@@ -15,7 +15,8 @@ use crate::data::{Databases, ExpiryMode};
 /// The Redis release whose replies this server gives, as `HELLO` reports.
 pub const REDIS_VERSION: &str = "8.12.0";
 
-/// Where a client connected from and to, fixed when it is accepted.
+/// Where a client connected from and to, fixed when it is accepted, or,
+/// for a replica's leader, each time the link connects.
 #[derive(Debug, Clone, Default)]
 pub struct Peer {
     /// The client's address, as `ip:port`, or `[ip]:port` for IPv6.
@@ -100,6 +101,8 @@ pub mod flag {
     /// In `MONITOR` mode, which Redis also marks as a replica, but shows
     /// as `O`, and counts as a normal client.
     pub const MONITOR: u32 = 1 << 6;
+    /// A replica's link to its leader, as Redis' `CLIENT_MASTER`.
+    pub const MASTER: u32 = 1 << 7;
 }
 
 /// What a client's buffers hold, in bytes, as `CLIENT LIST` shows it.
@@ -141,7 +144,7 @@ pub struct Tracking {
 /// One connected client, shared by its connection's task and the registry.
 pub struct Client {
     pub id: u64,
-    peer: Peer,
+    peer: RefCell<Peer>,
     /// The I/O thread that reads the client, or 0 for the command thread.
     io_thread: usize,
     created: Instant,
@@ -197,14 +200,27 @@ pub struct Client {
 
 impl Client {
     #[must_use]
-    pub fn peer(&self) -> &Peer {
-        &self.peer
+    pub fn peer(&self) -> std::cell::Ref<'_, Peer> {
+        self.peer.borrow()
     }
 
-    /// The type `CLIENT LIST TYPE` matches.
+    /// Take up a replica's leader link again, over the connection at
+    /// `peer`, as Redis' `replicationResurrectCachedMaster` takes up its
+    /// cached master: the same client, with its ID, age and counters, no
+    /// longer killed.
+    pub fn relink(&self, peer: Peer) {
+        *self.peer.borrow_mut() = peer;
+        self.killed.set(false);
+        self.touch();
+    }
+
+    /// The type `CLIENT LIST TYPE` matches, as Redis' `getClientType`,
+    /// which tells the leader's link first.
     #[must_use]
     pub fn client_type(&self) -> ClientType {
-        if self.has(flag::REPLICA) {
+        if self.has(flag::MASTER) {
+            ClientType::Master
+        } else if self.has(flag::REPLICA) {
             ClientType::Replica
         } else if self.has(flag::PUBSUB) {
             ClientType::PubSub
@@ -507,6 +523,7 @@ impl Client {
         for (on, c) in [
             (flags & flag::MONITOR != 0, 'O'),
             (flags & flag::REPLICA != 0, 'S'),
+            (flags & flag::MASTER != 0, 'M'),
             (flags & flag::PUBSUB != 0, 'P'),
             (flags & flag::MULTI != 0, 'x'),
             (self.blocked.get().is_some(), 'b'),
@@ -541,6 +558,14 @@ impl Client {
         let events = if omem > 0 { "rw" } else { "r" };
         let redir = if tracking.on { tracking.redirect } else { -1 };
         let idle = self.last_interaction.get().elapsed().as_secs();
+        // The leader's link runs as no user, as Redis' master client,
+        // whose user is `NULL`.
+        let user = if flags & flag::MASTER != 0 {
+            "(superuser)"
+        } else {
+            "default"
+        };
+        let peer = self.peer.borrow();
         let mut line = String::with_capacity(400);
         let _ = write!(
             line,
@@ -548,14 +573,14 @@ impl Client {
              sub={} psub=0 ssub=0 multi={multi} watch={} qbuf={qbuf} qbuf-free={qbuf_free} \
              argv-mem={argv_mem} multi-mem={multi_mem} rbs={REPLY_BUFFER_SIZE} \
              rbp={REPLY_BUFFER_SIZE} obl=0 oll=0 omem={omem} omem-shared=0 \
-             omem-unshared={omem} tot-mem={tot_mem} events={events} cmd={} user=default \
+             omem-unshared={omem} tot-mem={tot_mem} events={events} cmd={} user={user} \
              redir={redir} resp=2 lib-name={} lib-ver={} io-thread={} tot-net-in={} \
              tot-net-out={} tot-cmds={} read-events={} avg-pipeline-len-sum={} \
              avg-pipeline-len-cnt={}",
             self.id,
-            self.peer.addr,
-            self.peer.laddr,
-            self.peer.fd,
+            peer.addr,
+            peer.laddr,
+            peer.fd,
             self.name.borrow().as_deref().unwrap_or(""),
             self.age_secs(),
             self.db.get(),
@@ -683,8 +708,11 @@ struct Pause {
 /// The connected clients and the client pause.
 #[derive(Default)]
 pub struct Clients {
-    /// The ID of the last client, which is also how many have connected.
+    /// The ID of the last client.
     last_id: Cell<u64>,
+    /// The IDs given to a replica's links to its leader, which are not
+    /// connections it accepted.
+    link_ids: Cell<u64>,
     /// The commands run, counted as each client's `tot-cmds` is, by every
     /// client, gone or not.
     commands: Rc<Cell<u64>>,
@@ -713,12 +741,47 @@ impl Clients {
         io_thread: usize,
         unwritten: Box<dyn Fn() -> usize>,
     ) -> Rc<Client> {
+        let client = self.new_client(peer, io_thread, unwritten);
+        self.link(&client);
+        client
+    }
+
+    /// Add a replica's link to its leader, which runs on the command
+    /// thread and is sent no replies, as Redis' master client: it takes the
+    /// next ID, but is not a connection accepted.
+    pub fn register_master(&self, peer: Peer) -> Rc<Client> {
+        let client = self.new_master(peer);
+        self.link(&client);
+        client
+    }
+
+    /// A leader link's client, not listed until [`link`](Self::link)ed,
+    /// as Redis' `replicationCacheMasterUsingMyself` makes one for a leader
+    /// made a replica, for the link to its leader to take up.
+    pub fn new_master(&self, peer: Peer) -> Rc<Client> {
+        let client = self.new_client(peer, 0, Box::new(|| 0));
+        client.set_flag(flag::MASTER, true);
+        self.link_ids.set(self.link_ids.get() + 1);
+        client
+    }
+
+    /// List `client` again, as a leader's link taken up again is.
+    pub fn link(&self, client: &Rc<Client>) {
+        self.by_id.borrow_mut().insert(client.id, Rc::clone(client));
+    }
+
+    fn new_client(
+        &self,
+        peer: Peer,
+        io_thread: usize,
+        unwritten: Box<dyn Fn() -> usize>,
+    ) -> Rc<Client> {
         let id = self.last_id.get() + 1;
         self.last_id.set(id);
         let now = Instant::now();
-        let client = Rc::new(Client {
+        Rc::new(Client {
             id,
-            peer,
+            peer: RefCell::new(peer),
             io_thread,
             created: now,
             last_interaction: Cell::new(now),
@@ -753,9 +816,7 @@ impl Clients {
             unblock: Cell::new(None),
             unblock_notify: Notify::new(),
             ready_check: RefCell::new(None),
-        });
-        self.by_id.borrow_mut().insert(id, Rc::clone(&client));
-        client
+        })
     }
 
     /// Remove a client that closed or was killed. Removing one already
@@ -784,12 +845,11 @@ impl Clients {
     /// `total_connections_received`.
     #[must_use]
     pub fn connections(&self) -> u64 {
-        self.last_id.get()
+        self.last_id.get() - self.link_ids.get()
     }
 
     /// The commands all clients have run, as Redis'
-    /// `total_commands_processed`, but for the commands a replica applies
-    /// from its leader, which no client here runs.
+    /// `total_commands_processed`, a replica's leader link among them.
     #[must_use]
     pub fn commands_processed(&self) -> u64 {
         self.commands.get()
@@ -1091,6 +1151,34 @@ mod tests {
         client.set_multi(Some((0, 0)));
         assert!(client.info_line().contains(" flags=Ox "));
         assert_eq!(client.client_type(), ClientType::Normal);
+    }
+
+    /// As Redis' master client: shown as `M`, running as no user, with an
+    /// ID of the shared sequence but not counted as a connection, and
+    /// taken up again unchanged but for its connection.
+    #[test]
+    fn a_leader_link_is_a_master_client() {
+        let clients = clients();
+        clients.register(peer(), 0, Box::new(|| 0));
+        let master = clients.register_master(peer());
+        let next = clients.register(peer(), 0, Box::new(|| 0));
+        assert_eq!((master.id, next.id), (2, 3));
+        assert_eq!(clients.connections(), 2);
+        assert_eq!(master.client_type(), ClientType::Master);
+        let line = master.info_line();
+        assert!(line.contains(" flags=M "), "{line}");
+        assert!(line.contains(" user=(superuser) "), "{line}");
+
+        master.kill();
+        clients.remove(master.id);
+        master.relink(Peer {
+            laddr: "127.0.0.1:7000".into(),
+            ..peer()
+        });
+        clients.link(&master);
+        assert!(!master.is_killed());
+        assert_eq!(clients.get(2).unwrap().peer().laddr, "127.0.0.1:7000");
+        assert_eq!(clients.connections(), 2);
     }
 
     #[test]
