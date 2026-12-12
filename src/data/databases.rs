@@ -58,7 +58,18 @@ impl Databases {
         let dbs = Self::new(count);
         let dir = dir.map_or_else(crate::config::default_dir, Path::to_path_buf);
         let path = dir.join(dbfilename.unwrap_or(crate::config::DEFAULT_DBFILE));
-        let file = match fs::File::open(&path) {
+        dbs.load_file(&path, leader)?;
+        Ok(Rc::new(dbs))
+    }
+
+    /// Load the RDB file at `path`, if there is one, as
+    /// [`from_path`](Self::from_path) does.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or parsed, or holds a
+    /// database past the last one.
+    pub(crate) fn load_file(&self, path: &Path, leader: bool) -> Result<()> {
+        let file = match fs::File::open(path) {
             Ok(file) => Some(file),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -75,9 +86,9 @@ impl Databases {
                     entries.retain(|_, entry| !entry.is_expired(now));
                 }
             }
-            dbs.replace(loaded)?;
+            self.replace(loaded)?;
         }
-        Ok(Rc::new(dbs))
+        Ok(())
     }
 
     /// The number of databases.

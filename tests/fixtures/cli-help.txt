@@ -1,0 +1,49 @@
+Usage: redis-rs [OPTIONS]
+
+Options:
+      --port <PORT>
+          [default: 6379]
+      --replicaof <REPLICAOF>
+
+      --dir <DIR>
+
+      --dbfilename <DBFILENAME>
+          The RDB file's name in `dir`: a file name, not a path, as Redis' `dbfilename`
+      --appendonly <APPENDONLY>
+
+      --appenddirname <APPENDDIRNAME>
+
+      --appendfilename <APPENDFILENAME>
+
+      --appendfsync <APPENDFSYNC>
+
+      --auto-aof-rewrite-percentage <AUTO_AOF_REWRITE_PERCENTAGE>
+          How much the AOF must grow since the last rewrite, in percent, for another to start, or 0 never to: from 0 to `INT_MAX`, as Redis allows
+      --auto-aof-rewrite-min-size <AUTO_AOF_REWRITE_MIN_SIZE>
+          The size the AOF must pass for that, such as `64mb`
+      --databases <DATABASES>
+          Number of databases, as Redis' `databases`: from 1 to 2147483647 [default: 16]
+      --proto-max-bulk-len <PROTO_MAX_BULK_LEN>
+          Longest argument a request may have, such as `512mb`
+      --client-query-buffer-limit <CLIENT_QUERY_BUFFER_LIMIT>
+          Most bytes a client may have buffered unparsed or queued in MULTI before it is disconnected, such as `1gb`
+      --repl-ping-replica-period <REPL_PING_REPLICA_PERIOD>
+          Seconds a leader's stream to its replicas may carry nothing before it pings them, as Redis' `repl-ping-replica-period`: from 1 to `INT_MAX`, as Redis allows
+      --repl-timeout <REPL_TIMEOUT>
+          Seconds a replica may go without taking what its leader sends, or a leader without being heard from by its replica, before the link is dropped, as Redis' `repl-timeout`: from 1 to `INT_MAX`, as Redis allows
+      --repl-backlog-size <REPL_BACKLOG_SIZE>
+          Most of the replication stream kept for replicas to continue from, such as `1mb`. Less than 16 KiB counts as 16 KiB, as in Redis
+      --repl-backlog-ttl <REPL_BACKLOG_TTL>
+          Seconds a leader with no replicas keeps its backlog, or 0 for ever
+      --shutdown-timeout <SHUTDOWN_TIMEOUT>
+          Seconds a `SHUTDOWN` waits for lagging replicas, as Redis' `shutdown-timeout`, or 0 not to wait
+      --enable-debug-command <ENABLE_DEBUG_COMMAND>
+          Who may run `DEBUG`: `no` (the default), `yes`, or `local` for clients on the loopback address, as Redis' `enable-debug-command` [default: no]
+      --enable-module-command <ENABLE_MODULE_COMMAND>
+          Who may run `MODULE LOAD`, `LOADEX` and `UNLOAD`, as Redis' `enable-module-command` [default: no]
+      --io-threads <IO_THREADS>
+          Threads for socket I/O, counting the one that runs commands, as in Redis [default: 1]
+  -h, --help
+          Print help
+  -V, --version
+          Print version

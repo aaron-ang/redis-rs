@@ -1,3 +1,5 @@
+pub(crate) mod options;
+
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use ahash::RandomState;
@@ -163,6 +165,9 @@ pub struct Config {
     pub enable_module_command: ProtectedAction,
     /// The `HOTKEYS` session, which every client shares.
     pub hotkeys: Rc<HotKeys>,
+    /// Threads for socket I/O, counting the one that runs commands, as
+    /// `--io-threads` asks: what the binary passes to `serve`.
+    pub io_threads: usize,
 }
 
 impl Config {
@@ -216,6 +221,7 @@ impl Config {
             enable_debug_command: ProtectedAction::default(),
             enable_module_command: ProtectedAction::default(),
             hotkeys: Rc::default(),
+            io_threads: 1,
         }
     }
 }
