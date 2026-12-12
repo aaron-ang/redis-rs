@@ -20,8 +20,8 @@ use tokio::{
 };
 
 use crate::commands::{
-    CommandSpec, ConnectionCommand, Family, GeoCommand, KeyspaceCommand, ListCommand,
-    PubSubCommand, ServerCommand, SortedSetCommand, StreamCommand, TransactionsCommand,
+    CommandSpec, Family, GeoCommand, KeyspaceCommand, ListCommand, PubSubCommand, ServerCommand,
+    SortedSetCommand, StreamCommand, TransactionsCommand,
 };
 use crate::config::Config;
 use crate::data::{
@@ -1125,33 +1125,6 @@ impl Server {
         }
     }
 
-    /// Run a command of Redis' `connection` group.
-    fn connection_command(
-        &mut self,
-        command: ConnectionCommand,
-        call: &mut Call<'_>,
-    ) -> Result<Response> {
-        let args = call.args;
-        Ok(match command {
-            ConnectionCommand::Auth => self.handle_auth(args)?.into(),
-            ConnectionCommand::Client => self.handle_client(args)?,
-            ConnectionCommand::Echo => handle_echo(args)?.into(),
-            ConnectionCommand::Hello => self.handle_hello(args)?.into(),
-            ConnectionCommand::Ping => self.handle_ping(args)?.into(),
-            ConnectionCommand::Quit => {
-                // As Redis' `quitCommand`: the reply goes, then the
-                // connection closes.
-                self.close_after_reply();
-                Response::Static(b"+OK\r\n")
-            }
-            ConnectionCommand::Reset => self.handle_reset(),
-            ConnectionCommand::Select => {
-                self.handle_select(args)?;
-                Response::Static(b"+OK\r\n")
-            }
-        })
-    }
-
     /// Run a command of Redis' `geo` group.
     fn geo_command(&mut self, command: GeoCommand, call: &mut Call<'_>) -> Result<Response> {
         let args = call.args;
@@ -1788,50 +1761,6 @@ impl Server {
         }
     }
 
-    // AUTH [username] password
-    fn handle_auth(&mut self, args: &[Bytes]) -> Result<Value> {
-        let (username, password) = match args {
-            [password] => ("default", password),
-            [username, password] => (arg_str(username)?, password),
-            _ => bail!(RedisError::SyntaxError),
-        };
-        if args.len() == 1
-            && self
-                .config
-                .acl_users
-                .borrow()
-                .get(username)
-                .is_some_and(|user| user.flags.contains("nopass"))
-        {
-            bail!(
-                "ERR AUTH <password> called without any password configured for the \
-                 default user. Are you sure your configuration is correct?"
-            )
-        }
-        self.authenticate(username, password)?;
-        Ok(Value::String("OK".into()))
-    }
-
-    /// Authenticate as `username`, as Redis' `ACLAuthenticateUser`.
-    ///
-    /// # Errors
-    /// `WRONGPASS` if the user does not exist or the password is wrong.
-    fn authenticate(&mut self, username: &str, password: &[u8]) -> Result<()> {
-        let users = self.config.acl_users.borrow();
-        let password_ok = users.get(username).is_some_and(|user| {
-            user.flags.contains("nopass") || {
-                // Compared as bytes: Redis passwords need not be UTF-8.
-                let hash = format!("{:x}", Sha256::digest(password));
-                user.passwords.iter().any(|p| p == &hash)
-            }
-        });
-        if !password_ok {
-            bail!("WRONGPASS invalid username-password pair or user is disabled.")
-        }
-        self.authenticated = true;
-        Ok(())
-    }
-
     fn handle_db_size(&self) -> Value {
         Value::Integer(i64::try_from(self.store().db_size()).unwrap_or(i64::MAX))
     }
@@ -2040,23 +1969,6 @@ impl Server {
             Value::Bulk(next.to_string()),
             Value::Array(keys.into_iter().map(Value::Bulk).collect()),
         ]))
-    }
-
-    // PING [message]
-    fn handle_ping(&self, args: &[Bytes]) -> Result<Value> {
-        if args.len() > 1 {
-            bail!(RedisError::InvalidArgument)
-        }
-        let message = args.first().map(|msg| Value::BufBulk(msg.to_vec()));
-        if matches!(self.mode, ClientMode::Subscribed { .. }) {
-            let pong = Value::Bulk("pong".into());
-            Ok(Value::Array(vec![
-                pong,
-                message.unwrap_or(Value::Bulk(String::new())),
-            ]))
-        } else {
-            Ok(message.unwrap_or(Value::String("PONG".into())))
-        }
     }
 
     // PUBLISH channel message
@@ -3473,11 +3385,6 @@ fn object_help() -> Value {
     )
 }
 
-fn handle_echo(args: &[Bytes]) -> Result<Value> {
-    args.exact_len(1)?;
-    Ok(Value::BufBulk(args[0].to_vec()))
-}
-
 /// A database index argument, read as Redis' `getIntFromObjectOrReply`
 /// does: an `int`, or the error it replies, which is `message` if given.
 fn parse_db_index(arg: &[u8], message: Option<&str>) -> Result<i32> {
@@ -3951,7 +3858,7 @@ pub(crate) trait StoreCommands {
 
     fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
         let applied = match command.family() {
-            Family::Connection(command) => replay_connection(self, command, args)?,
+            Family::Connection(command) => connection_commands::replay(self, command, args)?,
             Family::Geo(command) => replay_geo(self, command, args)?,
             Family::Keyspace(command) => replay_keyspace(self, command, args)?,
             Family::List(command) => replay_list(self, command, args)?,
@@ -3971,23 +3878,8 @@ pub(crate) trait StoreCommands {
     }
 }
 
-/// Apply a write of Redis' `connection` group from the AOF or the leader, returning
-/// whether it is a write.
-fn replay_connection<S: StoreCommands + ?Sized>(
-    store: &S,
-    command: ConnectionCommand,
-    args: &[Bytes],
-) -> Result<bool> {
-    match command {
-        // As Redis' AOF load and master client run it.
-        ConnectionCommand::Select => store.handle_select(args)?,
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-/// Apply a write of Redis' `geo` group from the AOF or the leader, returning
-/// whether it is a write.
+/// Apply a write of Redis' `geo` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
 fn replay_geo<S: StoreCommands + ?Sized>(
     store: &S,
     command: GeoCommand,
@@ -4002,8 +3894,8 @@ fn replay_geo<S: StoreCommands + ?Sized>(
     Ok(true)
 }
 
-/// Apply a write of Redis' `generic` group from the AOF or the leader, returning
-/// whether it is a write.
+/// Apply a write of Redis' `generic` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
 fn replay_keyspace<S: StoreCommands + ?Sized>(
     store: &S,
     command: KeyspaceCommand,
@@ -4043,8 +3935,8 @@ fn replay_keyspace<S: StoreCommands + ?Sized>(
     Ok(true)
 }
 
-/// Apply a write of Redis' `list` group from the AOF or the leader, returning
-/// whether it is a write.
+/// Apply a write of Redis' `list` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
 fn replay_list<S: StoreCommands + ?Sized>(
     store: &S,
     command: ListCommand,
@@ -4078,8 +3970,8 @@ fn replay_list<S: StoreCommands + ?Sized>(
     Ok(true)
 }
 
-/// Apply a write of Redis' `server` group from the AOF or the leader, returning
-/// whether it is a write.
+/// Apply a write of Redis' `server` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
 fn replay_server<S: StoreCommands + ?Sized>(
     store: &S,
     command: ServerCommand,
@@ -4100,8 +3992,8 @@ fn replay_server<S: StoreCommands + ?Sized>(
     Ok(true)
 }
 
-/// Apply a write of Redis' `sorted-set` group from the AOF or the leader, returning
-/// whether it is a write.
+/// Apply a write of Redis' `sorted-set` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
 fn replay_sorted_set<S: StoreCommands + ?Sized>(
     store: &S,
     command: SortedSetCommand,
@@ -4119,8 +4011,8 @@ fn replay_sorted_set<S: StoreCommands + ?Sized>(
     Ok(true)
 }
 
-/// Apply a write of Redis' `stream` group from the AOF or the leader, returning
-/// whether it is a write.
+/// Apply a write of Redis' `stream` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
 fn replay_stream<S: StoreCommands + ?Sized>(
     store: &S,
     command: StreamCommand,

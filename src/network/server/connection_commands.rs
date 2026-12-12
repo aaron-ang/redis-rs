@@ -6,14 +6,16 @@ use std::{rc::Rc, time::SystemTime};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
+use sha2::{Digest, Sha256};
 use tokio::time::{Duration, Instant};
 
 use super::{
-    extract_command, queued_output, unless_closed, ClientMode, Response, Server, StoreCommands,
-    Waited,
+    extract_command, queued_output, unless_closed, Call, ClientMode, Response, Server,
+    StoreCommands, Waited,
 };
+use crate::commands::ConnectionCommand;
 use crate::data::string2ll;
-use crate::network::args::{check_arity, is_option};
+use crate::network::args::{arg_str, check_arity, is_option, Args};
 use crate::network::clients::{
     self, flag, valid_attr, Blocked, Client, ClientType, Tracking, Unblock, REDIS_VERSION,
 };
@@ -611,6 +613,94 @@ impl Server {
             Err(_) => false,
         }
     }
+
+    /// Run a command of Redis' `connection` group.
+    pub(super) fn connection_command(
+        &mut self,
+        command: ConnectionCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            ConnectionCommand::Auth => self.handle_auth(args)?.into(),
+            ConnectionCommand::Client => self.handle_client(args)?,
+            ConnectionCommand::Echo => handle_echo(args)?.into(),
+            ConnectionCommand::Hello => self.handle_hello(args)?.into(),
+            ConnectionCommand::Ping => self.handle_ping(args)?.into(),
+            ConnectionCommand::Quit => {
+                // As Redis' `quitCommand`: the reply goes, then the
+                // connection closes.
+                self.close_after_reply();
+                Response::Static(b"+OK\r\n")
+            }
+            ConnectionCommand::Reset => self.handle_reset(),
+            ConnectionCommand::Select => {
+                self.handle_select(args)?;
+                Response::Static(b"+OK\r\n")
+            }
+        })
+    }
+
+    // AUTH [username] password
+    fn handle_auth(&mut self, args: &[Bytes]) -> Result<Value> {
+        let (username, password) = match args {
+            [password] => ("default", password),
+            [username, password] => (arg_str(username)?, password),
+            _ => bail!(RedisError::SyntaxError),
+        };
+        if args.len() == 1
+            && self
+                .config
+                .acl_users
+                .borrow()
+                .get(username)
+                .is_some_and(|user| user.flags.contains("nopass"))
+        {
+            bail!(
+                "ERR AUTH <password> called without any password configured for the \
+                 default user. Are you sure your configuration is correct?"
+            )
+        }
+        self.authenticate(username, password)?;
+        Ok(Value::String("OK".into()))
+    }
+
+    /// Authenticate as `username`, as Redis' `ACLAuthenticateUser`.
+    ///
+    /// # Errors
+    /// `WRONGPASS` if the user does not exist or the password is wrong.
+    pub(super) fn authenticate(&mut self, username: &str, password: &[u8]) -> Result<()> {
+        let users = self.config.acl_users.borrow();
+        let password_ok = users.get(username).is_some_and(|user| {
+            user.flags.contains("nopass") || {
+                // Compared as bytes: Redis passwords need not be UTF-8.
+                let hash = format!("{:x}", Sha256::digest(password));
+                user.passwords.iter().any(|p| p == &hash)
+            }
+        });
+        if !password_ok {
+            bail!("WRONGPASS invalid username-password pair or user is disabled.")
+        }
+        self.authenticated = true;
+        Ok(())
+    }
+
+    // PING [message]
+    fn handle_ping(&self, args: &[Bytes]) -> Result<Value> {
+        if args.len() > 1 {
+            bail!(RedisError::InvalidArgument)
+        }
+        let message = args.first().map(|msg| Value::BufBulk(msg.to_vec()));
+        if matches!(self.mode, ClientMode::Subscribed { .. }) {
+            let pong = Value::Bulk("pong".into());
+            Ok(Value::Array(vec![
+                pong,
+                message.unwrap_or(Value::Bulk(String::new())),
+            ]))
+        } else {
+            Ok(message.unwrap_or(Value::String("PONG".into())))
+        }
+    }
 }
 
 /// Whether a subscribed RESP2 client may run `command`, as Redis allows.
@@ -844,6 +934,26 @@ fn pause_end(timeout: &[u8]) -> Result<Option<Instant>> {
 /// `addReplyErrorFormat`, which turns line breaks into spaces.
 fn error_text(text: &[u8]) -> String {
     String::from_utf8_lossy(text).replace(['\r', '\n'], " ")
+}
+
+fn handle_echo(args: &[Bytes]) -> Result<Value> {
+    args.exact_len(1)?;
+    Ok(Value::BufBulk(args[0].to_vec()))
+}
+
+/// Apply a write of Redis' `connection` group from the AOF or the leader:
+/// `false` for a command of the group that is not a write.
+pub(super) fn replay<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: ConnectionCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        // As Redis' AOF load and master client run it.
+        ConnectionCommand::Select => store.handle_select(args)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
