@@ -29,8 +29,8 @@ pub enum ReplicaType {
 }
 
 /// Bytes queued for one replica at which it is dropped, Redis' default
-/// `client-output-buffer-limit replica` hard limit, before a hub raises it
-/// to its `repl-backlog-size`.
+/// `client-output-buffer-limit replica` hard limit, which a hub raises to
+/// its `repl-backlog-size` if that is larger.
 const MAX_QUEUED: usize = 256 * 1024 * 1024;
 
 /// Redis' default `client-output-buffer-limit replica 256mb 64mb 60`. The
