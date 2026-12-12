@@ -258,15 +258,22 @@ impl Config {
     /// Set each class's output limits in `limits`, in order, so a later
     /// one for the same class wins: `client-output-buffer-limit`.
     pub fn set_output_limits(&self, limits: &[(ClientClass, OutputLimit)]) {
+        self.store_output_limits(limits);
+        // As Redis' `clientsCron` checks every client against the new
+        // limits, idle ones included.
+        self.pubsub.check_limits();
+    }
+
+    /// Keep `limits`, as [`Config::set_output_limits`] does, but without
+    /// checking any client against them, as `CONFIG SET` does once every
+    /// value of it is applied, so one that fails disconnects none.
+    pub fn store_output_limits(&self, limits: &[(ClientClass, OutputLimit)]) {
         for &(class, limit) in limits {
             self.live.set_output_limit(class, limit);
             if class == ClientClass::Replica {
                 self.replication.set_replica_output_limit(limit);
             }
         }
-        // As Redis' `clientsCron` checks every client against the new
-        // limits, idle ones included.
-        self.pubsub.check_limits();
     }
 }
 

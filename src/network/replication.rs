@@ -626,11 +626,24 @@ impl ReplicationHub {
     /// there is drops its oldest bytes past the new size, and replicas'
     /// output limits are raised to it, or lowered back.
     pub fn set_backlog_size(&self, size: usize) {
-        let size = size.max(MIN_BACKLOG_SIZE);
-        self.backlog_size.set(size);
+        self.store_backlog_size(size);
+        self.resize_backlog();
+    }
+
+    /// Keep `size` as the backlog's size, as [`ReplicationHub::set_backlog_size`]
+    /// does, and raise replicas' output limits to it, but leave the backlog
+    /// as it is until [`ReplicationHub::resize_backlog`], as Redis' `CONFIG
+    /// SET` sets `repl-backlog-size` before it applies it.
+    pub fn store_backlog_size(&self, size: usize) {
+        self.backlog_size.set(size.max(MIN_BACKLOG_SIZE));
         self.update_replica_limit();
+    }
+
+    /// Resize the backlog to the size kept, as Redis' `updateReplBacklogSize`:
+    /// it drops its oldest bytes past it.
+    pub fn resize_backlog(&self) {
         if let Some(backlog) = self.backlog.borrow_mut().as_mut() {
-            backlog.resize(size);
+            backlog.resize(self.backlog_size.get());
         }
     }
 
