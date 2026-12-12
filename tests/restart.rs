@@ -833,16 +833,20 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     ];
     conn.send_many(blocks).await;
     let applied: usize = blocks.iter().map(|parts| encode(parts).len()).sum();
-    // The link drops inside this one. The GETACK shows that the replica
-    // read it: the offset it acknowledges stops before the block, after
-    // a write that makes it one no earlier ACK carries.
+    // The link drops inside this one. The `WATCH`, refused inside a block
+    // without failing it, shows on a monitor that the replica read it.
+    // The offset it acknowledges each second stops before the block,
+    // after a write that makes it one no earlier ACK carries.
+    let mut monitor = Client::connect(replica.peer_port()).await;
+    assert_eq!(monitor.call(&["MONITOR"]).await, ok());
     conn.send_many(&[
         &["SET", "marker", "1"],
         &["MULTI"],
         &["SET", "cut", "1"],
-        &["REPLCONF", "GETACK", "*"],
+        &["WATCH", "cut"],
     ])
     .await;
+    monitor.read_until(b"\"WATCH\" \"cut\"").await;
     let open = applied + encode(&["SET", "marker", "1"]).len();
     conn.read_until(&common::ack(&open.to_string())).await;
     assert_eq!(replica.call(&["GET", "one"]).await, bulk("1"));
