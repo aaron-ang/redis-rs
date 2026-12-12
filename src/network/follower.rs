@@ -34,6 +34,7 @@ use super::request::Request;
 use super::rewrite;
 use super::role::{LeaderLink, LinkState, Role};
 use super::server::{self, StoreCommands};
+use super::slowlog;
 
 /// How often to report the offset unprompted. Redis replicas do it every
 /// second, and a Redis leader drops a replica that stays silent too long.
@@ -61,6 +62,11 @@ thread_local! {
     /// all run on this thread, rather than for one follower, as Redis
     /// keeps it in a static that outlives each link.
     static DISK_ERROR_LOGGED: Cell<Option<time::Instant>> = const { Cell::new(None) };
+
+    /// The Unix second a keepalive newline last went to a leader (see
+    /// [`send_newline`]), kept for the server as Redis keeps it in a
+    /// static.
+    static NEWLINE_SENT: Cell<i64> = const { Cell::new(0) };
 }
 
 pub struct Follower {
@@ -1108,7 +1114,7 @@ impl Follower {
                 Ok(file) => {
                     let total = file.metadata().map_or(0, |meta| meta.len());
                     let _loading = self.config.loading.start(total, false);
-                    self.read_snapshot(io::BufReader::new(file))
+                    self.read_snapshot(io::BufReader::new(file), || send_newline(leader))
                         .await
                         .map_err(|e| self.load_failed(e, true))
                 }
@@ -1145,12 +1151,22 @@ impl Follower {
                 aof.dataset_replaced();
             }
         }
-        let link = &self.link;
+        // A Redis replica loads the snapshot as it arrives, so it sends
+        // newlines as its load does: once each
+        // `loading-process-events-interval-bytes` received.
+        let (link, config) = (&self.link, &self.config);
+        let mut before = 0;
         let rdb = leader
-            .read_rdb(len, |size, read| link.transferred(size, read))
+            .read_rdb(len, |leader, size, read| {
+                link.transferred(size, read);
+                if loading::crossed(before, read, config) {
+                    send_newline(leader);
+                }
+                before = read;
+            })
             .await?;
         let stream_db = self
-            .read_snapshot(&rdb[..])
+            .read_snapshot(&rdb[..], || send_newline(leader))
             .await
             .map_err(|e| self.load_failed(e, false))?;
         if swap {
@@ -1165,11 +1181,18 @@ impl Follower {
     /// Read the snapshot `r` holds, serving clients as it goes (see
     /// [`loading::read_rdb`]), and install it in place of the dataset.
     /// The link counts as heard from meanwhile, as Redis' replication
-    /// cron, which would time it out, does not run while it loads.
-    async fn read_snapshot(&self, r: impl io::Read) -> Result<Option<usize>> {
+    /// cron, which would time it out, does not run while it loads. At
+    /// each yield `keepalive` is called, as Redis' `rdbLoadProgressCallback`
+    /// sends the leader a newline there.
+    async fn read_snapshot(
+        &self,
+        r: impl io::Read,
+        mut keepalive: impl FnMut(),
+    ) -> Result<Option<usize>> {
         let heard = &self.link.heard;
         let loaded = loading::read_rdb(&self.config, r, 0, || {
             heard.store(clock(), Ordering::Relaxed);
+            keepalive();
         })
         .await?;
         self.dbs.install_rdb(loaded)
@@ -1421,6 +1444,19 @@ async fn ping_leader(leader: &mut Connection) -> Result<()> {
         }
         eprintln!("Error reply to PING from leader: {reply}");
         time::sleep(PING_RETRY).await;
+    }
+}
+
+/// Send `leader` a newline unless one went this second, as Redis'
+/// `replicationSendNewlineToMaster` does while a replica loads a
+/// snapshot, so the leader, which counts any byte as a sign of life, does
+/// not time the replica out. Neither end counts it in the replication
+/// offset, and the replica counts it in none of `INFO stats`' bytes, as
+/// Redis writes it past its clients.
+fn send_newline(leader: &mut Connection) {
+    let now = slowlog::unix_time();
+    if NEWLINE_SENT.replace(now) != now {
+        leader.try_send_newline();
     }
 }
 
