@@ -327,9 +327,22 @@ fn io_threads() -> usize {
     std::env::var("REDIS_RS_TEST_IO_THREADS").map_or(1, |n| n.parse().expect("a thread count"))
 }
 
-/// Forward connections on a new port to `target`, each once it takes a
-/// permit from `gate`. Notifying `cut` closes every connection open so far;
+/// Forward replicas' links on a new port to `target`, each once it takes
+/// a permit from `gate`. Notifying `cut` closes every link open so far;
 /// new ones are still accepted.
+///
+/// `free_port` can hand a server started elsewhere, by a test binary or
+/// another process, a port that the proxy, binding port 0, takes before
+/// that server binds it. The server's start-up probe then connects here,
+/// and also sends `PING` first. So the proxy answers the `PING` itself,
+/// and forwards a connection, taking a permit, only once the replica's
+/// `REPLCONF` follows; the probe goes on with `CONFIG GET`, and is
+/// dropped. The target is sent a `PING` of its own, whose reply is
+/// dropped, so it sees the replica's whole handshake. An error reply to
+/// that `PING`, such as a loading target's, is not passed on, so a replica
+/// behind the proxy does not retry its `PING` as it would on a direct link;
+/// its `REPLCONF` likely fails instead, and it reconnects, taking another
+/// permit. A permit is given back if the target can't be reached.
 pub async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -339,8 +352,38 @@ pub async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
             let (cut, gate) = (Arc::clone(&cut), Arc::clone(&gate));
             tokio::spawn(async move {
                 let notified = cut.notified();
-                gate.acquire().await.unwrap().forget();
-                let mut outbound = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+                let ping = encode(&["PING"]);
+                let replconf: &[u8] = b"*3\r\n$8\r\nREPLCONF";
+                let mut got = vec![0; ping.len()];
+                if inbound.read_exact(&mut got).await.is_err() || got != ping {
+                    return;
+                }
+                if inbound.write_all(b"+PONG\r\n").await.is_err() {
+                    return;
+                }
+                let mut next = vec![0; replconf.len()];
+                if inbound.read_exact(&mut next).await.is_err() || next != replconf {
+                    return;
+                }
+                // Dropped, so given back, if the target can't be reached.
+                let permit = gate.acquire().await.unwrap();
+                let Ok(mut outbound) = TcpStream::connect(("127.0.0.1", target)).await else {
+                    return;
+                };
+                if outbound.write_all(&ping).await.is_err() {
+                    return;
+                }
+                // The reply to the proxy's `PING`, a single line.
+                let mut byte = [0];
+                while byte != *b"\n" {
+                    if outbound.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                }
+                if outbound.write_all(&next).await.is_err() {
+                    return;
+                }
+                permit.forget();
                 tokio::select! {
                     _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
                     () = notified => {}
