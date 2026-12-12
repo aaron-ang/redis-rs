@@ -7,6 +7,10 @@
 //! went to, as Redis' first rewrite does in `AOF_WAIT_REWRITE`. Turned
 //! off, what it holds is flushed and fsynced, and its files are left for
 //! a later start.
+//!
+//! While a dataset loads, a change only sets `appendonly`, and takes
+//! effect once the load ends, as Redis' `updateAppendonly` leaves it to
+//! `applyAppendOnlyConfig` then.
 
 use std::{
     cell::{Cell, RefCell},
@@ -28,6 +32,9 @@ pub struct AppendOnly {
     /// `appendonly`, as Redis' `aof_enabled`: whether the user asked for
     /// the AOF. A `BACKUP` taken without it writes one for its own use.
     enabled: Cell<bool>,
+    /// What `appendonly` was before the first change made while a dataset
+    /// loaded, until the change takes effect (see [`apply_deferred`]).
+    deferred: Cell<Option<bool>>,
     /// The writer of the AOF while it is on, as Redis' `aof_state` is not
     /// `AOF_OFF`.
     writer: RefCell<Option<Rc<AofWriter>>>,
@@ -72,6 +79,13 @@ impl AppendOnly {
         self.writer.replace(writer);
     }
 
+    /// Set the writer, without changing `appendonly`, as the AOF loaded
+    /// at startup is set once loaded, when a change made meanwhile has yet
+    /// to take effect.
+    pub(crate) fn set_writer(&self, writer: Option<Rc<AofWriter>>) {
+        self.writer.replace(writer);
+    }
+
     /// Have each writer turned on from now on hold up its restarts and
     /// rewrites until `hold` is free, so tests can write while one runs.
     pub fn hold_restarts(&self, hold: Arc<Mutex<()>>) {
@@ -110,7 +124,8 @@ impl AppendOnly {
 }
 
 /// As Redis' `updateAppendonly`: turn the AOF on or off as `CONFIG SET
-/// appendonly` asks, `in_exec` inside a transaction. A value that does
+/// appendonly` asks, `in_exec` inside a transaction, or, while a dataset
+/// loads, once it has loaded (see [`apply_deferred`]). A value that does
 /// not change does nothing, as Redis applies none. Turning on the AOF a
 /// `BACKUP` writes keeps it once the backup ends.
 ///
@@ -122,7 +137,46 @@ pub(crate) fn set(config: &Config, on: bool, in_exec: bool) -> Result<(), &'stat
     if on == aof.enabled() {
         return Ok(());
     }
+    // As Redis, which only sets `aof_enabled` while it loads: the AOF may
+    // be stopped for the load, and `applyAppendOnlyConfig` starts or stops
+    // it as asked once the load ends.
+    if config.loading.active() {
+        if aof.deferred.get().is_none() {
+            aof.deferred.set(Some(aof.enabled()));
+        }
+        aof.enabled.set(on);
+        return Ok(());
+    }
+    // A change deferred before is superseded.
+    aof.deferred.set(None);
     aof.enabled.set(on);
+    turn(config, on, in_exec)
+}
+
+/// As Redis' `applyAppendOnlyConfig` once a load ends: turn the AOF on or
+/// off as `appendonly` was set while it loaded, `in_exec` inside a
+/// transaction. Nothing changes if it was set back to what it was, nor
+/// if it was not set, so the AOF a `BACKUP` writes with `appendonly no`
+/// is kept. A load that fails applies nothing, as in Redis, and a later
+/// one that succeeds applies it.
+///
+/// Unlike Redis, which retries for ten seconds and then exits, an AOF
+/// that cannot be turned on is left off, with `appendonly no`, as a
+/// `CONFIG SET` that cannot turn it on leaves it.
+pub(crate) fn apply_deferred(config: &Config, in_exec: bool) {
+    let aof = &config.aof;
+    let Some(before) = aof.deferred.take() else {
+        return;
+    };
+    let on = aof.enabled();
+    if on != before {
+        let _ = turn(config, on, in_exec);
+    }
+}
+
+/// Turn the AOF on or off as `appendonly`, just set to `on`, now says.
+fn turn(config: &Config, on: bool, in_exec: bool) -> Result<(), &'static str> {
+    let aof = &config.aof;
     if on && !aof.is_on() {
         if let Err(e) = start(config, in_exec) {
             eprintln!(

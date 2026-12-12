@@ -831,10 +831,18 @@ impl Server {
     pub async fn handle_conn(&mut self) -> Result<()> {
         let client = Rc::clone(&self.client);
         let shutdown = Rc::clone(&self.config.shutdown);
+        let loading = Rc::clone(&self.config.loading);
+        // Not while a `DEBUG RELOAD` or `DEBUG LOADAOF` of its own loads,
+        // as Redis' `protectClient` keeps the client until it ends: the
+        // load would be dropped half done.
+        let killed = async {
+            client.killed().await;
+            loading.until_released(client.id).await;
+        };
         let result = tokio::select! {
             // A kill seen first wins: the client runs nothing more.
             biased;
-            () = client.killed() => Ok(()),
+            () = killed => Ok(()),
             // Closed, as the process exit closes it, even for a caller that
             // keeps running the tasks after `serve` returns.
             () = shutdown.exited() => Ok(()),
@@ -934,6 +942,8 @@ impl Server {
         Ok(!self.config.shutdown.exiting())
     }
 
+    // One loop over the requests of each batch read.
+    #[allow(clippy::too_many_lines)]
     async fn serve_requests(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
@@ -998,6 +1008,9 @@ impl Server {
                 self.log.logged = false;
                 let response = self.execute(command, request).await;
                 self.after_command(known);
+                if self.killed_while_loading(known) {
+                    return Ok(());
+                }
                 if self.hung_up {
                     self.settle_hang_up().await;
                     return Ok(());
@@ -1078,6 +1091,14 @@ impl Server {
     fn before_sleep(&self) {
         active_expire::run(&self.config, Cycle::Fast);
         self.config.tracker.before_sleep();
+    }
+
+    /// Whether the client was killed while a `DEBUG RELOAD` or `DEBUG
+    /// LOADAOF` it ran, a `known` command, held the kill off (see
+    /// `handle_conn`): it then runs nothing more, as Redis frees it once
+    /// the load ends. A kill during any other `DEBUG` was not held off.
+    fn killed_while_loading(&self, known: Option<Command>) -> bool {
+        known == Some(Command::Debug) && self.client.is_killed()
     }
 
     /// Evict clients over `maxmemory-clients`. Return whether this one is
@@ -1187,6 +1208,17 @@ impl Server {
         }
     }
 
+    /// Serve the clients blocked on keys made ready, unless a load fills
+    /// the databases: not by a command run while the load yields, from
+    /// half a dataset, but once the load has ended, by the command that
+    /// loads, or by the load itself. An asynchronous load fills databases
+    /// of its own, and does not wait.
+    fn serve_blocked_lists(&self) {
+        if !self.config.loading.refuses() {
+            self.config.dbs.serve_blocked_lists();
+        }
+    }
+
     /// Run one command, turning a failure into an error reply.
     async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
         let args = request.args();
@@ -1281,7 +1313,7 @@ impl Server {
         // As in Redis, blocked clients are served once the command, or the
         // whole transaction, has run, with what their keys hold then.
         if !self.in_exec {
-            self.config.dbs.serve_blocked_lists();
+            self.serve_blocked_lists();
             let logged = self.log.logged;
             self.propagate(None);
             if is_exec {

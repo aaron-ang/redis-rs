@@ -7,14 +7,17 @@
 //! structures, cluster or scripting are left out, and reply as unknown.
 //! `MODULE` lists no modules, since this server cannot load C modules.
 
-use std::{fmt::Write as _, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    fmt::Write as _, fs::File, io::BufReader, rc::Rc, sync::atomic::AtomicBool, time::Duration,
+};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 
 use crate::data::{dataset_digest, set_packed_threshold, Store, TOO_LONG};
+use crate::network::aof::{write_durably, Replayed};
 use crate::network::resp::{Proto, Value};
-use crate::network::{aof::write_durably, rewrite, AofReplayer, AofWriter};
+use crate::network::{appendonly, loading, rewrite, AofReplayer, AofWriter};
 use crate::types::{quotable, Command, RedisError};
 
 use super::super::args::arg_key;
@@ -176,7 +179,7 @@ impl Server {
     /// `DEBUG <subcommand> [<arg> ...]`.
     // One arm per subcommand.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn handle_debug(&self, args: &[Bytes]) -> Result<Response> {
+    pub(super) async fn handle_debug(&self, args: &[Bytes]) -> Result<Response> {
         let sub = &args[0];
         let is = |name: &str| sub.eq_ignore_ascii_case(name.as_bytes());
         // Counted with `DEBUG` itself, as Redis' `argc`.
@@ -185,9 +188,9 @@ impl Server {
         let reply = if is("help") && words == 2 {
             help(DEBUG_HELP)
         } else if is("reload") {
-            self.debug_reload(&args[1..])?
+            self.debug_reload(&args[1..]).await?
         } else if is("loadaof") {
-            self.debug_loadaof()?
+            self.debug_loadaof().await?
         } else if is("object") && words == 3 {
             debug_object(store, arg_key(&args[1]))?
         } else if is("listpack") && words == 3 {
@@ -295,9 +298,29 @@ impl Server {
         Ok(reply.into())
     }
 
+    /// Refuse a load while one is in progress, as another `DEBUG RELOAD`
+    /// or `DEBUG LOADAOF` would have them both load into one dataset;
+    /// Redis would nest them.
+    fn refuse_while_loading(&self) -> Result<()> {
+        if self.config.loading.active() {
+            bail!(RedisError::Loading);
+        }
+        Ok(())
+    }
+
     /// `DEBUG RELOAD [MERGE | NOFLUSH | NOSAVE ...]`: save the dataset to
     /// the RDB file, empty it, and load the file back, as Redis does.
-    fn debug_reload(&self, options: &[Bytes]) -> Result<Value> {
+    ///
+    /// The load is a load as at startup (see [`loading`]): clients are
+    /// served between its steps, refused with `-LOADING` but for the
+    /// commands flagged `loading`, and an `appendonly` set meanwhile takes
+    /// effect once it succeeds. A `CLIENT KILL` of this client meanwhile
+    /// closes it once the load ends, as Redis' `protectClient` defers it.
+    /// Unlike Redis, a load inside a transaction serves no client, so none
+    /// runs inside the transaction.
+    ///
+    /// [`loading`]: crate::network::loading
+    async fn debug_reload(&self, options: &[Bytes]) -> Result<Value> {
         let (mut merge, mut flush, mut save) = (false, true, true);
         for option in options {
             if option.eq_ignore_ascii_case(b"merge") {
@@ -310,6 +333,7 @@ impl Server {
                 bail!("ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.");
             }
         }
+        self.refuse_while_loading()?;
         // As Redis: the dataset reloaded is not the one the backup's incr
         // file follows.
         self.config
@@ -333,29 +357,45 @@ impl Server {
                 bail!("ERR");
             }
         }
-        let rdb = match std::fs::read(&path) {
-            Ok(rdb) => rdb,
+        // As in Redis, emptied even if the file cannot be loaded.
+        if flush {
+            dbs.flush(false);
+        }
+        let file = match File::open(&path) {
+            Ok(file) => file,
             Err(e) => {
-                if flush {
-                    dbs.flush(false);
-                }
                 eprintln!("Cannot read {}: {e}", path.display());
                 bail!(RELOAD_FAILED);
             }
         };
-        if let Err(e) = dbs.reload(&rdb, flush, merge, self.config.role.is_leader()) {
+        let total = file.metadata().map_or(0, |meta| meta.len());
+        let loading = self
+            .config
+            .loading
+            .start_for(self.client.id, total, !self.in_exec);
+        let loaded = loading::read_rdb(&self.config, BufReader::new(file), 0, || {})
+            .await
+            .and_then(|(loaded, _)| dbs.reload(loaded, merge, self.config.role.is_leader()));
+        drop(loading);
+        if let Err(e) = loaded {
             eprintln!("Error loading {}: {e:#}", path.display());
             bail!(RELOAD_FAILED);
         }
+        // As Redis applies an `appendonly` set while it loaded.
+        appendonly::apply_deferred(&self.config, self.in_exec);
         eprintln!("DB reloaded by DEBUG RELOAD");
         Ok(Value::String("OK".into()))
     }
 
     /// `DEBUG LOADAOF`: write the AOF's buffered commands, empty the
-    /// dataset, and load the AOF files back from disk, as Redis does.
-    fn debug_loadaof(&self) -> Result<Value> {
+    /// dataset, and load the AOF files back from disk, as Redis does,
+    /// serving clients meanwhile as [`debug_reload`](Self::debug_reload)
+    /// does.
+    async fn debug_loadaof(&self) -> Result<Value> {
+        self.refuse_while_loading()?;
         let config = &self.config;
-        // As Redis, before anything else, even when the load is refused.
+        // As Redis, before anything else, even when the load is refused,
+        // but for the refusal of a load while one runs, which Redis lacks.
         config.backup.fail(config, "debug loadaof executed");
         // Unlike Redis, which renames a rewrite's files on its main thread,
         // a rewrite here names and removes files on another thread, so the
@@ -391,26 +431,40 @@ impl Server {
             }
         }
         config.dbs.flush(false);
-        let loaded =
-            AofWriter::read_files(&config.dir, &config.appenddirname, &config.appendfilename)
-                .and_then(|files| {
-                    let (base, commands) =
-                        files.ok_or_else(|| anyhow!("there is no AOF manifest"))?;
-                    if let Some(base) = base {
-                        config.dbs.replace_from_rdb(&base)?;
-                    }
-                    let replayed =
-                        AofReplayer::new(std::rc::Rc::clone(&config.dbs)).replay(&commands)?;
-                    config.commandstats.loaded(&replayed);
-                    self.late_error.set(replayed.failed_last);
-                    Ok(())
-                });
-        if let Err(e) = loaded {
-            eprintln!("Error loading the AOF: {e:#}");
-            bail!(LOADAOF_FAILED);
-        }
+        let loaded = match self.load_aof_files().await {
+            Ok(replayed) => replayed,
+            Err(e) => {
+                eprintln!("Error loading the AOF: {e:#}");
+                bail!(LOADAOF_FAILED);
+            }
+        };
+        config.commandstats.loaded(&loaded);
+        self.late_error.set(loaded.failed_last);
+        // As Redis applies an `appendonly` set while it loaded.
+        appendonly::apply_deferred(config, self.in_exec);
         eprintln!("Append Only File loaded by DEBUG LOADAOF");
         Ok(Value::String("OK".into()))
+    }
+
+    /// Load the AOF files into the dataset just emptied, its base, then
+    /// its commands, under a load as at startup, and return what failed.
+    async fn load_aof_files(&self) -> Result<Replayed> {
+        let config = &self.config;
+        let (base, commands) =
+            AofWriter::read_files(&config.dir, &config.appenddirname, &config.appendfilename)?
+                .ok_or_else(|| anyhow!("there is no AOF manifest"))?;
+        let base_len = base.as_ref().map_or(0, |base| base.len() as u64);
+        let _loading = config.loading.start_for(
+            self.client.id,
+            base_len + loading::aof_len(&commands),
+            !self.in_exec,
+        );
+        if let Some(base) = base {
+            let loaded = loading::read_rdb(config, &base[..], 0, || {}).await?;
+            config.dbs.install_flushed(loaded)?;
+        }
+        let replayer = AofReplayer::new(Rc::clone(&config.dbs));
+        loading::replay_aof(config, &replayer, &commands, base_len).await
     }
 }
 

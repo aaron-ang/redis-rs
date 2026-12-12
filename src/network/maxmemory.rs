@@ -275,9 +275,13 @@ fn to_free(config: &Config) -> Option<u64> {
 /// Whether this server evicts at all now, as Redis'
 /// `isSafeToPerformEvictions`: a replica leaves it to its leader unless
 /// `replica-ignore-maxmemory` is off, and none evicts while clients are
-/// paused, as an eviction is a write the pause holds back.
+/// paused, as an eviction is a write the pause holds back, nor while a
+/// dataset loads, so an eviction already under way stops once a `DEBUG
+/// RELOAD` starts.
 fn safe(config: &Config) -> bool {
-    (config.role.is_leader() || !config.maxmemory.replica_ignore()) && !config.clients.holds(true)
+    (config.role.is_leader() || !config.maxmemory.replica_ignore())
+        && !config.clients.holds(true)
+        && !config.loading.active()
 }
 
 /// How one round of evictions ended.

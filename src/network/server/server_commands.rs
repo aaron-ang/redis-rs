@@ -195,7 +195,7 @@ impl Server {
                 settings::handle_config(&self.config, args, self.in_exec)?.into()
             }
             ServerCommand::DbSize => self.handle_db_size().into(),
-            ServerCommand::Debug => self.handle_debug(args)?,
+            ServerCommand::Debug => self.handle_debug(args).await?,
             ServerCommand::Hotkeys => self.handle_hotkeys(args)?.into(),
             ServerCommand::Failover => {
                 failover_command(&self.config, args)?;

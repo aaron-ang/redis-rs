@@ -1892,12 +1892,23 @@ impl AofReplayer {
     /// # Errors
     /// Returns an error if any command cannot be dispatched.
     pub fn replay(&self, commands: &[Request]) -> Result<Replayed> {
+        let mut replayed = Replayed::default();
+        self.replay_into(commands, &mut replayed)?;
+        Ok(replayed)
+    }
+
+    /// Apply `commands`, adding what failed and was skipped to `replayed`,
+    /// as if they followed the commands it was filled from in one call to
+    /// [`replay`](Self::replay).
+    ///
+    /// # Errors
+    /// Returns an error if any command cannot be dispatched.
+    pub(crate) fn replay_into(&self, commands: &[Request], replayed: &mut Replayed) -> Result<()> {
         // Keys do not expire while loading, as in Redis: the file holds a
         // `DEL` for each key that expired live.
         let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
         // Loading drops a transaction cut short, so the ones left are
         // complete and their commands simply run in order.
-        let mut replayed = Replayed::default();
         let result = commands.iter().try_for_each(|cmd| {
             match extract_command(cmd)? {
                 // As Redis queues one inside a block, which its `call()`
@@ -1940,7 +1951,7 @@ impl AofReplayer {
             Ok(())
         });
         self.dbs.set_expiry_mode(mode);
-        result.map(|()| replayed)
+        result
     }
 }
 

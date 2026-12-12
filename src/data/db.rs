@@ -365,6 +365,9 @@ pub(super) struct Shared {
     pub(super) replica_keys: super::replica_keys::ReplicaKeys,
     /// Whether snapshots and `DUMP` payloads compress their strings.
     pub(super) rdb_compression: RdbCompression,
+    /// Whether an AOF replays into the databases, so a woken `XREAD`
+    /// does not read them yet (see [`Databases::hold_readers`]).
+    pub(super) readers_held: Cell<bool>,
 }
 
 /// Redis' `rdbcompression`: whether strings in snapshots and `DUMP`

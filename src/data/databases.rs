@@ -58,6 +58,15 @@ pub struct Databases {
     pub(super) shared: Rc<Shared>,
 }
 
+/// See [`Databases::hold_readers`].
+pub(crate) struct ReadersHeld<'a>(&'a Shared);
+
+impl Drop for ReadersHeld<'_> {
+    fn drop(&mut self) {
+        self.0.readers_held.set(false);
+    }
+}
+
 impl Default for Databases {
     fn default() -> Self {
         Self::new(DEFAULT_DATABASES)
@@ -227,21 +236,20 @@ impl Databases {
         Ok(stream_db)
     }
 
-    /// [`Databases::load_rdb`], but the readers blocked on keys it loads
-    /// are only signalled, for the caller to serve once its command, or
-    /// the whole transaction, has run, as `DEBUG LOADAOF` does. Nor is
-    /// the replacement signalled as a flush: `DEBUG LOADAOF` flushed first.
+    /// Install a snapshot read with [`rdb_load`](Self::rdb_load) as
+    /// [`load_rdb`](Self::load_rdb) does, but the readers blocked on keys
+    /// it loads are only signalled, for the caller to serve once its
+    /// command, or the whole transaction, has run, as `DEBUG LOADAOF`
+    /// does. Nor is the replacement signalled as a flush: `DEBUG LOADAOF`
+    /// flushed first.
     ///
     /// # Errors
     /// As [`Databases::load_rdb`].
-    pub fn replace_from_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
-        let loaded = self.load(rdb)?;
+    pub(crate) fn install_flushed(&self, loaded: Loaded) -> Result<Option<usize>> {
         self.replace_loaded(loaded)
     }
 
-    /// Replace every database with `loaded`, as
-    /// [`replace_from_rdb`](Self::replace_from_rdb) does once it has read
-    /// it.
+    /// Replace every database with `loaded`.
     fn replace_loaded(&self, (dbs, stream_db): Loaded) -> Result<Option<usize>> {
         self.replace(dbs)?;
         if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
@@ -250,24 +258,25 @@ impl Databases {
         Ok(stream_db.filter(|&db| db < self.len()))
     }
 
-    /// Load an RDB file over the databases, as `DEBUG RELOAD` does with
-    /// Redis' `rdbLoad`: emptied first if `flush`, with a key in both taking
+    /// Add the keys of an RDB file read with [`rdb_load`](Self::rdb_load)
+    /// to the databases, as `DEBUG RELOAD` does with Redis' `rdbLoad`, the
+    /// databases emptied first unless `NOFLUSH`: with a key in both taking
     /// the loaded value if `merge`. A `leader` drops the keys that had
     /// expired, as on startup. Readers blocked on keys it loads are only
     /// signalled, for the caller to serve once its command, or the whole
     /// transaction, has run.
     ///
     /// # Errors
-    /// Returns an error if the RDB cannot be parsed, holds a database past
-    /// the last one, or, without `merge`, a key a database holds already.
-    /// The databases are emptied first anyway if `flush`, as in Redis; a
-    /// duplicate key leaves the databases before its own loaded, where
-    /// Redis stops the server.
-    pub fn reload(&self, rdb: &[u8], flush: bool, merge: bool, leader: bool) -> Result<()> {
-        if flush {
-            self.flush(false);
-        }
-        let mut loaded = self.load(rdb)?.0;
+    /// Returns an error if the RDB holds a database past the last one, or,
+    /// without `merge`, a key a database holds already. A duplicate key
+    /// leaves the databases before its own loaded, where Redis stops the
+    /// server.
+    pub(crate) fn reload(
+        &self,
+        mut loaded: rdb::Databases,
+        merge: bool,
+        leader: bool,
+    ) -> Result<()> {
         if let Some((&last, _)) = loaded.last_key_value() {
             ensure!(
                 last < self.len(),
@@ -358,6 +367,15 @@ impl Databases {
     /// were first listed.
     fn pending(&self) -> Vec<usize> {
         self.shared.pending.borrow().clone()
+    }
+
+    /// Keep each woken `XREAD` from running its read again until the
+    /// guard drops, while an AOF replays into the databases between the
+    /// times it serves clients, so none reads half the dataset: the
+    /// command that loads serves them once it ends.
+    pub(crate) fn hold_readers(&self) -> ReadersHeld<'_> {
+        self.shared.readers_held.set(true);
+        ReadersHeld(&self.shared)
     }
 
     /// Serve the `BLPOP`s blocked on lists made ready in any database (see
