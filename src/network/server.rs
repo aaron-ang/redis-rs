@@ -41,22 +41,18 @@ mod geo;
 mod hotkeys;
 mod keyspace;
 mod lists;
-mod server_commands;
-mod sorted_sets;
-mod streams;
-
-use connection_commands::{allowed_when_subscribed, full_name, ReplyMode};
-
 mod monitor;
 mod pubsub_commands;
 mod replication_commands;
-
-use replication_commands::Psync;
-
-pub(super) use monitor::feed as feed_monitors;
-
+mod server_commands;
+mod sorted_sets;
+mod streams;
 mod strings;
 mod transactions;
+
+use connection_commands::{allowed_when_subscribed, full_name, ReplyMode};
+pub(super) use monitor::feed as feed_monitors;
+use replication_commands::Psync;
 
 enum ClientMode {
     Normal,
