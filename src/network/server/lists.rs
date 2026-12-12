@@ -8,15 +8,17 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::ListCommand;
 use crate::data::{string2ll, Element, Key};
 use crate::long_double::{self, TimeoutError};
 use crate::network::args::{arg_key, arg_str, integer_arg, Args};
+use crate::network::resp::Value;
 use crate::types::RedisError;
 
-use super::{lpop_frame, unless_closed, Call, Response, Server, StoreCommands, Waiter};
+use super::{
+    lpop_frame, queued_output, unless_closed, Call, Response, Server, StoreCommands, Waiter,
+};
 
 impl Server {
     /// Run a command of Redis' `list` group.
@@ -108,12 +110,14 @@ impl Server {
         });
         let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), waiter);
         // Dropping the wait before it takes its element puts the element
-        // back for other clients.
+        // back for other clients. A RESP3 subscriber gets its messages
+        // while it waits, as Redis sends them.
+        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
         let popped = unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),
-            None,
+            output,
             popped,
         )
         .await?;

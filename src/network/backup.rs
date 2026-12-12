@@ -24,9 +24,9 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::config::Config;
+use crate::network::resp::Value;
 
 use super::aof::strerror;
 use super::settings::help_reply;
@@ -482,7 +482,7 @@ impl Backup {
     // BACKUP STATUS
     fn status(&self) -> Value {
         let time = |secs: u64| Value::Integer(i64::try_from(secs).unwrap_or(i64::MAX));
-        Value::Array(vec![
+        Value::Map(vec![
             Value::Bulk("state".into()),
             Value::Bulk(self.state.get().name().into()),
             Value::Bulk("error".into()),

@@ -11,9 +11,9 @@ use std::{fmt::Write as _, sync::atomic::AtomicBool, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::data::{dataset_digest, set_packed_threshold, Store, TOO_LONG};
+use crate::network::resp::{Proto, Value};
 use crate::network::{aof::write_durably, rewrite, AofReplayer, AofWriter};
 use crate::types::{quotable, Command, RedisError};
 
@@ -242,7 +242,7 @@ impl Server {
                     .collect(),
             )
         } else if is("protocol") && words == 3 {
-            debug_protocol(&args[1])?
+            return debug_protocol(&args[1], self.client.proto());
         } else if is("sleep") && words == 3 {
             let seconds = strtod_prefix(&args[1]);
             // As in Redis, the whole server stops, for the time in whole
@@ -435,41 +435,64 @@ fn debug_object(store: &Store, key: &[u8]) -> Result<Value> {
     Ok(Value::String(reply))
 }
 
-/// `DEBUG PROTOCOL type`, as Redis replies to a RESP2 client.
-fn debug_protocol(name: &[u8]) -> Result<Value> {
+/// `DEBUG PROTOCOL type`, as Redis replies in `proto`.
+fn debug_protocol(name: &[u8], proto: Proto) -> Result<Response> {
     let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
     let numbers = || (0..3).map(Value::Integer).collect();
+    let resp3 = proto == Proto::Resp3;
     Ok(if is("string") {
         Value::Bulk("Hello World".into())
     } else if is("integer") {
         Value::Integer(12345)
     } else if is("double") {
-        Value::Bulk("3.141".into())
+        Value::Double("3.141".into())
     } else if is("bignum") {
-        Value::Bulk("1234567999999999999999999999999999999".into())
+        Value::BigNumber("1234567999999999999999999999999999999".into())
     } else if is("null") {
         Value::Null
-    } else if is("array") || is("set") {
+    } else if is("array") {
         Value::Array(numbers())
+    } else if is("set") {
+        Value::Set(numbers())
     } else if is("map") {
-        Value::Array(
+        Value::Map(
             (0..3)
-                .flat_map(|j| [Value::Integer(j), Value::Integer(i64::from(j == 1))])
+                .flat_map(|j| [Value::Integer(j), Value::Bool(j == 1)])
                 .collect(),
         )
     } else if is("attrib") {
-        Value::Bulk("Some real reply following the attribute".into())
+        let reply = Value::Bulk("Some real reply following the attribute".into());
+        if !resp3 {
+            return Ok(reply.into());
+        }
+        // An attribute, which only RESP3 has, then the reply.
+        return Ok(Response::Unframed(vec![
+            Response::Static(b"|1\r\n$14\r\nkey-popularity\r\n*2\r\n$7\r\nkey:123\r\n:90\r\n"),
+            reply.into(),
+        ]));
     } else if is("push") {
-        Value::Error("ERR RESP2 is not supported by this command".into())
+        if !resp3 {
+            bail!("ERR RESP2 is not supported by this command")
+        }
+        // As Redis, which sends a push made while a command runs after
+        // its reply.
+        return Ok(Response::Many(vec![
+            Value::Bulk("Some real reply following the push reply".into()),
+            Value::Push(vec![
+                Value::Bulk("server-cpu-usage".into()),
+                Value::Integer(42),
+            ]),
+        ]));
     } else if is("true") {
-        Value::Integer(1)
+        Value::Bool(true)
     } else if is("false") {
-        Value::Integer(0)
+        Value::Bool(false)
     } else if is("verbatim") {
-        Value::Bulk("This is a verbatim\nstring".into())
+        Value::Verbatim(b"This is a verbatim\nstring".to_vec())
     } else {
         bail!("ERR Wrong protocol type name. Please use one of the following: {PROTOCOL_TYPES}")
-    })
+    }
+    .into())
 }
 
 /// A count of at least 0, as Redis' `getPositiveLongFromObjectOrReply`.

@@ -22,7 +22,6 @@ use std::time::Instant;
 use ahash::RandomState;
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 use tokio::{
     runtime,
     sync::{mpsc, Notify},
@@ -34,7 +33,7 @@ use crate::config::Live;
 use super::connection::{self, ClientState, Connection, OutputBufferLimit, QueryBufferLimit};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encode_into, ParseError};
+use super::resp::{encode_into, ParseError, Proto, Value};
 use super::socket::{StdStream, Stream};
 
 /// A batch of parsed requests and the bytes they took, or the read error
@@ -557,7 +556,7 @@ impl ClientConn {
             ClientConn::Direct(conn) => conn.write_value(value).await,
             ClientConn::Threaded(conn) => {
                 let mut buf = Vec::new();
-                encode_into(value, &mut buf);
+                encode_into(value, Proto::Resp2, &mut buf);
                 conn.push(buf).await
             }
         }

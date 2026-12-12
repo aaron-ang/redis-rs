@@ -13,6 +13,7 @@ use tokio::{sync::Notify, time::Instant};
 use super::OutputLimit;
 use crate::acl::UserRef;
 use crate::data::{Databases, ExpiryMode};
+use crate::network::resp::{Proto, Value};
 
 /// The Redis release whose replies this server gives, as `HELLO` reports.
 pub const REDIS_VERSION: &str = "8.12.0";
@@ -188,6 +189,8 @@ pub struct Client {
     /// The ACL user the client runs as, which a new client is given once
     /// registered, and `AUTH` changes. A leader link has none.
     user: RefCell<Option<UserRef>>,
+    /// The protocol `HELLO` chose.
+    proto: Cell<Proto>,
     net_in: Cell<u64>,
     net_out: Cell<u64>,
     commands: Cell<u64>,
@@ -556,6 +559,16 @@ impl Client {
         self.tracking.borrow_mut()
     }
 
+    /// The protocol the client's replies are encoded in.
+    #[must_use]
+    pub fn proto(&self) -> Proto {
+        self.proto.get()
+    }
+
+    pub fn set_proto(&self, proto: Proto) {
+        self.proto.set(proto);
+    }
+
     /// The memory fields of [`Client::info_line`].
     #[must_use]
     pub fn memory(&self) -> ClientMemory {
@@ -653,7 +666,7 @@ impl Client {
              argv-mem={argv_mem} multi-mem={multi_mem} rbs={REPLY_BUFFER_SIZE} \
              rbp={REPLY_BUFFER_SIZE} obl=0 oll=0 omem={omem} omem-shared=0 \
              omem-unshared={omem} tot-mem={tot_mem} events={events} cmd={} user={user} \
-             redir={redir} resp=2 lib-name={} lib-ver={} io-thread={} tot-net-in={} \
+             redir={redir} resp={} lib-name={} lib-ver={} io-thread={} tot-net-in={} \
              tot-net-out={} tot-cmds={} read-events={} avg-pipeline-len-sum={} \
              avg-pipeline-len-cnt={}",
             self.id,
@@ -666,6 +679,7 @@ impl Client {
             self.channels.borrow().len(),
             self.watched.get(),
             self.last_command.get().unwrap_or("NULL"),
+            self.proto.get().version(),
             self.lib_name.borrow().as_deref().unwrap_or(""),
             self.lib_ver.borrow().as_deref().unwrap_or(""),
             self.io_thread,
@@ -706,7 +720,7 @@ pub fn valid_attr(value: &[u8]) -> bool {
 
 /// `CLIENT HELP`, as Redis' `addReplyHelp` gives it: status replies.
 #[must_use]
-pub fn help() -> resp::Value {
+pub fn help() -> Value {
     const LINES: &[&str] = &[
         "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "CACHING (YES|NO)",
@@ -767,10 +781,10 @@ pub fn help() -> resp::Value {
         "HELP",
         "    Print this help.",
     ];
-    resp::Value::Array(
+    Value::Array(
         LINES
             .iter()
-            .map(|line| resp::Value::String((*line).to_owned()))
+            .map(|line| Value::String((*line).to_owned()))
             .collect(),
     )
 }
@@ -916,6 +930,7 @@ impl Clients {
             last_command: Cell::new(None),
             tracking: RefCell::default(),
             user: RefCell::new(None),
+            proto: Cell::default(),
             net_in: Cell::new(0),
             net_out: Cell::new(0),
             commands: Cell::new(0),

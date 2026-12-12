@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::StringCommand;
 use crate::data::{string2ll, Classes, Current, Store, Ttl};
@@ -18,7 +17,7 @@ use crate::types::{Command, RedisError};
 
 use super::super::args::{arg_key, arg_str, integer_arg, is_option, Args};
 use super::super::request::Request;
-use super::super::resp::{encode_bulk_bytes, encode_header};
+use super::super::resp::{encode_bulk_bytes, encode_header, Value};
 use super::StoreCommands;
 use super::{Call, Response, Server};
 
@@ -983,9 +982,11 @@ impl<'a> IncrEx<'a> {
             IncrExResult::Int { value, delta } => {
                 Value::Array(vec![Value::Integer(value), Value::Integer(delta)])
             }
-            IncrExResult::Float { value, delta } => {
-                Value::Array(vec![Value::BufBulk(value), Value::BufBulk(delta)])
-            }
+            // As Redis' `addReplyHumanLongDouble`: doubles in RESP3.
+            IncrExResult::Float { value, delta } => Value::Array(vec![
+                Value::Double(String::from_utf8_lossy(&value).into_owned()),
+                Value::Double(String::from_utf8_lossy(&delta).into_owned()),
+            ]),
         };
         let Some(stored) = stored else {
             return Ok((reply, Propagate::Nothing));
@@ -1189,7 +1190,7 @@ fn lcs_reply(options: &LcsOptions, total: i64, common: Vec<u8>, matches: Vec<Val
     if options.len {
         Value::Integer(total)
     } else if options.idx {
-        Value::Array(vec![
+        Value::Map(vec![
             Value::Bulk("matches".into()),
             Value::Array(matches),
             Value::Bulk("len".into()),

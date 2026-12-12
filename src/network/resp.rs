@@ -1,4 +1,67 @@
-use resp::Value;
+/// The protocol a client speaks, as `HELLO` sets it: RESP2, the default,
+/// or RESP3. Each reply is encoded in it, as Redis' `addReply*` functions
+/// read `c->resp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Proto {
+    #[default]
+    Resp2,
+    Resp3,
+}
+
+impl Proto {
+    /// The version `HELLO` and `CLIENT LIST` show.
+    #[must_use]
+    pub fn version(self) -> i64 {
+        match self {
+            Proto::Resp2 => 2,
+            Proto::Resp3 => 3,
+        }
+    }
+}
+
+/// A reply, as Redis builds one with its `addReply*` functions. The RESP3
+/// types are sent as RESP2 ones to a client that speaks RESP2, as Redis
+/// does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// `addReplyNull`: `$-1` in RESP2.
+    Null,
+    /// `addReplyNullArray`: `*-1` in RESP2.
+    NullArray,
+    /// A simple string.
+    String(String),
+    Error(String),
+    Integer(i64),
+    Bulk(String),
+    BufBulk(Vec<u8>),
+    Array(Vec<Value>),
+    /// `addReplyMapLen`, its keys and values in turn: in RESP2, an array
+    /// of both.
+    Map(Vec<Value>),
+    /// `addReplySetLen`: an array in RESP2.
+    Set(Vec<Value>),
+    /// `addReplyDouble` or `addReplyHumanLongDouble`, as formatted: a bulk
+    /// string in RESP2.
+    Double(String),
+    /// `addReplyBool`: 1 or 0 in RESP2.
+    Bool(bool),
+    /// `addReplyBigNum`: a bulk string in RESP2.
+    BigNumber(String),
+    /// `addReplyVerbatim` with the `txt` format: a bulk string in RESP2.
+    Verbatim(Vec<u8>),
+    /// `addReplyPushLen`, as for a pub/sub message: an array in RESP2.
+    Push(Vec<Value>),
+}
+
+impl Value {
+    /// The value in RESP2, as a command sent to a replica or the AOF is.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(encoded_len(self, Proto::Resp2));
+        encode_into(self, Proto::Resp2, &mut out);
+        out
+    }
+}
 
 /// Encode a `<prefix><len>\r\n` header, e.g. `$5\r\n` or `*2\r\n`.
 pub fn encode_header(prefix: u8, len: usize, out: &mut Vec<u8>) {
@@ -18,44 +81,71 @@ pub fn header_len(len: usize) -> usize {
     3 + itoa::Buffer::new().format(len).len()
 }
 
-/// The length of `value` encoded, without encoding it.
-pub fn encoded_len(value: &Value) -> usize {
+/// The length of `value` encoded in `proto`, without encoding it.
+pub fn encoded_len(value: &Value, proto: Proto) -> usize {
+    let resp3 = proto == Proto::Resp3;
+    let all = |items: &[Value]| items.iter().map(|v| encoded_len(v, proto)).sum::<usize>();
     match value {
+        Value::Null | Value::NullArray if resp3 => 3,
         Value::Null | Value::NullArray => 5,
         Value::String(s) | Value::Error(s) => 3 + s.len(),
         Value::Integer(i) => 3 + itoa::Buffer::new().format(*i).len(),
-        Value::Bulk(s) => header_len(s.len()) + s.len() + 2,
+        Value::Double(s) | Value::BigNumber(s) if resp3 => 3 + s.len(),
+        Value::Bulk(s) | Value::Double(s) | Value::BigNumber(s) => {
+            header_len(s.len()) + s.len() + 2
+        }
         Value::BufBulk(v) => header_len(v.len()) + v.len() + 2,
-        Value::Array(a) => header_len(a.len()) + a.iter().map(encoded_len).sum::<usize>(),
+        Value::Bool(_) => 4,
+        Value::Verbatim(s) if resp3 => header_len(s.len() + 4) + s.len() + 6,
+        Value::Verbatim(s) => header_len(s.len()) + s.len() + 2,
+        Value::Map(a) if resp3 => header_len(a.len() / 2) + all(a),
+        Value::Array(a) | Value::Map(a) | Value::Set(a) | Value::Push(a) => {
+            header_len(a.len()) + all(a)
+        }
     }
 }
 
-pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
+/// Encode `value` in `proto`.
+pub fn encode_into(value: &Value, proto: Proto, out: &mut Vec<u8>) {
+    let resp3 = proto == Proto::Resp3;
+    let line = |prefix: u8, text: &[u8], out: &mut Vec<u8>| {
+        out.push(prefix);
+        out.extend_from_slice(text);
+        out.extend_from_slice(b"\r\n");
+    };
+    let all = |prefix: u8, len: usize, items: &[Value], out: &mut Vec<u8>| {
+        encode_header(prefix, len, out);
+        for item in items {
+            encode_into(item, proto, out);
+        }
+    };
     match value {
+        Value::Null | Value::NullArray if resp3 => out.extend_from_slice(b"_\r\n"),
         Value::Null => out.extend_from_slice(b"$-1\r\n"),
         Value::NullArray => out.extend_from_slice(b"*-1\r\n"),
-        Value::String(s) => {
-            out.push(b'+');
-            out.extend_from_slice(s.as_bytes());
-            out.extend_from_slice(b"\r\n");
+        Value::String(s) => line(b'+', s.as_bytes(), out),
+        Value::Error(s) => line(b'-', s.as_bytes(), out),
+        Value::Integer(i) => line(b':', itoa::Buffer::new().format(*i).as_bytes(), out),
+        Value::Double(s) if resp3 => line(b',', s.as_bytes(), out),
+        Value::BigNumber(s) if resp3 => line(b'(', s.as_bytes(), out),
+        Value::Bulk(s) | Value::Double(s) | Value::BigNumber(s) => {
+            encode_bulk_bytes(s.as_bytes(), out);
         }
-        Value::Error(s) => {
-            out.push(b'-');
-            out.extend_from_slice(s.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-        Value::Integer(i) => {
-            out.push(b':');
-            out.extend_from_slice(itoa::Buffer::new().format(*i).as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-        Value::Bulk(s) => encode_bulk_bytes(s.as_bytes(), out),
         Value::BufBulk(v) => encode_bulk_bytes(v, out),
-        Value::Array(a) => {
-            encode_header(b'*', a.len(), out);
-            for item in a {
-                encode_into(item, out);
-            }
+        Value::Bool(b) if resp3 => out.extend_from_slice(if *b { b"#t\r\n" } else { b"#f\r\n" }),
+        Value::Bool(b) => out.extend_from_slice(if *b { b":1\r\n" } else { b":0\r\n" }),
+        Value::Verbatim(s) if resp3 => {
+            encode_header(b'=', s.len() + 4, out);
+            out.extend_from_slice(b"txt:");
+            out.extend_from_slice(s);
+            out.extend_from_slice(b"\r\n");
+        }
+        Value::Verbatim(s) => encode_bulk_bytes(s, out),
+        Value::Map(a) if resp3 => all(b'%', a.len() / 2, a, out),
+        Value::Set(a) if resp3 => all(b'~', a.len(), a, out),
+        Value::Push(a) if resp3 => all(b'>', a.len(), a, out),
+        Value::Array(a) | Value::Map(a) | Value::Set(a) | Value::Push(a) => {
+            all(b'*', a.len(), a, out);
         }
     }
 }
@@ -135,9 +225,8 @@ fn parse_digits(digits: &[u8], max_digits: usize, canonical: bool) -> Result<u64
 mod tests {
     use super::*;
 
-    #[test]
-    fn encoded_len_is_the_length_encode_into_writes() {
-        let values = [
+    fn sample() -> Vec<Value> {
+        vec![
             Value::Null,
             Value::NullArray,
             Value::String("OK".into()),
@@ -150,12 +239,59 @@ mod tests {
                 Value::Array(vec![Value::Null]),
                 Value::Bulk(String::new()),
             ]),
-        ];
-        for value in values {
-            let mut out = Vec::new();
-            encode_into(&value, &mut out);
-            assert_eq!(encoded_len(&value), out.len(), "{value:?}");
+            Value::Map(vec![Value::Bulk("k".into()), Value::Double("1.5".into())]),
+            Value::Set(vec![Value::String("a".into())]),
+            Value::Double("inf".into()),
+            Value::BigNumber("1234".into()),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Verbatim(b"hello".to_vec()),
+            Value::Push(vec![Value::Bulk("message".into())]),
+        ]
+    }
+
+    #[test]
+    fn encoded_len_is_the_length_encode_into_writes() {
+        for proto in [Proto::Resp2, Proto::Resp3] {
+            for value in sample() {
+                let mut out = Vec::new();
+                encode_into(&value, proto, &mut out);
+                assert_eq!(encoded_len(&value, proto), out.len(), "{value:?}");
+            }
         }
+    }
+
+    /// As Redis' `addReply*` functions encode each type in each protocol.
+    #[test]
+    fn each_type_encodes_as_redis_does_in_each_protocol() {
+        let encode = |proto| {
+            let mut out = Vec::new();
+            for value in sample() {
+                encode_into(&value, proto, &mut out);
+            }
+            String::from_utf8(out).unwrap()
+        };
+        let common = format!(
+            "+OK\r\n-ERR x\r\n:-1234\r\n$10\r\n{}\r\n$100\r\n{}\r\n",
+            "x".repeat(10),
+            "y".repeat(100)
+        );
+        assert_eq!(
+            encode(Proto::Resp2),
+            format!(
+                "$-1\r\n*-1\r\n{common}*3\r\n:7\r\n*1\r\n$-1\r\n$0\r\n\r\n\
+                 *2\r\n$1\r\nk\r\n$3\r\n1.5\r\n*1\r\n+a\r\n$3\r\ninf\r\n$4\r\n1234\r\n:1\r\n:0\r\n\
+                 $5\r\nhello\r\n*1\r\n$7\r\nmessage\r\n"
+            )
+        );
+        assert_eq!(
+            encode(Proto::Resp3),
+            format!(
+                "_\r\n_\r\n{common}*3\r\n:7\r\n*1\r\n_\r\n$0\r\n\r\n\
+                 %1\r\n$1\r\nk\r\n,1.5\r\n~1\r\n+a\r\n,inf\r\n(1234\r\n#t\r\n#f\r\n\
+                 =9\r\ntxt:hello\r\n>1\r\n$7\r\nmessage\r\n"
+            )
+        );
     }
 
     #[test]

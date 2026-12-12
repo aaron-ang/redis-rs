@@ -3,12 +3,12 @@
 
 use anyhow::Result;
 use bytes::Bytes;
-use resp::Value;
 use tokio::time::Duration;
 
 use crate::network::args::check_arity;
 use crate::network::command::key_positions;
 use crate::network::hotkeys::{Usage, HELP};
+use crate::network::resp::Value;
 use crate::types::Command;
 
 use super::{ClientMode, Request, Response, Server};
@@ -109,7 +109,7 @@ impl Server {
         // As Redis, which counts only what it queues for the client.
         // A subscriber's messages still go, as `hold` lets them through.
         let replied = match response {
-            _ if !self.reply_mode.silenced() => response.encoded_len(),
+            _ if !self.reply_mode.silenced() => response.encoded_len(self.client.proto()),
             Response::Messages(messages, _) => messages.len(),
             _ => 0,
         };

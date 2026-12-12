@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 
 use super::connection_commands::{may_replicate, no_reply, parse_ll, valid_name};
-use super::{ClientMode, Response, Server, StoreCommands};
+use super::{queued_output, Response, Server, StoreCommands};
 use crate::network::args::is_option;
 use crate::network::clients::flag;
 use crate::network::pubsub::{Monitor, PubSub, Subscriber};
@@ -43,10 +43,7 @@ impl Server {
     }
 
     fn subscriber(&self) -> Option<&Subscriber> {
-        match &self.mode {
-            ClientMode::Subscribed { subscriber } => Some(subscriber),
-            _ => None,
-        }
+        self.subscriber.as_ref()
     }
 
     /// Drop what this monitor is shown while `CLIENT REPLY` drops its
@@ -60,14 +57,19 @@ impl Server {
 
     /// Put what a monitor was shown while its command ran, such as that
     /// command, after its reply, as Redis adds both to its output in turn.
-    pub(super) fn hold_monitored(&mut self) {
-        let Some(monitor) = &self.monitor else {
+    /// So too the messages a subscriber was sent, such as one it published
+    /// to itself: Redis sends them after the reply, before the next.
+    pub(super) fn hold_queued_output(&mut self) {
+        let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) else {
             return;
         };
-        let lines = monitor.take_all();
+        let lines = output.take_all();
         if !lines.is_empty() {
-            self.held
-                .push((Response::Messages(lines, Box::new(no_reply())), None));
+            self.held.push((
+                Response::Messages(lines, Box::new(no_reply())),
+                None,
+                self.client.proto(),
+            ));
         }
     }
 

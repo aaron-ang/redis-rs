@@ -5,7 +5,6 @@ use std::borrow::Cow;
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::KeyspaceCommand;
 use crate::data::bytes_until_nul;
@@ -13,6 +12,7 @@ use crate::network::args::{arg_key, is_option, Args};
 use crate::network::dump::{handle_dump, handle_restore, Propagate};
 use crate::network::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use crate::network::migrate::handle_migrate;
+use crate::network::resp::Value;
 use crate::network::sort::handle_sort;
 use crate::types::{quotable, Command, RedisError};
 

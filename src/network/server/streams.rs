@@ -4,7 +4,6 @@ use std::{borrow::Cow, rc::Rc};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::StreamCommand;
 use crate::data::{
@@ -13,10 +12,10 @@ use crate::data::{
 };
 use crate::network::args::{arg_key, arg_str, is_option, Args};
 use crate::network::clients::Client;
-use crate::network::resp::encode_into;
+use crate::network::resp::{encode_into, Proto, Value};
 use crate::types::{Command, RedisError, XReadBlockType};
 
-use super::{unless_closed, Call, Response, Server, StoreCommands};
+use super::{queued_output, unless_closed, Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `stream` group.
@@ -184,26 +183,43 @@ impl Server {
             self.log.before_wait(&self.config),
             ready_check,
         );
-        let entries =
-            unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), None, read).await?;
+        // A RESP3 subscriber gets its messages while it waits.
+        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+        let entries = unless_closed(
+            &mut self.conn,
+            &mut self.hung_up,
+            Some(&client),
+            output,
+            read,
+        )
+        .await?;
         // Also for a read that fails once woken, such as with `WRONGTYPE`.
         self.log.settle_wait(&self.config);
         let entries = entries.done()?.transpose()?.unwrap_or_default();
+        let pairs = entries.iter().map(|(key, stream)| {
+            [
+                Value::BufBulk(key.to_vec()),
+                Value::Array(build_stream_entry_list(stream)),
+            ]
+        });
+        Ok(xread_reply(pairs.collect(), self.client.proto()))
+    }
+}
 
-        if entries.is_empty() {
-            Ok(Value::NullArray)
-        } else {
-            let values = entries
-                .iter()
-                .map(|(key, stream)| {
-                    Value::Array(vec![
-                        Value::BufBulk(key.to_vec()),
-                        Value::Array(build_stream_entry_list(stream)),
-                    ])
-                })
-                .collect();
-            Ok(Value::Array(values))
-        }
+/// The reply of `XREAD`, from each stream's name and entries: as Redis, a
+/// map in RESP3, in RESP2 an array of pairs, and null without entries.
+fn xread_reply(pairs: Vec<[Value; 2]>, proto: Proto) -> Value {
+    if pairs.is_empty() {
+        Value::NullArray
+    } else if proto == Proto::Resp3 {
+        Value::Map(pairs.into_iter().flatten().collect())
+    } else {
+        Value::Array(
+            pairs
+                .into_iter()
+                .map(|pair| Value::Array(pair.into()))
+                .collect(),
+        )
     }
 }
 
@@ -368,7 +384,7 @@ fn rewritten_frame(name: &[u8], args: &[Bytes], replace: &[(usize, &str)]) -> Ve
         Value::BufBulk(arg.to_vec())
     }));
     let mut frame = Vec::new();
-    encode_into(&Value::Array(parts), &mut frame);
+    encode_into(&Value::Array(parts), Proto::Resp2, &mut frame);
     frame
 }
 

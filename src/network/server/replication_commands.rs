@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use resp::Value;
 use tokio::time::{timeout, Duration};
 
 use crate::config::Config;
@@ -15,7 +14,7 @@ use crate::network::aof::AofWriter;
 use crate::network::args::{integer_arg, Args};
 use crate::network::replication::decide::{self, FailoverPsyncRefusal, SyncRefusal};
 use crate::network::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
-use crate::network::resp::encode_into;
+use crate::network::resp::Value;
 use crate::network::role;
 use crate::types::{RedisError, XReadBlockType};
 
@@ -333,11 +332,7 @@ impl Server {
         // stay buffered here.
         let (_, mut writer) = self.conn.split();
         if let Some(replid) = fullresync {
-            let mut msg = Vec::new();
-            encode_into(
-                &Value::String(format!("FULLRESYNC {replid} {}", snapshot.offset())),
-                &mut msg,
-            );
+            let msg = Value::String(format!("FULLRESYNC {replid} {}", snapshot.offset())).encode();
             hub.write_to_replica(&mut writer, &msg).await?;
         }
         let rdb = {
@@ -431,7 +426,7 @@ impl Server {
         client.set_ready_check(Box::new(move || acked.num_acked(target) >= num_replicas));
         // Unblocked, it replies as when its timeout passes.
         // A monitor's line for it goes out before its reply once it blocks.
-        let output = queued_output(&self.mode, self.monitor.as_ref());
+        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
         unless_closed(
             &mut self.conn,
             &mut self.hung_up,
@@ -525,7 +520,7 @@ impl Server {
         client.set_ready_check(Box::new(move || enough(&ready)));
         // Unblocked, it replies as when its timeout passes.
         // A monitor's line for it goes out before its reply once it blocks.
-        let output = queued_output(&self.mode, self.monitor.as_ref());
+        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
         unless_closed(
             &mut self.conn,
             &mut self.hung_up,

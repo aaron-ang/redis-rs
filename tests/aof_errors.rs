@@ -481,6 +481,29 @@ async fn always_replies_misconf_to_the_write_that_failed() {
     client.finish().await;
 }
 
+/// A RESP3 subscriber may write, as Redis lets it, and its write gets the
+/// error its append did.
+#[tokio::test]
+async fn always_replies_misconf_to_a_resp3_subscribers_write() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+    client.send(&["HELLO", "3"]).await;
+    client.read_until(b"modules\r\n*0\r\n").await;
+    client.send(&["SUBSCRIBE", "ch"]).await;
+    client
+        .expect_raw(">3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n")
+        .await;
+
+    sink.allow(0);
+    client.send(&["SET", "a", "1"]).await;
+    client.expect_raw(format!("-{MISCONF}\r\n")).await;
+    sink.allow(usize::MAX);
+    client.send(&["SET", "b", "2"]).await;
+    client.expect_raw("+OK\r\n").await;
+    client.finish().await;
+}
+
 #[test]
 fn appends_are_written_together_at_the_flush() {
     let sink = FlakySink::new();

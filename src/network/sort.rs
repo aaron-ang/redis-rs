@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::data::{Element, SortSource, Store};
+use crate::network::resp::Value;
 use crate::types::RedisError;
 
 use super::args::{is_option, string2d, Args};

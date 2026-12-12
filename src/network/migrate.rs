@@ -11,14 +11,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::data::Store;
 use crate::types::RedisError;
 
 use super::args::is_option;
 use super::dump::{now_ms, parse_ll};
-use super::resp::encode_into;
+use super::resp::{encode_into, Proto, Value};
 
 /// The most connections kept for later calls, as Redis'
 /// `MIGRATE_SOCKET_CACHE_ITEMS`.
@@ -210,7 +209,7 @@ fn read_line(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
 
 fn push_command(cmd: &mut Vec<u8>, parts: &[&[u8]]) {
     let parts = parts.iter().map(|part| Value::BufBulk(part.to_vec()));
-    encode_into(&Value::Array(parts.collect()), cmd);
+    encode_into(&Value::Array(parts.collect()), Proto::Resp2, cmd);
 }
 
 /// The keys to send, with their payloads and remaining TTLs.
