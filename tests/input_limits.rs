@@ -582,29 +582,59 @@ async fn an_unauthenticated_client_that_reads_its_replies_is_not_closed() {
     // Small pipelines in quick succession, the replies read as they come.
     // Redis runs all the requests of one read in one pass, so it keeps up,
     // the replies to one read stay small, and they are written before the
-    // next: it is never closed, however long this goes on. Only a server
-    // that fell behind by about ten writes would hold more than 16 KiB of
-    // replies to one read.
+    // next: it is never closed, however long this goes on.
+    //
+    // A server that falls behind, as a loaded machine can make any server
+    // do, reads several rounds at once, and past about ten of them Redis
+    // too holds more than 16 KiB of replies to one read and closes the
+    // client. So no more than `WINDOW` rounds go unanswered, whatever the
+    // load: one read holds at most their 13600 reply bytes, under that
+    // limit, yet near enough that a server counting them a quarter too high
+    // closes the client.
     const ROUNDS: usize = 2000;
     const PER: usize = 50;
+    const WINDOW: usize = 8;
     let (port, admin) = start_with_password().await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut read, mut write) = stream.into_split();
     let pings = common::encode(&["PING"]).repeat(PER);
     let reply = b"-NOAUTH Authentication required.\r\n";
+    let round = PER * reply.len();
+    // The reply bytes read so far.
+    let (got, mut seen) = tokio::sync::watch::channel(0_usize);
     let reader = tokio::spawn(async move {
-        let mut left = ROUNDS * PER * reply.len();
+        let total = ROUNDS * round;
+        let mut done = 0;
         let mut buf = vec![0; 64 * 1024];
-        while left > 0 {
+        while done < total {
             let n = read.read(&mut buf).await.unwrap();
-            assert!(n > 0, "closed with {left} bytes of replies left");
-            left -= n;
+            assert!(n > 0, "closed with {} bytes of replies left", total - done);
+            done += n;
+            got.send_replace(done);
         }
     });
-    for _ in 0..ROUNDS {
+    for sent in 0..ROUNDS {
+        // With this round, at most `WINDOW` wait for their replies.
+        let answered = (sent + 1).saturating_sub(WINDOW) * round;
+        // Drop the `Ref` at once: it holds the channel's lock, which the
+        // reader needs to report more replies.
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(10),
+            seen.wait_for(|&done| done >= answered),
+        )
+        .await
+        .expect("the server neither answered nor closed the connection")
+        .is_err();
+        if stopped {
+            // The reader stopped: its panic says why.
+            break;
+        }
         write.write_all(&pings).await.unwrap();
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
-    reader.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("the server neither answered nor closed the connection")
+        .unwrap();
     admin.finish().await;
 }
