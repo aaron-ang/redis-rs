@@ -161,15 +161,22 @@ trait GeoWrites: StoreCommands {
             bail!(RedisError::SyntaxError)
         }
 
-        let mut hashes = Vec::with_capacity(triples.len() / 3);
+        // Every coordinate before any member, as Redis reads the
+        // coordinates before it looks at the members.
+        let mut codes = Vec::with_capacity(triples.len() / 3);
         for chunk in triples.chunks(3) {
             let longitude = float_arg(&chunk[0])?;
             let latitude = float_arg(&chunk[1])?;
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
-            hashes.push((encode(latitude, longitude), arg_str(&chunk[2])?));
+            codes.push(encode(latitude, longitude));
         }
+        let hashes = codes
+            .into_iter()
+            .zip(triples.chunks(3))
+            .map(|(hash, chunk)| Ok((hash, arg_str(&chunk[2])?)))
+            .collect::<Result<Vec<_>>>()?;
         let entries: Vec<_> = hashes
             .iter()
             .map(|&(hash, member)| (hash as f64, member))
