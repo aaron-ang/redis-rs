@@ -36,6 +36,7 @@ mod slowlog;
 mod socket;
 mod sort;
 mod tls;
+mod tracking;
 
 pub use active_expire::ActiveExpire;
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
@@ -60,3 +61,4 @@ pub use role::{start_following, Role};
 pub use server::{serve, Server};
 pub use slowlog::SlowLog;
 pub use tls::{AuthClients, Tls, TlsField, TlsValue};
+pub use tracking::Tracker;

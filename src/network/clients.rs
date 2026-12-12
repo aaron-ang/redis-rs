@@ -10,6 +10,7 @@ use std::{
 
 use tokio::{sync::Notify, time::Instant};
 
+use super::pubsub::Output;
 use super::OutputLimit;
 use crate::acl::UserRef;
 use crate::data::{Databases, ExpiryMode};
@@ -128,9 +129,8 @@ pub struct ClientMemory {
     pub total: usize,
 }
 
-/// `CLIENT TRACKING`'s settings. No invalidation messages are sent: those
-/// need the keys each client reads, and RESP3 or a redirection client's
-/// pubsub channel, which this server does not keep yet.
+/// `CLIENT TRACKING`'s settings. The keys a client caches, and the
+/// messages that invalidate them, are the [`Tracker`](super::Tracker)'s.
 #[derive(Debug, Default, Clone)]
 // One for each of Redis' `CLIENT_TRACKING_*` flags.
 #[allow(clippy::struct_excessive_bools)]
@@ -144,6 +144,9 @@ pub struct Tracking {
     pub caching: bool,
     /// The client invalidations go to, or 0 for this one.
     pub redirect: i64,
+    /// The client `redirect` names is gone, as Redis'
+    /// `CLIENT_TRACKING_BROKEN_REDIR`.
+    pub broken_redirect: bool,
     /// The `BCAST` prefixes, in byte order, as Redis' rax keeps them.
     pub prefixes: BTreeSet<Vec<u8>>,
 }
@@ -186,6 +189,9 @@ pub struct Client {
     /// The full name of the last command looked up, as `client|list`.
     last_command: Cell<Option<&'static str>>,
     tracking: RefCell<Tracking>,
+    /// Where messages pushed to the client wait for its connection: its
+    /// output as a subscriber, monitor or RESP3 client, if it is one.
+    output: RefCell<Option<Output>>,
     /// The ACL user the client runs as, which a new client is given once
     /// registered, and `AUTH` changes. A leader link has none.
     user: RefCell<Option<UserRef>>,
@@ -559,6 +565,16 @@ impl Client {
         self.tracking.borrow_mut()
     }
 
+    /// Where messages pushed to the client wait, if it takes any.
+    #[must_use]
+    pub fn output(&self) -> std::cell::Ref<'_, Option<Output>> {
+        self.output.borrow()
+    }
+
+    pub fn set_output(&self, output: Option<Output>) {
+        *self.output.borrow_mut() = output;
+    }
+
     /// The protocol the client's replies are encoded in.
     #[must_use]
     pub fn proto(&self) -> Proto {
@@ -625,6 +641,7 @@ impl Client {
             (flags & flag::MULTI != 0, 'x'),
             (self.blocked.get().is_some(), 'b'),
             (tracking.on, 't'),
+            (tracking.on && tracking.broken_redirect, 'R'),
             (tracking.on && tracking.bcast, 'B'),
             (self.watched.get() > 0 && self.dirty.get(), 'd'),
             (flags & flag::CLOSE_AFTER_REPLY != 0, 'c'),
@@ -929,6 +946,7 @@ impl Clients {
             output_soft_since: Cell::new(None),
             last_command: Cell::new(None),
             tracking: RefCell::default(),
+            output: RefCell::new(None),
             user: RefCell::new(None),
             proto: Cell::default(),
             net_in: Cell::new(0),

@@ -10,7 +10,7 @@ use crate::data::Databases;
 use crate::network::{
     ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency,
     Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
-    Tls,
+    Tls, Tracker,
 };
 
 pub use live::{parse_save_rules, save_rules_text, DisklessLoad, Live, SaveRule};
@@ -111,6 +111,8 @@ pub struct Config {
     pub pubsub: Rc<PubSub>,
     /// The connected clients, and the client pause.
     pub clients: Rc<Clients>,
+    /// The keys clients cache, and their invalidations.
+    pub tracker: Rc<Tracker>,
     /// The ACL users, and the ACL log.
     pub(crate) acl: Rc<Acl>,
     /// The ACL file `ACL LOAD` and `ACL SAVE` use, and startup loads the
@@ -171,6 +173,7 @@ impl Config {
             live.set_appendfsync(policy);
         }
         let live = Arc::new(live);
+        let clients: Rc<Clients> = Rc::default();
         Config {
             port,
             unixsocket: String::new(),
@@ -191,7 +194,8 @@ impl Config {
             role: Rc::default(),
             replication: Rc::default(),
             pubsub: Rc::new(PubSub::new(Arc::clone(&live))),
-            clients: Rc::default(),
+            tracker: Rc::new(Tracker::new(Rc::clone(&clients))),
+            clients,
             acl: Rc::default(),
             aclfile: String::new(),
             users: Vec::new(),

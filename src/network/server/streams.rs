@@ -15,7 +15,7 @@ use crate::network::clients::Client;
 use crate::network::resp::{encode_into, Proto, Value};
 use crate::types::{Command, RedisError, XReadBlockType};
 
-use super::{queued_output, unless_closed, Call, Response, Server, StoreCommands};
+use super::{unless_closed, Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `stream` group.
@@ -184,7 +184,7 @@ impl Server {
             ready_check,
         );
         // A RESP3 subscriber gets its messages while it waits.
-        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+        let output = self.output.as_ref();
         let entries = unless_closed(
             &mut self.conn,
             &mut self.hung_up,

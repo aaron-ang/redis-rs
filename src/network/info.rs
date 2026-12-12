@@ -254,6 +254,7 @@ fn clients(config: &Config, info: &mut Info) {
     }
     info.field("connected_clients", connected);
     info.field("blocked_clients", blocked);
+    info.field("tracking_clients", config.tracker.clients());
     info.field("pubsub_clients", pubsub);
     info.field("watching_clients", watching);
 }
@@ -282,7 +283,12 @@ fn stats(config: &Config, info: &mut Info) {
         "slave_expires_tracked_keys",
         config.dbs.replica_keys_tracked(),
     );
-    // Redis' come after fields this server does not track.
+    // Redis' come after fields this server does not track, as do the ACL
+    // fields after them.
+    let tracker = &config.tracker;
+    info.field("tracking_total_keys", tracker.total_keys());
+    info.field("tracking_total_items", tracker.total_items());
+    info.field("tracking_total_prefixes", tracker.total_prefixes());
     for (name, count) in config.acl.info_fields() {
         info.field(name, count);
     }
