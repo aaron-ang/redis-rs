@@ -428,7 +428,7 @@ impl Binary {
             })
             .collect();
         Self {
-            server: common::binary::Server(child),
+            server: common::binary::Server::from(child),
             leader,
             output,
             readers,
