@@ -30,7 +30,7 @@ pub(super) fn deg_rad(ang: f64) -> f64 {
 /// Given longitude diff is 0 the asin(sqrt(a)) on the haversine is asin(sin(abs(u))).
 /// arcsin(sin(x)) equal to x when x ∈[−π/2,π/2]. Given latitude is between [−π/2,π/2]
 /// we can simplify arcsin(sin(x)) to x.
-fn get_lat_distance(lat1_deg: f64, lat2_deg: f64) -> f64 {
+pub(super) fn get_lat_distance(lat1_deg: f64, lat2_deg: f64) -> f64 {
     EARTH_RADIUS_IN_METERS * (deg_rad(lat2_deg) - deg_rad(lat1_deg)).abs()
 }
 

@@ -368,6 +368,7 @@ mod tests {
                 Command::FlushAll,
                 Command::FlushDb,
                 Command::GeoAdd,
+                Command::GeoSearchStore,
                 Command::GetDel,
                 Command::GetEx,
                 Command::GetSet,

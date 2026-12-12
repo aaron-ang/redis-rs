@@ -39,6 +39,7 @@ const EVENTS: &[&str] = &[
     "zadd",
     "zincr",
     "zrem",
+    "geosearchstore",
     "xadd",
     "xtrim",
 ];
@@ -523,6 +524,89 @@ async fn a_lazily_expired_key_publishes_expired() {
             (0, "b", "expired"),
             (0, "b", "new"),
             (0, "b", "set"),
+        ])
+    );
+}
+
+/// GEOSEARCHSTORE publishes as Redis 8.12 does, checked against it: its
+/// own event after the store's, or `del` for a destination it deletes,
+/// and a read of a missing source misses.
+#[tokio::test]
+async fn geosearchstore_publishes_its_events() {
+    let port = common::start_server(None);
+    let (mut c, mut watcher) = notifying(port, &["g", "d", "nosuch"]).await;
+    let store = |source, longitude: &'static str, radius: &'static str| {
+        [
+            "GEOSEARCHSTORE",
+            "d",
+            source,
+            "FROMLONLAT",
+            longitude,
+            "1",
+            "BYRADIUS",
+            radius,
+            "km",
+        ]
+    };
+    run(
+        &mut c,
+        &[
+            &["GEOADD", "g", "1", "1", "a", "2", "2", "b"],
+            &[
+                "GEOSEARCH",
+                "nosuch",
+                "FROMLONLAT",
+                "0",
+                "0",
+                "BYRADIUS",
+                "1",
+                "km",
+            ],
+            &store("g", "1", "500"),
+            &store("g", "1", "1"),
+            &["SET", "d", "x"],
+            &store("g", "1", "500"),
+            // Nothing found deletes the destination, once.
+            &store("g", "50", "1"),
+            &store("g", "50", "1"),
+            &["SET", "d", "x"],
+            &store("nosuch", "1", "1"),
+            &[
+                "GEOSEARCHSTORE",
+                "g",
+                "g",
+                "FROMMEMBER",
+                "a",
+                "BYRADIUS",
+                "1",
+                "km",
+            ],
+        ],
+    )
+    .await;
+    assert_eq!(
+        watcher.events(&mut c).await,
+        expected(&[
+            (0, "g", "new"),
+            (0, "g", "zadd"),
+            (0, "nosuch", "keymiss"),
+            (0, "d", "new"),
+            (0, "d", "geosearchstore"),
+            (0, "d", "overwritten"),
+            (0, "d", "geosearchstore"),
+            (0, "d", "overwritten"),
+            (0, "d", "type_changed"),
+            (0, "d", "set"),
+            (0, "d", "overwritten"),
+            (0, "d", "type_changed"),
+            (0, "d", "geosearchstore"),
+            (0, "d", "del"),
+            (0, "d", "new"),
+            (0, "d", "set"),
+            (0, "nosuch", "keymiss"),
+            (0, "d", "del"),
+            (0, "g", "overwritten"),
+            (0, "g", "geosearchstore"),
         ])
     );
 }
