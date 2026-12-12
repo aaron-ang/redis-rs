@@ -865,22 +865,7 @@ impl Server {
         let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) else {
             return Ok(true);
         };
-        if let Event::Ready = event {
-            if !output.is_closed() {
-                let messages = output.take();
-                if !messages.is_empty() {
-                    // Counted as written, as Redis counts every byte it
-                    // writes to a client, which also makes it not idle.
-                    self.client.replied(messages.iter().map(Bytes::len).sum());
-                    self.conn.write_now(&messages)?;
-                }
-                return Ok(true);
-            }
-        }
-        eprintln!("Client closed for overcoming of output buffer limits");
-        // As Redis frees the client, without writing what is queued.
-        self.conn.abort();
-        Ok(false)
+        forward(&mut self.conn, Some(&self.client), output, event)
     }
 
     /// Flush the AOF, then encode the held replies into `out`, so no reply
@@ -1983,15 +1968,52 @@ impl<T> Waited<T> {
     }
 }
 
+/// Hand the messages waiting in `output` to `conn`, which writes them
+/// without waiting, unless `event` closes it, as passing its output limit
+/// does. Return whether the connection stays open.
+fn forward(
+    conn: &mut ClientConn,
+    client: Option<&Client>,
+    output: &Output,
+    event: &Event,
+) -> Result<bool> {
+    if let Event::Ready = event {
+        if !output.is_closed() {
+            let messages = output.take();
+            if !messages.is_empty() {
+                // Counted as written, as Redis counts every byte it
+                // writes to a client, which also makes it not idle.
+                if let Some(client) = client {
+                    client.replied(messages.iter().map(Bytes::len).sum());
+                }
+                conn.write_now(&messages)?;
+            }
+            return Ok(true);
+        }
+    }
+    eprintln!("Client closed for overcoming of output buffer limits");
+    // As Redis frees the client, without writing what is queued.
+    conn.abort();
+    Ok(false)
+}
+
 /// Run `wait` unless the client closes `conn` while it blocks. Then the
 /// wait is dropped, with the registrations it holds, `hung_up` is set and
 /// this fails, as Redis unblocks a client whose socket closes. With
 /// `client`, the client shows as blocked while it waits, and `CLIENT
 /// UNBLOCK` may end the wait, which is then dropped too.
+///
+/// With `output`, a monitor's or a subscriber's, what it is sent goes out
+/// as it comes while the client blocks, as Redis adds it to the client's
+/// output: first the monitor line of the command that blocks, fed as it
+/// began to, so before its reply, as Redis' `call` feeds it once the
+/// command has blocked. Closed for its output limit meanwhile, or found
+/// gone by a write, the client is freed as one that hung up.
 async fn unless_closed<T>(
     conn: &mut ClientConn,
     hung_up: &mut bool,
     client: Option<&Client>,
+    output: Option<&Output>,
     wait: impl Future<Output = T>,
 ) -> Result<Waited<T>> {
     let mut wait = std::pin::pin!(wait);
@@ -2009,30 +2031,64 @@ async fn unless_closed<T>(
     if let Some(client) = client {
         client.set_blocked(Some(Blocked::Command));
     }
+    // Closed for its output limit, or gone once written to, the client
+    // is settled as one that hung up.
+    let freed = || anyhow::anyhow!("Client closed while it blocked");
+    let forwarded = |conn: &mut ClientConn, output: &Output, event: &Event| {
+        matches!(forward(conn, client, output, event), Ok(true))
+    };
+    if let Some(output) = output {
+        if !forwarded(conn, output, &Event::Ready) {
+            if let Some(client) = client {
+                client.set_blocked(None);
+            }
+            *hung_up = true;
+            return Err(freed());
+        }
+    }
     let unblocked = async {
         match client {
             Some(client) => client.unblocked().await,
             None => std::future::pending().await,
         }
     };
+    let mut unblocked = std::pin::pin!(unblocked);
     // Read on past the read-ahead limit while it waits, as Redis reads a
     // blocked client up to its query buffer limit.
     conn.set_waiting(true);
-    let waited = tokio::select! {
-        // A close seen first wins over a wake-up, so a client that closes
-        // while blocked takes nothing. A pending `CLIENT UNBLOCK` wins over
-        // a result: one run once the wait had its result left the client
-        // to take it and set no reason (see `Client::unblock`), so a reason
-        // means the result came after it. A `BLPOP` unblocked first is
-        // never served. A timeout not yet seen loses too, as Redis handles
-        // timeouts between event loop runs, after the commands of the last.
-        biased;
-        () = conn.closed() => {
-            *hung_up = true;
-            Err(anyhow::anyhow!("Client closed the connection"))
+    let waited = loop {
+        let sent = async {
+            match output {
+                Some(output) => output.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            // A close seen first wins over a wake-up, so a client that
+            // closes while blocked takes nothing. A pending `CLIENT
+            // UNBLOCK` wins over a result: one run once the wait had its
+            // result left the client to take it and set no reason (see
+            // `Client::unblock`), so a reason means the result came after
+            // it. A `BLPOP` unblocked first is never served. A timeout not
+            // yet seen loses too, as Redis handles timeouts between event
+            // loop runs, after the commands of the last. What the client is
+            // sent meanwhile goes first, as Redis adds it to the output
+            // before the reply.
+            biased;
+            () = conn.closed() => {
+                *hung_up = true;
+                break Err(anyhow::anyhow!("Client closed the connection"));
+            }
+            event = sent => {
+                let output = output.expect("sent only with an output");
+                if !forwarded(conn, output, &event) {
+                    *hung_up = true;
+                    break Err(freed());
+                }
+            }
+            reason = &mut unblocked => break Ok(Waited::Unblocked(reason)),
+            done = &mut wait => break Ok(Waited::Done(done)),
         }
-        reason = unblocked => Ok(Waited::Unblocked(reason)),
-        done = &mut wait => Ok(Waited::Done(done)),
     };
     conn.set_waiting(false);
     if let Some(client) = client {

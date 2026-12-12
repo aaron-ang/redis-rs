@@ -604,7 +604,7 @@ impl Server {
                 () = limited => false,
             }
         };
-        let waited = unless_closed(&mut self.conn, &mut self.hung_up, None, released).await;
+        let waited = unless_closed(&mut self.conn, &mut self.hung_up, None, None, released).await;
         self.client.set_blocked(None);
         match waited {
             // Without a client to unblock, only the pause ends the wait.
