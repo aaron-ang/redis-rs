@@ -19,7 +19,10 @@ use tokio::{
     time::{timeout, Duration},
 };
 
-use crate::commands::CommandSpec;
+use crate::commands::{
+    CommandSpec, ConnectionCommand, Family, GeoCommand, KeyspaceCommand, ListCommand,
+    PubSubCommand, ServerCommand, SortedSetCommand, StreamCommand, TransactionsCommand,
+};
 use crate::config::Config;
 use crate::data::{
     idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, BlockedClient, Databases, IdmpArg,
@@ -120,6 +123,18 @@ enum Response {
     Then(Box<Response>, Vec<u8>),
     /// No reply: the connection becomes a replication stream (PSYNC).
     Replicate(Psync),
+}
+
+/// A command as it runs: what its family's handler gets.
+struct Call<'a> {
+    command: Command,
+    request: &'a Request,
+    /// The request's arguments, after the command's name.
+    args: &'a [Bytes],
+    /// What to send to replicas and the AOF once it succeeds: for a write,
+    /// the request as received, unless the handler changes it; for any
+    /// other command, nothing.
+    propagate: Option<Cow<'a, [u8]>>,
 }
 
 /// The longest `REPLCONF ip-address` taken: Redis' `NET_HOST_STR_LEN`.
@@ -979,8 +994,6 @@ impl Server {
 
     /// # Errors
     /// Returns a `RedisError` for invalid commands, auth failures, or command-specific errors.
-    // One arm per command: it grows with each command, not in complexity.
-    #[allow(clippy::too_many_lines)]
     async fn process(&mut self, command: Command, request: &Request) -> Result<Response> {
         let args = request.args();
 
@@ -1066,330 +1079,23 @@ impl Server {
             self.feed_monitors(command, request);
         }
 
-        // What to send to replicas and the AOF: the request as received, by default.
-        let mut propagate = command
-            .is_write()
-            .then(|| Cow::Borrowed(&request.raw()[..]));
+        let mut call = Call {
+            command,
+            request,
+            args,
+            propagate: command
+                .is_write()
+                .then(|| Cow::Borrowed(&request.raw()[..])),
+        };
         // Run the command, keeping its error until expired keys it dropped
         // are propagated: they must reach replicas even if it failed.
-        let response: Result<Response> = async {
-            Ok(match command {
-                Command::Acl => self.handle_acl(args)?.into(),
-                Command::Auth => self.handle_auth(args)?.into(),
-                Command::BgSave => self.handle_bgsave(args)?.into(),
-                Command::BLPop => {
-                    let (popped, served) = self.handle_blpop(args).await?;
-                    // As in Redis, replicas see the pop that happened, or
-                    // nothing. A pop served while blocked was sent already.
-                    propagate = popped
-                        .as_ref()
-                        .filter(|_| !served)
-                        .map(|(key, _)| Cow::Owned(lpop_frame(key)));
-                    match popped {
-                        Some((key, value)) => {
-                            Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
-                        }
-                        None => Value::NullArray.into(),
-                    }
-                }
-                Command::BgRewriteAof => {
-                    Value::String(rewrite::bgrewriteaof(&self.config, self.in_exec)?.into()).into()
-                }
-                Command::Client => self.handle_client(args)?,
-                Command::Cmd => handle_command(args)?.into(),
-                Command::Config => settings::handle_config(&self.config, args)?.into(),
-                Command::Copy => {
-                    let (reply, copied) = self.handle_copy(args)?;
-                    if !copied {
-                        propagate = None;
-                    }
-                    reply.into()
-                }
-                Command::DbSize => self.handle_db_size().into(),
-                Command::Debug => self.handle_debug(args)?,
-                Command::Hotkeys => self.handle_hotkeys(args)?.into(),
-                Command::Del | Command::Unlink => {
-                    let reply = self.handle_del(args)?;
-                    // As in Redis, a write that changed nothing is not propagated.
-                    if matches!(reply, Value::Integer(0)) {
-                        propagate = None;
-                    }
-                    reply.into()
-                }
-                Command::Discard | Command::Exec => bail!(RedisError::CommandWithoutMulti(command)),
-                Command::Dump => handle_dump(self.store(), args)?.into(),
-                Command::Echo => handle_echo(args)?.into(),
-                Command::Exists | Command::Touch => {
-                    self.handle_exists(args, command == Command::Touch)?.into()
-                }
-                Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {
-                    // As Redis' `checkAlreadyExpired`, only a leader
-                    // deletes a key whose time has passed.
-                    let delete_past = self.config.role.is_leader();
-                    match expire(self.store(), command, args, delete_past)? {
-                        ExpireOutcome::Unchanged => {
-                            propagate = None;
-                            Value::Integer(0).into()
-                        }
-                        ExpireOutcome::Deleted => {
-                            let key = args.bulk(0)?.to_owned();
-                            propagate = Some(Cow::Owned(del_frame([&key])));
-                            Value::Integer(1).into()
-                        }
-                        ExpireOutcome::Set(when) => {
-                            // A relative time would restart when replayed.
-                            if command != Command::PExpireAt {
-                                propagate = Some(Cow::Owned(pexpireat_frame(args, when)));
-                            }
-                            Value::Integer(1).into()
-                        }
-                    }
-                }
-                Command::ExpireTime => {
-                    Value::Integer(ttl(self.store(), args.bulk(0)?, false, true)).into()
-                }
-                Command::Failover => {
-                    failover_command(&self.config, args)?;
-                    Response::Static(b"+OK\r\n")
-                }
-                Command::FlushAll => {
-                    let reply = self.handle_flushall(args)?;
-                    // As in Redis, a save under way would not hold the
-                    // dataset now.
-                    self.config.persistence.kill_bgsave();
-                    reply.into()
-                }
-                Command::FlushDb => self.handle_flushdb(args)?.into(),
-                Command::GeoAdd => {
-                    let (reply, frame) = self.handle_geoadd(args, false)?;
-                    propagate = frame.map(Cow::Owned);
-                    reply.into()
-                }
-                Command::GeoDist => self.handle_geodist(args)?.into(),
-                Command::GeoPos => self.handle_geopos(args)?.into(),
-                Command::GeoSearch => self.handle_geosearch(args)?.into(),
-                Command::Get => self.handle_get(args)?,
-                Command::Hello => self.handle_hello(args)?.into(),
-                Command::Info => self.handle_info(args)?.into(),
-                Command::Keys => self.handle_keys(args)?.into(),
-                Command::LastSave => self.handle_lastsave().into(),
-                Command::Latency => self
-                    .config
-                    .latency
-                    .handle(args, &self.config.slowlog)?
-                    .into(),
-                Command::LLen => self.handle_llen(args)?.into(),
-                Command::Lolwut => Value::BufBulk(lolwut(args)?).into(),
-                Command::LPop => {
-                    // Checked only here: replaying an older AOF or leader
-                    // applies an LPOP whose extra arguments were ignored.
-                    if args.len() > 2 {
-                        bail!(RedisError::InvalidArgument)
-                    }
-                    let reply = self.handle_lpop(args)?;
-                    let popped = match &reply {
-                        Value::Array(elements) => !elements.is_empty(),
-                        reply => !matches!(reply, Value::Null | Value::NullArray),
-                    };
-                    if !popped {
-                        propagate = None;
-                    }
-                    reply.into()
-                }
-                Command::LPush => self.handle_lpush(args)?.into(),
-                Command::LRange => self.handle_lrange(args)?.into(),
-                Command::Memory => {
-                    // `MEMORY STATS` counts keys; `MEMORY USAGE` is a read.
-                    if is_option(&args[0], b"stats") {
-                        self.key_counts_barrier()?;
-                    }
-                    memory::memory(&self.config, self.store(), args)?.into()
-                }
-                Command::Migrate => {
-                    let migrated = handle_migrate(self.store(), args)?;
-                    // As Redis, the keys moved are propagated as deleted.
-                    propagate = (!migrated.deleted.is_empty())
-                        .then(|| Cow::Owned(del_frame(&migrated.deleted)));
-                    migrated.reply.into()
-                }
-                Command::Monitor => self.handle_monitor()?,
-                Command::Move => {
-                    let moved = self.handle_move(args)?;
-                    // As in Redis, a key not moved is not propagated.
-                    if !moved {
-                        propagate = None;
-                    }
-                    Value::Integer(i64::from(moved)).into()
-                }
-                Command::Multi => self.handle_multi().into(),
-                Command::Module => Self::handle_module(args)?.into(),
-                Command::Object => self.handle_object(args)?.into(),
-                Command::Persist => {
-                    let removed = self.store().persist(args.bulk(0)?);
-                    if !removed {
-                        propagate = None;
-                    }
-                    Value::Integer(removed.into()).into()
-                }
-                Command::PExpireTime => {
-                    Value::Integer(ttl(self.store(), args.bulk(0)?, true, true)).into()
-                }
-                Command::Ping => self.handle_ping(args)?.into(),
-                Command::Publish => self.handle_publish(args)?.into(),
-                Command::PSync => self.handle_psync(args)?,
-                Command::PTtl => {
-                    Value::Integer(ttl(self.store(), args.bulk(0)?, true, false)).into()
-                }
-                Command::Quit => {
-                    // As Redis' `quitCommand`: the reply goes, then the
-                    // connection closes.
-                    self.close_after_reply();
-                    Response::Static(b"+OK\r\n")
-                }
-                Command::RandomKey => self
-                    .store()
-                    .random_key()
-                    .map_or(Value::Null, Value::Bulk)
-                    .into(),
-                Command::Rename | Command::RenameNx => {
-                    let (reply, moved) = self.handle_rename(args, command == Command::RenameNx)?;
-                    if !moved {
-                        propagate = None;
-                    }
-                    reply.into()
-                }
-                Command::ReplConf => {
-                    self.handle_replconf(args)?;
-                    Value::String("OK".into()).into()
-                }
-                Command::ReplicaOf | Command::SlaveOf => self.handle_replicaof(args)?,
-                Command::SlowLog => self.config.slowlog.handle(args)?.into(),
-                Command::Sync => self.handle_sync()?,
-                Command::Reset => self.handle_reset(),
-                Command::Restore => {
-                    match handle_restore(self.store(), args, false)? {
-                        Propagate::AsSent => {}
-                        Propagate::As(frame) => propagate = Some(Cow::Owned(frame)),
-                        Propagate::Nothing => propagate = None,
-                    }
-                    Response::Static(b"+OK\r\n")
-                }
-                Command::Role => self.handle_role().into(),
-                Command::RPush => self.handle_rpush(args)?.into(),
-                Command::Save => self.handle_save()?,
-                Command::Scan => self.handle_scan(args)?.into(),
-                Command::Select => {
-                    self.handle_select(args)?;
-                    Response::Static(b"+OK\r\n")
-                }
-                Command::Append
-                | Command::Decr
-                | Command::DecrBy
-                | Command::DelEx
-                | Command::Digest
-                | Command::GetDel
-                | Command::GetEx
-                | Command::GetRange
-                | Command::GetSet
-                | Command::Incr
-                | Command::IncrBy
-                | Command::IncrByFloat
-                | Command::IncrEx
-                | Command::Lcs
-                | Command::MGet
-                | Command::MSet
-                | Command::MSetEx
-                | Command::MSetNx
-                | Command::PSetEx
-                | Command::Set
-                | Command::SetEx
-                | Command::SetNx
-                | Command::SetRange
-                | Command::StrLen
-                | Command::SubStr => {
-                    let (reply, sent) = self.handle_string_command(command, request)?;
-                    propagate = sent.resolve(propagate.take());
-                    // A write that changed nothing still replies with what
-                    // it read, such as `SET ... NX GET`, so with
-                    // `appendfsync always` it waits for the AOF as a read.
-                    if propagate.is_none() && self.aof_always().is_some() {
-                        self.await_logged_writes();
-                    }
-                    reply
-                }
-                Command::Shutdown => self.handle_shutdown(args).await?,
-                Command::Sort | Command::SortRo => {
-                    let sorted = handle_sort(self.store(), args, command == Command::SortRo)?;
-                    // Only a `STORE` that changed something is replayed.
-                    if !sorted.dirty {
-                        propagate = None;
-                    }
-                    sorted.reply.into()
-                }
-                Command::Subscribe => self.handle_subscribe(args)?,
-                Command::SwapDb => {
-                    self.handle_swapdb(args)?;
-                    Response::Static(b"+OK\r\n")
-                }
-                Command::Time => self.handle_time().into(),
-                Command::Ttl => {
-                    Value::Integer(ttl(self.store(), args.bulk(0)?, false, false)).into()
-                }
-                Command::Type => self.handle_type(args)?.into(),
-                Command::Unsubscribe => self.handle_unsubscribe(args)?,
-                Command::Unwatch => self.handle_unwatch().into(),
-                Command::Wait => self.handle_wait(args).await?.into(),
-                Command::WaitAof => self.handle_waitaof(args).await?.into(),
-                Command::Watch => self.handle_watch(args)?.into(),
-                Command::XAdd | Command::XTrim => {
-                    let (reply, frame) = self.handle_stream_write(command, args, false)?;
-                    // Only a duplicate replies an entry ID with no frame.
-                    if command == Command::XAdd
-                        && frame.is_none()
-                        && matches!(reply, Value::Bulk(_))
-                    {
-                        self.await_logged_writes();
-                    }
-                    propagate = frame.map(Cow::Owned);
-                    reply.into()
-                }
-                Command::XCfgSet => {
-                    if !self.handle_xcfgset(args)? {
-                        propagate = None;
-                    }
-                    Response::Static(b"+OK\r\n")
-                }
-                Command::XLen => self.handle_xlen(args)?.into(),
-                Command::XRange => self.handle_xrange(args, false)?.into(),
-                Command::XRead => self.handle_xread(args).await?.into(),
-                Command::XRevRange => self.handle_xrange(args, true)?.into(),
-                Command::ZAdd => {
-                    let (reply, changed) = self.handle_zadd(args)?;
-                    if !changed {
-                        propagate = None;
-                    }
-                    reply.into()
-                }
-                Command::ZCard => self.handle_zcard(args)?.into(),
-                Command::ZRange => self.handle_zrange(args)?.into(),
-                Command::ZRank => self.handle_zrank(args)?.into(),
-                Command::ZRem => {
-                    let reply = self.handle_zrem(args)?;
-                    if matches!(reply, Value::Integer(0)) {
-                        propagate = None;
-                    }
-                    reply.into()
-                }
-                Command::ZScore => self.handle_zscore(args)?.into(),
-            })
-        }
-        .await;
+        let response = self.dispatch(&mut call).await;
         // Whether it failed or not, with the database it left selected.
         if !blocks {
             self.feed_monitors(command, request);
         }
 
-        self.propagate(propagate.as_deref().filter(|_| response.is_ok()));
+        self.propagate(call.propagate.as_deref().filter(|_| response.is_ok()));
         // With `appendfsync always`, what writes appended, this client's
         // or another's, or on a replica the leader's, must be written before
         // a read's reply shows it, as Redis writes `aof_buf` before any
@@ -1399,6 +1105,394 @@ impl Server {
             self.await_logged_writes();
         }
         response
+    }
+
+    /// Run the command in its family's module, as Redis groups it. A
+    /// new command is added there, and to the generated table; only a new
+    /// Redis group adds an arm here.
+    async fn dispatch(&mut self, call: &mut Call<'_>) -> Result<Response> {
+        match call.command.family() {
+            Family::Connection(command) => self.connection_command(command, call),
+            Family::Geo(command) => self.geo_command(command, call),
+            Family::Keyspace(command) => self.keyspace_command(command, call).await,
+            Family::List(command) => self.list_command(command, call).await,
+            Family::PubSub(command) => self.pub_sub_command(command, call),
+            Family::Server(command) => self.server_command(command, call).await,
+            Family::SortedSet(command) => self.sorted_set_command(command, call),
+            Family::Stream(command) => self.stream_command(command, call).await,
+            Family::String(command) => self.string_command(command, call),
+            Family::Transactions(command) => self.transactions_command(command, call),
+        }
+    }
+
+    /// Run a command of Redis' `connection` group.
+    fn connection_command(
+        &mut self,
+        command: ConnectionCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            ConnectionCommand::Auth => self.handle_auth(args)?.into(),
+            ConnectionCommand::Client => self.handle_client(args)?,
+            ConnectionCommand::Echo => handle_echo(args)?.into(),
+            ConnectionCommand::Hello => self.handle_hello(args)?.into(),
+            ConnectionCommand::Ping => self.handle_ping(args)?.into(),
+            ConnectionCommand::Quit => {
+                // As Redis' `quitCommand`: the reply goes, then the
+                // connection closes.
+                self.close_after_reply();
+                Response::Static(b"+OK\r\n")
+            }
+            ConnectionCommand::Reset => self.handle_reset(),
+            ConnectionCommand::Select => {
+                self.handle_select(args)?;
+                Response::Static(b"+OK\r\n")
+            }
+        })
+    }
+
+    /// Run a command of Redis' `geo` group.
+    fn geo_command(&mut self, command: GeoCommand, call: &mut Call<'_>) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            GeoCommand::GeoAdd => {
+                let (reply, frame) = self.handle_geoadd(args, false)?;
+                call.propagate = frame.map(Cow::Owned);
+                reply.into()
+            }
+            GeoCommand::GeoDist => self.handle_geodist(args)?.into(),
+            GeoCommand::GeoPos => self.handle_geopos(args)?.into(),
+            GeoCommand::GeoSearch => self.handle_geosearch(args)?.into(),
+        })
+    }
+
+    /// Run a command of Redis' `generic` group.
+    // One arm per command: it grows with each command, not in complexity.
+    #[allow(clippy::too_many_lines)]
+    async fn keyspace_command(
+        &mut self,
+        command: KeyspaceCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            KeyspaceCommand::Copy => {
+                let (reply, copied) = self.handle_copy(args)?;
+                if !copied {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
+            KeyspaceCommand::Del | KeyspaceCommand::Unlink => {
+                let reply = self.handle_del(args)?;
+                // As in Redis, a write that changed nothing is not propagated.
+                if matches!(reply, Value::Integer(0)) {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
+            KeyspaceCommand::Dump => handle_dump(self.store(), args)?.into(),
+            KeyspaceCommand::Exists | KeyspaceCommand::Touch => self
+                .handle_exists(args, command == KeyspaceCommand::Touch)?
+                .into(),
+            KeyspaceCommand::Expire
+            | KeyspaceCommand::ExpireAt
+            | KeyspaceCommand::PExpire
+            | KeyspaceCommand::PExpireAt => {
+                // As Redis' `checkAlreadyExpired`, only a leader
+                // deletes a key whose time has passed.
+                let delete_past = self.config.role.is_leader();
+                match expire(self.store(), call.command, args, delete_past)? {
+                    ExpireOutcome::Unchanged => {
+                        call.propagate = None;
+                        Value::Integer(0).into()
+                    }
+                    ExpireOutcome::Deleted => {
+                        let key = args.bulk(0)?.to_owned();
+                        call.propagate = Some(Cow::Owned(del_frame([&key])));
+                        Value::Integer(1).into()
+                    }
+                    ExpireOutcome::Set(when) => {
+                        // A relative time would restart when replayed.
+                        if command != KeyspaceCommand::PExpireAt {
+                            call.propagate = Some(Cow::Owned(pexpireat_frame(args, when)));
+                        }
+                        Value::Integer(1).into()
+                    }
+                }
+            }
+            KeyspaceCommand::ExpireTime => {
+                Value::Integer(ttl(self.store(), args.bulk(0)?, false, true)).into()
+            }
+            KeyspaceCommand::Keys => self.handle_keys(args)?.into(),
+            KeyspaceCommand::Migrate => {
+                let migrated = handle_migrate(self.store(), args)?;
+                // As Redis, the keys moved are propagated as deleted.
+                call.propagate = (!migrated.deleted.is_empty())
+                    .then(|| Cow::Owned(del_frame(&migrated.deleted)));
+                migrated.reply.into()
+            }
+            KeyspaceCommand::Move => {
+                let moved = self.handle_move(args)?;
+                // As in Redis, a key not moved is not propagated.
+                if !moved {
+                    call.propagate = None;
+                }
+                Value::Integer(i64::from(moved)).into()
+            }
+            KeyspaceCommand::Object => self.handle_object(args)?.into(),
+            KeyspaceCommand::Persist => {
+                let removed = self.store().persist(args.bulk(0)?);
+                if !removed {
+                    call.propagate = None;
+                }
+                Value::Integer(removed.into()).into()
+            }
+            KeyspaceCommand::PExpireTime => {
+                Value::Integer(ttl(self.store(), args.bulk(0)?, true, true)).into()
+            }
+            KeyspaceCommand::PTtl => {
+                Value::Integer(ttl(self.store(), args.bulk(0)?, true, false)).into()
+            }
+            KeyspaceCommand::RandomKey => self
+                .store()
+                .random_key()
+                .map_or(Value::Null, Value::Bulk)
+                .into(),
+            KeyspaceCommand::Rename | KeyspaceCommand::RenameNx => {
+                let (reply, moved) =
+                    self.handle_rename(args, command == KeyspaceCommand::RenameNx)?;
+                if !moved {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
+            KeyspaceCommand::Restore => {
+                match handle_restore(self.store(), args, false)? {
+                    Propagate::AsSent => {}
+                    Propagate::As(frame) => call.propagate = Some(Cow::Owned(frame)),
+                    Propagate::Nothing => call.propagate = None,
+                }
+                Response::Static(b"+OK\r\n")
+            }
+            KeyspaceCommand::Scan => self.handle_scan(args)?.into(),
+            KeyspaceCommand::Sort | KeyspaceCommand::SortRo => {
+                let sorted = handle_sort(self.store(), args, command == KeyspaceCommand::SortRo)?;
+                // Only a `STORE` that changed something is replayed.
+                if !sorted.dirty {
+                    call.propagate = None;
+                }
+                sorted.reply.into()
+            }
+            KeyspaceCommand::Ttl => {
+                Value::Integer(ttl(self.store(), args.bulk(0)?, false, false)).into()
+            }
+            KeyspaceCommand::Type => self.handle_type(args)?.into(),
+            KeyspaceCommand::Wait => self.handle_wait(args).await?.into(),
+            KeyspaceCommand::WaitAof => self.handle_waitaof(args).await?.into(),
+        })
+    }
+
+    /// Run a command of Redis' `list` group.
+    async fn list_command(
+        &mut self,
+        command: ListCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            ListCommand::BLPop => {
+                let (popped, served) = self.handle_blpop(args).await?;
+                // As in Redis, replicas see the pop that happened, or
+                // nothing. A pop served while blocked was sent already.
+                call.propagate = popped
+                    .as_ref()
+                    .filter(|_| !served)
+                    .map(|(key, _)| Cow::Owned(lpop_frame(key)));
+                match popped {
+                    Some((key, value)) => {
+                        Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
+                    }
+                    None => Value::NullArray.into(),
+                }
+            }
+            ListCommand::LLen => self.handle_llen(args)?.into(),
+            ListCommand::LPop => {
+                // Checked only here: replaying an older AOF or leader
+                // applies an LPOP whose extra arguments were ignored.
+                if args.len() > 2 {
+                    bail!(RedisError::InvalidArgument)
+                }
+                let reply = self.handle_lpop(args)?;
+                let popped = match &reply {
+                    Value::Array(elements) => !elements.is_empty(),
+                    reply => !matches!(reply, Value::Null | Value::NullArray),
+                };
+                if !popped {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
+            ListCommand::LPush => self.handle_lpush(args)?.into(),
+            ListCommand::LRange => self.handle_lrange(args)?.into(),
+            ListCommand::RPush => self.handle_rpush(args)?.into(),
+        })
+    }
+
+    /// Run a command of Redis' `pubsub` group.
+    fn pub_sub_command(&mut self, command: PubSubCommand, call: &mut Call<'_>) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            PubSubCommand::Publish => self.handle_publish(args)?.into(),
+            PubSubCommand::Subscribe => self.handle_subscribe(args)?,
+            PubSubCommand::Unsubscribe => self.handle_unsubscribe(args)?,
+        })
+    }
+
+    /// Run a command of Redis' `server` group.
+    async fn server_command(
+        &mut self,
+        command: ServerCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            ServerCommand::Acl => self.handle_acl(args)?.into(),
+            ServerCommand::BgSave => self.handle_bgsave(args)?.into(),
+            ServerCommand::BgRewriteAof => {
+                Value::String(rewrite::bgrewriteaof(&self.config, self.in_exec)?.into()).into()
+            }
+            ServerCommand::Cmd => handle_command(args)?.into(),
+            ServerCommand::Config => settings::handle_config(&self.config, args)?.into(),
+            ServerCommand::DbSize => self.handle_db_size().into(),
+            ServerCommand::Debug => self.handle_debug(args)?,
+            ServerCommand::Hotkeys => self.handle_hotkeys(args)?.into(),
+            ServerCommand::Failover => {
+                failover_command(&self.config, args)?;
+                Response::Static(b"+OK\r\n")
+            }
+            ServerCommand::FlushAll => {
+                let reply = self.handle_flushall(args)?;
+                // As in Redis, a save under way would not hold the
+                // dataset now.
+                self.config.persistence.kill_bgsave();
+                reply.into()
+            }
+            ServerCommand::FlushDb => self.handle_flushdb(args)?.into(),
+            ServerCommand::Info => self.handle_info(args)?.into(),
+            ServerCommand::LastSave => self.handle_lastsave().into(),
+            ServerCommand::Latency => self
+                .config
+                .latency
+                .handle(args, &self.config.slowlog)?
+                .into(),
+            ServerCommand::Lolwut => Value::BufBulk(lolwut(args)?).into(),
+            ServerCommand::Memory => {
+                // `MEMORY STATS` counts keys; `MEMORY USAGE` is a read.
+                if is_option(&args[0], b"stats") {
+                    self.key_counts_barrier()?;
+                }
+                memory::memory(&self.config, self.store(), args)?.into()
+            }
+            ServerCommand::Monitor => self.handle_monitor()?,
+            ServerCommand::Module => Self::handle_module(args)?.into(),
+            ServerCommand::PSync => self.handle_psync(args)?,
+            ServerCommand::ReplConf => {
+                self.handle_replconf(args)?;
+                Value::String("OK".into()).into()
+            }
+            ServerCommand::ReplicaOf | ServerCommand::SlaveOf => self.handle_replicaof(args)?,
+            ServerCommand::SlowLog => self.config.slowlog.handle(args)?.into(),
+            ServerCommand::Sync => self.handle_sync()?,
+            ServerCommand::Role => self.handle_role().into(),
+            ServerCommand::Save => self.handle_save()?,
+            ServerCommand::Shutdown => self.handle_shutdown(args).await?,
+            ServerCommand::SwapDb => {
+                self.handle_swapdb(args)?;
+                Response::Static(b"+OK\r\n")
+            }
+            ServerCommand::Time => self.handle_time().into(),
+        })
+    }
+
+    /// Run a command of Redis' `sorted-set` group.
+    fn sorted_set_command(
+        &mut self,
+        command: SortedSetCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            SortedSetCommand::ZAdd => {
+                let (reply, changed) = self.handle_zadd(args)?;
+                if !changed {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
+            SortedSetCommand::ZCard => self.handle_zcard(args)?.into(),
+            SortedSetCommand::ZRange => self.handle_zrange(args)?.into(),
+            SortedSetCommand::ZRank => self.handle_zrank(args)?.into(),
+            SortedSetCommand::ZRem => {
+                let reply = self.handle_zrem(args)?;
+                if matches!(reply, Value::Integer(0)) {
+                    call.propagate = None;
+                }
+                reply.into()
+            }
+            SortedSetCommand::ZScore => self.handle_zscore(args)?.into(),
+        })
+    }
+
+    /// Run a command of Redis' `stream` group.
+    async fn stream_command(
+        &mut self,
+        command: StreamCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            StreamCommand::XAdd | StreamCommand::XTrim => {
+                let (reply, frame) = self.handle_stream_write(call.command, args, false)?;
+                // Only a duplicate replies an entry ID with no frame.
+                if command == StreamCommand::XAdd
+                    && frame.is_none()
+                    && matches!(reply, Value::Bulk(_))
+                {
+                    self.await_logged_writes();
+                }
+                call.propagate = frame.map(Cow::Owned);
+                reply.into()
+            }
+            StreamCommand::XCfgSet => {
+                if !self.handle_xcfgset(args)? {
+                    call.propagate = None;
+                }
+                Response::Static(b"+OK\r\n")
+            }
+            StreamCommand::XLen => self.handle_xlen(args)?.into(),
+            StreamCommand::XRange => self.handle_xrange(args, false)?.into(),
+            StreamCommand::XRead => self.handle_xread(args).await?.into(),
+            StreamCommand::XRevRange => self.handle_xrange(args, true)?.into(),
+        })
+    }
+
+    /// Run a command of Redis' `transactions` group.
+    fn transactions_command(
+        &mut self,
+        command: TransactionsCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            TransactionsCommand::Discard | TransactionsCommand::Exec => {
+                bail!(RedisError::CommandWithoutMulti(call.command))
+            }
+            TransactionsCommand::Multi => self.handle_multi().into(),
+            TransactionsCommand::Unwatch => self.handle_unwatch().into(),
+            TransactionsCommand::Watch => self.handle_watch(args)?.into(),
+        })
     }
 
     /// Key counts are a read: with `appendfsync always`, refused as reads
@@ -1462,16 +1556,6 @@ impl Server {
             tokio::task::yield_now().await;
         }
         self.log.propagate(&self.config, None);
-    }
-
-    // GET key
-    fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
-        let key = args.bulk(0)?;
-        self.store().with_string(key, |rec| match rec {
-            // Shares the stored value: the guard is held only for a refcount increment.
-            Some(value) => Response::Bulk(Arc::clone(value)),
-            None => Value::Null.into(),
-        })
     }
 
     /// Run a command `EXEC` queued, counting it as it ends. Return its
@@ -3866,89 +3950,192 @@ pub(crate) trait StoreCommands {
     }
 
     fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
-        match command {
-            Command::LPush => {
-                self.handle_lpush(args)?;
-            }
-            Command::RPush => {
-                self.handle_rpush(args)?;
-            }
-            Command::LPop => {
-                // Older versions accepted, and so logged and relayed, any
-                // count `str::parse` takes, such as `+1` or `01`.
-                let count = match args.get(1) {
-                    Some(arg) => {
-                        usize::try_from(arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX)
-                    }
-                    None => 1,
-                };
-                self.store().lpop(args.bulk(0)?, count)?;
-            }
-            Command::BLPop => {
-                // Older files and leaders sent BLPOP itself. Replaying must
-                // not block, and must not reject a timeout they accepted.
-                args.min_len(2)?;
-                let keys = args[..args.len() - 1].iter().map(arg_str);
-                self.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
-            }
-            Command::XAdd | Command::XTrim => {
-                self.handle_stream_write(command, args, true)?;
-            }
-            Command::XCfgSet => {
-                self.handle_xcfgset(args)?;
-            }
-            Command::ZAdd => {
-                self.handle_zadd(args)?;
-            }
-            Command::ZRem => {
-                self.handle_zrem(args)?;
-            }
-            Command::GeoAdd => {
-                self.handle_geoadd(args, true)?;
-            }
-            Command::Del | Command::Unlink => {
-                self.handle_del(args)?;
-            }
-            Command::Restore => {
-                handle_restore(self.store(), args, true)?;
-            }
-            Command::Sort => {
-                handle_sort(self.store(), args, false)?;
-            }
-            // A time that has passed is stored, for the leader's `DEL`.
-            Command::Expire | Command::ExpireAt | Command::PExpire | Command::PExpireAt => {
-                expire(self.store(), command, args, false)?;
-            }
-            Command::Persist => {
-                self.store().persist(args.bulk(0)?);
-            }
-            Command::Rename | Command::RenameNx => {
-                self.handle_rename(args, command == Command::RenameNx)?;
-            }
-            Command::Copy => {
-                self.handle_copy(args)?;
-            }
-            // Honour a propagated ASYNC, so a replica does not stall either.
-            Command::FlushAll => {
-                self.handle_flushall(args)?;
-                self.flushed_all();
-            }
-            Command::FlushDb => {
-                self.handle_flushdb(args)?;
-            }
-            Command::Move => {
-                self.handle_move(args)?;
-            }
-            // As Redis' AOF load and master client run it.
-            Command::Select => self.handle_select(args)?,
-            Command::SwapDb => self.handle_swapdb(args)?,
-            command => match strings::replay_string_write(self.store(), command, args) {
-                Some(result) => result?,
-                None => bail!("not a write command: {command}"),
+        let applied = match command.family() {
+            Family::Connection(command) => replay_connection(self, command, args)?,
+            Family::Geo(command) => replay_geo(self, command, args)?,
+            Family::Keyspace(command) => replay_keyspace(self, command, args)?,
+            Family::List(command) => replay_list(self, command, args)?,
+            Family::PubSub(_) | Family::Transactions(_) => false,
+            Family::Server(command) => replay_server(self, command, args)?,
+            Family::SortedSet(command) => replay_sorted_set(self, command, args)?,
+            Family::Stream(command) => replay_stream(self, command, args)?,
+            Family::String(_) => match strings::replay_string_write(self.store(), command, args) {
+                Some(result) => result.map(|()| true)?,
+                None => false,
             },
+        };
+        if !applied {
+            bail!("not a write command: {command}");
         }
         Ok(())
     }
+}
+
+/// Apply a write of Redis' `connection` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_connection<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: ConnectionCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        // As Redis' AOF load and master client run it.
+        ConnectionCommand::Select => store.handle_select(args)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a write of Redis' `geo` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_geo<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: GeoCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        GeoCommand::GeoAdd => {
+            store.handle_geoadd(args, true)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a write of Redis' `generic` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_keyspace<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: KeyspaceCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        KeyspaceCommand::Del | KeyspaceCommand::Unlink => {
+            store.handle_del(args)?;
+        }
+        KeyspaceCommand::Restore => {
+            handle_restore(store.store(), args, true)?;
+        }
+        KeyspaceCommand::Sort => {
+            handle_sort(store.store(), args, false)?;
+        }
+        // A time that has passed is stored, for the leader's `DEL`.
+        KeyspaceCommand::Expire
+        | KeyspaceCommand::ExpireAt
+        | KeyspaceCommand::PExpire
+        | KeyspaceCommand::PExpireAt => {
+            expire(store.store(), command.into(), args, false)?;
+        }
+        KeyspaceCommand::Persist => {
+            store.store().persist(args.bulk(0)?);
+        }
+        KeyspaceCommand::Rename | KeyspaceCommand::RenameNx => {
+            store.handle_rename(args, command == KeyspaceCommand::RenameNx)?;
+        }
+        KeyspaceCommand::Copy => {
+            store.handle_copy(args)?;
+        }
+        KeyspaceCommand::Move => {
+            store.handle_move(args)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a write of Redis' `list` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_list<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: ListCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        ListCommand::LPush => {
+            store.handle_lpush(args)?;
+        }
+        ListCommand::RPush => {
+            store.handle_rpush(args)?;
+        }
+        ListCommand::LPop => {
+            // Older versions accepted, and so logged and relayed, any
+            // count `str::parse` takes, such as `+1` or `01`.
+            let count = match args.get(1) {
+                Some(arg) => usize::try_from(arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX),
+                None => 1,
+            };
+            store.store().lpop(args.bulk(0)?, count)?;
+        }
+        ListCommand::BLPop => {
+            // Older files and leaders sent BLPOP itself. Replaying must
+            // not block, and must not reject a timeout they accepted.
+            args.min_len(2)?;
+            let keys = args[..args.len() - 1].iter().map(arg_str);
+            store.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a write of Redis' `server` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_server<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: ServerCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        // Honour a propagated ASYNC, so a replica does not stall either.
+        ServerCommand::FlushAll => {
+            store.handle_flushall(args)?;
+            store.flushed_all();
+        }
+        ServerCommand::FlushDb => {
+            store.handle_flushdb(args)?;
+        }
+        ServerCommand::SwapDb => store.handle_swapdb(args)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a write of Redis' `sorted-set` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_sorted_set<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: SortedSetCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        SortedSetCommand::ZAdd => {
+            store.handle_zadd(args)?;
+        }
+        SortedSetCommand::ZRem => {
+            store.handle_zrem(args)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a write of Redis' `stream` group from the AOF or the leader, returning
+/// whether it is a write.
+fn replay_stream<S: StoreCommands + ?Sized>(
+    store: &S,
+    command: StreamCommand,
+    args: &[Bytes],
+) -> Result<bool> {
+    match command {
+        StreamCommand::XAdd | StreamCommand::XTrim => {
+            store.handle_stream_write(command.into(), args, true)?;
+        }
+        StreamCommand::XCfgSet => {
+            store.handle_xcfgset(args)?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 impl StoreCommands for Server {

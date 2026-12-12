@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Generate src/commands/table.rs from a running Redis server.
 
-The table holds Redis' metadata for every command in the `Command` enum
-of src/types.rs, and for all of their subcommands: what `COMMAND INFO`
-and `COMMAND DOCS` report. Run it against the Redis release the server
-follows, for example:
+The file holds the `Command` enum, Redis' metadata for every command in
+it and for all of their subcommands (what `COMMAND INFO` and `COMMAND
+DOCS` report), and each command's Redis group, which picks the module
+under src/network/server/ that runs it. Run it against the Redis release
+the server follows, for example:
 
     redis-server --port 0 --unixsocket /tmp/redis.sock &
     python3 scripts/gen_command_table.py /tmp/redis.sock
+
+The commands are those of the `Command` enum the file already has. To add
+one, name its variant after the socket, with its Redis name if that is
+not the variant in lowercase:
+
+    python3 scripts/gen_command_table.py /tmp/redis.sock HSet Cmd=command
 
 It waits for the socket, and replaces src/commands/table.rs only once the
 whole table is generated. The output is formatted here, as rustfmt gives
@@ -97,11 +104,14 @@ class Resp3:
         raise RuntimeError(f"unexpected reply type {kind!r}")
 
 
-def command_names():
-    """Redis' names of the `Command` variants, in declaration order."""
-    source = (ROOT / "src" / "types.rs").read_text()
+def command_variants(added):
+    """The `Command` variants, in declaration order, each with the name
+    Redis has for it if that is not the variant in uppercase: those of the
+    table, then `added`, each placed before the first whose name sorts
+    after its own."""
+    source = TABLE.read_text()
     body = re.search(r"pub enum Command \{(.*?)\n\}", source, re.S).group(1)
-    names = []
+    variants = []
     serialize = None
     for line in body.splitlines():
         line = line.strip()
@@ -111,9 +121,133 @@ def command_names():
             continue
         variant = re.match(r"([A-Za-z]+),", line)
         if variant:
-            names.append((serialize or variant.group(1)).lower())
+            variants.append((variant.group(1), serialize))
             serialize = None
-    return names
+    for arg in added:
+        variant, _, name = arg.partition("=")
+        if not re.fullmatch(r"[A-Z][A-Za-z]*", variant):
+            raise RuntimeError(f"not a variant name: {variant}")
+        if any(v == variant for v, _ in variants):
+            raise RuntimeError(f"{variant} is in the table already")
+        serialize = name.upper() if name and name.upper() != variant.upper() else None
+        key = redis_name((variant, serialize))
+        at = next(
+            (i for i, v in enumerate(variants) if redis_name(v) > key), len(variants)
+        )
+        variants.insert(at, (variant, serialize))
+    return variants
+
+
+def redis_name(variant):
+    """Redis' name, in lowercase, of a `(variant, serialize)` pair."""
+    name, serialize = variant
+    return (serialize or name).lower()
+
+
+# The `Family` variant of a Redis group, if not the group in title case.
+FAMILY_NAMES = {
+    "generic": "Keyspace",
+    "hyperloglog": "HyperLogLog",
+    "pubsub": "PubSub",
+}
+
+
+def family_name(group):
+    """The `Family` variant, and its enum's prefix, of a Redis group."""
+    if group in FAMILY_NAMES:
+        return FAMILY_NAMES[group]
+    return "".join(part.title() for part in group.split("-"))
+
+
+def command_enums(variants, groups):
+    """The `Command` enum, `Family`, an enum per family, and the functions
+    that go from one to the other, as Rust lines."""
+    families = sorted({family_name(g) for g in groups})
+    out = [
+        "/// Every command this server runs, ordered as [`COMMANDS`]. To add one,",
+        "/// rerun the script with its variant name.",
+        "#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, VariantArray)]",
+        '#[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]',
+        "pub enum Command {",
+    ]
+    for name, serialize in variants:
+        if serialize:
+            out.append(f'    #[strum(serialize = "{serialize}")]')
+        out.append(f"    {name},")
+    out += [
+        "}",
+        "",
+        "/// A command as its Redis group, which picks the module that runs it,",
+        "/// holding it as that group's own enum, so each module matches only its",
+        "/// own commands, and the compiler checks it runs them all.",
+        "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+        "pub enum Family {",
+    ]
+    out += [f"    {f}({f}Command)," for f in families]
+    out.append("}")
+    for family in families:
+        group = next(g for g in groups if family_name(g) == family)
+        members = [v for v, g in zip(variants, groups) if family_name(g) == family]
+        out += [
+            "",
+            f"/// The commands in Redis' `{group}` group.",
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+            f"pub enum {family}Command {{",
+        ]
+        out += [f"    {name}," for name, _ in members]
+        out += [
+            "}",
+            "",
+            f"impl From<{family}Command> for Command {{",
+            f"    fn from(command: {family}Command) -> Self {{",
+            "        match command {",
+        ]
+        out += [
+            f"            {family}Command::{name} => Command::{name}," for name, _ in members
+        ]
+        out += ["        }", "    }", "}"]
+    out += [
+        "",
+        "impl Command {",
+        "    /// The command's Redis group, which picks the module that runs it.",
+        "    #[must_use]",
+        "    pub const fn family(self) -> Family {",
+        "        match self {",
+    ]
+    for (name, _), group in zip(variants, groups):
+        family = family_name(group)
+        out.append(f"            Command::{name} => Family::{family}({family}Command::{name}),")
+    out += ["        }", "    }", "}"]
+    return out
+
+
+def blocking_fn(variants, blocking):
+    """`Command::is_blocking`, as Rust lines."""
+    names = [f"Command::{name}" for (name, _), b in zip(variants, blocking) if b]
+    pattern = " | ".join(names)
+    out = [
+        "",
+        "impl Command {",
+        "    /// Whether Redis flags the command `blocking`: it may wait for other",
+        "    /// clients or replicas.",
+        "    #[must_use]",
+        "    pub const fn is_blocking(self) -> bool {",
+    ]
+    if not names:
+        out.append("        false")
+    # As rustfmt lays it out: on one line if its arguments take at most 60
+    # characters, else one per line, and the pattern split if too long.
+    elif len(pattern) + len("self, ") <= 60:
+        out.append(f"        matches!(self, {pattern})")
+    elif len(pattern) + 12 <= WIDTH:
+        out += ["        matches!(", "            self,", f"            {pattern}", "        )"]
+    else:
+        out += ["        matches!(", "            self,"]
+        out.append(f"            {names[0]}")
+        out += [f"                | {n}" for n in names[1:]]
+        out.append("        )")
+    out += ["    }", "}"]
+    return out
 
 
 WIDTH = 100
@@ -393,18 +527,33 @@ def main():
     redis = Resp3(sys.argv[1])
     version = redis.call("INFO", "server")
     version = re.search(r"redis_version:(\S+)", version).group(1)
-    entries = []
-    for name in command_names():
+    variants = command_variants(sys.argv[2:])
+    entries, groups, blocking = [], [], []
+    for variant in variants:
+        name = redis_name(variant)
         [info] = redis.call("COMMAND", "INFO", name)
         doc = redis.call("COMMAND", "DOCS", name)
         if info is None or name not in doc:
             raise RuntimeError(f"Redis has no command {name}")
         entries.append(spec(info, doc[name]))
+        groups.append(doc[name]["group"])
+        blocking.append("blocking" in info[2])
     out = [
         f"// @generated by scripts/gen_command_table.py from Redis {version}.",
         "// Do not edit: rerun the script instead.",
         "",
+        "// The variants keep the commands' names, so may share a prefix, and",
+        "// `Command::family` has an arm per command.",
+        "#![allow(clippy::enum_variant_names, clippy::too_many_lines)]",
+        "",
+        "use strum::{Display, EnumString, VariantArray};",
+        "",
         "use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};",
+        "",
+    ]
+    out += command_enums(variants, groups)
+    out += blocking_fn(variants, blocking)
+    out += [
         "",
         "/// Redis' metadata for each `Command`, in declaration order.",
         "#[rustfmt::skip]",
