@@ -182,13 +182,30 @@ async fn a_leader_counts_the_snapshot_and_stream_as_replication() {
     stream.extend(encode(&["SET", "k", "v"]));
     replica.expect_raw(&stream).await;
 
-    let (info, _) = info_stats(&mut client).await;
+    // The leader counts a write when the socket call returns, which can be
+    // after the replica has read it, so ask until the stream is counted.
+    // Each earlier `INFO` adds its request and reply to the client's counts.
+    let mut infos = 0;
+    let mut earlier_replies = 0;
+    let info = loop {
+        let (info, len) = info_stats(&mut client).await;
+        infos += 1;
+        if net(&info).repl_output >= snapshot + stream.len() || infos == 100 {
+            break info;
+        }
+        earlier_replies += len;
+        sleep(Duration::from_millis(10)).await;
+    };
     let handshake: usize = handshake.iter().map(|parts| encode(parts).len()).sum();
     assert_eq!(
         net(&info),
         Net {
-            input: handshake + encode(&["SET", "k", "v"]).len() + encode(INFO_STATS).len(),
-            output: "+PONG\r\n+OK\r\n+OK\r\n".len() + "+OK\r\n".len() + snapshot + stream.len(),
+            input: handshake + encode(&["SET", "k", "v"]).len() + infos * encode(INFO_STATS).len(),
+            output: "+PONG\r\n+OK\r\n+OK\r\n".len()
+                + "+OK\r\n".len()
+                + earlier_replies
+                + snapshot
+                + stream.len(),
             repl_input: 0,
             repl_output: snapshot + stream.len(),
         }
