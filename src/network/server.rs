@@ -44,6 +44,7 @@ use super::role;
 use super::slowlog::Logged;
 use super::socket::{Stream, UnixSocket};
 
+mod acl;
 mod connection_commands;
 mod debug;
 mod geo;
@@ -445,13 +446,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         let addr = &peer.addr;
         println!("Accepted new connection from {addr}");
         // As Redis' `clientSetDefaultAuth`: a client starts authenticated
-        // if the default user needs no password. Set before the socket is
-        // read, which an I/O thread may start at once.
-        let authenticated = config
-            .acl_users
-            .borrow()
-            .get("default")
-            .is_some_and(|user| user.flags.contains("nopass"));
+        // if the default user needs no password and is on. Set before the
+        // socket is read, which an I/O thread may start at once.
+        let authenticated = !config.acl.auth_required();
         let state = Arc::new(ClientState::new(authenticated));
         let conn = match &threads {
             Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
@@ -494,6 +491,7 @@ impl Server {
             .clients
             .register(peer, conn.io_thread(), conn.unwritten_check());
         client.set_abort_output(conn.abort_handle());
+        client.set_user(Some(config.acl.default_user()));
         Server {
             config,
             conn,
@@ -1075,7 +1073,10 @@ impl Server {
         let args = request.args();
 
         // `AUTH`, `HELLO`, `QUIT` and `RESET`, as Redis flags them.
-        if !self.authenticated && !command.spec().has_flag("no_auth") {
+        if !self.authenticated
+            && self.config.acl.auth_required()
+            && !command.spec().has_flag("no_auth")
+        {
             let error = anyhow::anyhow!("NOAUTH Authentication required.");
             return Err(self.refuse(command, request, error));
         }
@@ -1086,6 +1087,13 @@ impl Server {
             && command.spec().has_flag("no_multi")
         {
             let error = anyhow::anyhow!("ERR Command not allowed inside a transaction");
+            return Err(self.refuse(command, request, error));
+        }
+
+        // As Redis' `ACLCheckAllPerm`, in `processCommand` or, for the
+        // commands an `EXEC` runs, its `execCommand`, as rules may have
+        // changed since they were queued.
+        if let Some(error) = self.acl_refusal(command, request) {
             return Err(self.refuse(command, request, error));
         }
 

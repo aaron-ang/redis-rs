@@ -318,7 +318,7 @@ const RM_DELETE: &[&str] = &["RM", "delete"];
 const NO_FLAGS: &[&str] = &[];
 
 /// A key's position among the command's words, and its flags.
-type Key = (usize, &'static [&'static str]);
+pub(crate) type Key = (usize, &'static [&'static str]);
 
 /// A command's own rule for finding its keys in its words.
 type GetKeys = fn(&[Bytes]) -> Vec<Key>;
@@ -388,7 +388,7 @@ pub(crate) fn key_positions(command: Command, argv: &[Bytes]) -> Vec<usize> {
 
 /// The keys of `argv`, the full command with its name: as Redis, from the
 /// key specs if their flags hold, else by the command's own rule.
-fn find_keys(spec: &CommandSpec, argv: &[Bytes]) -> Vec<Key> {
+pub(crate) fn find_keys(spec: &CommandSpec, argv: &[Bytes]) -> Vec<Key> {
     let has_keys = spec
         .key_specs
         .iter()

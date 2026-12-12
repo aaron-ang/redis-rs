@@ -221,7 +221,7 @@ impl Server {
         // So the commands after it in `EXEC` see the subscriptions it
         // changed, as Redis' do.
         if pubsub {
-            self.client.set_subscriptions(self.subscriptions());
+            self.client.set_channels(self.subscriptions());
         }
         let reply = match reply {
             Response::Value(Value::Error(_)) => reply,

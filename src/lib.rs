@@ -1,3 +1,4 @@
+mod acl;
 pub mod alloc;
 mod commands;
 mod config;
