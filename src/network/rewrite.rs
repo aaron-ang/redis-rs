@@ -2,9 +2,13 @@
 //! its `serverCron`.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt::Write,
     rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -46,6 +50,9 @@ pub struct Rewrites {
     delay_minutes: Cell<u64>,
     /// When the next limited try may run, once one has been put off.
     next_try: Cell<Option<Instant>>,
+    /// Set to cancel the rewrite in progress with the AOF off, which no
+    /// writer cancels (see [`cancel`](Self::cancel)); a new one for each.
+    cancelled: RefCell<Arc<AtomicBool>>,
 }
 
 impl Default for Rewrites {
@@ -59,6 +66,7 @@ impl Default for Rewrites {
             last_secs: Cell::new(-1),
             delay_minutes: Cell::new(0),
             next_try: Cell::new(None),
+            cancelled: RefCell::default(),
         }
     }
 }
@@ -69,10 +77,25 @@ impl Rewrites {
         self.started.get().is_some()
     }
 
-    fn begin(&self) {
+    /// Record a rewrite that began, returning the flag that cancels it.
+    fn begin(&self) -> Arc<AtomicBool> {
         self.started.set(Some(Instant::now()));
         self.scheduled.set(false);
         self.count.set(self.count.get() + 1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancelled.replace(Arc::clone(&cancelled));
+        cancelled
+    }
+
+    /// Stop a rewrite with the AOF off before it names its files, as
+    /// Redis' `SHUTDOWN` kills its AOF child whether or not the AOF is on.
+    /// One with the AOF on is cancelled through its writer instead.
+    /// Return whether one was running.
+    pub(crate) fn cancel(&self) -> bool {
+        if self.running() {
+            self.cancelled.borrow().store(true, Ordering::Relaxed);
+        }
+        self.running()
     }
 
     /// Record a rewrite that could not start.
@@ -135,16 +158,20 @@ impl Rewrites {
 }
 
 /// Whether a rewrite runs: one started here, or a replica's restart of
-/// its AOF after a full resync, which is one in Redis.
-fn in_progress(config: &Config) -> bool {
+/// its AOF after a full resync, which is one in Redis. Either stands for
+/// Redis' AOF child, which a `BGSAVE` waits for.
+pub(super) fn in_progress(config: &Config) -> bool {
     config.aof_rewrites.running() || config.aof.as_ref().is_some_and(|aof| aof.restarting())
 }
 
 /// Whether a rewrite must wait: while a snapshot for replicas is encoded,
-/// as Redis waits for its RDB child, or while the AOF holds a dataset a
-/// full resync replaced, which only a restart from the new one replaces.
+/// or a `BGSAVE` runs, as Redis waits for its RDB child, or while the AOF
+/// holds a dataset a full resync replaced, which only a restart from the
+/// new one replaces.
 fn must_wait(config: &Config) -> bool {
-    config.replication.saving() || config.role.aof_stale()
+    config.replication.saving()
+        || config.persistence.bgsave_in_progress()
+        || config.role.aof_stale()
 }
 
 /// `BGREWRITEAOF`, as Redis' `bgrewriteaofCommand`, returning its reply.
@@ -200,11 +227,12 @@ fn start(config: &Config) -> Result<()> {
         let dir = config.dir.clone();
         let dirname = config.appenddirname.clone();
         let filename = config.appendfilename.clone();
-        rewrites.begin();
+        let cancelled = rewrites.begin();
         tokio::task::spawn_local(async move {
-            let written =
-                run_blocking(move || rewrite_without_aof(&dir, &dirname, &filename, snapshot))
-                    .await;
+            let written = run_blocking(move || {
+                rewrite_without_aof(&dir, &dirname, &filename, snapshot, cancelled)
+            })
+            .await;
             rewrites.finish(&written);
         });
     }
@@ -240,7 +268,8 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 /// `auto-aof-rewrite-percentage` since the last rewrite, past
 /// `auto-aof-rewrite-min-size`.
 pub(super) fn cron(config: &Config) {
-    if in_progress(config) || must_wait(config) {
+    // Nor once a `SHUTDOWN` succeeded: the AOF has had its final flush.
+    if config.shutdown.exiting() || in_progress(config) || must_wait(config) {
         return;
     }
     let rewrites = &config.aof_rewrites;

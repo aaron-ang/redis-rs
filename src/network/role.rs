@@ -25,6 +25,37 @@ pub struct LeaderLink {
     /// The [`clock`](super::io_threads::clock) time bytes last arrived
     /// over it, for `master_last_io_seconds_ago`.
     pub heard: Arc<AtomicU64>,
+    /// Where the link is, for `ROLE`.
+    pub state: Cell<LinkState>,
+}
+
+/// Where a replica's link to its leader is, as Redis' `repl_state` shows
+/// in `ROLE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkState {
+    /// Waiting to connect.
+    #[default]
+    Connect,
+    Connecting,
+    /// Connected, in the handshake before `PSYNC`.
+    Handshake,
+    /// Receiving the leader's snapshot.
+    Sync,
+    Connected,
+}
+
+impl LinkState {
+    /// The state as `ROLE` names it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            LinkState::Connect => "connect",
+            LinkState::Connecting => "connecting",
+            LinkState::Handshake => "handshake",
+            LinkState::Sync => "sync",
+            LinkState::Connected => "connected",
+        }
+    }
 }
 
 /// The leader a replica follows, and the task that follows it.
@@ -95,7 +126,8 @@ impl Role {
         *self.psync_replid.borrow_mut() = replid;
     }
 
-    /// Whether the AOF still holds a dataset a full resync replaced.
+    /// Whether the AOF still holds a dataset that a full resync replaced,
+    /// as Redis' `AOF_WAIT_REWRITE`.
     pub(super) fn aof_stale(&self) -> bool {
         self.aof_stale.get()
     }
@@ -107,7 +139,7 @@ impl Role {
     /// Stop following the leader, if this is a replica, and return whether
     /// it was. The follower task is cancelled, so it applies nothing more,
     /// and its link is down from now on.
-    fn stop_following(&self) -> bool {
+    pub(super) fn stop_following(&self) -> bool {
         let Some(following) = self.following.borrow_mut().take() else {
             return false;
         };
@@ -198,7 +230,10 @@ pub fn replicaof_no_one(config: &Config) {
 /// it began: start the AOF again from the dataset, as Redis retries
 /// `restartAOFAfterSYNC` from its cron. A replica's follower restarts its
 /// own, after its next full resync. Checked once a second, and on
-/// promotion. A restart still in progress is left to finish.
+/// promotion. A restart still in progress is left to finish. None starts
+/// once a `SHUTDOWN` succeeded, though stopping the follower then makes
+/// the server look like a leader: the files are left as the shutdown
+/// found them.
 pub(super) fn restart_stale_aof(config: &Config) {
     let role = &config.role;
     let Some(aof) = &config.aof else {
@@ -206,7 +241,12 @@ pub(super) fn restart_stale_aof(config: &Config) {
     };
     // A rewrite running ends first: its worker would replace the
     // restart's manifest.
-    if !role.is_leader() || !role.aof_stale.get() || aof.restarting() || aof.rewriting() {
+    if config.shutdown.exiting()
+        || !role.is_leader()
+        || !role.aof_stale.get()
+        || aof.restarting()
+        || aof.rewriting()
+    {
         return;
     }
     let snapshot = config.dbs.snapshot();

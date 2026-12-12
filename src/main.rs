@@ -32,7 +32,9 @@ struct Args {
     #[arg(long)]
     dir: Option<PathBuf>,
 
-    #[arg(long)]
+    /// The RDB file's name in `dir`: a file name, not a path, as Redis'
+    /// `dbfilename`.
+    #[arg(long, value_parser = parse_dbfilename)]
     dbfilename: Option<String>,
 
     #[arg(long, value_parser = parse_yes_no)]
@@ -92,6 +94,11 @@ struct Args {
     #[arg(long)]
     repl_backlog_ttl: Option<u64>,
 
+    /// Seconds a `SHUTDOWN` waits for lagging replicas, as Redis'
+    /// `shutdown-timeout`, or 0 not to wait.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=u64::from(u32::MAX >> 1)))]
+    shutdown_timeout: Option<u64>,
+
     /// Threads for socket I/O, counting the one that runs commands, as in Redis.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=128))]
     io_threads: u16,
@@ -103,6 +110,16 @@ fn parse_yes_no(s: &str) -> Result<bool, String> {
         "no" => Ok(false),
         other => Err(format!("expected 'yes' or 'no', got '{other}'")),
     }
+}
+
+/// Take a `dbfilename` only as a file name, as Redis' `isValidDBfilename`:
+/// a save renames over it, so a path could name any file, an AOF's
+/// among them.
+fn parse_dbfilename(s: &str) -> Result<String, String> {
+    if s.contains(['/', '\\']) {
+        return Err("dbfilename can't be a path, just a filename".into());
+    }
+    Ok(s.to_owned())
 }
 
 /// Parse a database count, from 1 up to `i32::MAX` as Redis accepts.
@@ -157,8 +174,14 @@ fn parse_memory_or_zero(s: &str) -> Result<usize, String> {
 }
 
 /// Like Redis, one thread runs every command, so the keyspace needs no locks.
+/// Once `SHUTDOWN` succeeds, exit at once, as Redis does, rather than
+/// wait for work left on other threads, such as a killed `BGSAVE`.
 fn main() -> Result<()> {
-    redis_rs::command_runtime()?.block_on(LocalSet::new().run_until(run()))
+    // Bound, so it is not dropped, which waits for those threads, before
+    // the exit.
+    let runtime = redis_rs::command_runtime()?;
+    runtime.block_on(LocalSet::new().run_until(run()))?;
+    std::process::exit(0)
 }
 
 async fn run() -> Result<()> {
@@ -239,6 +262,9 @@ fn setup_config(args: Args) -> Result<Config> {
     }
     if let Some(size) = args.auto_aof_rewrite_min_size {
         config.auto_aof_rewrite_min_size = size as u64;
+    }
+    if let Some(timeout) = args.shutdown_timeout {
+        config.shutdown.set_timeout(Duration::from_secs(timeout));
     }
     let hub = ReplicationHub::default();
     let backlog_size = args.repl_backlog_size.unwrap_or(hub.backlog_size());

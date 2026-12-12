@@ -817,3 +817,37 @@ async fn migrate_reports_an_unreachable_target() {
     );
     assert_eq!(c.call(&["EXISTS", "b"]).await, int(1));
 }
+
+/// `rdb_changes_since_last_save` from `INFO`.
+async fn changes(c: &mut Client) -> i64 {
+    let Value::Bulk(info) = c.call(&["INFO"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    info.lines()
+        .find_map(|l| l.strip_prefix("rdb_changes_since_last_save:"))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Each `RESTORE` that stores or deletes a key counts as a change since
+/// the last save, as Redis counts it.
+#[tokio::test]
+async fn restore_counts_its_changes_as_redis_does() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let payload = unhex(REDIS_LIST);
+    let restores: &[(&[&[u8]], i64)] = &[
+        (&[b"0"], 1),
+        (&[b"0", b"REPLACE"], 2),
+        // A time that has passed deletes the key there.
+        (&[b"1", b"ABSTTL", b"REPLACE"], 3),
+        (&[b"1", b"ABSTTL", b"REPLACE"], 3),
+    ];
+    for &(options, expected) in restores {
+        let mut parts: Vec<&[u8]> = vec![b"RESTORE", b"k", options[0], &payload];
+        parts.extend(&options[1..]);
+        assert_eq!(call_bytes(&mut c, &parts).await, ok(), "{options:?}");
+        assert_eq!(changes(&mut c).await, expected, "{options:?}");
+    }
+    c.finish().await;
+}

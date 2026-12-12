@@ -135,6 +135,9 @@ pub struct AofWriter {
     /// Set to cancel the rewrite in progress (see
     /// [`cancel_rewrite`](Self::cancel_rewrite)).
     rewrite_cancelled: Arc<AtomicBool>,
+    /// Set to cancel the restart in progress (see
+    /// [`cancel_restart`](Self::cancel_restart)).
+    restart_cancelled: Arc<AtomicBool>,
     /// Held by a test to hold up every restart until it lets go.
     restart_hold: Option<Arc<Mutex<()>>>,
     /// Makes the sink each restart writes its new incr file through, so
@@ -463,6 +466,7 @@ impl AofWriter {
             *self.error.borrow_mut() = None;
         }
         self.restarting.set(true);
+        self.restart_cancelled.store(false, Ordering::Relaxed);
         self.unsafe_base.set(true);
         self.rename_unsynced.set(false);
         Ok(AofRestart {
@@ -472,7 +476,7 @@ impl AofWriter {
             manifest,
             old: old.paths(&files.dir),
             hold: self.restart_hold.clone(),
-            cancelled: Arc::default(),
+            cancelled: Arc::clone(&self.restart_cancelled),
         })
     }
 
@@ -496,6 +500,16 @@ impl AofWriter {
             self.rewrite_cancelled.store(true, Ordering::Relaxed);
         }
         self.rewriting.get()
+    }
+
+    /// Stop the restart in progress, if any, before it names its files, as
+    /// a forced `SHUTDOWN` kills Redis' initial AOF rewrite: the manifest
+    /// keeps naming the old files. Return whether one was running.
+    pub(crate) fn cancel_restart(&self) -> bool {
+        if self.restarting.get() {
+            self.restart_cancelled.store(true, Ordering::Relaxed);
+        }
+        self.restarting.get()
     }
 
     /// Rewrite the AOF from `snapshot`, the dataset as of now, as Redis'
@@ -783,6 +797,7 @@ impl AofWriter {
             rewriting: Cell::new(false),
             rewritten: Notify::default(),
             rewrite_cancelled: Arc::default(),
+            restart_cancelled: Arc::default(),
             restart_hold: None,
             restart_sink: None,
             size: Cell::new(0),
@@ -893,6 +908,31 @@ impl AofWriter {
     /// As [`flush_to`](Self::flush_to).
     pub fn flush(&self) -> Result<(), RedisError> {
         self.flush_to(self.appended())
+    }
+
+    /// Write every buffered byte and fsync the file, whatever the fsync
+    /// policy, as Redis does before it exits.
+    ///
+    /// # Errors
+    /// Returns an error if the bytes cannot be written or fsynced. The
+    /// fsync is tried even when the write fails, so the bytes written
+    /// before it reach the disk, and the write's error is returned.
+    pub fn flush_and_sync(&self) -> Result<(), RedisError> {
+        let written = self.write_pending();
+        let synced = self
+            .file
+            .borrow_mut()
+            .sync_data()
+            .map_err(|e| RedisError::AofWrite(e.to_string()));
+        written.and(synced)?;
+        // Every byte appended is on disk, so a `WAITAOF` waiting sees it,
+        // as when a failed `SHUTDOWN` goes on serving.
+        self.sync
+            .borrow()
+            .fsynced
+            .fetch_max(self.offset(), Ordering::AcqRel);
+        self.fsynced.notify_waiters();
+        Ok(())
     }
 
     /// Make the first `mark` frames written, and fsynced when configured,
@@ -1164,6 +1204,7 @@ pub(crate) fn rewrite_without_aof(
     appenddirname: &str,
     appendfilename: &str,
     snapshot: Snapshot,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<RestartedAof> {
     let aof_dir = dir.join(appenddirname);
     if !aof_dir.exists() {
@@ -1186,7 +1227,7 @@ pub(crate) fn rewrite_without_aof(
         manifest,
         old,
         hold: None,
-        cancelled: Arc::default(),
+        cancelled,
     }
     .run()?;
     // No writer retries the directory's fsync later, so the rewrite has
@@ -1890,7 +1931,14 @@ mod tests {
         )
         .unwrap();
         let snapshot = Databases::default().snapshot();
-        assert!(rewrite_without_aof(dir.path(), "appendonlydir", "a.aof", snapshot).is_err());
+        assert!(rewrite_without_aof(
+            dir.path(),
+            "appendonlydir",
+            "a.aof",
+            snapshot,
+            Arc::default()
+        )
+        .is_err());
     }
 
     /// A name with a drive prefix would join onto another directory.

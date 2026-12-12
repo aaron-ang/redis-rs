@@ -41,7 +41,8 @@ impl Databases {
     }
 
     /// `count` databases holding the RDB file at `dir/dbfilename`, if
-    /// there is one. A `leader` drops the keys that had expired, as Redis'
+    /// there is one, with the defaults `SAVE` writes to for either left
+    /// out. A `leader` drops the keys that had expired, as Redis'
     /// `rdbLoad` does on a master; a replica keeps them until its leader's
     /// `DEL`.
     ///
@@ -55,19 +56,26 @@ impl Databases {
         leader: bool,
     ) -> Result<Rc<Self>> {
         let dbs = Self::new(count);
-        if let (Some(dir), Some(filename)) = (dir, dbfilename) {
-            let path = dir.join(filename);
-            if path.exists() {
-                let file = io::BufReader::new(fs::File::open(&path)?);
-                let mut loaded = rdb::load_dbs(file)?.0;
-                if leader {
-                    let now = Store::clock_ms().get();
-                    for entries in loaded.values_mut() {
-                        entries.retain(|_, entry| !entry.is_expired(now));
-                    }
-                }
-                dbs.replace(loaded)?;
+        let dir = dir.map_or_else(crate::config::default_dir, Path::to_path_buf);
+        let path = dir.join(dbfilename.unwrap_or(crate::config::DEFAULT_DBFILE));
+        let file = match fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("Opening the RDB file {}", path.display())));
             }
+        };
+        if let Some(file) = file {
+            let file = io::BufReader::new(file);
+            let mut loaded = rdb::load_dbs(file)?.0;
+            if leader {
+                let now = Store::clock_ms().get();
+                for entries in loaded.values_mut() {
+                    entries.retain(|_, entry| !entry.is_expired(now));
+                }
+            }
+            dbs.replace(loaded)?;
         }
         Ok(Rc::new(dbs))
     }
@@ -261,6 +269,22 @@ impl Databases {
     /// [`Store::swap_with`]).
     pub fn swap(&self, a: usize, b: usize) {
         self.db(a).swap_with(self.db(b));
+        // One change, even swapping a database with itself, as in Redis.
+        self.db(a).dirtied(1);
+    }
+
+    /// Changes to the keyspace since the last save, Redis'
+    /// `rdb_changes_since_last_save` (see [`Store::dirtied`]).
+    #[must_use]
+    pub fn dirty(&self) -> u64 {
+        self.shared.dirty.get()
+    }
+
+    /// A save of the dataset as it was after `saved` changes ended: only
+    /// changes made since count, as Redis subtracts `dirty_before_bgsave`.
+    pub fn saved(&self, saved: u64) {
+        let dirty = &self.shared.dirty;
+        dirty.set(dirty.get().saturating_sub(saved));
     }
 
     /// For each database holding keys, its index, its number of keys, and
@@ -330,6 +354,22 @@ mod tests {
         let loaded = Databases::new(4);
         loaded.load_rdb(&rdb).unwrap();
         assert_eq!(sizes(&loaded), [3, 3]);
+    }
+
+    /// Only a missing RDB file starts the server empty. One that cannot be
+    /// looked up, here as its directory is a file, is an error.
+    #[test]
+    fn only_a_missing_rdb_file_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Databases::from_path(Some(dir.path()), Some("dump.rdb"), 1, true).unwrap();
+        assert_eq!(empty.db(0).db_size(), 0);
+
+        let file = dir.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let err = Databases::from_path(Some(&file), Some("dump.rdb"), 1, true)
+            .err()
+            .expect("an RDB under a file is an error");
+        assert!(format!("{err:#}").contains("dump.rdb"), "{err:#}");
     }
 
     #[test]
