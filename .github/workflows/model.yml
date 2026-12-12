@@ -31,7 +31,7 @@ jobs:
       MODEL_DEPTH_DEEP_LOSSY: 15
       MODEL_DEPTH_DEEP_MIXED: 24
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --test model_replication -- --ignored --test-threads=1 --nocapture
