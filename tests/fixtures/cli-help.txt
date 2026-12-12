@@ -39,6 +39,8 @@ Options:
           Number of databases, as Redis' `databases`: from 1 to 2147483647 [default: 16]
       --maxmemory <MAXMEMORY>
           Most memory the dataset may use before keys are evicted or writes refused, such as `100mb`, or 0 for no limit, as Redis' `maxmemory`
+      --maxmemory-clients <MAXMEMORY_CLIENTS>
+          Most memory the clients together may use before the largest are evicted, such as `64mb`, or a percentage of `maxmemory` such as `5%`, or 0 for no limit, as Redis' `maxmemory-clients`
       --maxmemory-policy <MAXMEMORY_POLICY>
           Which keys are evicted over `maxmemory`, as Redis' `maxmemory-policy`: `noeviction` (the default), `allkeys-lru`, `volatile-ttl` and so on
       --maxmemory-samples <MAXMEMORY_SAMPLES>

@@ -191,6 +191,9 @@ fn check(
             let n = n as i64;
             Checked::Integer(within(n, min, max).map_err(fail)?, apply)
         }
+        Set::MemoryOrPercent(apply) => {
+            Checked::Integer(memory_or_percent(value).map_err(fail)?, apply)
+        }
         Set::Bool(apply) => Checked::Bool(yes_no(value).map_err(fail)?, apply),
         Set::Toggle(apply) => Checked::Toggle(yes_no(value).map_err(fail)?, apply),
         Set::UnsignedMemory(apply) => {
@@ -267,6 +270,45 @@ pub(crate) fn memtoull(value: &[u8]) -> Option<u64> {
         })
         .unwrap_or(u64::MAX);
     Some(number.saturating_mul(unit))
+}
+
+/// An amount of memory, or a percentage of `maxmemory` such as `10%`,
+/// which is kept as its negative, as Redis' `numericParseString` and
+/// `numericBoundaryCheck` read a `PERCENT_CONFIG` memory setting, or
+/// Redis' reason it is neither. As in Redis, an amount past `i64::MAX`
+/// wraps, so one that wraps to a negative reads as a percentage, and a
+/// percentage is checked to be at most 100 only after.
+pub(crate) fn memory_or_percent(value: &[u8]) -> Result<i64, String> {
+    let n = if let Some(bytes) = memtoull(value) {
+        // As Redis reads the amount into a `long long`.
+        #[allow(clippy::cast_possible_wrap)]
+        let n = bytes as i64;
+        n
+    } else {
+        match value {
+            [digits @ .., b'%'] if !digits.is_empty() => std::str::from_utf8(digits)
+                .ok()
+                .and_then(string2ll)
+                .filter(|&n| n >= 0)
+                .map(|n| -n),
+            _ => None,
+        }
+        .ok_or_else(|| "argument must be a memory or percent value".to_owned())?
+    };
+    if n < -100 {
+        return Err("percentage argument must be less or equal to 100".to_owned());
+    }
+    Ok(n)
+}
+
+/// A `PERCENT_CONFIG` memory setting as Redis' `CONFIG GET` shows it: a
+/// percentage, kept as its negative, with a `%`.
+pub(crate) fn memory_or_percent_text(n: i64) -> String {
+    if n < 0 {
+        format!("{}%", n.unsigned_abs())
+    } else {
+        n.to_string()
+    }
 }
 
 fn set_failed(name: &str, reason: &str) -> anyhow::Error {
@@ -350,6 +392,9 @@ mod tests {
                     vec![min.to_string(), max.to_string()]
                 }
                 Set::Bool(_) => vec!["no".to_owned(), "yes".to_owned()],
+                Set::MemoryOrPercent(_) => {
+                    vec!["100%".to_owned(), i64::MAX.to_string(), "0".to_owned()]
+                }
                 Set::UnsignedMemory(_) => vec![u64::MAX.to_string(), "0".to_owned()],
                 // Only the value it has: turning the AOF on needs a server's
                 // runtime and directory, which the integration tests have.

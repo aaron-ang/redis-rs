@@ -359,6 +359,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 maxmemory::cron(&cron);
                 cron.clients
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
+                cron.clients.evict(cron.maxmemory.limit());
                 let persistence = Rc::clone(&cron.persistence);
                 persistence.start_automatic(&cron);
                 persistence.start_scheduled(&cron);
@@ -705,8 +706,11 @@ impl Server {
             self.client.batch_read(requests.len(), consumed);
             self.config.slowlog.checkpoint();
             // Messages published before these requests were read go first,
-            // as Redis has already added them to the client's output.
-            if !self.forward_messages(&Event::Ready)? {
+            // as Redis has already added them to the client's output. Then
+            // clients are evicted, as Redis' `processCommand` evicts them
+            // before it runs a command, which it aborts if it evicted the
+            // client running it.
+            if !self.forward_messages(&Event::Ready)? || !self.survives_eviction() {
                 return Ok(());
             }
 
@@ -801,12 +805,27 @@ impl Server {
                 self.flush_before_close().await;
                 return Ok(());
             }
-            if !self.replies_handed_over(subscribed_before)? {
+            // As Redis' `beforeSleep` evicts clients once it has written
+            // the replies.
+            if !self.replies_handed_over(subscribed_before)? || !self.survives_eviction() {
                 return Ok(());
             }
             self.response_buf = out;
         }
         Ok(())
+    }
+
+    /// Evict clients over `maxmemory-clients`. Return whether this one is
+    /// left: one evicted is sent nothing more, not even replies handed to
+    /// the connection but not yet written, of which Redis' `beforeSleep`
+    /// first writes what the socket takes.
+    fn survives_eviction(&mut self) -> bool {
+        self.config.clients.evict(self.config.maxmemory.limit());
+        if self.client.is_killed() {
+            self.conn.abort();
+            return false;
+        }
+        true
     }
 
     /// Before `replies` bytes of replies are handed to the connection.
