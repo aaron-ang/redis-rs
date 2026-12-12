@@ -214,6 +214,10 @@ pub struct Server {
     /// and of the messages taken into them, which Redis would have in the
     /// output buffer already: until they are handed to the connection.
     exec_reply_bytes: usize,
+    /// The bytes of the replies the running `EXEC` made while the client
+    /// was not subscribed, which a `SUBSCRIBE` later in it is charged,
+    /// as Redis checks them once the `EXEC` ends. Not one after it.
+    exec_unheld: usize,
     /// The commands the current request ran, for `tot-cmds`: as Redis
     /// counts in `call`, not one refused before it runs, nor one queued
     /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
@@ -418,6 +422,7 @@ impl Server {
             in_exec: false,
             exec_messages: Vec::new(),
             exec_reply_bytes: 0,
+            exec_unheld: 0,
             ran: 0,
             accepted: Rc::default(),
             hung_up: false,

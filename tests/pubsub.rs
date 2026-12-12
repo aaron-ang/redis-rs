@@ -175,6 +175,58 @@ async fn replies_in_exec_count_toward_the_limit_of_a_subscription_it_ends() {
 }
 
 #[tokio::test]
+async fn replies_in_exec_before_a_subscribe_count_toward_its_limit() {
+    // As Redis 8.12, which checks the limit as it adds the `EXEC` header,
+    // once the `SUBSCRIBE` has run, against every reply of the `EXEC`, so
+    // closes the client at once, without the `EXEC` reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(33 * MIB);
+    assert_eq!(client.call(&["SET", "big", &value]).await, common::ok());
+    let start = Instant::now();
+    client
+        .send_many(&[&["MULTI"], &["GET", "big"], &["SUBSCRIBE", "a"], &["EXEC"]])
+        .await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn replies_in_exec_before_a_subscribe_it_ends_are_not_held_to_its_limit() {
+    // As Redis 8.12, which marks the client as a subscriber only after
+    // the `SUBSCRIBE` replies, and finds it no longer is one as the
+    // `EXEC` ends, so keeps it.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(33 * MIB);
+    assert_eq!(client.call(&["SET", "big", &value]).await, common::ok());
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["GET", "big"],
+            &["SUBSCRIBE", "a"],
+            &["UNSUBSCRIBE", "a"],
+            &["EXEC"],
+        ])
+        .await;
+    let queued = common::simple("QUEUED");
+    assert_eq!(
+        client.replies(4).await,
+        [common::ok(), queued.clone(), queued.clone(), queued]
+    );
+    assert_eq!(
+        client.reply().await,
+        array(vec![
+            bulk(&value),
+            array(vec![bulk("subscribe"), bulk("a"), int(1)]),
+            array(vec![bulk("unsubscribe"), bulk("a"), int(0)]),
+        ])
+    );
+    client.finish().await;
+}
+
+#[tokio::test]
 async fn replies_of_an_earlier_exec_in_the_batch_count_toward_the_limit() {
     // As Redis 8.12, where the first `EXEC` reply is still in the output
     // when the second adds its own, which takes it past the hard limit.
