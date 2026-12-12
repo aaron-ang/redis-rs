@@ -205,14 +205,22 @@ impl Drop for ReferenceServer {
 /// Where to reach the two servers under comparison.
 struct Servers {
     reference: PathBuf,
-    /// Replaced by a new server when one crashes: a panic ends the server's
-    /// thread.
+    /// Replaced by a new server if a closed connection turns out to have
+    /// taken the server down with it.
     redis_rs: Cell<u16>,
     /// For each command name, how many of Redis' replies were of each kind.
     coverage: RefCell<BTreeMap<String, BTreeMap<String, u64>>>,
 }
 
 impl Servers {
+    /// Whether redis-rs still answers on its port. A panic in a command
+    /// usually ends only its connection.
+    fn redis_rs_answers(&self) -> bool {
+        TcpStream::connect(("127.0.0.1", self.redis_rs.get())).is_ok_and(|stream| {
+            Conn::tcp(stream).call(&args(&["PING"])) == Reply::Simple("PONG".into())
+        })
+    }
+
     /// Run `sequence` on both servers, each emptied first and on a fresh
     /// connection, and return the first command whose replies differ.
     fn run(&self, sequence: &[Vec<String>]) -> Option<Mismatch> {
@@ -232,8 +240,8 @@ impl Servers {
                 .entry(expected.kind())
                 .or_default() += 1;
             let got = redis_rs.call(command);
-            if got == Reply::Closed {
-                // Most likely a panic, which stops the whole server.
+            if got == Reply::Closed && !self.redis_rs_answers() {
+                // Its thread has ended, so there is nothing left to stop.
                 self.redis_rs.set(common::start_server(None));
             }
             if let Some(signature) = transaction.difference(command, &expected, &got) {
@@ -285,7 +293,10 @@ impl Conn {
     }
 
     fn redis_rs(port: u16) -> Self {
-        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        Self::tcp(TcpStream::connect(("127.0.0.1", port)).unwrap())
+    }
+
+    fn tcp(stream: TcpStream) -> Self {
         stream.set_read_timeout(Some(REPLY_TIMEOUT)).unwrap();
         stream.set_nodelay(true).unwrap();
         Self {
@@ -1158,7 +1169,15 @@ fn keyspace_command(rng: &mut Rng) -> Vec<String> {
                 ]));
             }
             if rng.chance(15) {
-                c.extend(args(&["BY", rng.pick(&["nosort", "k*", "nokey"])]));
+                // No key `k<member>` exists, so `BY k*` gives every element
+                // the same weight. Redis then orders them by value, except
+                // under ALPHA, where its quicksort leaves ties in any order.
+                let patterns: &[&str] = if c.iter().any(|a| a == "ALPHA") {
+                    &["nosort", "nokey"]
+                } else {
+                    &["nosort", "k*", "nokey"]
+                };
+                c.extend(args(&["BY", rng.pick(patterns)]));
             }
             if rng.chance(15) {
                 c.extend(args(&["GET", rng.pick(&["#", "k*", "k1"])]));
