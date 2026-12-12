@@ -19,7 +19,7 @@ use tokio::{
     time::{timeout, Duration},
 };
 
-use crate::commands::{CommandSpec, Family, KeyspaceCommand, ServerCommand, TransactionsCommand};
+use crate::commands::{CommandSpec, Family, KeyspaceCommand, ServerCommand};
 use crate::config::Config;
 use crate::data::{idmp, string2ll, BlockedClient, Databases, ListEffect, Store};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
@@ -66,6 +66,7 @@ mod pubsub_commands;
 pub(super) use monitor::feed as feed_monitors;
 
 mod strings;
+mod transactions;
 
 /// How often a replica waiting for its snapshot is sent a newline, as
 /// Redis' replication cron does while it prepares one. More often under a
@@ -1310,23 +1311,6 @@ impl Server {
         })
     }
 
-    /// Run a command of Redis' `transactions` group.
-    fn transactions_command(
-        &mut self,
-        command: TransactionsCommand,
-        call: &mut Call<'_>,
-    ) -> Result<Response> {
-        let args = call.args;
-        Ok(match command {
-            TransactionsCommand::Discard | TransactionsCommand::Exec => {
-                bail!(RedisError::CommandWithoutMulti(call.command))
-            }
-            TransactionsCommand::Multi => self.handle_multi().into(),
-            TransactionsCommand::Unwatch => self.handle_unwatch().into(),
-            TransactionsCommand::Watch => self.handle_watch(args)?.into(),
-        })
-    }
-
     /// Key counts are a read: with `appendfsync always`, refused as reads
     /// are while the AOF holds back writes, which they would show, and held,
     /// as reads are, until the writes appended so far land.
@@ -1388,188 +1372,6 @@ impl Server {
             tokio::task::yield_now().await;
         }
         self.log.propagate(&self.config, None);
-    }
-
-    /// Run a command `EXEC` queued, counting it as it ends. Return its
-    /// reply, none if `CLIENT REPLY` drops it, and whether it appended to
-    /// the AOF.
-    async fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
-        self.log.logged = false;
-        let command = extract_command(cmd);
-        let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
-        let reply = Box::pin(self.execute(command, cmd)).await;
-        self.client.count_commands(std::mem::take(&mut self.ran));
-        // So the commands after it in `EXEC` see the subscriptions it
-        // changed, as Redis' do.
-        if pubsub {
-            self.client.set_subscriptions(self.subscriptions());
-        }
-        let reply = match reply {
-            Response::Value(Value::Error(_)) => reply,
-            reply if pubsub => Response::Pushed(Box::new(reply)),
-            reply => reply,
-        };
-        // As Redis checks the mode as it adds each reply, so a
-        // `CLIENT REPLY` in `EXEC` applies to the replies after it.
-        let sent = !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_));
-        let logged = self.log.logged;
-        if !sent {
-            return (no_reply(), logged);
-        }
-        // As Redis adds the reply to the output buffer, and checks the
-        // limit of a subscribed client then, before a later command in
-        // `EXEC` can end the subscription. Not one made while not
-        // subscribed, which Redis does not hold to the limit of a later
-        // subscription.
-        if let ClientMode::Subscribed { subscriber } = &self.mode {
-            let bytes = reply.encoded_len();
-            self.exec_reply_bytes += bytes;
-            subscriber.hold(bytes);
-            subscriber.check();
-        }
-        // Marked per command, so a failed AOF flush errors only the
-        // replies of the commands that appended to it.
-        if logged {
-            (Response::Logged(Box::new(reply)), true)
-        } else {
-            (reply, false)
-        }
-    }
-
-    async fn process_transaction(
-        &mut self,
-        command: Command,
-        request: &Request,
-    ) -> Result<Response> {
-        match command {
-            Command::Exec => {
-                // Its time counts from here, as Redis times all of
-                // `execCommand`, its watched-key checks included.
-                self.accepted.set(Some(std::time::Instant::now()));
-                let ClientMode::Transaction {
-                    queued_commands,
-                    aborted,
-                    ..
-                } = &mut self.mode
-                else {
-                    bail!("Expected transaction mode")
-                };
-                let aborted = *aborted;
-                // As Redis' `isWatchedKeyExpired`, a key watched live that
-                // has expired since counts as changed.
-                let watch_violated = self.dirty.get()
-                    || self.watched_keys.iter().any(|(db, key)| {
-                        self.config
-                            .dbs
-                            .db(*db)
-                            .watched_key_expired(key, &self.dirty)
-                    });
-                let commands = std::mem::take(queued_commands);
-                self.mode = ClientMode::Normal;
-                self.conn.set_queued(0);
-                self.clear_watches();
-
-                // Its queued writes were checked before, as Redis refuses
-                // them before `EXEC` runs, so before it checks for errors
-                // while queueing or a changed key.
-                self.ran += 1;
-                if aborted {
-                    bail!(RedisError::ExecAbort);
-                }
-                if watch_violated {
-                    return Ok(Value::NullArray.into());
-                }
-                // The `EXEC` counts once it is done, but each command in it
-                // as it ends, as Redis' `call` counts them, so a later one
-                // sees the earlier ones.
-                let exec_ran = std::mem::take(&mut self.ran);
-                let mut replies = Vec::with_capacity(commands.len());
-                self.in_exec = true;
-                // What `begin_exec` sends for others, before the block,
-                // marks no reply: none of the commands below made it.
-                self.log.begin_exec(&self.config);
-                // As Redis adds the header before the replies, so drops it
-                // if `CLIENT REPLY` drops replies as the `EXEC` begins.
-                let framed = !self.reply_mode.silenced();
-                let mut any_logged = false;
-                for cmd in &commands {
-                    let (reply, logged) = self.run_queued(cmd).await;
-                    any_logged |= logged;
-                    replies.push(reply);
-                }
-                // The `EXEC` reply waits on the block, which `end_exec`
-                // appends; if that is not written, only the marked replies
-                // in it get the error (see `release_replies`).
-                self.log.logged = any_logged;
-                self.log.end_exec(&self.config);
-                self.in_exec = false;
-                self.ran = exec_ran;
-                // A `BGSAVE` in the block was scheduled, to start now.
-                self.config.persistence.start_scheduled(&self.config);
-                // As Redis sends what a `SUBSCRIBE` in it let in after the
-                // reply.
-                let mut messages = std::mem::take(&mut self.exec_messages);
-                if let ClientMode::Subscribed { subscriber } = &self.mode {
-                    messages.extend(subscriber.take_all());
-                }
-                self.exec_reply_bytes += messages.len();
-                let reply = if framed {
-                    Response::Array(replies)
-                } else {
-                    Response::Unframed(replies)
-                };
-                if messages.is_empty() {
-                    return Ok(reply);
-                }
-                Ok(Response::Then(Box::new(reply), messages))
-            }
-            Command::Discard => {
-                self.accept();
-                self.mode = ClientMode::Normal;
-                self.conn.set_queued(0);
-                self.clear_watches();
-                Ok(Value::String("OK".into()).into())
-            }
-            // Refused as they run, so counted.
-            Command::Watch => {
-                self.accept();
-                bail!(RedisError::WatchInsideMulti)
-            }
-            Command::Multi => {
-                self.accept();
-                bail!("ERR MULTI calls can not be nested")
-            }
-            // A write refused for the disk or on a replica was refused
-            // before, which marked the transaction to fail.
-            _ => {
-                if let ClientMode::Transaction {
-                    queued_commands,
-                    queued_bytes,
-                    aborted,
-                } = &mut self.mode
-                {
-                    if !*aborted && !self.dirty.get() {
-                        // As in Redis, a transaction that cannot run keeps nothing.
-                        queued_commands.push(request.detach());
-                        *queued_bytes += request.name().len()
-                            + request.args().iter().map(Bytes::len).sum::<usize>();
-                        self.conn.set_queued(*queued_bytes);
-                        // The connection checks the queue with its buffer on
-                        // each read, as Redis does; this also catches requests
-                        // already read, so the queue never passes the limit.
-                        if *queued_bytes > self.config.input_limits.query_buffer {
-                            eprintln!("Closing client that reached max query buffer length");
-                            self.hung_up = true;
-                            // As Redis frees the client, without writing
-                            // replies still queued for a peer that does not
-                            // read them.
-                            self.conn.abort();
-                        }
-                    }
-                }
-                Ok(Value::String("QUEUED".into()).into())
-            }
-        }
     }
 
     fn handle_acl(&self, args: &[Bytes]) -> Result<Value> {
@@ -2207,32 +2009,6 @@ impl Server {
             bail!(RedisError::ReadOnlyReplica)
         }
         Ok(())
-    }
-
-    fn handle_multi(&mut self) -> Value {
-        self.mode = ClientMode::Transaction {
-            queued_commands: Vec::new(),
-            queued_bytes: 0,
-            aborted: false,
-        };
-        Value::String("OK".into())
-    }
-
-    fn handle_unwatch(&mut self) -> Value {
-        self.clear_watches();
-        Value::String("OK".into())
-    }
-
-    // WATCH key [key ...]
-    fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
-        // A key already watched is not watched again, as in Redis'
-        // `watchForKey`, so `EXEC` checks each once.
-        for key in args.bulks_from(0)? {
-            if self.watched_keys.insert((self.db_index(), key.to_string())) {
-                self.store().add_watcher(key, Rc::clone(&self.dirty));
-            }
-        }
-        Ok(Value::String("OK".into()))
     }
 
     // WAIT numreplicas timeout
