@@ -4,7 +4,7 @@
 use anyhow::Result;
 use bytes::Bytes;
 use resp::Value;
-use tokio::time::Instant;
+use tokio::time::Duration;
 
 use crate::network::args::check_arity;
 use crate::network::command::key_positions;
@@ -18,7 +18,6 @@ pub(super) struct Measure {
     /// The session it is measured for.
     session: u64,
     keys: Vec<Bytes>,
-    start: Instant,
     /// What the client had sent to replicas before the command.
     published: usize,
 }
@@ -77,29 +76,30 @@ impl Server {
         if keys.is_empty() {
             return None;
         }
-        self.client.take_waited();
         self.dispatched = false;
         Some(Measure {
             session,
             keys,
-            start: Instant::now(),
             published: self.log.published,
         })
     }
 
-    /// Add what the command measured used to the session: its time, less
-    /// any time it waited blocked, and its bytes in, out, and to replicas.
-    /// A command refused after it was measured, as one that writes on a
-    /// replica, is not counted.
-    pub(super) fn end_hotkeys(&self, measure: &Measure, request: &Request, response: &Response) {
+    /// Add what the command measured used to the session: `time`, the
+    /// time it ran, without any it waited blocked, as Redis' command
+    /// duration, and its bytes in, out, and to replicas. A command refused
+    /// after it was measured, as one that writes on a replica, is not
+    /// counted.
+    pub(super) fn end_hotkeys(
+        &self,
+        measure: &Measure,
+        request: &Request,
+        response: &Response,
+        time: Duration,
+    ) {
         if !self.dispatched {
             return;
         }
         let hub = &self.config.replication;
-        let time = measure
-            .start
-            .elapsed()
-            .saturating_sub(self.client.take_waited());
         // Only what this client sent: others may send while it waits.
         let replicated = if hub.has_backlog() {
             self.log.published - measure.published

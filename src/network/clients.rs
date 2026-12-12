@@ -6,7 +6,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     rc::Rc,
-    time::Duration,
 };
 
 use tokio::{sync::Notify, time::Instant};
@@ -191,22 +190,9 @@ pub struct Client {
     /// Whether the wait the client is in already has its result (see
     /// [`set_ready_check`](Client::set_ready_check)).
     ready_check: RefCell<Option<Box<dyn Fn() -> bool>>>,
-    /// How long the running command has waited blocked, which its time in
-    /// `HOTKEYS` leaves out, as Redis' command duration does.
-    waited: Cell<Duration>,
 }
 
 impl Client {
-    /// Count `time` the running command spent blocked.
-    pub fn add_waited(&self, time: Duration) {
-        self.waited.set(self.waited.get() + time);
-    }
-
-    /// How long the command has waited blocked since the last call.
-    pub fn take_waited(&self) -> Duration {
-        self.waited.take()
-    }
-
     #[must_use]
     pub fn peer(&self) -> &Peer {
         &self.peer
@@ -752,7 +738,6 @@ impl Clients {
             unblock: Cell::new(None),
             unblock_notify: Notify::new(),
             ready_check: RefCell::new(None),
-            waited: Cell::new(Duration::ZERO),
         });
         self.by_id.borrow_mut().insert(id, Rc::clone(&client));
         client

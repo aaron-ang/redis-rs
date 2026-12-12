@@ -16,7 +16,7 @@ use resp::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
-    time::{timeout, Duration, Instant},
+    time::{timeout, Duration},
 };
 
 use crate::commands::CommandSpec;
@@ -857,6 +857,9 @@ impl Server {
             Err(e) => Err(self.reject(None, e)),
         };
         let ran = self.ran > ran_before;
+        // The command's own time, as Redis' `c->duration`, without serving
+        // the clients it unblocked or propagating it below.
+        let busy = timing.as_ref().map_or(Duration::ZERO, |timing| timing.busy);
         if let (true, Some(command), Some(timing)) = (ran, known, timing) {
             self.record_call(command, request, &timing);
         }
@@ -884,7 +887,7 @@ impl Server {
             Value::Error(e.to_string()).into()
         });
         if let Some(measure) = measure {
-            self.end_hotkeys(&measure, request, &response);
+            self.end_hotkeys(&measure, request, &response, busy);
         }
         response
     }
@@ -4302,16 +4305,6 @@ async fn unless_closed<T>(
     if let Some(client) = client {
         client.set_blocked(Some(Blocked::Command));
     }
-    let blocked_at = Instant::now();
-    // The time spent in polls of `wait` once blocked, as a stream read run
-    // after a wake-up: work of the command, not waiting.
-    let mut busy = Duration::ZERO;
-    let timed = poll_fn(|cx| {
-        let polled_at = Instant::now();
-        let poll = wait.as_mut().poll(cx);
-        busy += polled_at.elapsed();
-        poll
-    });
     let unblocked = async {
         match client {
             Some(client) => client.unblocked().await,
@@ -4332,11 +4325,10 @@ async fn unless_closed<T>(
             Err(anyhow::anyhow!("Client closed the connection"))
         }
         reason = unblocked => Ok(Waited::Unblocked(reason)),
-        done = timed => Ok(Waited::Done(done)),
+        done = &mut wait => Ok(Waited::Done(done)),
     };
     if let Some(client) = client {
         client.set_blocked(None);
-        client.add_waited(blocked_at.elapsed().saturating_sub(busy));
     }
     waited
 }

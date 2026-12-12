@@ -426,6 +426,30 @@ async fn a_blocked_command_counts_only_what_it_sent_to_replicas() {
 }
 
 #[tokio::test]
+async fn the_time_a_command_waits_blocked_is_not_its_cpu_time() {
+    let port = common::start_server(None);
+    let mut waiter = Client::connect(port).await;
+    let mut c = Client::connect(port).await;
+    assert_eq!(
+        c.call(&["hotkeys", "start", "metrics", "1", "cpu"]).await,
+        ok()
+    );
+    let id = waiter.id().await;
+    waiter.send(&["blpop", "l", "0"]).await;
+    c.wait_until_blocked(id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(c.call(&["lpush", "l", "v"]).await, int(1));
+    assert_eq!(waiter.reply().await, array(vec![bulk("l"), bulk("v")]));
+    let fields = get(&mut c).await;
+    let by_cpu = ranking(field(&fields, "by-cpu-time-us"));
+    // As Redis' command duration, which leaves out the time blocked.
+    assert!(
+        by_cpu.get("l").copied().unwrap_or(0) < 100_000,
+        "{by_cpu:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_write_a_replica_refuses_is_not_counted() {
     let leader = common::start_server(None);
     let mut c = Client::connect(common::start_server(Some(leader))).await;
