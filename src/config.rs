@@ -1,3 +1,5 @@
+pub(crate) mod options;
+
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use ahash::RandomState;
