@@ -8,18 +8,19 @@ use resp::Value;
 use crate::config::options::{lookup, settings, Set, Setting};
 use crate::config::Config;
 use crate::data::string2ll;
+use crate::network::{parse_output_limits, ClientClass, OutputLimit};
 use crate::pattern::string_match;
 use crate::types::quotable;
 
 use super::args::Args;
 
 /// A checked `CONFIG SET` argument, to apply once all are checked.
-#[derive(Clone, Copy)]
 enum Checked {
     Integer(i64, fn(&Config, i64)),
     Bool(bool, fn(&Config, bool)),
     Unsigned(u64, fn(&Config, u64)),
     Enum(usize, fn(&Config, usize)),
+    OutputLimits(Vec<(ClientClass, OutputLimit)>),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -162,6 +163,18 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
                 };
                 Checked::Enum(i, apply)
             }
+            Set::OutputLimits => {
+                // Split at each space, as Redis splits a value with several
+                // arguments, so two spaces in a row make an empty one.
+                let args: Vec<&[u8]> = if value.is_empty() {
+                    Vec::new()
+                } else {
+                    value.split(|&b| b == b' ').collect()
+                };
+                Checked::OutputLimits(
+                    parse_output_limits(&args).map_err(|reason| fail(reason.to_owned()))?,
+                )
+            }
             Set::Refused(_) => unreachable!("refused above"),
         });
     }
@@ -171,6 +184,7 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
             Checked::Bool(on, apply) => apply(config, on),
             Checked::Enum(i, apply) => apply(config, i),
             Checked::Unsigned(bytes, apply) => apply(config, bytes),
+            Checked::OutputLimits(limits) => config.set_output_limits(&limits),
         }
     }
     Ok(Value::String("OK".to_owned()))
@@ -301,6 +315,11 @@ mod tests {
                 Set::Bool(_) => vec!["no".to_owned(), "yes".to_owned()],
                 Set::UnsignedMemory(_) => vec![u64::MAX.to_string(), "0".to_owned()],
                 Set::Enum { values, .. } => values.iter().map(|&v| v.to_owned()).collect(),
+                Set::OutputLimits => vec![
+                    "normal 1 2 3 slave 4 5 6 pubsub 7 8 9".to_owned(),
+                    "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60"
+                        .to_owned(),
+                ],
                 Set::Refused(reason) => {
                     let before = shown(&config, name);
                     // A value it does not have, so a wrongly applied one shows.

@@ -10,11 +10,13 @@ use std::{ffi::OsString, rc::Rc, str::FromStr, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use clap::builder::{PathBufValueParser, StringValueParser, TypedValueParser};
-use clap::{value_parser, Arg, ArgMatches, Command};
+use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 
 use crate::config::{AofOptions, Config, ProtectedAction};
 use crate::data::{idmp, Databases, Policy};
-use crate::network::{memtoull, AppendFsync, InputLimits, ReplicationHub};
+use crate::network::{
+    memtoull, parse_output_limits, AppendFsync, ClientClass, InputLimits, ReplicationHub,
+};
 
 /// One option.
 pub(crate) struct ConfigOption {
@@ -71,6 +73,9 @@ pub(crate) enum Set {
         values: &'static [&'static str],
         apply: fn(&Config, usize),
     },
+    /// `client-output-buffer-limit`'s groups of a class and its limits,
+    /// as [`parse_output_limits`] reads them.
+    OutputLimits,
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
 }
@@ -126,6 +131,65 @@ const IMMUTABLE: &str = "can't set immutable config";
 const PROTECTED: &str = "can't set protected config";
 /// Settings Redis lets clients change, but this server does not yet.
 const NOT_SETTABLE: &str = "can't set this config on this server yet";
+
+/// `--client-output-buffer-limit`, which may be given more than once,
+/// each time with the groups [`parse_output_limits`] reads, as separate
+/// values or as one to split at spaces, as Redis takes a directive with
+/// several arguments.
+struct OutputLimitsFlag;
+
+impl CliFlag for OutputLimitsFlag {
+    fn arg(&self, name: &'static str) -> Arg {
+        Arg::new(name)
+            .long(name)
+            .value_name("CLASS HARD SOFT SECONDS")
+            .help(
+                "Output a client of a class (normal, replica or pubsub) may have waiting: \
+                closed at the hard limit, or past the soft one for longer than the seconds, \
+                such as `pubsub 32mb 8mb 60`",
+            )
+            .num_args(1..)
+            .action(ArgAction::Append)
+    }
+
+    fn apply(&self, name: &str, matches: &ArgMatches, config: &mut Config) {
+        let Some(occurrences) = matches.get_occurrences::<String>(name) else {
+            return;
+        };
+        for values in occurrences {
+            let values: Vec<&str> = values.map(String::as_str).collect();
+            let args: Vec<&[u8]> = match values.as_slice() {
+                [one] if !one.is_empty() => one.split_whitespace().map(str::as_bytes).collect(),
+                many => many.iter().map(|value| value.as_bytes()).collect(),
+            };
+            match parse_output_limits(&args) {
+                Ok(limits) => config.set_output_limits(&limits),
+                Err(reason) => clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!("invalid value for '--{name}': {reason}\n"),
+                )
+                .exit(),
+            }
+        }
+    }
+}
+
+/// `client-output-buffer-limit` as `CONFIG GET` shows it: each class's
+/// hard and soft limits and seconds, in bytes.
+fn output_limits(config: &Config) -> String {
+    ClientClass::ALL
+        .map(|class| {
+            let limit = config.live.output_limit(class);
+            format!(
+                "{} {} {} {}",
+                class.name(),
+                limit.hard,
+                limit.soft,
+                limit.soft_time.as_secs()
+            )
+        })
+        .join(" ")
+}
 
 fn yes_no(on: bool) -> String {
     if on { "yes" } else { "no" }.to_owned()
@@ -521,6 +585,14 @@ static OPTIONS: &[ConfigOption] = &[
                         .set_max_bulk_len(usize::try_from(len).unwrap_or(usize::MAX));
                 },
             },
+        }),
+    },
+    ConfigOption {
+        names: &["client-output-buffer-limit"],
+        flag: Some(&OutputLimitsFlag),
+        runtime: Some(Runtime {
+            get: output_limits,
+            set: Set::OutputLimits,
         }),
     },
     ConfigOption {
@@ -1085,6 +1157,34 @@ mod tests {
             .collect()
     }
 
+    /// `client-output-buffer-limit` takes one argument split at spaces, as
+    /// Redis splits a config line, or each argument apart, and may repeat,
+    /// a later class overriding an earlier one.
+    #[test]
+    fn client_output_buffer_limit_is_read_at_startup() {
+        let shown = |args: &[&str]| {
+            output_limits(&parsed(&[&["--client-output-buffer-limit"], args].concat()))
+        };
+        assert_eq!(
+            shown(&["pubsub 1mb 512kb 5"]),
+            "normal 0 0 0 slave 268435456 67108864 60 pubsub 1048576 524288 5"
+        );
+        assert_eq!(
+            shown(&["normal", "1", "2", "3", "replica", "4", "5", "6"]),
+            "normal 1 2 3 slave 4 5 6 pubsub 33554432 8388608 60"
+        );
+        let repeated = parsed(&[
+            "--client-output-buffer-limit",
+            "normal 1 2 3",
+            "--client-output-buffer-limit",
+            "normal 4 5 6 pubsub 7 8 9",
+        ]);
+        assert_eq!(
+            output_limits(&repeated),
+            "normal 4 5 6 slave 268435456 67108864 60 pubsub 7 8 9"
+        );
+    }
+
     #[test]
     fn names_are_unique_without_regard_to_case() {
         let mut seen = std::collections::HashSet::new();
@@ -1203,6 +1303,11 @@ mod tests {
             ("replica-ignore-maxmemory", "no", "no"),
             ("lazyfree-lazy-eviction", "yes", "yes"),
             ("proto-max-bulk-len", "2mb", "2097152"),
+            (
+                "client-output-buffer-limit",
+                "pubsub 1mb 2k 3",
+                "normal 0 0 0 slave 268435456 67108864 60 pubsub 1048576 2000 3",
+            ),
             ("client-query-buffer-limit", "3M", "3000000"),
             ("repl-ping-replica-period", "7", "7"),
             ("repl-timeout", "33", "33"),
