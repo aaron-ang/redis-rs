@@ -6,8 +6,8 @@ use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    AofWriter, Backup, Clients, HotKeys, InputLimits, Latency, Persistence, PubSub, ReplicationHub,
-    Rewrites, Role, Shutdown, SlowLog,
+    ActiveExpire, AofWriter, Backup, Clients, HotKeys, InputLimits, Latency, Persistence, PubSub,
+    ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
 };
 
 pub(crate) const DEFAULT_DBFILE: &str = "dump.rdb";
@@ -143,6 +143,8 @@ pub struct Config {
     /// Whether the server is a leader or a replica now, which `REPLICAOF`
     /// changes.
     pub role: Rc<Role>,
+    /// The active expire cycle's settings, state and stats.
+    pub active_expire: Rc<ActiveExpire>,
     /// The numbered databases; a client reaches the one it selected
     /// through `StoreCommands::store`.
     pub dbs: Rc<Databases>,
@@ -215,6 +217,7 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_APPENDFSYNC.to_string()),
             backupdirname: DEFAULT_BACKUPDIRNAME.to_string(),
             backup: Rc::default(),
+            active_expire: Rc::default(),
             dbs,
             replicaof,
             role: Rc::default(),

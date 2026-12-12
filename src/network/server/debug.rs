@@ -263,9 +263,13 @@ impl Server {
                 std::thread::sleep(Duration::from_micros(micros as u64));
             }
             Value::String("OK".into())
-        } else if (is("set-active-expire") || is("leak")) && words == 3 {
-            // No cycle expires keys in the background here, and nothing
-            // needs leaking.
+        } else if is("set-active-expire") && words == 3 {
+            // As Redis' `atoi`: any number but 0 turns it on.
+            let on = crate::network::command::atoi(&args[1]) != 0;
+            self.config.active_expire.set_enabled(on);
+            Value::String("OK".into())
+        } else if is("leak") && words == 3 {
+            // Nothing needs leaking.
             Value::String("OK".into())
         } else if is("log") && words == 3 {
             eprintln!("DEBUG LOG: {}", String::from_utf8_lossy(&args[1]));

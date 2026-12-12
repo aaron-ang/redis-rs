@@ -449,9 +449,15 @@ impl Store {
                 let absent = !self.entries.borrow().contains_key(key);
                 let pushed = self.push_front(key, value.clone(), absent && live);
                 if pushed && absent {
-                    if let Some(entry) = self.entries.borrow_mut().get_mut(key) {
+                    let mut entries = self.entries.borrow_mut();
+                    if let Some(entry) = entries.get_mut(key) {
                         entry.expiry = served.expiry;
+                        // Indexed for the active expire cycle.
+                        if served.expiry.is_some() {
+                            entries.note_expiry(key);
+                        }
                     }
+                    drop(entries);
                     recreated = true;
                 }
                 pushed.then(Vec::new)
@@ -1469,7 +1475,9 @@ mod tests {
             store.rpush("k", pushed).unwrap();
             replica.rpush("k", pushed).unwrap();
             for store in [&store, &replica] {
-                store.entries.borrow_mut().get_mut("k").unwrap().expiry = Some(far);
+                let mut entries = store.entries.borrow_mut();
+                entries.get_mut("k").unwrap().expiry = Some(far);
+                entries.note_expiry("k");
             }
             store.serve_blocked_lists();
             if expired {
@@ -1488,6 +1496,8 @@ mod tests {
             }
             assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{what}");
             assert_eq!(expiry_of(&store, "k"), Some(far), "{what}");
+            // Indexed again for the active expire cycle once created again.
+            assert_eq!(store.volatile_count(), 1, "{what}");
             assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected, "{what}");
             assert_eq!(expiry_of(&replica, "k"), Some(far), "{what}");
         }

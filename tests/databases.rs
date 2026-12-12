@@ -399,7 +399,7 @@ async fn exec_runs_queued_commands_in_the_database_selected_before_each() {
 
 #[tokio::test]
 async fn replicas_get_a_select_before_writes_in_another_database() {
-    let port = common::start_server(None);
+    let port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(port).await;
     let mut client = Client::connect(port).await;
 

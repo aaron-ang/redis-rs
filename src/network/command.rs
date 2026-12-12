@@ -602,7 +602,7 @@ fn msetex_keys(argv: &[Bytes]) -> Vec<Key> {
 /// `word` as glibc's `atoi`: `strtol` in base 10, which skips leading
 /// white space, takes a sign and stops at the first other byte, then cut
 /// to an `int`.
-fn atoi(word: &[u8]) -> i32 {
+pub(super) fn atoi(word: &[u8]) -> i32 {
     let word = word
         .iter()
         .position(|b| !b" \t\n\x0b\x0c\r".contains(b))

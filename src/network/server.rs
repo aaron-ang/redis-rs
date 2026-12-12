@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::data::{idmp, string2ll, BlockedClient, Databases, ListEffect, Store};
 use crate::types::{quotable, Command, QuotedArgs, RedisError};
 
+use super::active_expire::{self, Cycle};
 use super::aof::{AofWriter, AppendFsync};
 use super::args::{check_arity, is_option, name_arity_error, Args};
 use super::block::Block;
@@ -278,6 +279,8 @@ impl Drop for AbortOnDrop {
 ///
 /// # Errors
 /// Returns an error if the I/O threads cannot start or accepting fails.
+// A list of independent background tasks, then the accept loop.
+#[allow(clippy::too_many_lines)]
 pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize) -> Result<()> {
     // What `CONFIG GET io-threads` and `INFO` report.
     config.io_threads = io_threads;
@@ -342,6 +345,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         })
         .abort_handle(),
     );
+    let _active_expire = AbortOnDrop(active_expire::spawn_cron(config.clone()));
     // `MEMORY STATS` reports what was allocated once set up.
     memory::note_startup();
     // A replica passes on its leader's pings rather than sending its own,
@@ -704,6 +708,9 @@ impl Server {
             }
             self.client.end_batch();
             self.release_replies(&mut out);
+            // As Redis' beforeSleep: a fast active expire cycle, if the
+            // last slow one ran out of time or many keys may have expired.
+            active_expire::run(&self.config, Cycle::Fast);
             // Before the batch ends, so the next is parsed with the
             // limits for a client that has authenticated, or not.
             self.conn.state().set_authenticated(self.authenticated);
@@ -1337,7 +1344,7 @@ impl Drop for RestoreTime<'_> {
 }
 
 /// `DEL key [key ...]`, RESP-encoded.
-fn del_frame<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
+pub(super) fn del_frame<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<u8> {
     let parts = std::iter::once("DEL")
         .chain(keys.into_iter().map(String::as_str))
         .map(|part| Value::Bulk(part.to_owned()))
