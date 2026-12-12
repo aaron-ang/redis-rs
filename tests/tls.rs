@@ -1092,3 +1092,324 @@ async fn a_tls_client_is_idle_from_its_accept() {
         "closed after {closed:?}"
     );
 }
+
+/// Wait until `port` takes connections.
+async fn listening(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+        assert!(Instant::now() < deadline, "nothing on {port}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A field of `INFO`, as text.
+async fn info_field(c: &mut Client, field: &str) -> Option<String> {
+    let info = c.call(&["INFO"]).await;
+    let Value::Bulk(info) = info else {
+        panic!("{info:?}")
+    };
+    let prefix = format!("{field}:");
+    info.lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .map(str::to_owned)
+}
+
+/// Wait until `field` of `c`'s `INFO` is `value`, failing after a while.
+async fn wait_for_info(c: &mut Client, field: &str, value: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while info_field(c, field).await.as_deref() != Some(value) {
+        assert!(Instant::now() < deadline, "{field} never {value}");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A replica of the server whose TLS port is `leader_tls_port`, with the
+/// certificates in `certs` and `tls-replication` as `replication` says,
+/// and `setup` run on its config too: a client to it.
+async fn start_tls_replica(
+    certs: &Certs,
+    leader_tls_port: u16,
+    replication: bool,
+    setup: impl FnOnce(&mut redis_rs::Config) + Send + 'static,
+) -> Client {
+    let (cert, key, ca) = (
+        certs.file("server.crt"),
+        certs.file("server.key"),
+        certs.file("ca.crt"),
+    );
+    let port = common::start_server_with(Some(leader_tls_port), move |config| {
+        let mut tls = config.tls.settings_mut();
+        tls.cert_file = Some(cert);
+        tls.key_file = Some(key);
+        tls.ca_cert_file = Some(ca);
+        tls.replication = replication;
+        drop(tls);
+        setup(config);
+    });
+    Client::connect(port).await
+}
+
+/// A replica with `tls-replication` on syncs from its leader's TLS port,
+/// showing its certificate, which the leader requires, and checking the
+/// leader's against the CA but not its name, as Redis does: the leader's
+/// names only `localhost`, and the replica connects to `127.0.0.1`. It
+/// tells the leader its own TLS port to be reached on, as Redis'
+/// `slaveGetPortStr` does.
+#[tokio::test]
+async fn a_replica_syncs_from_its_leader_over_tls() {
+    let certs = Certs::new();
+    let (cert, key) = (certs.file("server2.crt"), certs.file("server2.key"));
+    let (mut leader, leader_tls_port) =
+        start_tls_with(&certs, redis_rs::AuthClients::Yes, move |config| {
+            let mut tls = config.tls.settings_mut();
+            tls.cert_file = Some(cert);
+            tls.key_file = Some(key);
+        })
+        .await;
+    tls(&certs, leader_tls_port, &WITH_CERT).await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    let replica_tls_port = free_port();
+    let mut replica = start_tls_replica(&certs, leader_tls_port, true, move |config| {
+        config.tls.settings_mut().port = replica_tls_port;
+    })
+    .await;
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    assert_eq!(leader.call(&["SET", "after", "2"]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while replica.call(&["GET", "after"]).await != bulk("2") {
+        assert!(
+            Instant::now() < deadline,
+            "the write never reached the replica"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(replica.call(&["GET", "before"]).await, bulk("1"));
+    let role = leader.call(&["ROLE"]).await;
+    let Value::Array(role) = role else {
+        panic!("{role:?}")
+    };
+    let Value::Array(replicas) = &role[2] else {
+        panic!("{role:?}")
+    };
+    let Value::Array(replica) = &replicas[0] else {
+        panic!("{role:?}")
+    };
+    assert_eq!(replica[1], bulk(&replica_tls_port.to_string()), "{role:?}");
+}
+
+/// A replica pointed at a host name, rather than an address, syncs over
+/// TLS too, its handshake naming that host, as Redis' `connTLSConnect`
+/// sends SNI for a name only.
+#[tokio::test]
+async fn a_replica_syncs_over_tls_from_a_leader_named_by_host() {
+    let certs = Certs::new();
+    let (mut leader, leader_tls_port) = start_tls(&certs, redis_rs::AuthClients::Yes).await;
+    tls(&certs, leader_tls_port, &WITH_CERT).await;
+    let mut replica = start_tls_replica(&certs, leader_tls_port, true, |_| {}).await;
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+    let port = leader_tls_port.to_string();
+    assert_eq!(replica.call(&["REPLICAOF", "localhost", &port]).await, ok());
+    wait_for_info(&mut replica, "master_host", "localhost").await;
+    assert_eq!(leader.call(&["SET", "named", "1"]).await, ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while replica.call(&["GET", "named"]).await != bulk("1") {
+        assert!(
+            Instant::now() < deadline,
+            "the write never reached the replica"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    wait_for_info(&mut replica, "master_link_status", "up").await;
+}
+
+/// A replica does not sync from a leader whose certificate the CA did not
+/// sign, nor, without `tls-replication`, from a TLS port at all.
+#[tokio::test]
+async fn a_replica_syncs_only_from_a_leader_its_ca_signed() {
+    let certs = Certs::new();
+    let (cert, key) = (certs.file("stranger.crt"), certs.file("stranger.key"));
+    let (_stranger, stranger_port) =
+        start_tls_with(&certs, redis_rs::AuthClients::No, move |config| {
+            let mut tls = config.tls.settings_mut();
+            tls.cert_file = Some(cert);
+            tls.key_file = Some(key);
+        })
+        .await;
+    let (_leader, leader_tls_port) = start_tls(&certs, redis_rs::AuthClients::No).await;
+    tls(&certs, leader_tls_port, &DEFAULT).await;
+    let mut refused = start_tls_replica(&certs, stranger_port, true, |_| {}).await;
+    let mut plain = start_tls_replica(&certs, leader_tls_port, false, |_| {}).await;
+    sleep(Duration::from_secs(1)).await;
+    for replica in [&mut refused, &mut plain] {
+        assert_eq!(
+            info_field(replica, "master_link_status").await.as_deref(),
+            Some("down")
+        );
+    }
+}
+
+/// `tls-replication` and `tls-cluster` need a CA, as Redis'
+/// `tlsConfigure` refuses either without one, and either builds the
+/// context even while `tls-port` is 0, as its `applyTlsCfg` does, so a
+/// file that does not build is refused then.
+#[tokio::test]
+async fn tls_replication_and_tls_cluster_build_the_context() {
+    let certs = Certs::new();
+    let mut tcp = Client::connect(common::start_server(None)).await;
+    // So only these two ask for a CA.
+    assert_eq!(
+        tcp.call(&["CONFIG", "SET", "tls-auth-clients", "no"]).await,
+        ok()
+    );
+    for (name, file) in [
+        ("tls-cert-file", "server.crt"),
+        ("tls-key-file", "server.key"),
+    ] {
+        let set = tcp.call(&["CONFIG", "SET", name, &certs.file(file)]).await;
+        assert_eq!(set, ok(), "{name}");
+    }
+    for name in ["tls-replication", "tls-cluster"] {
+        assert_eq!(get(&mut tcp, name).await, pair(name, "no"));
+        assert_eq!(
+            tcp.call(&["CONFIG", "SET", name, "yes"]).await,
+            set_failed(name, UNABLE_TO_UPDATE)
+        );
+        assert_eq!(get(&mut tcp, name).await, pair(name, "no"));
+        assert_eq!(
+            tcp.call(&["CONFIG", "SET", name, "maybe"]).await,
+            set_failed(name, "argument must be 'yes' or 'no'")
+        );
+    }
+    let ca = certs.file("ca.crt");
+    assert_eq!(
+        tcp.call(&[
+            "CONFIG",
+            "SET",
+            "tls-ca-cert-file",
+            &ca,
+            "tls-replication",
+            "yes"
+        ])
+        .await,
+        ok()
+    );
+    assert_eq!(
+        tcp.call(&["CONFIG", "SET", "tls-cert-file", "/nonexistent"])
+            .await,
+        set_failed("tls-cert-file", UNABLE_TO_UPDATE)
+    );
+    // Set to the value it has, it builds nothing, as Redis applies it
+    // only when it changes.
+    std::fs::write(certs.path("server.key"), "").unwrap();
+    assert_eq!(
+        tcp.call(&["CONFIG", "SET", "tls-replication", "yes"]).await,
+        ok()
+    );
+    assert_eq!(
+        tcp.call(&["CONFIG", "SET", "tls-cluster", "yes"]).await,
+        set_failed("tls-cluster", UNABLE_TO_UPDATE)
+    );
+    assert_eq!(
+        get(&mut tcp, "tls-cluster").await,
+        pair("tls-cluster", "no")
+    );
+}
+
+/// `MIGRATE` connects to its target over TLS while `tls-cluster` is on,
+/// as Redis' `connTypeOfCluster` picks, showing the server's certificate,
+/// which the target requires. Plain TCP to a TLS port fails as Redis'
+/// does, and so does a target whose certificate the CA did not sign.
+#[tokio::test]
+async fn migrate_goes_over_tls_while_tls_cluster_is_on() {
+    let certs = Certs::new();
+    let (mut target, target_port) = start_tls(&certs, redis_rs::AuthClients::Yes).await;
+    tls(&certs, target_port, &WITH_CERT).await;
+    let (cert, key) = (certs.file("stranger.crt"), certs.file("stranger.key"));
+    let (_stranger, stranger_port) =
+        start_tls_with(&certs, redis_rs::AuthClients::No, move |config| {
+            let mut tls = config.tls.settings_mut();
+            tls.cert_file = Some(cert);
+            tls.key_file = Some(key);
+        })
+        .await;
+    listening(stranger_port).await;
+    let (mut source, _) = start_tls(&certs, redis_rs::AuthClients::No).await;
+    let port = target_port.to_string();
+    assert_eq!(source.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(
+        source
+            .call(&["MIGRATE", "127.0.0.1", &port, "k", "0", "1000"])
+            .await,
+        err("IOERR error or timeout reading to target instance")
+    );
+    assert_eq!(
+        source.call(&["CONFIG", "SET", "tls-cluster", "yes"]).await,
+        ok()
+    );
+    assert_eq!(
+        source
+            .call(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &stranger_port.to_string(),
+                "k",
+                "0",
+                "1000"
+            ])
+            .await,
+        err("IOERR error or timeout connecting to the client")
+    );
+    assert_eq!(
+        source
+            .call(&["MIGRATE", "127.0.0.1", &port, "k", "0", "1000"])
+            .await,
+        ok()
+    );
+    assert_eq!(target.call(&["GET", "k"]).await, bulk("v"));
+    assert_eq!(source.call(&["EXISTS", "k"]).await, common::int(0));
+}
+
+/// MIGRATE's TLS handshake ends within its timeout as a whole, as a
+/// target that sends a byte at a time, each well within it, would
+/// otherwise hold the server past it.
+#[tokio::test]
+async fn a_migrate_handshake_that_trickles_is_cut_off() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let trickle_port = listener.local_addr().unwrap().port();
+    let trickler = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut peer, _) = listener.accept().unwrap();
+        // The header of a handshake record its body never completes.
+        let _ = peer.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            if peer.write_all(&[0]).is_err() {
+                break;
+            }
+        }
+    });
+    let certs = Certs::new();
+    let (mut source, _) = start_tls(&certs, redis_rs::AuthClients::No).await;
+    assert_eq!(source.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(
+        source.call(&["CONFIG", "SET", "tls-cluster", "yes"]).await,
+        ok()
+    );
+    let started = Instant::now();
+    assert_eq!(
+        source
+            .call(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &trickle_port.to_string(),
+                "k",
+                "0",
+                "500"
+            ])
+            .await,
+        err("IOERR error or timeout connecting to the client")
+    );
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    trickler.join().unwrap();
+}

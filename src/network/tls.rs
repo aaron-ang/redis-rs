@@ -1,11 +1,14 @@
-//! TLS for clients, as Redis' `tls-*` settings configure it: a listener on
+//! TLS, as Redis' `tls-*` settings configure it: a listener on
 //! `tls-port`, whose clients go through a handshake before they are
-//! served as those on the other sockets are.
+//! served as those on the other sockets are, and the connections this
+//! server makes, to its leader under `tls-replication` and to `MIGRATE`'s
+//! target under `tls-cluster`.
 //!
 //! As Redis' `tlsConfigure`, the settings make a context, which the
-//! listener's handshakes use: built when TLS is turned on, and again when
-//! a setting changes while it is on. A context that fails to build changes
-//! nothing, and `CONFIG SET` puts every value it set back.
+//! listener's handshakes and those connections use: built when TLS is
+//! turned on, and again when a setting changes while it is on. A context
+//! that fails to build changes nothing, and `CONFIG SET` puts every value
+//! it set back.
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fs;
@@ -17,20 +20,21 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{ring, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
 use rustls::version::{TLS12, TLS13};
 use rustls::{
-    CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
+    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore,
+    ServerConfig, SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion,
 };
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Notify;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Redis' reason a `CONFIG SET` fails once the context does not build.
 const UNABLE_TO_UPDATE: &str = "Unable to update TLS configuration. Check server logs.";
@@ -90,6 +94,20 @@ pub struct TlsSettings {
     pub ciphersuites: Option<String>,
     /// `tls-auth-clients`.
     pub auth_clients: AuthClients,
+    /// `tls-replication`: whether this server connects to its leader over
+    /// TLS.
+    pub replication: bool,
+    /// `tls-cluster`: whether `MIGRATE` connects to its target over TLS.
+    /// Redis' cluster bus uses it too, which this server does not have.
+    pub cluster: bool,
+}
+
+impl TlsSettings {
+    /// Whether TLS is on, as Redis' `applyTlsCfg` asks: on `tls-port`, or
+    /// for the connections this server makes.
+    fn enabled(&self) -> bool {
+        self.port != 0 || self.replication || self.cluster
+    }
 }
 
 /// A `tls-*` setting that `CONFIG SET` changes, and which may fail to
@@ -105,6 +123,8 @@ pub enum TlsField {
     CaCertDir,
     Protocols,
     Ciphersuites,
+    Replication,
+    Cluster,
 }
 
 /// A checked value of a [`TlsField`].
@@ -112,6 +132,8 @@ pub enum TlsField {
 pub enum TlsValue {
     Port(u16),
     AuthClients(AuthClients),
+    /// `yes` or `no`.
+    Bool(bool),
     /// A file name or list, `None` if empty.
     Text(Option<String>),
 }
@@ -129,13 +151,17 @@ impl TlsField {
             TlsField::CaCertDir => "tls-ca-cert-dir",
             TlsField::Protocols => "tls-protocols",
             TlsField::Ciphersuites => "tls-ciphersuites",
+            TlsField::Replication => "tls-replication",
+            TlsField::Cluster => "tls-cluster",
         }
     }
 
     /// The text setting it is, if it is one.
     fn text(self, settings: &mut TlsSettings) -> Option<&mut Option<String>> {
         Some(match self {
-            TlsField::Port | TlsField::AuthClients => return None,
+            TlsField::Port | TlsField::AuthClients | TlsField::Replication | TlsField::Cluster => {
+                return None
+            }
             TlsField::CertFile => &mut settings.cert_file,
             TlsField::KeyFile => &mut settings.key_file,
             TlsField::CaCertFile => &mut settings.ca_cert_file,
@@ -152,6 +178,11 @@ impl TlsField {
             (Some(text), TlsValue::Text(value)) => text.clone_from(value),
             (None, &TlsValue::Port(port)) => settings.port = port,
             (None, &TlsValue::AuthClients(auth)) => settings.auth_clients = auth,
+            (None, &TlsValue::Bool(on)) => match self {
+                TlsField::Replication => settings.replication = on,
+                TlsField::Cluster => settings.cluster = on,
+                _ => unreachable!("{} given a boolean", self.name()),
+            },
             _ => unreachable!("{} given the wrong kind of value", self.name()),
         }
     }
@@ -169,9 +200,10 @@ pub struct Tls {
     /// Whether TLS has been set up, at startup or by `tls-port`, as Redis
     /// gives its TLS listener a connection type then, which INFO shows.
     named: Cell<bool>,
-    /// Whether the last value stored of `tls-protocols`, and of
-    /// `tls-ciphersuites`, changed it, as Redis applies those only then.
-    lists_changed: [Cell<bool>; 2],
+    /// Whether the last value stored of each setting that is not volatile
+    /// and builds the context changed it, as Redis applies those only
+    /// then: see [`Tls::unvolatile`].
+    unvolatile_changed: [Cell<bool>; 4],
     /// How long a client has to finish its handshake, if not
     /// [`HANDSHAKE_TIMEOUT`].
     handshake_timeout: Cell<Option<Duration>>,
@@ -214,11 +246,14 @@ impl Tls {
     /// Returns Redis' error if the context does not build or the port
     /// cannot be bound, at which Redis exits.
     pub fn start(&self) -> anyhow::Result<()> {
-        if self.settings().port == 0 {
+        if !self.settings().enabled() {
             return Ok(());
         }
         if self.build_context().is_err() {
             anyhow::bail!("Failed to configure TLS. Check logs for more info.");
+        }
+        if self.settings().port == 0 {
+            return Ok(());
         }
         self.named.set(true);
         if self.bind().is_err() {
@@ -236,16 +271,20 @@ impl Tls {
         let mut settings = self.settings_mut();
         let before = settings.clone();
         field.store(&mut settings, value);
-        if let Some(changed) = Self::list(field).map(|list| &self.lists_changed[list]) {
+        if let Some(changed) = Self::unvolatile(field).map(|i| &self.unvolatile_changed[i]) {
             changed.set(*settings != before);
         }
     }
 
-    /// The index in `lists_changed` of a list setting.
-    fn list(field: TlsField) -> Option<usize> {
+    /// The index in `unvolatile_changed` of a setting that builds the
+    /// context but is not volatile in Redis, so applies only when it
+    /// changes.
+    fn unvolatile(field: TlsField) -> Option<usize> {
         match field {
             TlsField::Protocols => Some(0),
             TlsField::Ciphersuites => Some(1),
+            TlsField::Replication => Some(2),
+            TlsField::Cluster => Some(3),
             _ => None,
         }
     }
@@ -258,24 +297,26 @@ impl Tls {
     /// # Errors
     /// Returns Redis' reason if the context does not build.
     pub fn apply_context(&self) -> Result<(), &'static str> {
-        if self.settings().port == 0 {
+        if !self.settings().enabled() {
             return Ok(());
         }
         self.build_context()
     }
 
-    /// [`Tls::apply_context`] for `tls-protocols` or `tls-ciphersuites`,
-    /// only if the value stored last changed it: Redis applies a setting
-    /// that is not volatile only when it changes. Unlike Redis, the
-    /// restore of a failed `CONFIG SET` skips it too when it did not
+    /// [`Tls::apply_context`] for `tls-protocols`, `tls-ciphersuites`,
+    /// `tls-replication` or `tls-cluster`, only if the value stored last
+    /// changed it: Redis applies a setting that is not volatile only when
+    /// it changes, and its `applyTlsCluster` returns at once when
+    /// `tls-cluster` did not move. Unlike Redis, the restore of a failed
+    /// `CONFIG SET` skips one of the first three too when it did not
     /// change, where Redis applies it again, which differs only if the
     /// files changed on disk since the context was built.
     ///
     /// # Errors
     /// Returns Redis' reason if the context does not build.
-    pub fn apply_list(&self, field: TlsField) -> Result<(), &'static str> {
-        match Self::list(field) {
-            Some(list) if !self.lists_changed[list].get() => Ok(()),
+    pub fn apply_if_changed(&self, field: TlsField) -> Result<(), &'static str> {
+        match Self::unvolatile(field) {
+            Some(i) if !self.unvolatile_changed[i].get() => Ok(()),
             _ => self.apply_context(),
         }
     }
@@ -405,6 +446,39 @@ impl Tls {
         Some(TlsAcceptor::from(Arc::clone(server)))
     }
 
+    /// What runs the handshake of the connection to the leader, while
+    /// `tls-replication` is on, as Redis' `connTypeOfReplication` picks
+    /// TLS then.
+    ///
+    /// # Errors
+    ///
+    /// While `tls-replication` is on with no context built, so that the
+    /// link never falls back to plain TCP.
+    pub fn replication_connector(&self) -> Result<Option<TlsConnector>, NoContext> {
+        if !self.settings().replication {
+            return Ok(None);
+        }
+        let context = self.context.borrow();
+        let context = context.as_ref().ok_or(NoContext)?;
+        Ok(Some(TlsConnector::from(Arc::clone(&context.client))))
+    }
+
+    /// The client config of `MIGRATE`'s connections, while `tls-cluster`
+    /// is on, as Redis' `connTypeOfCluster` picks TLS then.
+    ///
+    /// # Errors
+    ///
+    /// While `tls-cluster` is on with no context built, so that `MIGRATE`
+    /// never falls back to plain TCP.
+    pub fn migrate_config(&self) -> Result<Option<Arc<ClientConfig>>, NoContext> {
+        if !self.settings().cluster {
+            return Ok(None);
+        }
+        let context = self.context.borrow();
+        let context = context.as_ref().ok_or(NoContext)?;
+        Ok(Some(Arc::clone(&context.blocking_client)))
+    }
+
     /// Close the listener, as Redis does when it shuts down.
     pub fn close(&self) {
         self.listener.replace(None);
@@ -413,9 +487,16 @@ impl Tls {
 
 /// What the settings built, as Redis' `SSL_CTX`: a server config for each
 /// `tls-auth-clients` mode, which may change without a new context, as
-/// Redis sets it on each connection.
+/// Redis sets it on each connection, and the client configs of the
+/// connections this server makes.
 pub struct Context {
     servers: [Arc<ServerConfig>; 3],
+    /// For the connection to the leader, which names its host to the
+    /// leader, as Redis' `connTLSConnect` sets SNI for one not an address.
+    client: Arc<ClientConfig>,
+    /// For `MIGRATE`'s, which names none, as Redis'
+    /// `connTLSBlockingConnect` sets no SNI.
+    blocking_client: Arc<ClientConfig>,
 }
 
 impl Context {
@@ -428,7 +509,7 @@ impl Context {
         let Some(key_file) = &settings.key_file else {
             return Err("No tls-key-file configured!".to_owned());
         };
-        if settings.auth_clients != AuthClients::No
+        if (settings.auth_clients != AuthClients::No || settings.cluster || settings.replication)
             && settings.ca_cert_file.is_none()
             && settings.ca_cert_dir.is_none()
         {
@@ -500,12 +581,18 @@ impl Context {
                 .map(Arc::new)
                 .map_err(|e| format!("Failed to load private key: {key_file}: {e}"))
         };
+        let mut client = client_config(&roots, &provider, &versions, &chain, &key, key_file)?;
+        let mut blocking_client = client.clone();
+        blocking_client.enable_sni = false;
+        client.enable_sni = true;
         Ok(Context {
             servers: [
                 server(AuthClients::No)?,
                 server(AuthClients::Yes)?,
                 server(AuthClients::Optional)?,
             ],
+            client: Arc::new(client),
+            blocking_client: Arc::new(blocking_client),
         })
     }
 }
@@ -687,6 +774,141 @@ impl ClientCertVerifier for NoRoots {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.schemes.clone()
+    }
+}
+
+impl ServerCertVerifier for NoRoots {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ClientCertVerifier::verify_tls12_signature(self, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ClientCertVerifier::verify_tls13_signature(self, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes.clone()
+    }
+}
+
+/// A server's certificate checked as Redis' client side checks it: its
+/// chain against the CA, but not the name it was connected to, as Redis
+/// sets no name to verify unless `tls-expected-peer-name` is set.
+/// The client side of `build`'s context, for the replica link and MIGRATE,
+/// showing `chain` and the key loaded from `key_file`.
+fn client_config(
+    roots: &Arc<RootCertStore>,
+    provider: &Arc<CryptoProvider>,
+    versions: &[&'static SupportedProtocolVersion],
+    chain: &[CertificateDer<'static>],
+    key: &PrivateKeyDer<'static>,
+    key_file: &str,
+) -> Result<ClientConfig, String> {
+    // As Redis' client side, which shows the server's own certificate,
+    // as no `tls-client-cert-file` is set, and checks the peer's chain
+    // against the CA but not its name.
+    let verifier: Arc<dyn ServerCertVerifier> = if roots.is_empty() {
+        Arc::new(NoRoots {
+            mandatory: true,
+            schemes: provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+        })
+    } else {
+        Arc::new(AnyName(
+            WebPkiServerVerifier::builder_with_provider(Arc::clone(roots), Arc::clone(provider))
+                .build()
+                .map_err(|e| format!("Failed to configure CA certificate(s): {e}"))?,
+        ))
+    };
+    ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("Failed to configure TLS: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(chain.to_vec(), key.clone_key())
+        .map_err(|e| format!("Failed to load private key: {key_file}: {e}"))
+}
+
+/// TLS is on for an outgoing connection, but no context was built.
+#[derive(Clone, Copy, Debug)]
+pub struct NoContext;
+
+impl std::fmt::Display for NoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TLS is on, but its context was never built")
+    }
+}
+
+impl std::error::Error for NoContext {}
+
+#[derive(Debug)]
+struct AnyName(Arc<WebPkiServerVerifier>);
+
+impl ServerCertVerifier for AnyName {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        // webpki checks the name only once the chain holds.
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            verified => verified,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
     }
 }
 
