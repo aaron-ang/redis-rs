@@ -59,6 +59,22 @@ impl Server {
         Ok(Value::String("OK".into()))
     }
 
+    /// What follows the reply of an `EXEC` that has run its commands: the
+    /// messages a `SUBSCRIBE` in it let in, as Redis sends them after the
+    /// reply.
+    fn exec_ended(&mut self) -> Vec<u8> {
+        let mut messages = std::mem::take(&mut self.exec_messages);
+        if let ClientMode::Subscribed { subscriber } = &self.mode {
+            messages.extend(subscriber.take_all());
+            // As Redis checks the limit as it adds the `EXEC` header, once
+            // a `SUBSCRIBE` in it made the client a subscriber, against
+            // every reply of the `EXEC`.
+            subscriber.check();
+        }
+        self.exec_reply_bytes += messages.len();
+        messages
+    }
+
     pub(super) async fn process_transaction(
         &mut self,
         command: Command,
@@ -126,16 +142,11 @@ impl Server {
                 self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
+                self.exec_unheld = 0;
                 self.ran = exec_ran;
                 // A `BGSAVE` in the block was scheduled, to start now.
                 self.config.persistence.start_scheduled(&self.config);
-                // As Redis sends what a `SUBSCRIBE` in it let in after the
-                // reply.
-                let mut messages = std::mem::take(&mut self.exec_messages);
-                if let ClientMode::Subscribed { subscriber } = &self.mode {
-                    messages.extend(subscriber.take_all());
-                }
-                self.exec_reply_bytes += messages.len();
+                let messages = self.exec_ended();
                 let reply = if framed {
                     Response::Array(replies)
                 } else {
@@ -202,6 +213,7 @@ impl Server {
         self.log.logged = false;
         let command = extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
+        let subscribed_before = matches!(self.mode, ClientMode::Subscribed { .. });
         let reply = Box::pin(self.execute(command, cmd)).await;
         self.client.count_commands(std::mem::take(&mut self.ran));
         // So the commands after it in `EXEC` see the subscriptions it
@@ -223,14 +235,20 @@ impl Server {
         }
         // As Redis adds the reply to the output buffer, and checks the
         // limit of a subscribed client then, before a later command in
-        // `EXEC` can end the subscription. Not one made while not
-        // subscribed, which Redis does not hold to the limit of a later
-        // subscription.
+        // `EXEC` can end the subscription. One made while not subscribed
+        // counts toward a subscription later in this `EXEC` only, which
+        // Redis checks as the `EXEC` ends, not toward one after it.
         if let ClientMode::Subscribed { subscriber } = &self.mode {
             let bytes = reply.encoded_len();
             self.exec_reply_bytes += bytes;
             subscriber.hold(bytes);
-            subscriber.check();
+            // Not for the replies of the `SUBSCRIBE` that made it a
+            // subscriber, which Redis marks as one only after them.
+            if subscribed_before {
+                subscriber.check();
+            }
+        } else {
+            self.exec_unheld += reply.encoded_len();
         }
         // Marked per command, so a failed AOF flush errors only the
         // replies of the commands that appended to it.
