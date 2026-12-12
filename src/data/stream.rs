@@ -51,7 +51,10 @@ impl<'a> NodeLayout<'a> {
     /// A node whose master entry is `id`'s: its count, its deleted count,
     /// its fields and their number, then a terminating 0.
     fn new(id: StreamEntryId, fields: &'a StreamFields) -> Self {
-        let names: usize = fields.iter().map(|(f, _)| listpack_entry_size(f)).sum();
+        let names: usize = fields
+            .iter()
+            .map(|(f, _)| listpack_entry_size(f.as_bytes()))
+            .sum();
         let bytes = LISTPACK_OVERHEAD
             + listpack_int_size(1)
             + listpack_int_size(0)
@@ -91,13 +94,15 @@ impl<'a> NodeLayout<'a> {
         if same {
             bytes += fields
                 .iter()
-                .map(|(_, v)| listpack_entry_size(v))
+                .map(|(_, v)| listpack_entry_size(v.as_bytes()))
                 .sum::<usize>();
         } else {
             bytes += listpack_int_size(n)
                 + fields
                     .iter()
-                    .map(|(f, v)| listpack_entry_size(f) + listpack_entry_size(v))
+                    .map(|(f, v)| {
+                        listpack_entry_size(f.as_bytes()) + listpack_entry_size(v.as_bytes())
+                    })
                     .sum::<usize>();
             count += n + 1;
         }

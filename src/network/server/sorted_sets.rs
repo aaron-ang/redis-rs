@@ -9,7 +9,7 @@ use crate::data::{
     LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, ZAddCompare, ZAddOnly, ZAddRules,
 };
 use crate::fpconv::d2string;
-use crate::network::args::{arg_str, float_arg, integer_arg, is_option, strtod_bound, Args};
+use crate::network::args::{float_arg, integer_arg, is_option, strtod_bound, Args};
 use crate::types::RedisError;
 
 use super::{leading_options, Call, Response, Server, StoreCommands};
@@ -58,12 +58,17 @@ impl Server {
         let reply = if withscores {
             members
                 .into_iter()
-                .flat_map(|(member, score)| [Value::Bulk(member), Value::Bulk(d2string(score))])
+                .flat_map(|(member, score)| {
+                    [
+                        Value::BufBulk(member.to_vec()),
+                        Value::Bulk(d2string(score)),
+                    ]
+                })
                 .collect()
         } else {
             members
                 .into_iter()
-                .map(|(member, _)| Value::Bulk(member))
+                .map(|(member, _)| Value::BufBulk(member.to_vec()))
                 .collect()
         };
         Ok(Value::Array(reply))
@@ -72,7 +77,7 @@ impl Server {
     // ZRANK key member
     fn handle_zrank(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        match self.store().zrank(args.bulk(0)?, args.bulk(1)?)? {
+        match self.store().zrank(args.bulk(0)?, &args[1])? {
             Some(rank) => Ok(Value::Integer(rank)),
             None => Ok(Value::Null),
         }
@@ -81,7 +86,7 @@ impl Server {
     // ZSCORE key member
     fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        match self.store().zscore(args.bulk(0)?, args.bulk(1)?)? {
+        match self.store().zscore(args.bulk(0)?, &args[1])? {
             Some(score) => Ok(Value::Bulk(d2string(score))),
             None => Ok(Value::Null),
         }
@@ -111,18 +116,11 @@ trait SortedSetWrites: StoreCommands {
         if incr && pairs.len() > 2 {
             bail!("ERR INCR option supports a single increment-element pair")
         }
-        // Parse every pair first, so bad input changes nothing: every
-        // score before any member, as Redis reads the scores before it
-        // looks at the members.
-        let scores = pairs
-            .iter()
-            .step_by(2)
-            .map(|score| float_arg(score))
-            .collect::<Result<Vec<_>>>()?;
-        let members = scores
-            .into_iter()
-            .zip(pairs.iter().skip(1).step_by(2))
-            .map(|(score, member)| Ok((score, arg_str(member)?)))
+        // A bad score in any pair fails before anything changes, as Redis
+        // reads every score first. A member may be any bytes, as in Redis.
+        let members = pairs
+            .chunks(2)
+            .map(|pair| Ok((float_arg(&pair[0])?, &pair[1][..])))
             .collect::<Result<Vec<_>>>()?;
         let rules = ZAddRules {
             only: zadd_only(nx, xx),
@@ -152,7 +150,7 @@ trait SortedSetWrites: StoreCommands {
     fn handle_zrem(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
-        let members = args.bulks_from(1)?;
+        let members: Vec<&[u8]> = args[1..].iter().map(|member| &member[..]).collect();
         let removed = self.store().zrem(key, &members)?;
         Ok(Value::Integer(removed))
     }

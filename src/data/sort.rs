@@ -61,9 +61,9 @@ pub enum SortSource {
 impl SortSource {
     /// The elements, in their native order.
     #[must_use]
-    pub fn elements(&self) -> Vec<&str> {
+    pub fn elements(&self) -> Vec<&[u8]> {
         match self {
-            Self::List(list) => list.iter().map(String::as_str).collect(),
+            Self::List(list) => list.iter().map(String::as_bytes).collect(),
             Self::SortedSet(sorted_set) => sorted_set.members().collect(),
         }
     }
