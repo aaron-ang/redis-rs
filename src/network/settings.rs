@@ -60,6 +60,7 @@ fn reset_stats(config: &Config) {
     config.replication.reset_rdb_saves();
     config.aof_rewrites.reset_stats();
     config.commandstats.reset();
+    config.net.reset();
     config.latency.reset_histograms();
 }
 

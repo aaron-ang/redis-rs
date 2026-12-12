@@ -38,6 +38,7 @@ use super::loading::Loading;
 use super::maxclients;
 use super::maxmemory::{self, Evicted};
 use super::memory;
+use super::net_stats::NetClass;
 use super::output_limit::ClientClass;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::reply::Reply;
@@ -439,6 +440,10 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     let _cron = AbortOnDrop(
         tokio::task::spawn_local(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
+            // Once after a stall, as Redis' `serverCron` runs, not once for
+            // each tick missed, which would sample the traffic rates over
+            // next to no time.
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
                 // None of it while a dataset loads, as Redis' `serverCron`
@@ -447,6 +452,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     continue;
                 }
                 cron.dbs.db(0).update_lru_clock();
+                cron.net.sample();
                 maxmemory::cron(&cron);
                 cron.clients
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
@@ -649,6 +655,7 @@ fn serve_client(
     let authenticated = !config.acl.auth_required();
     let state = Arc::new(ClientState::new(authenticated));
     state.idle_for(accepted.elapsed());
+    state.count_net(config.net.counts(), NetClass::Normal);
     let conn = match threads {
         Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
             Ok(conn) => conn,

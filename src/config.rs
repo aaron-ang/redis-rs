@@ -9,8 +9,8 @@ use crate::acl::{self, Acl, ConfiguredUser, User};
 use crate::data::Databases;
 use crate::network::{
     ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, CommandStats, HotKeys,
-    Latency, Loading, Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role,
-    Shutdown, SlowLog, Tls, Tracker,
+    Latency, Loading, Maxmemory, NetStats, OutputLimit, Persistence, PubSub, ReplicationHub,
+    Rewrites, Role, Shutdown, SlowLog, Tls, Tracker,
 };
 
 pub use live::{parse_save_rules, save_rules_text, DisklessLoad, Live, SaveRule};
@@ -133,6 +133,8 @@ pub struct Config {
     pub latency: Rc<Latency>,
     /// `INFO commandstats`, and errors replied to the leader.
     pub commandstats: Rc<CommandStats>,
+    /// The bytes read from and written to sockets, for `INFO stats`.
+    pub net: Rc<NetStats>,
     /// The RDB saves, and their state.
     pub persistence: Rc<Persistence>,
     /// A `SHUTDOWN` in progress, and how long one waits for replicas.
@@ -209,6 +211,7 @@ impl Config {
             slowlog: Rc::default(),
             latency: Rc::default(),
             commandstats: Rc::default(),
+            net: Rc::default(),
             persistence: Rc::default(),
             shutdown: Rc::default(),
             enable_debug_command: ProtectedAction::default(),

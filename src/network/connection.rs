@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::config::Live;
 
 use super::io_threads::clock;
+use super::net_stats::{AtomicNetClass, NetClass, NetCounts};
 use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
 use super::resp::{find_crlf, Proto, Value};
@@ -114,6 +115,12 @@ pub struct ClientState {
     /// Redis' `readQueryFromClient` and `writeToClient` set
     /// `lastinteraction`, even for part of a request or reply.
     last_io: AtomicU64,
+    /// Where the bytes read and written are counted, once they are.
+    net: OnceLock<Arc<NetCounts>>,
+    /// How the bytes read count there.
+    reads: AtomicNetClass,
+    /// How the bytes written count there.
+    writes: AtomicNetClass,
 }
 
 impl ClientState {
@@ -123,6 +130,48 @@ impl ClientState {
             queued: AtomicUsize::new(0),
             authenticated: AtomicBool::new(authenticated),
             last_io: AtomicU64::new(clock()),
+            net: OnceLock::new(),
+            reads: AtomicNetClass::new(NetClass::Uncounted),
+            writes: AtomicNetClass::new(NetClass::Uncounted),
+        }
+    }
+
+    /// Count the bytes read and written in `counts` from now on, as
+    /// `class`, unless they are counted already.
+    pub fn count_net(&self, counts: Arc<NetCounts>, class: NetClass) {
+        if self.net.set(counts).is_ok() {
+            self.reads.replace(class);
+            self.writes.replace(class);
+        }
+    }
+
+    /// Count the bytes written from now on as `class`.
+    pub fn count_writes_as(&self, class: NetClass) {
+        self.writes.replace(class);
+    }
+
+    /// Count the bytes read from now on as `class`, and the `buffered`
+    /// ones read before that are not consumed yet too.
+    fn count_reads_as(&self, class: NetClass, buffered: usize) {
+        let was = self.reads.replace(class);
+        if let Some(counts) = self.net.get() {
+            counts.reclass_read(was, class, buffered);
+        }
+    }
+
+    /// `bytes` came from the socket now.
+    fn read(&self, bytes: usize) {
+        self.touch();
+        if let Some(counts) = self.net.get() {
+            counts.read(self.reads.get(), bytes);
+        }
+    }
+
+    /// `bytes` went to the socket now.
+    fn wrote(&self, bytes: usize) {
+        self.touch();
+        if let Some(counts) = self.net.get() {
+            counts.wrote(self.writes.get(), bytes);
         }
     }
 
@@ -370,8 +419,8 @@ impl<'a, W> Touching<'a, W> {
     }
 
     fn noted(&self, written: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
-        if let Poll::Ready(Ok(1..)) = written {
-            self.state.touch();
+        if let Poll::Ready(Ok(n @ 1..)) = written {
+            self.state.wrote(n);
         }
         written
     }
@@ -686,7 +735,7 @@ impl Connection {
             match self.stream.try_write_vectored(remaining) {
                 Ok(0) => bail!("Connection closed while writing"),
                 Ok(n) => {
-                    self.input.state.touch();
+                    self.input.state.wrote(n);
                     sent += n;
                     IoSlice::advance_slices(&mut remaining, n);
                 }
@@ -873,7 +922,7 @@ impl Input {
         if read == 0 {
             bail!("Connection closed")
         }
-        self.state.touch();
+        self.state.read(read);
         if let Some(count) = &self.read_count {
             count.fetch_add(read as u64, Ordering::Relaxed);
         }
@@ -1175,9 +1224,23 @@ impl Reader<'_> {
     pub fn count_reads(&mut self, count: Arc<AtomicU64>) {
         self.input.read_count = Some(count);
     }
+
+    /// Count the bytes read from now on as `class` in `INFO stats`, and
+    /// those buffered but not consumed yet too, as Redis counts what it
+    /// reads past a reply it read on its own.
+    pub fn count_reads_as(&mut self, class: NetClass) {
+        self.input
+            .state
+            .count_reads_as(class, self.input.buffer.len());
+    }
 }
 
 impl Writer<'_> {
+    /// Count the bytes written from now on as `class` in `INFO stats`.
+    pub fn count_writes_as(&self, class: NetClass) {
+        self.state.count_writes_as(class);
+    }
+
     /// # Errors
     /// Returns an error if the connection fails.
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
