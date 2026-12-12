@@ -448,6 +448,9 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
         | TYPE_STREAM_LISTPACKS_3
         | TYPE_STREAM_LISTPACKS_4
         | TYPE_STREAM_LISTPACKS_5 => Value::Stream(Arc::new(read_stream(r, value_type)?)),
+        // TODO(#10): sets and hashes fail the load, as do stream consumer groups (see
+        // `read_stream`) and functions (the `FUNCTION2` opcode). Redis 8.12 loads them; each needs
+        // its data type or feature first.
         2 | 11 | 20 | 34 | 35 => bail!("sets are not supported"),
         4 | 9 | 13 | 16 | 22..=25 | 29..=32 => bail!("hashes are not supported"),
         other => bail!("RDB value type {other} is not supported"),

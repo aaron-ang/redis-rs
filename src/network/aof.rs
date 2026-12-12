@@ -1844,6 +1844,10 @@ fn open_multi(commands: &[Request]) -> Option<usize> {
     let mut open = None;
     for (i, command) in commands.iter().enumerate() {
         match extract_command(command) {
+            // TODO(#12): this keeps the first `MULTI` of an unclosed tail, where Redis reassigns
+            // `valid_before_multi` at every `MULTI`, nested ones included, and truncates at the
+            // last one. The loaded data is the same; the truncation offset differs. Fix: `open =
+            // Some(i)`.
             Ok(Command::Multi) => open = open.or(Some(i)),
             Ok(Command::Exec) => open = None,
             _ => {}

@@ -12,6 +12,10 @@ pub(crate) fn float_arg(word: &[u8]) -> Result<f64> {
 }
 
 pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
+    // TODO(#12): stream IDs and `XCFGSET` values that are not UTF-8 get this error. Redis 8.12
+    // replies "ERR Invalid stream ID specified as stream command argument" to `XRANGE s \xff +` and
+    // `XREAD STREAMS s \xff`, and "ERR value is not an integer or out of range" to `XCFGSET s
+    // IDMP-DURATION \xff`. Fix: parse those arguments as bytes, or map this error per argument.
     match std::str::from_utf8(arg) {
         Ok(s) => Ok(s),
         Err(_) => bail!("ERR invalid UTF-8 in argument"),

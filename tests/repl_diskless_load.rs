@@ -409,6 +409,10 @@ impl Binary {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // TODO(#129): both pipes append their chunks to one buffer, so a stdout chunk can land
+        // inside a stderr line and break a `contains` check on a whole log line;
+        // `a_replica_exits_on_a_snapshot_with_a_bad_checksum` flaked so under IO=4. Fix: keep one
+        // buffer per stream.
         // Both streams, read as they come, so neither pipe fills.
         let output: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = std::sync::Arc::default();
         let pipes: [Box<dyn Read + Send>; 2] = [

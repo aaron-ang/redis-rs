@@ -476,6 +476,11 @@ impl Store {
     /// unless that has passed, when the element is dropped with the list,
     /// as in Redis it would have expired with it.
     fn return_list_element(&self, value: Element, served: &Served) {
+        // TODO(#12): Redis never serves a waiter that hung up, so it propagates and publishes
+        // nothing. Here the pop and this put-back both reach replicas and the AOF (an `LPOP`, later
+        // an `LPUSH`, or a `MULTI` that also replaces elements and resets the expiry) and fire
+        // keyspace events. Replicas also publish different events from that stream than the leader
+        // does (one `lpush` for several put-backs; extra `lpop` and `expire` in the `MULTI` form).
         let key = served.key.as_bytes();
         let at = match self.in_flight.borrow().get(key) {
             Some(list) if list.changed_at <= served.changes => {

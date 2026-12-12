@@ -1395,6 +1395,11 @@ impl ReplicationHub {
         };
         let silence = async {
             if acknowledges {
+                // TODO(#12): `silence` compares to the nanosecond, where Redis' leader compares
+                // whole seconds with `>` and so drops a silent replica only after about timeout+1
+                // seconds. With `repl-timeout 1` this drops a replica whose once-per-second
+                // keepalive newlines Redis would accept. Fix: compare whole elapsed seconds against
+                // the timeout with `>` for the leader's check.
                 silence(&heard, || self.timeout()).await
             } else {
                 std::future::pending().await

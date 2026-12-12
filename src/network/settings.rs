@@ -128,6 +128,9 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
                 one_line(name)
             );
         };
+        // TODO(#12): Redis refuses the configs flagged `DENY_LOADING_CONFIG` (such as `dir` and
+        // `repl-diskless-load`) while a load runs; here `CONFIG SET` accepts them during a load.
+        // Fix: refuse such settings while `config.loading` is active, with Redis' error.
         let failure = if let Set::Refused(reason) = setting.set {
             Some(reason)
         } else if settings.iter().any(|seen| std::ptr::eq(*seen, setting)) {

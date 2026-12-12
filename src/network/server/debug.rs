@@ -333,6 +333,8 @@ impl Server {
                 bail!("ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.");
             }
         }
+        // TODO(#12): this runs while a background save is in progress. Redis refuses it with `-ERR
+        // Background save already in progress` (debug.c:804).
         self.refuse_while_loading()?;
         // As Redis: the dataset reloaded is not the one the backup's incr
         // file follows.
@@ -377,6 +379,9 @@ impl Server {
             .await
             .and_then(|(loaded, _)| dbs.reload(loaded, merge, self.config.role.is_leader()));
         drop(loading);
+        // TODO(#12): a corrupt RDB file gets an error reply and the server keeps running. Redis
+        // 8.12 exits 1, since `rdbLoad` from a file reports through `rdbReportError`, which runs
+        // `redis_check_rdb_main` and exits.
         if let Err(e) = loaded {
             eprintln!("Error loading {}: {e:#}", path.display());
             bail!(RELOAD_FAILED);

@@ -95,6 +95,9 @@ impl Server {
     /// `call` does. Not for administrative commands, nor for the scripts
     /// Redis shows command by command instead.
     pub(super) fn feed_monitors(&self, command: Command, request: &Request) {
+        // TODO(#12): a Unix-socket client shows as `[0 /tmp/x/r.sock:0]`, its `CLIENT LIST`
+        // address, where Redis shows `[0 unix:/tmp/x/r.sock]`. Fix: pass `unix:<path>` when
+        // `peer().unix` is set.
         // Its own line, too, is dropped while its output is.
         self.mute_monitor();
         feed(

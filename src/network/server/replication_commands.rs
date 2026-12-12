@@ -138,6 +138,10 @@ impl Server {
     /// Whether a replica may sync from this server now, with `PSYNC` or
     /// `SYNC`.
     fn check_syncable(&self) -> Result<()> {
+        // TODO(#12): a `PSYNC` or `SYNC` pipelined behind other commands starts a sync here. Redis
+        // 8.12's `syncCommand` refuses while the client has unsent replies, with "-ERR SYNC and
+        // PSYNC are invalid with pending output", and keeps it a normal client. The `fake_replica`
+        // helper in `tests/replication.rs` relies on the pipelined form.
         if let Some(refusal) = self.replication_refusal() {
             bail!(refusal);
         }
@@ -492,6 +496,10 @@ impl Server {
             bail!("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
         }
         let hub = Rc::clone(&self.config.replication);
+        // TODO(#12): with `appendfsync no` and no replicas, `WAITAOF 1 0 300` after a write replies
+        // [0,0] here, where Redis 8.12 replies [1,0]: without a backlog Redis does not advance
+        // `master_repl_offset`, so the write is already covered by the fsynced offset.
+        // `tests/waitaof.rs` asserts the current reply.
         // This client's writes must be fsynced, not later ones.
         let fsynced = FsyncedCounts {
             aof,
