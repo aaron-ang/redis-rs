@@ -85,6 +85,12 @@ impl Policy {
         matches!(self, Policy::VolatileLfu | Policy::AllkeysLfu)
     }
 
+    /// Whether keys keep the time of their last read, as Redis'
+    /// `MAXMEMORY_FLAG_LRU`.
+    fn is_lru(self) -> bool {
+        matches!(self, Policy::VolatileLru | Policy::AllkeysLru)
+    }
+
     /// Whether keys keep the time of their last write, not their last
     /// read, as Redis' `MAXMEMORY_FLAG_LRM`.
     fn is_lrm(self) -> bool {
@@ -95,6 +101,76 @@ impl Policy {
     fn is_random(self) -> bool {
         matches!(self, Policy::VolatileRandom | Policy::AllkeysRandom)
     }
+}
+
+/// What an RDB file saves of each key's clock, as Redis'
+/// `rdbSaveKeyValuePair` does under the policy at the snapshot: how long
+/// ago it was last read under an LRU policy, its access count under an LFU
+/// one, and nothing under any other. It holds the clocks of the moment it
+/// was taken, so a snapshot saved on another thread saves what they said
+/// then.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Usage {
+    #[default]
+    None,
+    Idle {
+        /// The [`Store::lru_clock`].
+        lru_clock: u32,
+    },
+    Freq {
+        /// The time in minutes an LFU key keeps (see `Store::lfu_minutes`).
+        minutes: u32,
+        /// `lfu-decay-time`.
+        decay_time: u32,
+    },
+}
+
+impl Usage {
+    /// The seconds since a key whose clock is `lru` was last read, as
+    /// Redis saves them in an `IDLE` opcode, if they are saved.
+    pub(super) fn idle(self, lru: u32) -> Option<u64> {
+        match self {
+            Usage::Idle { lru_clock } => Some(idle_between(lru_clock, lru)),
+            _ => None,
+        }
+    }
+
+    /// The decayed access count of a key whose clock is `lru`, as Redis
+    /// saves it in a `FREQ` opcode, if it is saved.
+    pub(super) fn freq(self, lru: u32) -> Option<u8> {
+        match self {
+            Usage::Freq {
+                minutes,
+                decay_time,
+            } => Some(lfu_decay(lru, minutes, decay_time)),
+            _ => None,
+        }
+    }
+}
+
+/// How many seconds of the LRU clock passed from `then` to `now`, as
+/// Redis' `estimateObjectIdleTime`, which allows for the clock wrapping.
+fn idle_between(now: u32, then: u32) -> u64 {
+    if now >= then {
+        u64::from(now - then)
+    } else {
+        u64::from(now) + u64::from(Store::LRU_CLOCK_MAX - then)
+    }
+}
+
+/// The count an LFU `lru` field holds, less one for each `decay_time`
+/// minutes that passed from when its key was last read to `now`, in
+/// minutes, as Redis' `LFUDecrAndReturn`.
+fn lfu_decay(lru: u32, now: u32, decay_time: u32) -> u8 {
+    let then = lru >> 8;
+    let counter = u8::try_from(lru & 0xFF).unwrap_or(u8::MAX);
+    let elapsed = if now >= then {
+        now - then
+    } else {
+        0xFFFF - then + now
+    };
+    let periods = elapsed.checked_div(decay_time).unwrap_or(0);
+    counter.saturating_sub(u8::try_from(periods).unwrap_or(u8::MAX))
 }
 
 /// A new key's access count under an LFU policy, so it is not evicted
@@ -164,17 +240,41 @@ impl Store {
     /// `lfu-decay-time` that passed since its key was last read
     /// (`LFUDecrAndReturn`).
     fn lfu_decayed(&self, lru: u32) -> u8 {
-        let then = lru >> 8;
-        let counter = u8::try_from(lru & 0xFF).unwrap_or(u8::MAX);
-        let now = self.lfu_minutes();
-        let elapsed = if now >= then {
-            now - then
+        lfu_decay(lru, self.lfu_minutes(), self.clock().lfu_decay_time.get())
+    }
+
+    /// What a snapshot taken now saves of each key's clock (see
+    /// [`Usage`]).
+    pub(super) fn usage(&self) -> Usage {
+        let policy = self.clock().policy.get();
+        if policy.is_lru() {
+            Usage::Idle {
+                lru_clock: self.lru_clock(),
+            }
+        } else if policy.is_lfu() {
+            Usage::Freq {
+                minutes: self.lfu_minutes(),
+                decay_time: self.clock().lfu_decay_time.get(),
+            }
         } else {
-            0xFFFF - then + now
-        };
-        let decay = self.clock().lfu_decay_time.get();
-        let periods = elapsed.checked_div(decay).unwrap_or(0);
-        counter.saturating_sub(u8::try_from(periods).unwrap_or(u8::MAX))
+            Usage::None
+        }
+    }
+
+    /// How many seconds ago `entry` was last looked up, as Redis'
+    /// `estimateObjectIdleTime`, which allows for the clock wrapping.
+    pub(super) fn idle_seconds(&self, entry: &Entry) -> u64 {
+        idle_between(self.lru_clock(), entry.lru())
+    }
+
+    /// Stamp a key restored or loaded with an idle time of `idle` seconds
+    /// or an access count of `freq`, as Redis' `objectSetLRUOrLFU` does
+    /// for `RESTORE` and `rdbLoad`, or as new if the policy keeps neither
+    /// (see [`Store::set_lru_or_lfu`]).
+    pub(super) fn stamp_loaded(&self, entry: &Entry, idle: Option<i64>, freq: Option<u8>) {
+        if !self.set_lru_or_lfu(entry, freq, idle) {
+            self.stamp_new(entry);
+        }
     }
 
     /// An LFU `lru` field for a key read now that held `lru`: decayed, then

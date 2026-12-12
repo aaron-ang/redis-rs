@@ -329,6 +329,106 @@ async fn object_freq_and_idletime_follow_the_policy() {
     client.finish().await;
 }
 
+/// `OBJECT IDLETIME key`, which must be from `idle` to a few seconds more,
+/// as the clock may tick meanwhile.
+async fn assert_idle(client: &mut Client, key: &str, idle: i64) {
+    let Value::Integer(got) = client.call(&["OBJECT", "IDLETIME", key]).await else {
+        panic!("OBJECT IDLETIME replied otherwise");
+    };
+    assert!((idle..=idle + 5).contains(&got), "{key}: {got}, not {idle}");
+}
+
+/// An RDB file keeps each key's idle time under an LRU policy and its
+/// access count under an LFU one, as Redis' `rdbSaveKeyValuePair` saves
+/// them and `rdbLoad` sets them again. Redis 8.12 gives the same replies:
+/// under another policy neither is saved, so a key loads as new, and a
+/// count or an idle time saved under one kind of policy is ignored
+/// under the other.
+#[tokio::test]
+async fn a_reload_keeps_idle_times_and_access_counts() {
+    // Counts do not decay, so a minute passing does not change them.
+    let (_server, mut client) = start(&[
+        "--maxmemory-policy",
+        "allkeys-lru",
+        "--enable-debug-command",
+        "yes",
+        "--lfu-decay-time",
+        "0",
+    ])
+    .await;
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(
+        restore_with(&mut client, "k", "IDLETIME", "1000").await,
+        ok()
+    );
+    assert_eq!(client.call(&["DEBUG", "RELOAD"]).await, ok());
+    assert_idle(&mut client, "k", 1000).await;
+    // Saved under an LRU policy, loaded under an LRM one, which sets the
+    // idle time too.
+    assert_eq!(client.call(&["SAVE"]).await, ok());
+    let policy = ["CONFIG", "SET", "maxmemory-policy", "allkeys-lrm"];
+    assert_eq!(client.call(&policy).await, ok());
+    assert_eq!(client.call(&["DEBUG", "RELOAD", "NOSAVE"]).await, ok());
+    assert_idle(&mut client, "k", 1000).await;
+    // An LRM policy saves no idle time.
+    assert_eq!(client.call(&["DEBUG", "RELOAD"]).await, ok());
+    assert_idle(&mut client, "k", 0).await;
+    let policy = ["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"];
+    assert_eq!(client.call(&policy).await, ok());
+    assert_eq!(
+        restore_with(&mut client, "k", "IDLETIME", "1000").await,
+        ok()
+    );
+    let policy = ["CONFIG", "SET", "maxmemory-policy", "noeviction"];
+    assert_eq!(client.call(&policy).await, ok());
+    assert_eq!(client.call(&["DEBUG", "RELOAD"]).await, ok());
+    assert_idle(&mut client, "k", 0).await;
+
+    let policy = ["CONFIG", "SET", "maxmemory-policy", "volatile-lfu"];
+    assert_eq!(client.call(&policy).await, ok());
+    assert_eq!(restore_with(&mut client, "k", "FREQ", "200").await, ok());
+    assert_eq!(client.call(&["DEBUG", "RELOAD"]).await, ok());
+    assert_eq!(client.call(&["OBJECT", "FREQ", "k"]).await, int(200));
+    // Saved under an LFU policy, loaded under an LRU one: as new.
+    assert_eq!(client.call(&["SAVE"]).await, ok());
+    let policy = ["CONFIG", "SET", "maxmemory-policy", "volatile-lru"];
+    assert_eq!(client.call(&policy).await, ok());
+    assert_eq!(
+        restore_with(&mut client, "k", "IDLETIME", "1000").await,
+        ok()
+    );
+    assert_eq!(client.call(&["DEBUG", "RELOAD", "NOSAVE"]).await, ok());
+    assert_idle(&mut client, "k", 0).await;
+    client.finish().await;
+}
+
+/// A replica's full resync loads the idle times its leader saved.
+#[tokio::test]
+async fn a_full_resync_keeps_idle_times_and_access_counts() {
+    for (policy, option, amount) in [
+        ("allkeys-lru", "IDLETIME", "1000"),
+        ("allkeys-lfu", "FREQ", "200"),
+    ] {
+        // Counts do not decay, so a minute passing does not change them.
+        let no_decay = ["--lfu-decay-time", "0"];
+        let (leader_server, mut leader) =
+            start(&[&["--maxmemory-policy", policy][..], &no_decay].concat()).await;
+        assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+        assert_eq!(restore_with(&mut leader, "k", option, amount).await, ok());
+        let leader_arg = format!("127.0.0.1 {}", leader_server.port);
+        let replica_args = ["--replicaof", &leader_arg, "--maxmemory-policy", policy];
+        let (_replica, mut replica) = start(&[&replica_args[..], &no_decay].concat()).await;
+        wait_for_keys(&mut replica, 1).await;
+        if option == "FREQ" {
+            assert_eq!(replica.call(&["OBJECT", "FREQ", "k"]).await, int(200));
+        } else {
+            assert_idle(&mut replica, "k", 1000).await;
+        }
+        leader.finish().await;
+        replica.finish().await;
+    }
+}
+
 /// Under `noeviction`, or a policy with nothing to evict, a command that
 /// may grow the dataset is refused over the limit, queued or run by
 /// `EXEC`, while others run.

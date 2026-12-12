@@ -91,15 +91,21 @@ const REPL_STREAM_DB: &[u8] = b"repl-stream-db";
 /// The keys of each database that holds any, by index.
 pub(super) type Databases = BTreeMap<usize, HashMap<String, Entry>>;
 
-/// Read an RDB snapshot and return the keys of database 0.
+/// Read an RDB snapshot and return the keys of database 0, unstamped.
 #[cfg(test)]
 pub(super) fn load<R: Read>(r: R) -> Result<HashMap<String, Entry>> {
-    Ok(load_dbs(r)?.0.remove(&0).unwrap_or_default())
+    Ok(load_dbs(r, |_, _, _| {})?.0.remove(&0).unwrap_or_default())
 }
 
 /// Read an RDB snapshot and return the keys of every database, and the
-/// database its `repl-stream-db` aux field names, if it has one.
-pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> {
+/// database its `repl-stream-db` aux field names, if it has one. Each key
+/// is passed to `stamp` with the idle time in seconds and the access count
+/// saved for it, if any, to set its eviction clock, as Redis' `rdbLoad`
+/// calls `objectSetLRUOrLFU`.
+pub(super) fn load_dbs<R: Read>(
+    mut r: R,
+    mut stamp: impl FnMut(&Entry, Option<i64>, Option<u8>),
+) -> Result<(Databases, Option<usize>)> {
     let mut header = [0; 9];
     r.read_exact(&mut header)?;
     ensure!(
@@ -113,6 +119,8 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
     let mut stream_db = None;
     let mut expiry = None;
     let mut no_evict = false;
+    let mut idle = None;
+    let mut freq = None;
     loop {
         match r.read_u8()? {
             // The checksum that follows is not verified.
@@ -147,9 +155,11 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
                 let secs = r.read_i32::<LittleEndian>()?;
                 expiry = Some(unix_time(Duration::from_secs, secs.into()));
             }
-            // Eviction hints, which apply to the next key.
-            IDLE => drop(read_len(&mut r)?),
-            FREQ => drop(r.read_u8()?),
+            // Eviction hints, which apply to the next key. As in Redis,
+            // which reads the idle time into a signed number, one past
+            // its range counts as none.
+            IDLE => idle = i64::try_from(read_u64(&mut r)?).ok(),
+            FREQ => freq = Some(r.read_u8()?),
             // `BLESS SET key NO-EVICT`, for the next key.
             KEY_NOEVICT => no_evict = true,
             FUNCTION2 | FUNCTION_PRE_GA => {
@@ -165,6 +175,7 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = expiry.take();
                 let no_evict = std::mem::take(&mut no_evict);
+                let (idle, freq) = (idle.take(), freq.take());
                 // Redis never keeps an empty list or sorted set, and skips one on load.
                 let empty = match &value {
                     Value::List(list) => list.is_empty(),
@@ -174,6 +185,7 @@ pub(super) fn load_dbs<R: Read>(mut r: R) -> Result<(Databases, Option<usize>)> 
                 if !empty {
                     let mut entry = Entry::new(value, expiry);
                     entry.no_evict = no_evict;
+                    stamp(&entry, idle, freq);
                     dbs.entry(db).or_default().insert(key, entry);
                 }
             }
