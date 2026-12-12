@@ -1,0 +1,391 @@
+//! `INFO`: the sections Redis 8.12 gives, chosen as it chooses them, each
+//! a `# Title` line and its `name:value` fields, a blank line between
+//! sections. Each section has a builder here, or beside the state it
+//! reports on, which writes its fields in Redis' order into an [`Info`].
+
+use std::{
+    fmt::{Display, Write as _},
+    sync::atomic::Ordering,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use bytes::Bytes;
+
+use super::{
+    clients::{flag, Blocked, ClientType, REDIS_VERSION},
+    io_threads::clock,
+    memory, rewrite,
+};
+use crate::config::Config;
+
+/// The sections this server gives, in the order Redis gives them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Section {
+    Server,
+    Clients,
+    Memory,
+    Persistence,
+    Stats,
+    Replication,
+    Cpu,
+    Keyspace,
+}
+
+impl Section {
+    const ALL: [Section; 8] = [
+        Section::Server,
+        Section::Clients,
+        Section::Memory,
+        Section::Persistence,
+        Section::Stats,
+        Section::Replication,
+        Section::Cpu,
+        Section::Keyspace,
+    ];
+
+    /// The name `INFO` takes, in any case.
+    fn name(self) -> &'static str {
+        match self {
+            Section::Server => "server",
+            Section::Clients => "clients",
+            Section::Memory => "memory",
+            Section::Persistence => "persistence",
+            Section::Stats => "stats",
+            Section::Replication => "replication",
+            Section::Cpu => "cpu",
+            Section::Keyspace => "keyspace",
+        }
+    }
+
+    /// The title of its header.
+    fn title(self) -> &'static str {
+        match self {
+            Section::Server => "Server",
+            Section::Clients => "Clients",
+            Section::Memory => "Memory",
+            Section::Persistence => "Persistence",
+            Section::Stats => "Stats",
+            Section::Replication => "Replication",
+            Section::Cpu => "CPU",
+            Section::Keyspace => "Keyspace",
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// The sections an `INFO` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sections(u16);
+
+impl Sections {
+    /// The sections named in `args`, as Redis' `genInfoSectionDict` reads
+    /// them: without regard to case, each once however often named, and
+    /// none for a name it does not know. `all`, `everything` and
+    /// `default`, as no arguments, give every section this server has,
+    /// all of which are among Redis' default ones.
+    pub(super) fn parse(args: &[Bytes]) -> Self {
+        if args.is_empty() {
+            return Self::every();
+        }
+        let mut sections = Sections(0);
+        for arg in args {
+            let is = |name: &str| arg.eq_ignore_ascii_case(name.as_bytes());
+            if is("all") || is("everything") || is("default") {
+                return Self::every();
+            }
+            if let Some(section) = Section::ALL.into_iter().find(|s| is(s.name())) {
+                sections.0 |= section.bit();
+            }
+        }
+        sections
+    }
+
+    fn every() -> Self {
+        Sections(Section::ALL.iter().fold(0, |bits, s| bits | s.bit()))
+    }
+
+    pub(super) fn contains(self, section: Section) -> bool {
+        self.0 & section.bit() != 0
+    }
+
+    /// The sections asked for, in Redis' order.
+    pub(super) fn iter(self) -> impl Iterator<Item = Section> {
+        Section::ALL.into_iter().filter(move |&s| self.contains(s))
+    }
+}
+
+/// An `INFO` reply being written.
+#[derive(Default)]
+pub(super) struct Info {
+    text: String,
+}
+
+impl Info {
+    /// Start the section titled `title`, after a blank line unless it is
+    /// the first.
+    pub(super) fn section(&mut self, title: &str) {
+        if !self.text.is_empty() {
+            self.text.push_str("\r\n");
+        }
+        let _ = write!(self.text, "# {title}\r\n");
+    }
+
+    /// Add the field `name` with `value`.
+    pub(super) fn field(&mut self, name: &str, value: impl Display) {
+        let _ = write!(self.text, "{name}:{value}\r\n");
+    }
+
+    pub(super) fn into_string(self) -> String {
+        self.text
+    }
+}
+
+/// `value` as C's `%.2f` writes it, `nan` and `inf` included, for the
+/// ratios and percentages `INFO` gives.
+pub(super) fn fixed2(value: f32) -> String {
+    if value.is_nan() {
+        "nan".to_owned()
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Write `section` into `info`, but for the keyspace, whose key counts the
+/// caller gathers, as they may have to wait for the AOF.
+pub(super) fn write_section(config: &Config, section: Section, info: &mut Info) {
+    info.section(section.title());
+    match section {
+        Section::Server => server(config, info),
+        Section::Clients => clients(config, info),
+        Section::Memory => memory::info(config, info),
+        Section::Persistence => persistence(config, info),
+        Section::Stats => stats(config, info),
+        Section::Replication => replication(config, info),
+        Section::Cpu => cpu(info),
+        Section::Keyspace => keyspace(config, info),
+    }
+}
+
+fn server(config: &Config, info: &mut Info) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let uptime = config.started.elapsed().as_secs();
+    info.field("redis_version", REDIS_VERSION);
+    info.field("redis_git_sha1", "00000000");
+    info.field("redis_git_dirty", 0);
+    info.field("redis_mode", "standalone");
+    info.field("os", os());
+    info.field("arch_bits", usize::BITS);
+    info.field("process_id", std::process::id());
+    info.field("process_supervised", "no");
+    info.field("run_id", &config.run_id);
+    info.field("tcp_port", config.port);
+    info.field("server_time_usec", now.as_micros());
+    info.field("uptime_in_seconds", uptime);
+    info.field("uptime_in_days", uptime / 86_400);
+    // As Redis' default, at which the server's cron runs.
+    info.field("hz", 10);
+    info.field("configured_hz", 10);
+    let executable = std::env::current_exe().unwrap_or_default();
+    info.field("executable", executable.display());
+    info.field("config_file", "");
+    info.field("io_threads_active", u8::from(config.io_threads > 1));
+}
+
+/// The system, as Redis' `os` field gives it from `uname`.
+fn os() -> String {
+    // SAFETY: `uname` fills the zeroed struct with NUL-terminated strings.
+    let name = unsafe {
+        let mut name: libc::utsname = std::mem::zeroed();
+        if libc::uname(&raw mut name) != 0 {
+            return std::env::consts::OS.to_owned();
+        }
+        name
+    };
+    let text = |field: &[libc::c_char]| {
+        // SAFETY: as above, each field ends in a NUL.
+        unsafe { std::ffi::CStr::from_ptr(field.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    format!(
+        "{} {} {}",
+        text(&name.sysname),
+        text(&name.release),
+        text(&name.machine)
+    )
+}
+
+fn clients(config: &Config, info: &mut Info) {
+    let (mut connected, mut blocked, mut pubsub, mut watching) = (0, 0, 0, 0);
+    for client in config.clients.all() {
+        // As Redis, which counts its replicas apart.
+        if client.client_type() != ClientType::Replica {
+            connected += 1;
+        }
+        // As Redis' count, less the clients a pause holds.
+        if matches!(client.blocked(), Some(Blocked::Command | Blocked::Shutdown)) {
+            blocked += 1;
+        }
+        if client.has(flag::PUBSUB) {
+            pubsub += 1;
+        }
+        if client.watched() > 0 {
+            watching += 1;
+        }
+    }
+    info.field("connected_clients", connected);
+    info.field("blocked_clients", blocked);
+    info.field("pubsub_clients", pubsub);
+    info.field("watching_clients", watching);
+}
+
+fn persistence(config: &Config, info: &mut Info) {
+    // Nothing loads while the server answers commands.
+    info.field("loading", 0);
+    info.field("async_loading", 0);
+    config.persistence.info(&config.dbs, info);
+    info.field("rdb_saves", config.replication.rdb_saves());
+    rewrite::info(config, info);
+}
+
+fn stats(config: &Config, info: &mut Info) {
+    let clients = &config.clients;
+    info.field("total_connections_received", clients.connections());
+    info.field("total_commands_processed", clients.commands_processed());
+    info.field("pubsub_channels", config.pubsub.channels());
+    // Redis' expiry statistics follow `pubsub_channels` and the other
+    // fields this server does not track.
+}
+
+fn replication(config: &Config, info: &mut Info) {
+    let role = &config.role;
+    let hub = &config.replication;
+    info.field("role", role.kind());
+    // Like Redis, a replica reports right after its role whether its link
+    // to the leader is up.
+    if let (Some((host, port)), Some(link)) = (role.leader(), role.link()) {
+        info.field("master_host", host);
+        info.field("master_port", port);
+        // As in Redis, how long ago bytes last came from the leader, which
+        // its pings keep from growing much past its
+        // `repl-ping-replica-period` on an idle link.
+        if link.up.get() {
+            let heard = link.heard.load(Ordering::Relaxed);
+            info.field("master_link_status", "up");
+            info.field(
+                "master_last_io_seconds_ago",
+                clock().saturating_sub(heard) / 1_000_000_000,
+            );
+        } else {
+            info.field("master_link_status", "down");
+            info.field("master_last_io_seconds_ago", -1);
+        }
+    }
+    info.field("connected_slaves", hub.num_replicas());
+    info.field("master_failover_state", role.failover.state());
+    // On a replica, the ID and offset of the leader's stream it has
+    // applied, which its own replicas share.
+    info.field("master_replid", hub.replid());
+    // As Redis' `master_replid2` and `second_repl_offset` before the ID
+    // ever changed.
+    let (replid2, second_offset) = match hub.previous_replid() {
+        Some((id, end)) => (id, end.to_string()),
+        None => ("0".repeat(40), "-1".to_owned()),
+    };
+    info.field("master_replid2", replid2);
+    info.field("master_repl_offset", hub.offset());
+    info.field("second_repl_offset", second_offset);
+    let backlog = hub.backlog_status();
+    info.field("repl_backlog_active", u8::from(backlog.active));
+    info.field("repl_backlog_size", backlog.size);
+    info.field("repl_backlog_first_byte_offset", backlog.first_byte_offset);
+    info.field("repl_backlog_histlen", backlog.histlen);
+}
+
+/// The CPU time used, as Redis' `%ld.%06ld` seconds.
+fn cpu(info: &mut Info) {
+    fn usage(who: libc::c_int) -> Option<libc::rusage> {
+        // SAFETY: `getrusage` fills the zeroed struct.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            (libc::getrusage(who, &raw mut usage) == 0).then_some(usage)
+        }
+    }
+    fn seconds(time: libc::timeval) -> String {
+        format!("{}.{:06}", time.tv_sec, time.tv_usec)
+    }
+    let mut who = vec![
+        ("", libc::RUSAGE_SELF),
+        ("_children", libc::RUSAGE_CHILDREN),
+    ];
+    // The thread that runs commands, which answers `INFO`.
+    #[cfg(target_os = "linux")]
+    who.push(("_main_thread", libc::RUSAGE_THREAD));
+    for (suffix, who) in who {
+        let Some(usage) = usage(who) else { continue };
+        info.field(&format!("used_cpu_sys{suffix}"), seconds(usage.ru_stime));
+        info.field(&format!("used_cpu_user{suffix}"), seconds(usage.ru_utime));
+    }
+}
+
+/// A line for each database that holds keys. Field expiries are not
+/// tracked, nor yet average TTLs.
+fn keyspace(config: &Config, info: &mut Info) {
+    for (db, keys, expires) in config.dbs.keyspace() {
+        info.field(
+            &format!("db{db}"),
+            format_args!("keys={keys},expires={expires},avg_ttl=0,subexpiry=0"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Vec<Section> {
+        let args: Vec<Bytes> = args.iter().map(|a| Bytes::from(a.to_string())).collect();
+        Sections::parse(&args).iter().collect()
+    }
+
+    #[test]
+    fn parses_sections_as_redis_does() {
+        assert_eq!(parse(&[]), Section::ALL);
+        for every in ["all", "EVERYTHING", "Default"] {
+            assert_eq!(parse(&[every]), Section::ALL);
+            assert_eq!(parse(&["cpu", every]), Section::ALL);
+        }
+        assert_eq!(
+            parse(&["keyspace", "CPU", "server", "cpu"]),
+            [Section::Server, Section::Cpu, Section::Keyspace]
+        );
+        assert_eq!(parse(&["nosuch"]), []);
+        assert_eq!(parse(&["nosuch", "stats"]), [Section::Stats]);
+    }
+
+    #[test]
+    fn lays_out_sections_as_redis_does() {
+        let mut info = Info::default();
+        info.section("Server");
+        info.field("a", 1);
+        info.section("Keyspace");
+        info.section("CPU");
+        info.field("b", "x");
+        assert_eq!(
+            info.into_string(),
+            "# Server\r\na:1\r\n\r\n# Keyspace\r\n\r\n# CPU\r\nb:x\r\n"
+        );
+    }
+
+    #[test]
+    fn writes_ratios_as_c_does() {
+        assert_eq!(fixed2(1.0 / 3.0), "0.33");
+        assert_eq!(fixed2(f32::INFINITY), "inf");
+        assert_eq!(fixed2(f32::NAN), "nan");
+    }
+}

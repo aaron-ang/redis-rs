@@ -11,9 +11,10 @@ use tokio::time::{sleep, timeout};
 
 const READONLY: &str = "READONLY You can't write against a read only replica.";
 
-/// The `INFO replication` of the server `client` is connected to.
+/// The `INFO replication` and `persistence` of the server `client` is
+/// connected to.
 async fn info(client: &mut Client) -> String {
-    let Value::Bulk(info) = client.call(&["INFO", "replication"]).await else {
+    let Value::Bulk(info) = client.call(&["INFO", "replication", "persistence"]).await else {
         panic!("INFO is not a bulk string");
     };
     info

@@ -278,7 +278,9 @@ impl Drop for AbortOnDrop {
 ///
 /// # Errors
 /// Returns an error if the I/O threads cannot start or accepting fails.
-pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> Result<()> {
+pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize) -> Result<()> {
+    // What `CONFIG GET io-threads` and `INFO` report.
+    config.io_threads = io_threads;
     let threads = if io_threads > 1 {
         Some(IoThreads::start(io_threads - 1)?)
     } else {

@@ -173,6 +173,9 @@ pub struct Client {
     net_in: Cell<u64>,
     net_out: Cell<u64>,
     commands: Cell<u64>,
+    /// The commands every client has run, which this one's add to, for
+    /// `INFO`'s `total_commands_processed`.
+    all_commands: Rc<Cell<u64>>,
     read_events: Cell<u64>,
     pipeline_sum: Cell<u64>,
     pipeline_count: Cell<u64>,
@@ -297,6 +300,7 @@ impl Client {
     /// `ran` more commands ran, as each in an `EXEC` does.
     pub fn count_commands(&self, ran: usize) {
         add(&self.commands, ran);
+        add(&self.all_commands, ran);
     }
 
     /// The batch ran: no request is buffered.
@@ -320,6 +324,12 @@ impl Client {
 
     pub fn set_watched(&self, n: usize) {
         self.watched.set(n);
+    }
+
+    /// The keys the client watches.
+    #[must_use]
+    pub fn watched(&self) -> usize {
+        self.watched.get()
     }
 
     #[must_use]
@@ -673,7 +683,11 @@ struct Pause {
 /// The connected clients and the client pause.
 #[derive(Default)]
 pub struct Clients {
+    /// The ID of the last client, which is also how many have connected.
     last_id: Cell<u64>,
+    /// The commands run, counted as each client's `tot-cmds` is, by every
+    /// client, gone or not.
+    commands: Rc<Cell<u64>>,
     by_id: RefCell<BTreeMap<u64, Rc<Client>>>,
     pause: Cell<Option<Pause>>,
     /// Writes wait for a `FAILOVER`, as Redis' `PAUSE_DURING_FAILOVER`:
@@ -727,6 +741,7 @@ impl Clients {
             net_in: Cell::new(0),
             net_out: Cell::new(0),
             commands: Cell::new(0),
+            all_commands: Rc::clone(&self.commands),
             read_events: Cell::new(0),
             pipeline_sum: Cell::new(0),
             pipeline_count: Cell::new(0),
@@ -763,6 +778,21 @@ impl Clients {
     #[must_use]
     pub fn len(&self) -> usize {
         self.by_id.borrow().len()
+    }
+
+    /// How many clients have connected, as Redis'
+    /// `total_connections_received`.
+    #[must_use]
+    pub fn connections(&self) -> u64 {
+        self.last_id.get()
+    }
+
+    /// The commands all clients have run, as Redis'
+    /// `total_commands_processed`, but for the commands a replica applies
+    /// from its leader, which no client here runs.
+    #[must_use]
+    pub fn commands_processed(&self) -> u64 {
+        self.commands.get()
     }
 
     #[must_use]
