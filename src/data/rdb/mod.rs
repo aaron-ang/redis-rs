@@ -8,6 +8,7 @@
 
 mod crc64;
 mod encoding;
+mod lzf;
 mod packed;
 mod save;
 
@@ -55,10 +56,11 @@ const EXPIRETIME: u8 = 253;
 const SELECTDB: u8 = 254;
 const EOF: u8 = 255;
 
-/// Integer string encodings, by the first byte of a length prefix.
+/// Integer and LZF string encodings, by the first byte of a length prefix.
 const ENC_INT8: u8 = 0xc0;
 const ENC_INT16: u8 = 0xc1;
 const ENC_INT32: u8 = 0xc2;
+const ENC_LZF: u8 = 0xc3;
 
 // Value types the store can hold.
 const TYPE_STRING: u8 = 0;

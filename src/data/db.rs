@@ -157,6 +157,9 @@ pub struct Snapshot {
     pub(super) stream_db: Option<usize>,
     /// What it saves of each key's eviction clock.
     pub(super) usage: Usage,
+    /// Whether it compresses its strings, as Redis' `rdbcompression` was
+    /// when it was taken.
+    pub(super) compress: bool,
     /// Counts it among the snapshots alive, for as long as it lives.
     pub(super) _live: Live,
 }
@@ -214,7 +217,7 @@ impl Snapshot {
                 .take_while(|_| !cancelled.load(Ordering::Relaxed));
             (db, entries)
         });
-        rdb::save_dbs(&mut rdb, dbs, self.stream_db, self.usage)?;
+        rdb::save_dbs(&mut rdb, dbs, self.stream_db, self.usage, self.compress)?;
         if cancelled.load(Ordering::Relaxed) {
             bail!("Snapshot cancelled");
         }
@@ -360,6 +363,28 @@ pub(super) struct Shared {
     pub(super) notifier: super::notify::Notifier,
     /// The keys a writable replica's clients gave an expiry.
     pub(super) replica_keys: super::replica_keys::ReplicaKeys,
+    /// Whether snapshots and `DUMP` payloads compress their strings.
+    pub(super) rdb_compression: RdbCompression,
+}
+
+/// Redis' `rdbcompression`: whether strings in snapshots and `DUMP`
+/// payloads are LZF-compressed, on unless turned off.
+pub(super) struct RdbCompression(Cell<bool>);
+
+impl Default for RdbCompression {
+    fn default() -> Self {
+        Self(Cell::new(true))
+    }
+}
+
+impl RdbCompression {
+    pub(super) fn get(&self) -> bool {
+        self.0.get()
+    }
+
+    pub(super) fn set(&self, on: bool) {
+        self.0.set(on);
+    }
 }
 
 impl Store {
@@ -543,6 +568,7 @@ impl Store {
             dbs: vec![(self.index, self.snapshot_entries())],
             stream_db: None,
             usage: self.usage(),
+            compress: self.shared.rdb_compression.get(),
             _live: Live::new(),
         }
     }

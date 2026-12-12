@@ -329,6 +329,7 @@ impl Databases {
                 .collect(),
             stream_db: None,
             usage: self.db(0).usage(),
+            compress: self.shared.rdb_compression.get(),
             _live: Live::new(),
         }
     }
@@ -462,6 +463,17 @@ impl Databases {
     /// Tell `sink` of each change to the keys clients may cache.
     pub fn set_tracking_sink(&self, sink: TrackingSink) {
         self.shared.notifier.set_tracking_sink(sink);
+    }
+
+    /// Whether snapshots and `DUMP` payloads LZF-compress their strings,
+    /// as Redis' `rdbcompression`.
+    #[must_use]
+    pub fn rdb_compression(&self) -> bool {
+        self.shared.rdb_compression.get()
+    }
+
+    pub fn set_rdb_compression(&self, on: bool) {
+        self.shared.rdb_compression.set(on);
     }
 
     /// How many keys expired and were dropped, lazily or by the active

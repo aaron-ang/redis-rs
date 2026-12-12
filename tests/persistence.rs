@@ -421,6 +421,44 @@ async fn a_replica_counts_the_writes_it_applies() {
     replica.finish().await;
 }
 
+/// Whether `haystack` holds `needle`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// `SAVE` LZF-compresses a string as Redis 8.12 does with `rdbcompression`
+/// on, its default: 300 `a`s as the 12 bytes Redis writes, after the LZF
+/// marker and both lengths. With it off, the string is saved as is. Either
+/// file loads back.
+#[tokio::test]
+async fn save_compresses_strings_as_rdbcompression_says() {
+    const COMPRESSED: &[u8] = b"\xc3\x0c\x41\x2c\x01aa\xe0\xff\x00\xe0\x17\x00\x01aa";
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::start_server_in(None, dir.path().to_owned());
+    let mut client = Client::connect(port).await;
+    let value = "a".repeat(300);
+    assert_eq!(client.call(&["SET", "k", &value]).await, ok());
+    let plain = [&b"\x41\x2c"[..], value.as_bytes()].concat();
+    for (setting, saved, absent) in [("yes", COMPRESSED, &plain[..]), ("no", &plain, COMPRESSED)] {
+        assert_eq!(
+            client
+                .call(&["CONFIG", "SET", "rdbcompression", setting])
+                .await,
+            ok()
+        );
+        assert_eq!(client.call(&["SAVE"]).await, ok());
+        let file = std::fs::read(dir.path().join("dump.rdb")).unwrap();
+        assert!(contains(&file, saved), "{setting}");
+        assert!(!contains(&file, absent), "{setting}");
+        let restarted = common::start_server_from_rdb(dir.path().to_owned());
+        let mut restarted = Client::connect(restarted).await;
+        assert_eq!(restarted.call(&["GET", "k"]).await, bulk(&value));
+    }
+    client.finish().await;
+}
+
 #[tokio::test]
 async fn save_writes_the_dataset_and_resets_the_changes() {
     let dir = tempfile::tempdir().unwrap();
