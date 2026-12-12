@@ -274,6 +274,51 @@ impl Persistence {
         }
     }
 
+    /// After a `FLUSHALL`, as Redis' `flushAllDataAndResetRDB`: stop the
+    /// `BGSAVE` under way, which no longer holds the dataset, and save the
+    /// empty dataset if any `save` rule is set. A save that fails is only
+    /// logged, as Redis ignores it.
+    pub fn flushed_all(&self, config: &Config) {
+        self.kill_bgsave();
+        if config.live.saves() {
+            if let Err(e) = self.save(config) {
+                eprintln!("Error saving the DB after FLUSHALL: {e:?}");
+            }
+        }
+    }
+
+    /// Start a `BGSAVE` if a `save` rule asks for one, as Redis'
+    /// `serverCron` does while nothing is written in the background: once
+    /// the rule's changes are unsaved, its seconds have passed since the
+    /// last save, and the last `BGSAVE` worked or was tried long enough
+    /// ago.
+    pub fn start_automatic(self: &Rc<Self>, config: &Config) {
+        // Nor once a `SHUTDOWN` has finished, as Redis has exited then.
+        // Nor while a snapshot for replicas or an AOF rewrite is under
+        // way, as Redis waits for any child.
+        if config.shutdown.exiting()
+            || self.bgsave_in_progress()
+            || config.replication.saving()
+            || super::rewrite::in_progress(config)
+        {
+            return;
+        }
+        let now = unix_secs();
+        let dirty = i128::from(config.dbs.dirty());
+        let retry = self.last_bgsave_ok.get() || now - self.last_try.get() > BGSAVE_RETRY_DELAY;
+        let due = config.live.save_rules().into_iter().find(|rule| {
+            dirty >= i128::from(rule.changes) && now - self.lastsave.get() > rule.seconds && retry
+        });
+        let Some(rule) = due else {
+            return;
+        };
+        println!(
+            "{} changes in {} seconds. Saving...",
+            rule.changes, rule.seconds
+        );
+        self.start_bgsave(config);
+    }
+
     /// Have a `BGSAVE` start once it can (see
     /// [`start_scheduled`](Self::start_scheduled)).
     pub fn schedule(&self) {
@@ -524,7 +569,8 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
     } else if config.aof_rewrites.cancel() {
         eprintln!("There is a child rewriting the AOF. Killing it!");
     }
-    if flags.save {
+    // As Redis: with any `save` rule set, unless told not to save.
+    if flags.save || (config.live.saves() && !flags.nosave) {
         if let Err(e) = config.persistence.save(config) {
             if !flags.force {
                 return Err(e.context("Error trying to save the DB, can't exit"));

@@ -71,6 +71,103 @@ fn a_dbfilename_that_is_a_path_is_refused() {
     }
 }
 
+/// `--save` takes Redis' `save` rules: the default ones without it, none
+/// with `""` or no values, one value split into words as Redis'
+/// `sdssplitargs` splits it, and each later `--save` adding to the first.
+#[tokio::test]
+async fn save_rules_come_from_the_command_line() {
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "3600 1 300 100 60 10000"),
+        (&["--save", ""], ""),
+        (&["--save"], ""),
+        (&["--save", "--dbfilename", "x.rdb"], ""),
+        (&["--save", "100 5"], "100 5"),
+        (&["--save", " 100\t5  7 8 "], "100 5 7 8"),
+        (&["--save", "100", "5", "--save", "200 6"], "100 5 200 6"),
+        (
+            &["--save", "100 5", "--save", "", "--save", "7", "8"],
+            "7 8",
+        ),
+        // White space alone adds no rules, but removes none either.
+        (&["--save", "100 5", "--save", " "], "100 5"),
+        // A vertical tab ends no word, but is skipped before one.
+        (&["--save", "100\t\x0b5"], "100 5"),
+        (&["--save", "1", "4294967295"], "1 -1"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for &(args, expected) in cases {
+        let (_server, mut conn) = start_without_aof(dir.path(), args).await;
+        assert_eq!(
+            conn.call(&["CONFIG", "GET", "save"]).await,
+            array(vec![bulk("save"), bulk(expected)]),
+            "{args:?}"
+        );
+        conn.finish().await;
+    }
+}
+
+/// As Redis refuses them, rules that are not pairs of seconds, at least
+/// 1, and changes, at least 0, stop the server before it starts.
+#[test]
+fn invalid_save_rules_are_refused() {
+    for args in [
+        &["1"][..],
+        &["0", "1"],
+        &["1", "-1"],
+        &["1 2 3"],
+        &["1", "x"],
+        &["100\x0b5"],
+        &["100 5", "--save", "1"],
+    ] {
+        let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+            .args(["--port", &free_port().to_string(), "--save"])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A server that accepted the rules would run on, so give up on it.
+        let mut server = Server(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{args:?} accepted");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{args:?}");
+        let mut stderr = String::new();
+        let mut pipe = server.0.stderr.take().unwrap();
+        std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+        assert!(
+            stderr.contains("Invalid save parameters"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// Without `--save`, the default rules make SHUTDOWN save, as in Redis.
+#[tokio::test]
+async fn shutdown_saves_with_the_default_save_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, mut conn) = start_without_aof(dir.path(), &[]).await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    conn.send(&["SHUTDOWN"]).await;
+    let _ = conn.read_to_close().await;
+    assert!(server.0.wait().unwrap().success());
+    assert!(dir.path().join("dump.rdb").exists());
+
+    let (_server, mut conn) = start_without_aof(dir.path(), &["--save", ""]).await;
+    assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
+    assert_eq!(conn.call(&["DEL", "k"]).await, int(1));
+    conn.send(&["SHUTDOWN"]).await;
+    let _ = conn.read_to_close().await;
+    let (_server, mut conn) = start_without_aof(dir.path(), &["--save", ""]).await;
+    assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
+    conn.finish().await;
+}
+
 /// Start the binary on `port` and connect to it, or `None` if another
 /// process holds the port.
 async fn try_start(port: u16, dir: &Path, args: &[&str]) -> Option<(Server, Client)> {

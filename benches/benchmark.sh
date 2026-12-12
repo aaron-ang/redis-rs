@@ -81,7 +81,7 @@ if [[ -n "${REDIS_IO_THREADS}" ]]; then
     BASELINE="${BASELINE} io-threads ${REDIS_IO_THREADS}"
 fi
 
-RS_ARGS=(--port "${PORT}")
+RS_ARGS=(--port "${PORT}" --save "")
 if [[ -n "${RS_IO_THREADS}" ]]; then
     RS_ARGS+=(--io-threads "${RS_IO_THREADS}")
     OURS="${OURS} io-threads ${RS_IO_THREADS}"

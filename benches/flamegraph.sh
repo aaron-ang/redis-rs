@@ -52,7 +52,7 @@ echo "=== Generating Flamegraph for redis-rs ==="
 export CARGO_PROFILE_RELEASE_DEBUG=true
 export RUSTFLAGS="-Cforce-frame-pointers=yes"
 build_rs
-start_server "${RS_BIN}" --port "${PORT}"
+start_server "${RS_BIN}" --port "${PORT}" --save ""
 
 load_data "redis-rs"
 start_flamegraph ../assets/flamegraph-rs.svg "redis-rs"
