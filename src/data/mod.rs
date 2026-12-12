@@ -1,4 +1,5 @@
 mod active_expire;
+mod bless;
 mod databases;
 pub mod dataset_digest;
 mod db;
@@ -26,7 +27,7 @@ pub use db::{
     Value,
 };
 pub use dump::{check_dump, load_dump};
-pub use evict::{EvictionPool, Policy};
+pub use evict::{EvictionPool, Policy, Victim};
 pub use list::{set_packed_threshold, Element};
 pub use notify::{messages as keyspace_messages, Classes, INVALID_CLASSES};
 pub use sort::SortSource;

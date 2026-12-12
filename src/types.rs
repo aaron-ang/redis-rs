@@ -27,6 +27,19 @@ impl Command {
         self.spec().has_flag("write")
     }
 
+    /// Whether Redis flags the command, run with `args`, as a write: for a
+    /// command with subcommands, such as `BLESS`, the subcommand `args`
+    /// names, as Redis looks each subcommand up as a command of its own.
+    #[must_use]
+    pub fn writes(self, args: &[impl AsRef<[u8]>]) -> bool {
+        let spec = self.spec();
+        args.first()
+            .filter(|_| self.has_subcommands())
+            .and_then(|name| spec.subcommand(name.as_ref()))
+            .unwrap_or(spec)
+            .has_flag("write")
+    }
+
     /// Redis' arity: the exact number of words, counting the name, or, if
     /// negative, the least number. For a command with subcommands, see
     /// [`Command::subcommand`].

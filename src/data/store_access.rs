@@ -99,8 +99,10 @@ impl Store {
         let mut entries = self.entries.borrow_mut();
         let (entry, inserted) = entries.get_or_insert_with(key, T::default_entry);
         let expired = !inserted && self.expired(entry);
+        let mut was_blessed = false;
         if expired {
             let old = std::mem::replace(entry, T::default_entry());
+            was_blessed = old.no_evict;
             self.free_value(old.value);
         }
         let created = inserted || expired;
@@ -112,6 +114,10 @@ impl Store {
         let outcome = T::from_value_mut(&mut entry.value).and_then(f);
         if outcome.is_err() && created {
             entries.remove(key);
+        } else if was_blessed {
+            // As Redis deletes an expired key before it adds the new one,
+            // the new one is not blessed.
+            entries.unbless_replaced(key);
         }
         drop(entries);
         if expired {

@@ -1,6 +1,8 @@
 //! A database's keys, with an index of the keys that have an expiry, as
 //! Redis keeps `db->expires` beside `db->keys`, so the active expire cycle
-//! (and eviction of volatile keys) samples those keys alone.
+//! (and eviction of volatile keys) samples those keys alone, and an index
+//! of the keys `BLESS` protects from eviction, as Redis keeps
+//! `db->blessed_keys`.
 
 use std::ops::{Deref, Index};
 
@@ -19,13 +21,19 @@ use crate::data::shard_map::ShardMap;
 /// through `Deref`; writes go through the methods here, which is why there
 /// is no `DerefMut`.
 ///
-/// The index, the cycle's cursor over it and the average TTL move with the
-/// keys, as Redis' `swapdb` and `emptyData` move or reset them with
-/// `db->expires`.
+/// The index of blessed keys is exact: it holds the keys whose entry has
+/// [`Entry::no_evict`], for `BLESS SCAN` and `INFO`'s `blessed_keys`.
+/// [`Keyspace::insert`] and [`Keyspace::set_no_evict`] add a key to it, and
+/// [`Keyspace::remove`] takes one out.
+///
+/// The indexes, the cycle's cursor and the average TTL move with the keys,
+/// as Redis' `swapdb` and `emptyData` move or reset them with
+/// `db->expires` and `db->blessed_keys`.
 #[derive(Clone, Default)]
 pub struct Keyspace {
     map: ShardMap<Key, Entry>,
     volatile: ShardMap<Key, ()>,
+    blessed: ShardMap<Key, ()>,
     /// Where the active expire cycle's scan of the index resumes, as
     /// Redis' `db->expires_cursor`.
     pub(in crate::data) expires_cursor: u64,
@@ -52,10 +60,18 @@ impl Index<&str> for Keyspace {
 
 impl Keyspace {
     /// Store `entry` at `key`, indexing the key if the entry has an expiry,
-    /// and return the entry it replaced.
-    pub fn insert(&mut self, key: Key, entry: Entry) -> Option<Entry> {
+    /// and return the entry it replaced. A value stored over another keeps
+    /// its NO-EVICT flag, as Redis' `dbSetValue` copies it; to store a new
+    /// key in place of the old, as `RENAME` does, remove the old first.
+    pub fn insert(&mut self, key: Key, mut entry: Entry) -> Option<Entry> {
         if entry.expiry.is_some() && !self.volatile.contains_key(&key) {
             self.volatile.insert(key.clone(), ());
+        }
+        if self.map.get(&key).is_some_and(|old| old.no_evict) {
+            entry.no_evict = true;
+        }
+        if entry.no_evict && !self.blessed.contains_key(&key) {
+            self.blessed.insert(key.clone(), ());
         }
         self.map.insert(key, entry)
     }
@@ -82,19 +98,70 @@ impl Keyspace {
     ) -> (&mut Entry, bool) {
         let (entry, inserted) = self.map.get_or_insert_with(key, make);
         debug_assert!(
-            !inserted || entry.expiry.is_none(),
-            "an entry inserted with an expiry is not indexed"
+            !inserted || (entry.expiry.is_none() && !entry.no_evict),
+            "an entry inserted with an expiry or NO-EVICT is not indexed"
         );
         (entry, inserted)
     }
 
-    /// Remove the entry at `key`, and the key from the index.
+    /// Remove the entry at `key`, and the key from the indexes.
     pub fn remove(&mut self, key: &str) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         // Persisted keys may be indexed too, so check the index, not the
         // entry's expiry.
         self.volatile.remove(key);
+        // Checked by key too: an expired blessed entry replaced in place
+        // has lost its flag before it is removed.
+        self.blessed.remove(key);
         Some(entry)
+    }
+
+    /// Set or clear the NO-EVICT flag of the entry at `key`, as Redis'
+    /// `blessSetNoEvict`. Returns whether it changed, or `None` if there is
+    /// no entry.
+    pub fn set_no_evict(&mut self, key: &str, no_evict: bool) -> Option<bool> {
+        let entry = self.map.get_mut(key)?;
+        if entry.no_evict == no_evict {
+            return Some(false);
+        }
+        entry.no_evict = no_evict;
+        if no_evict {
+            self.blessed.insert(Key::from(key), ());
+        } else {
+            self.blessed.remove(key);
+        }
+        Some(true)
+    }
+
+    /// Take `key` out of the index of blessed keys, after its entry was
+    /// replaced in place, through [`Keyspace::get_or_insert_with`], by one
+    /// without the flag.
+    pub fn unbless_replaced(&mut self, key: &str) {
+        debug_assert!(!self.map.get(key).is_some_and(|entry| entry.no_evict));
+        self.blessed.remove(key);
+    }
+
+    /// How many keys have the NO-EVICT flag.
+    pub fn blessed_len(&self) -> usize {
+        self.blessed.len()
+    }
+
+    /// Visit the keys with the NO-EVICT flag from `cursor` on, with their
+    /// entries, as [`ShardMap::scan`] visits the index. Returns the cursor
+    /// to resume from, or 0 once the index has been walked.
+    pub fn scan_blessed(
+        &self,
+        cursor: u64,
+        count: usize,
+        shards: usize,
+        mut visit: impl FnMut(&Key, &Entry),
+    ) -> u64 {
+        let map = &self.map;
+        self.blessed.scan(cursor, count, shards, |key, ()| {
+            if let Some(entry) = map.get(key) {
+                visit(key, entry);
+            }
+        })
     }
 
     /// How many keys the index holds: those with an expiry, and any not yet
@@ -226,5 +293,53 @@ mod tests {
             .collect();
         assert_eq!(keyspace.volatile_len(), 100);
         assert_eq!(volatile_keys(&mut keyspace).len(), 100);
+    }
+
+    /// The index of blessed keys follows the flag: set, kept by a value
+    /// stored over the key, gone with the key, and cleared.
+    #[test]
+    fn the_blessed_index_follows_the_flag() {
+        let mut keyspace = Keyspace::default();
+        keyspace.insert("a".into(), entry(None));
+        keyspace.insert("b".into(), entry(None));
+        assert_eq!(keyspace.set_no_evict("a", true), Some(true));
+        assert_eq!(keyspace.set_no_evict("a", true), Some(false));
+        assert_eq!(keyspace.set_no_evict("missing", true), None);
+        assert_eq!(keyspace.blessed_len(), 1);
+        // Overwritten, it stays blessed.
+        keyspace.insert("a".into(), entry(Some(5)));
+        assert!(keyspace["a"].no_evict);
+        assert_eq!(keyspace.blessed_len(), 1);
+        let mut blessed = Vec::new();
+        assert_eq!(
+            keyspace.scan_blessed(0, 10, usize::MAX, |key, _| blessed.push(key.clone())),
+            0
+        );
+        assert_eq!(blessed, ["a"]);
+        // Removed and stored again, it is not.
+        keyspace.remove("a");
+        assert_eq!(keyspace.blessed_len(), 0);
+        keyspace.insert("a".into(), entry(None));
+        assert!(!keyspace["a"].no_evict);
+        assert_eq!(keyspace.set_no_evict("b", true), Some(true));
+        assert_eq!(keyspace.set_no_evict("b", false), Some(true));
+        assert_eq!(keyspace.blessed_len(), 0);
+    }
+
+    /// An expired blessed entry replaced in place, as a write to an expired
+    /// key does, loses its flag before it is removed; the index still
+    /// lets go of the key.
+    #[test]
+    fn a_blessed_key_replaced_in_place_then_removed_leaves_the_index() {
+        let mut keyspace = Keyspace::default();
+        keyspace.insert("a".into(), entry(None));
+        keyspace.set_no_evict("a", true);
+        *keyspace.get_mut("a").unwrap() = entry(None);
+        keyspace.remove("a");
+        assert_eq!(keyspace.blessed_len(), 0);
+        keyspace.insert("a".into(), entry(None));
+        let mut blessed = Vec::new();
+        keyspace.scan_blessed(0, 10, usize::MAX, |key, _| blessed.push(key.clone()));
+        assert_eq!(blessed, Vec::<Key>::new());
     }
 }

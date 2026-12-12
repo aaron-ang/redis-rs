@@ -1035,7 +1035,7 @@ impl Server {
         // As Redis refuses a write for the disk or on a read-only replica
         // before it checks the client's mode, and an `EXEC` so for the
         // commands it queued.
-        if let Err(error) = self.writable(command) {
+        if let Err(error) = self.writable(command, args) {
             return Err(self.refuse(command, request, error));
         }
 
@@ -1104,7 +1104,7 @@ impl Server {
             request,
             args,
             propagate: command
-                .is_write()
+                .writes(args)
                 .then(|| Cow::Borrowed(&request.raw()[..])),
         };
         // Run the command, keeping its error until expired keys it dropped
@@ -1217,7 +1217,7 @@ impl Server {
                 queued_commands, ..
             } => queued_commands
                 .iter()
-                .any(|cmd| extract_command(cmd).is_ok_and(Command::is_write)),
+                .any(|cmd| extract_command(cmd).is_ok_and(|command| command.writes(cmd.args()))),
             _ => false,
         }
     }
@@ -1248,17 +1248,17 @@ impl Server {
     /// [`check_writable`](Self::check_writable), or the refusal it gave as
     /// the pause check ran: an AOF retry in between must not let a write
     /// that a pause would hold run at once.
-    fn writable(&mut self, command: Command) -> Result<()> {
+    fn writable(&mut self, command: Command, args: &[Bytes]) -> Result<()> {
         match self.refused.take() {
             Some(refusal) => Err(refusal),
-            None => self.check_writable(command),
+            None => self.check_writable(command, args),
         }
     }
 
-    fn check_writable(&self, command: Command) -> Result<()> {
+    fn check_writable(&self, command: Command, args: &[Bytes]) -> Result<()> {
         // A transaction that writes is discarded so even if it was queued
         // before the AOF failed or the server became a replica.
-        let writes = command.is_write() || (command == Command::Exec && self.queued_writes());
+        let writes = command.writes(args) || (command == Command::Exec && self.queued_writes());
         if let Some(aof) = self.config.aof.writer() {
             if (writes || command == Command::Ping) && !self.in_exec {
                 aof.check()?;

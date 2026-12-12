@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::alloc;
 use crate::config::Config;
-use crate::data::{snapshots_alive, Classes, EvictionPool, Policy};
+use crate::data::{snapshots_alive, Classes, EvictionPool, Policy, Victim};
 
 use super::info::Info;
 use super::server::propagate_evicted;
@@ -35,6 +35,11 @@ pub(crate) enum Evicted {
 /// How often the loop checks the time and, with lazy freeing, the memory
 /// used, as Redis does every 16 keys.
 const CHECK_EVERY: usize = 16;
+
+/// Over the limit by at most the limit divided by this, the memory used is
+/// tolerated when only blessed keys are left to evict, as Redis'
+/// `EVICTION_OVERUSE_DIVISOR`: up to 1.25 times `maxmemory`.
+const EVICTION_OVERUSE_DIVISOR: u64 = 4;
 
 /// The `maxmemory` settings, the eviction pool and the eviction counts,
 /// which every client shares.
@@ -236,6 +241,7 @@ pub(crate) fn info_stats(config: &Config, info: &mut Info) {
     let maxmemory = &config.maxmemory;
     let (total, current) = maxmemory.exceeded_ms();
     info.field("evicted_keys", maxmemory.evicted_keys());
+    info.field("blessed_keys", config.dbs.blessed_keys());
     info.field("total_eviction_exceeded_time", total);
     info.field("current_eviction_exceeded_time", current);
 }
@@ -323,8 +329,12 @@ fn evict_round(config: &Config) -> Round {
         let victim = config
             .dbs
             .pick_victim(&mut maxmemory.pool.borrow_mut(), samples);
-        let Some((db, key)) = victim else {
-            return cant_free(config, started, time_limit);
+        let (db, key) = match victim {
+            Victim::Key(db, key) => (db, key),
+            Victim::None => return cant_free(config, started, time_limit),
+            Victim::Blessed => {
+                return tolerate_blessed(config, cant_free(config, started, time_limit));
+            }
         };
         let before = used_memory();
         let Some(evicted) = config.dbs.db(db).evict(&key, lazy) else {
@@ -376,6 +386,23 @@ fn cant_free(config: &Config, started: Instant, time_limit: Option<Duration>) ->
         std::thread::sleep(nap);
     }
     Round::Done(Evicted::Fail)
+}
+
+/// A round that failed because only blessed keys were left to evict
+/// counts as done while the memory used stays within a quarter of the
+/// limit over it, as Redis 8.12 tolerates up to 1.25 times `maxmemory`
+/// rather than fail writes for a limit the blessing raised. Past that the
+/// round fails, as any other.
+fn tolerate_blessed(config: &Config, round: Round) -> Round {
+    let limit = config.maxmemory.limit();
+    match round {
+        Round::Done(Evicted::Fail)
+            if to_free(config).is_none_or(|over| over <= limit / EVICTION_OVERUSE_DIVISOR) =>
+        {
+            Round::Done(Evicted::Ok)
+        }
+        round => round,
+    }
 }
 
 /// Keep evicting in the background, a round at a time between the

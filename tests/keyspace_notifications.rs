@@ -31,6 +31,8 @@ const EVENTS: &[&str] = &[
     "copy_to",
     "restore",
     "sortstore",
+    "bless",
+    "unbless",
     "lpush",
     "rpush",
     "lpop",
@@ -348,6 +350,31 @@ async fn keyspace_writes_publish_their_events() {
 
 /// Redis 8.12's `DUMP` of `RPUSH l a b c`.
 const REDIS_LIST: &str = "12010210100000000300816102816202816302ff11005fa2ae9879381022";
+
+/// `BLESS SET` and `BLESS CLEAR` publish `bless` and `unbless` when they
+/// change the flag, and nothing when they do not, as Redis 8.12's
+/// `blessGenericCommand`.
+#[tokio::test]
+async fn bless_publishes_only_a_change() {
+    let (mut c, mut watcher) = notifying(common::start_server(None), &["k"]).await;
+    run(&mut c, &[&["SET", "k", "v"]]).await;
+    watcher.events(&mut c).await;
+    run(
+        &mut c,
+        &[
+            &["BLESS", "SET", "k", "NO-EVICT"],
+            &["BLESS", "SET", "k", "NO-EVICT"],
+            &["BLESS", "GET", "k"],
+            &["BLESS", "CLEAR", "k", "NO-EVICT"],
+            &["BLESS", "CLEAR", "k", "NO-EVICT"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        watcher.events(&mut c).await,
+        expected(&[(0, "k", "bless"), (0, "k", "unbless")])
+    );
+}
 
 /// `RESTORE key 0 <REDIS_LIST> REPLACE`, sent binary-safe.
 async fn restore_list(c: &mut Client, key: &str) {

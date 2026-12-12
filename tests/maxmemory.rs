@@ -650,3 +650,118 @@ async fn nothing_is_evicted_while_clients_are_paused() {
     assert!(info_u64(&mut client, "evicted_keys").await > 1000);
     client.finish().await;
 }
+
+/// `BLESS SET key NO-EVICT` for each of the keys named `prefix:<n>`, for
+/// `n` below `count`, in one pipeline.
+async fn bless(client: &mut Client, prefix: &str, count: usize) {
+    let names: Vec<String> = (0..count).map(|n| format!("{prefix}:{n}")).collect();
+    let commands: Vec<[&str; 4]> = names
+        .iter()
+        .map(|name| ["BLESS", "SET", name.as_str(), "NO-EVICT"])
+        .collect();
+    let commands: Vec<&[&str]> = commands.iter().map(<[&str; 4]>::as_slice).collect();
+    client.send_many(&commands).await;
+    assert!(client.replies(count).await.iter().all(|r| *r == int(1)));
+}
+
+/// No policy evicts a blessed key, though each evicts others around it.
+#[tokio::test]
+async fn blessed_keys_are_never_evicted() {
+    for policy in [
+        "volatile-lru",
+        "volatile-lfu",
+        "volatile-random",
+        "volatile-ttl",
+        "volatile-lrm",
+        "allkeys-lru",
+        "allkeys-lfu",
+        "allkeys-random",
+        "allkeys-lrm",
+    ] {
+        let (_server, mut client) = start(&["--maxmemory-policy", policy]).await;
+        // The blessed keys have the soonest expiry, so volatile-ttl would
+        // pick them first.
+        fill(&mut client, "blessed", 500, Some(100)).await;
+        bless(&mut client, "blessed", 500).await;
+        limit_to(&mut client, 3_000_000).await;
+        let replies = fill(&mut client, "ttl", 4000, Some(1000)).await;
+        assert!(replies.iter().all(|reply| *reply == ok()), "{policy}");
+        let evicted = info_u64(&mut client, "evicted_keys").await;
+        assert!(evicted > 1000, "{policy}: {evicted} evicted");
+        assert_eq!(
+            surviving(&mut client, "blessed", 500).await,
+            500,
+            "{policy}"
+        );
+        assert_eq!(info_u64(&mut client, "blessed_keys").await, 500);
+        client.finish().await;
+    }
+}
+
+/// With only blessed keys left to evict, writes go on while the memory
+/// used is within a quarter of the limit over it, as Redis 8.12 lets it
+/// reach 1.25 times `maxmemory`, and fail past that. `BLESS CLEAR` is
+/// allowed even then, and frees keys to evict.
+#[tokio::test]
+async fn only_blessed_keys_left_are_tolerated_up_to_a_quarter_over() {
+    let (_server, mut client) = start(&["--maxmemory-policy", "allkeys-lru"]).await;
+    fill(&mut client, "k", 2000, None).await;
+    bless(&mut client, "k", 2000).await;
+    let used = info_u64(&mut client, "used_memory").await;
+    let limit = (used / 10 * 9).to_string();
+    assert_eq!(
+        client.call(&["CONFIG", "SET", "maxmemory", &limit]).await,
+        ok()
+    );
+    assert_eq!(client.call(&["SET", "new", "v"]).await, ok());
+    assert_eq!(surviving(&mut client, "k", 2000).await, 2000);
+    let limit = (used / 2).to_string();
+    assert_eq!(
+        client.call(&["CONFIG", "SET", "maxmemory", &limit]).await,
+        ok()
+    );
+    assert_eq!(client.call(&["SET", "other", "v"]).await, err(OOM));
+    // BLESS SET is refused as any write that may use memory.
+    assert_eq!(
+        client.call(&["BLESS", "SET", "new", "NO-EVICT"]).await,
+        err(OOM)
+    );
+    assert_eq!(surviving(&mut client, "k", 2000).await, 2000);
+    let names: Vec<String> = (0..1500).map(|n| format!("k:{n}")).collect();
+    let commands: Vec<[&str; 4]> = names
+        .iter()
+        .map(|name| ["BLESS", "CLEAR", name.as_str(), "NO-EVICT"])
+        .collect();
+    let commands: Vec<&[&str]> = commands.iter().map(<[&str; 4]>::as_slice).collect();
+    client.send_many(&commands).await;
+    assert!(client.replies(1500).await.iter().all(|r| *r == int(1)));
+    assert_eq!(client.call(&["SET", "other", "v"]).await, ok());
+    assert!(surviving(&mut client, "k", 1500).await < 1500);
+    assert_eq!(
+        surviving(&mut client, "k", 2000).await - surviving(&mut client, "k", 1500).await,
+        500
+    );
+    client.finish().await;
+}
+
+/// The tolerance is for blessed keys alone: with no policy to evict, or a
+/// volatile one and no expiry, writes fail as soon as the limit is passed.
+#[tokio::test]
+async fn the_tolerance_is_only_for_blessed_keys() {
+    for policy in ["noeviction", "volatile-lru"] {
+        let (_server, mut client) = start(&["--maxmemory-policy", policy]).await;
+        fill(&mut client, "k", 2000, None).await;
+        let used = info_u64(&mut client, "used_memory").await;
+        let limit = (used / 10 * 9).to_string();
+        assert_eq!(
+            client.call(&["CONFIG", "SET", "maxmemory", &limit]).await,
+            ok()
+        );
+        assert_eq!(
+            client.call(&["SET", "new", "v"]).await,
+            err(OOM),
+            "{policy}"
+        );
+        client.finish().await;
+    }
+}
