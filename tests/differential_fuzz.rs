@@ -9,7 +9,8 @@
 //! printed with the seed that generated it.
 //!
 //! The test is skipped unless `REDIS_RS_REFERENCE_SERVER` names a Redis
-//! 8.12 `redis-server` binary, so `cargo test` needs no Redis. The harness
+//! 8.12 `redis-server` binary, so `cargo test` needs no Redis; the tests
+//! at the end of this file check the harness itself without one. The harness
 //! starts that binary itself, on a Unix socket in a fresh temporary
 //! directory, and stops it when done; redis-rs runs in this process, on
 //! a loopback port, as in the other integration tests. Run it with:
@@ -20,7 +21,8 @@
 //!     cargo test --test differential_fuzz -- --nocapture
 //! ```
 //!
-//! - `REDIS_RS_FUZZ_CASES`: how many sequences to run (default 500).
+//! - `REDIS_RS_FUZZ_CASES`: how many sequences to run. The default, 200,
+//!   is a smoke run of about a second; set it higher for a real search.
 //! - `REDIS_RS_FUZZ_SEED`: the seed of the first case (default: from the
 //!   clock, printed). Case `i` uses seed `REDIS_RS_FUZZ_SEED + i`, so a
 //!   failing case reruns alone with its printed seed and
@@ -58,7 +60,7 @@ fn differential_fuzz_against_reference_redis() {
         eprintln!("skipped: set REDIS_RS_REFERENCE_SERVER to a Redis 8.12 redis-server binary");
         return;
     };
-    let cases: u64 = env_number("REDIS_RS_FUZZ_CASES").unwrap_or(500);
+    let cases: u64 = env_number("REDIS_RS_FUZZ_CASES").unwrap_or(200);
     assert!(cases > 0, "REDIS_RS_FUZZ_CASES must be at least 1");
     let first_seed = env_number("REDIS_RS_FUZZ_SEED").unwrap_or_else(|| {
         SystemTime::now()
@@ -1272,5 +1274,89 @@ fn geo_command(rng: &mut Rng) -> Vec<String> {
             rng.pick(MEMBERS).into(),
             rng.pick(&["m", "km"]).into(),
         ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The harness itself, without a reference server
+// ---------------------------------------------------------------------------
+
+fn parse(bytes: &[u8]) -> Reply {
+    Reply::read(&mut BufReader::new(bytes))
+}
+
+#[test]
+fn the_reader_keeps_resp2_replies_apart_and_rejects_bad_framing() {
+    assert_eq!(parse(b"$-1\r\n"), Reply::Bulk(None));
+    assert_eq!(parse(b"*-1\r\n"), Reply::Array(None));
+    assert_eq!(parse(b"$0\r\n\r\n"), Reply::Bulk(Some(Vec::new())));
+    assert_eq!(
+        parse(b"*2\r\n:1\r\n-ERR x\r\n"),
+        Reply::Array(Some(vec![Reply::Integer(1), Reply::Error("ERR x".into())]))
+    );
+    for bad in [
+        &b"$-2\r\n"[..],
+        b"$3\r\nabcXX",
+        b":+5\r\n",
+        b":5\n",
+        b"?\r\n",
+    ] {
+        assert!(matches!(parse(bad), Reply::Malformed(_)), "{bad:?}");
+    }
+    assert_eq!(parse(b"$3\r\nab"), Reply::Closed);
+    assert_eq!(parse(b""), Reply::Closed);
+}
+
+#[test]
+fn only_the_listed_differences_count_as_equal() {
+    let cmd = |s: &str| args(&s.split(' ').collect::<Vec<_>>());
+    let int = Reply::Integer;
+    // A relative TTL is exact; a far-future one may be a second off.
+    assert!(!equivalent(&cmd("TTL k"), &int(1000), &int(999)));
+    assert!(equivalent(
+        &cmd("TTL k"),
+        &int(2_000_000_000),
+        &int(1_999_999_999)
+    ));
+    assert!(!equivalent(&cmd("TTL k"), &int(-1), &int(0)));
+    assert!(equivalent(&cmd("PTTL k"), &int(999_990), &int(999_900)));
+    assert!(!equivalent(&cmd("PTTL k"), &int(1_000_000), &int(999_000)));
+    // An absolute expiry time is exact.
+    assert!(!equivalent(
+        &cmd("EXPIRETIME k"),
+        &int(4_000_000_000),
+        &int(3_999_999_999)
+    ));
+    assert!(!equivalent(&cmd("EXPIRETIME k"), &int(-1), &int(0)));
+    let keys = |ks: &[&str]| {
+        Reply::Array(Some(
+            ks.iter()
+                .map(|k| Reply::Bulk(Some(k.as_bytes().to_vec())))
+                .collect(),
+        ))
+    };
+    assert!(equivalent(
+        &cmd("KEYS *"),
+        &keys(&["a", "b"]),
+        &keys(&["b", "a"])
+    ));
+    assert!(!equivalent(
+        &cmd("KEYS *"),
+        &keys(&["a", "b"]),
+        &keys(&["a"])
+    ));
+    assert!(!equivalent(
+        &cmd("LRANGE k 0 -1"),
+        &keys(&["a", "b"]),
+        &keys(&["b", "a"])
+    ));
+}
+
+#[test]
+fn a_seed_always_generates_the_same_sequence() {
+    for seed in 0..50 {
+        let sequence = generate(&mut Rng::new(seed));
+        assert!(!sequence.is_empty() && sequence.len() <= 48);
+        assert_eq!(sequence, generate(&mut Rng::new(seed)));
     }
 }
