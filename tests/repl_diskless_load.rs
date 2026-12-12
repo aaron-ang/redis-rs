@@ -251,3 +251,156 @@ async fn on_empty_db_loads_as_it_arrives_only_onto_an_empty_dataset() {
     assert_ne!(cut.before, int(0));
     assert_eq!(cut.left, cut.before);
 }
+
+/// A replica run as the binary, of a fake leader, so its exit status and
+/// what it logs can be seen.
+struct Binary {
+    server: common::binary::Server,
+    leader: TcpListener,
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Binary {
+    /// Start the binary as a replica, with `--repl-diskless-load mode`.
+    async fn start(mode: &str) -> Self {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+            .args(["--port", "0", "--save", "", "--repl-diskless-load", mode])
+            .arg("--replicaof")
+            .arg(format!("127.0.0.1 {}", leader.local_addr().unwrap().port()))
+            .arg("--dir")
+            .arg(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Both streams, read as they come, so neither pipe fills.
+        let output: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = std::sync::Arc::default();
+        let pipes: [Box<dyn Read + Send>; 2] = [
+            Box::new(child.stdout.take().unwrap()),
+            Box::new(child.stderr.take().unwrap()),
+        ];
+        let readers = pipes
+            .into_iter()
+            .map(|mut pipe| {
+                let output = std::sync::Arc::clone(&output);
+                std::thread::spawn(move || {
+                    let mut chunk = [0; 4096];
+                    while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                        output.lock().unwrap().extend_from_slice(&chunk[..n]);
+                    }
+                })
+            })
+            .collect();
+        Self {
+            server: common::binary::Server(child),
+            leader,
+            output,
+            readers,
+            _dir: dir,
+        }
+    }
+
+    /// Send a full resync with `rdb` as its snapshot, on the replica's
+    /// next connection.
+    async fn full_resync(&self, rdb: &[u8]) -> Client {
+        let mut conn = accept(&self.leader).await;
+        let mut burst = FULLRESYNC.to_vec();
+        burst.extend(format!("${}\r\n", rdb.len()).as_bytes());
+        burst.extend(rdb);
+        conn.raw_write(&burst).await;
+        conn
+    }
+
+    /// The status the replica exits with, once it has, and all it logged
+    /// read.
+    async fn exit_code(&mut self) -> Option<i32> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.server.0.try_wait().unwrap() {
+                for reader in self.readers.drain(..) {
+                    reader.join().unwrap();
+                }
+                return status.code();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never exited");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// What the replica has logged so far.
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+}
+
+/// The fixture with its checksum's last byte flipped.
+fn bad_checksum() -> Vec<u8> {
+    let mut rdb = RDB.to_vec();
+    *rdb.last_mut().unwrap() ^= 0xff;
+    rdb
+}
+
+/// The fixture with its first key, `str`, of type 100, which no Redis
+/// has.
+fn unknown_type() -> Vec<u8> {
+    let mut rdb = RDB.to_vec();
+    // After `SELECTDB 0`, `RESIZEDB` and the key's `FREQ`.
+    assert_eq!(rdb[85], 0xf9);
+    assert_eq!(&rdb[87..92], b"\x00\x03str");
+    rdb[87] = 100;
+    rdb
+}
+
+/// As Redis 8.12 does, a replica whose leader's snapshot fails its
+/// checksum exits with status 1, however it loads it.
+#[tokio::test]
+async fn a_replica_exits_on_a_snapshot_with_a_bad_checksum() {
+    for mode in ["disabled", "on-empty-db", "swapdb", "flushdb"] {
+        let mut replica = Binary::start(mode).await;
+        let _conn = replica.full_resync(&bad_checksum()).await;
+        assert_eq!(replica.exit_code().await, Some(1), "{mode}");
+        let output = replica.output();
+        for line in [
+            // As Redis' logs, byte for byte.
+            "Wrong RDB checksum expected: (d4d13e90f59a35c4) but got (2bd13e90f59a35c4). \
+                Aborting now.",
+            "Terminating server after rdb file reading failure.",
+        ] {
+            assert!(output.contains(line), "{mode}: {output}");
+        }
+        assert!(!output.contains("Guru Meditation"), "{mode}: {output}");
+    }
+}
+
+/// As Redis 8.12 does, a replica that fails to load its leader's
+/// snapshot from its RDB file exits with status 1, whatever the error.
+#[tokio::test]
+async fn a_replica_exits_on_a_snapshot_it_cannot_load_from_disk() {
+    let mut replica = Binary::start("disabled").await;
+    let _conn = replica.full_resync(&unknown_type()).await;
+    assert_eq!(replica.exit_code().await, Some(1));
+    let output = replica.output();
+    assert!(
+        output.contains("Terminating server after rdb file reading failure."),
+        "{output}"
+    );
+}
+
+/// As Redis 8.12 does, a replica that fails to load a snapshot as it
+/// arrives, other than on a bad checksum, syncs again: Redis blames a
+/// broken connection for such an error.
+#[tokio::test]
+async fn a_replica_syncs_again_after_a_snapshot_it_cannot_load_as_it_arrives() {
+    for mode in ["on-empty-db", "swapdb", "flushdb"] {
+        let mut replica = Binary::start(mode).await;
+        let _conn = replica.full_resync(&unknown_type()).await;
+        let _again = accept(&replica.leader).await;
+        assert_eq!(replica.server.0.try_wait().unwrap(), None, "{mode}");
+    }
+}
