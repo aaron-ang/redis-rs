@@ -33,7 +33,7 @@ impl Server {
             }
             GeoCommand::GeoDist => self.handle_geodist(args)?.into(),
             GeoCommand::GeoPos => self.handle_geopos(args)?.into(),
-            GeoCommand::GeoSearch => self.handle_geosearch(args)?.into(),
+            GeoCommand::GeoSearch => self.handle_geosearch(call.request.name(), args)?.into(),
         })
     }
 
@@ -75,27 +75,74 @@ impl Server {
     }
 
     // GEOSEARCH key <FROMLONLAT longitude latitude> <BYRADIUS radius <M | KM |FT | MI>>
-    fn handle_geosearch(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(7)?;
+    //
+    // As Redis' `georadiusGeneric`: the key is looked up and its type
+    // checked first, then the options are read in any order, even for a
+    // missing key.
+    fn handle_geosearch(&self, name: &[u8], args: &[Bytes]) -> Result<Value> {
+        args.min_len(6)?;
         let key = args.bulk(0)?;
-        // Read as Redis' `extractLongLatOrReply` and
-        // `extractDistanceOrReply` read them, their checks in the same
-        // order.
-        let from_lon = float_arg(&args[2])?;
-        let from_lat = float_arg(&args[3])?;
-        if !is_valid_coordinate(from_lat, from_lon) {
-            bail!(RedisError::InvalidCoordinates(from_lon, from_lat))
-        }
-        let radius = string2d(&args[5]).ok_or_else(|| anyhow!("ERR need numeric radius"))?;
-        if radius < 0.0 {
-            bail!("ERR radius cannot be negative");
-        }
-        let radius_m = radius * unit_in_meters(&args[6])?;
-
-        let results = self.store().geosearch(key, from_lon, from_lat, radius_m)?;
-
+        let results = self
+            .store()
+            .geosearch(key, || geosearch_query(name, &args[1..]))?;
         Ok(Value::Array(results.into_iter().map(Value::Bulk).collect()))
     }
+}
+
+/// GEOSEARCH's center and radius in meters, `(longitude, latitude,
+/// radius)`, from its options, read as Redis' `georadiusGeneric` reads
+/// them. `name` is the command's name as sent, for the errors that name
+/// it.
+fn geosearch_query(name: &[u8], options: &[Bytes]) -> Result<(f64, f64, f64)> {
+    let mut center = None;
+    let mut radius = None;
+    let mut i = 0;
+    while i < options.len() {
+        let remaining = options.len() - i;
+        let word = options[i].to_ascii_lowercase();
+        match word.as_slice() {
+            b"fromlonlat" if remaining > 2 => {
+                // As Redis' `extractLongLatOrReply`.
+                let longitude = float_arg(&options[i + 1])?;
+                let latitude = float_arg(&options[i + 2])?;
+                if !is_valid_coordinate(latitude, longitude) {
+                    bail!(RedisError::InvalidCoordinates(longitude, latitude))
+                }
+                center = Some((longitude, latitude));
+                i += 3;
+            }
+            b"byradius" if remaining > 2 => {
+                // As Redis' `extractDistanceOrReply`.
+                let distance =
+                    string2d(&options[i + 1]).ok_or_else(|| anyhow!("ERR need numeric radius"))?;
+                if distance < 0.0 {
+                    bail!("ERR radius cannot be negative");
+                }
+                radius = Some(distance * unit_in_meters(&options[i + 2])?);
+                i += 3;
+            }
+            // GEOSEARCH's other options, which this server does not run
+            // yet: refused where Redis would take them, so that a word
+            // Redis would not take is still a syntax error.
+            b"withdist" | b"withhash" | b"withcoord" | b"any" | b"asc" | b"desc" => {
+                bail!(RedisError::InvalidArgument)
+            }
+            b"count" if remaining > 1 => bail!(RedisError::InvalidArgument),
+            b"frommember" if remaining > 1 && center.is_none() => {
+                bail!(RedisError::InvalidArgument)
+            }
+            b"bybox" if remaining > 3 && radius.is_none() => bail!(RedisError::InvalidArgument),
+            _ => bail!(RedisError::SyntaxError),
+        }
+    }
+    let name = String::from_utf8_lossy(name);
+    let Some((longitude, latitude)) = center else {
+        bail!("ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for {name}");
+    };
+    let Some(radius) = radius else {
+        bail!("ERR exactly one of BYRADIUS and BYBOX can be specified for {name}");
+    };
+    Ok((longitude, latitude, radius))
 }
 
 /// The geo writes `Server`, `Follower` and the AOF load share.
