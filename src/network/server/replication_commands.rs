@@ -27,12 +27,9 @@ impl Server {
         if self.monitor.is_some() {
             return Ok(no_reply());
         }
-        let offset = || -> Result<i64> {
-            Ok(args
-                .bulk(1)?
-                .parse()
-                .map_err(|_| RedisError::InvalidInteger)?)
-        };
+        // Read as Redis' `getLongLongFromObjectOrReply` reads it.
+        let offset =
+            || -> Result<i64> { integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?) };
         // As Redis: a leader failing over asks its replica, which it now
         // follows, to take over, naming the ID they share.
         let failover = args.len() > 2 && args[2].eq_ignore_ascii_case(b"failover");
@@ -77,9 +74,11 @@ impl Server {
             );
         }
         self.check_syncable()?;
+        // The offset first, as Redis reads the ID as bytes.
+        let offset = offset()?;
         Ok(Response::Replicate(Psync {
             replid: args.bulk(0)?.to_owned(),
-            offset: offset()?,
+            offset,
             legacy: false,
             failover,
         }))
@@ -391,8 +390,10 @@ impl Server {
                  writes to replicas are just local and are not propagated."
             );
         }
-        let num_replicas: usize = args.bulk(0)?.parse()?;
-        let timeout_ms: u64 = args.bulk(1)?.parse()?;
+        // Read as Redis reads them. Asking for fewer than none is asking
+        // for none.
+        let num_replicas = usize::try_from(integer_arg(&args[0])?).unwrap_or(0);
+        let wait = timeout_arg(&args[1])?;
         let hub = &self.config.replication;
         // This client's writes must be acknowledged, not later ones.
         let target = self.log.write_offset;
@@ -410,10 +411,11 @@ impl Server {
         };
         let waited = async {
             // A timeout of 0 waits forever, as in Redis.
-            if timeout_ms == 0 {
-                enough.await;
-            } else {
-                let _ = timeout(Duration::from_millis(timeout_ms), enough).await;
+            match wait {
+                XReadBlockType::Wait(duration) => {
+                    let _ = timeout(duration, enough).await;
+                }
+                XReadBlockType::WaitIndefinitely | XReadBlockType::NoWait => enough.await,
             }
         };
         let client = Rc::clone(&self.client);
@@ -441,7 +443,7 @@ impl Server {
         let num_replicas = parse_whole(&args[1])
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(RedisError::NotPositive)?;
-        let wait = args.bulk(2)?.parse::<XReadBlockType>()?;
+        let wait = timeout_arg(&args[2])?;
         if !self.config.role.is_leader() {
             bail!(
                 "ERR WAITAOF cannot be used with replica instances. Please also note that writes \
@@ -563,6 +565,14 @@ impl FsyncedCounts {
 /// A whole number as Redis' `string2ll` reads one.
 fn parse_whole(arg: &[u8]) -> Option<i64> {
     std::str::from_utf8(arg).ok().and_then(string2ll)
+}
+
+/// A timeout in milliseconds, as Redis' `getMonotonicTimeoutFromObjectOrReply`
+/// reads one: bytes that are not UTF-8 are not an integer either.
+fn timeout_arg(arg: &[u8]) -> Result<XReadBlockType> {
+    std::str::from_utf8(arg)
+        .map_err(|_| RedisError::TimeoutNotInteger)?
+        .parse()
 }
 
 /// How often a replica waiting for its snapshot is sent a newline, as
