@@ -27,6 +27,22 @@ Options:
           Seconds a sealed backup is kept before it is cleaned up, or 0 to keep it until `BACKUP CLEANUP`, as Redis' `backup-sealed-ttl`
       --databases <DATABASES>
           Number of databases, as Redis' `databases`: from 1 to 2147483647 [default: 16]
+      --maxmemory <MAXMEMORY>
+          Most memory the dataset may use before keys are evicted or writes refused, such as `100mb`, or 0 for no limit, as Redis' `maxmemory`
+      --maxmemory-policy <MAXMEMORY_POLICY>
+          Which keys are evicted over `maxmemory`, as Redis' `maxmemory-policy`: `noeviction` (the default), `allkeys-lru`, `volatile-ttl` and so on
+      --maxmemory-samples <MAXMEMORY_SAMPLES>
+          Keys sampled from each database for each eviction: from 1 to 64
+      --maxmemory-eviction-tenacity <MAXMEMORY_EVICTION_TENACITY>
+          How long eviction may run before each command, before it goes on in the background: from 0 to 100, which is no limit
+      --lfu-log-factor <LFU_LOG_FACTOR>
+          How much rarer each further access counts under an LFU policy: from 0 to `INT_MAX`
+      --lfu-decay-time <LFU_DECAY_TIME>
+          Minutes after which an LFU access count drops by one, or 0 for never: from 0 to `INT_MAX`
+      --replica-ignore-maxmemory <REPLICA_IGNORE_MAXMEMORY>
+          Whether a replica leaves eviction to its leader, as by default
+      --lazyfree-lazy-eviction <LAZYFREE_LAZY_EVICTION>
+          Whether evicted values are freed in the background, their deletion propagated as `UNLINK`
       --proto-max-bulk-len <PROTO_MAX_BULK_LEN>
           Longest argument a request may have, such as `512mb`
       --client-query-buffer-limit <CLIENT_QUERY_BUFFER_LIMIT>

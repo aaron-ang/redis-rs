@@ -87,10 +87,20 @@ impl Store {
         let Some(entry) = entries.get(key) else {
             return Current::Missing;
         };
-        entry.touch(self.lru_clock());
+        self.accessed(entry);
         match &entry.value {
             Value::String(value) => Current::String(Arc::clone(value)),
             _ => Current::Other,
+        }
+    }
+
+    /// Count a second lookup of `key`, as Redis makes when a write looks a
+    /// key up once to decide and again to store: an access for its LRU or
+    /// LFU clock, which expires nothing, so a key the write itself just
+    /// stored with an expiry already past is not dropped.
+    pub fn looked_up_again(&self, key: &str) {
+        if let Some(entry) = self.entries.borrow().get(key) {
+            self.accessed(entry);
         }
     }
 
@@ -98,7 +108,7 @@ impl Store {
     /// to live as `ttl` says.
     pub fn set_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) {
         // As Redis' `setKey`, which looks the key up first.
-        self.expire_if_needed(key);
+        self.current(key);
         self.store_string(key, value, ttl);
     }
 
@@ -146,7 +156,7 @@ impl Store {
         };
         let mut entry = Entry::with_expiry(Value::String(value), expiry);
         entry.raw = raw;
-        entry.touch(self.lru_clock());
+        self.stamp_replacing(&entry, || entries.get(key).map(Entry::lru));
         let old = entries.insert(Key::from(key), entry);
         drop(entries);
         self.notify_watchers(key);
@@ -335,8 +345,16 @@ impl Store {
         self.notify_watchers(key);
         self.dirtied(1);
         let entry = Entry::new(Value::String(value), expiry);
-        entry.touch(self.lru_clock());
-        let old = self.entries.borrow_mut().insert(Key::from(key), entry);
+        let mut entries = self.entries.borrow_mut();
+        // No lookup came before, so this is the access.
+        self.stamp_replacing(&entry, || {
+            entries.get(key).map(|old| {
+                self.accessed(old);
+                old.lru()
+            })
+        });
+        let old = entries.insert(Key::from(key), entry);
+        drop(entries);
         if let Some(old) = old {
             self.free_value(old.value);
         }

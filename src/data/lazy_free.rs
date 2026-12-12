@@ -6,7 +6,11 @@
 
 use std::{
     cell::OnceCell,
-    sync::mpsc::{self, Sender},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Sender},
+        Arc,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -31,6 +35,8 @@ struct Worker {
     // An `Option` so that `Drop` can close the channel before joining.
     tx: Option<Sender<Garbage>>,
     handle: Option<JoinHandle<()>>,
+    /// What was handed to the thread and is not dropped yet.
+    pending: Arc<AtomicUsize>,
 }
 
 impl LazyFree {
@@ -50,7 +56,18 @@ impl LazyFree {
         let Some(tx) = &worker.tx else {
             return;
         };
-        let _ = tx.send(Box::new(garbage));
+        worker.pending.fetch_add(1, Ordering::Relaxed);
+        if tx.send(Box::new(garbage)).is_err() {
+            worker.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How many values handed to the helper thread it has yet to drop, as
+    /// Redis' `bioPendingJobsOfType(BIO_LAZY_FREE)`.
+    pub(super) fn pending(&self) -> usize {
+        self.worker
+            .get()
+            .map_or(0, |worker| worker.pending.load(Ordering::Relaxed))
     }
 
     #[cfg(test)]
@@ -62,6 +79,8 @@ impl LazyFree {
 impl Worker {
     fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<Garbage>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::clone(&pending);
         let handle = thread::Builder::new()
             .name("lazy-free".into())
             .spawn(move || {
@@ -70,12 +89,14 @@ impl Worker {
                 // empty.
                 for garbage in rx {
                     drop(garbage);
+                    dropped.fetch_sub(1, Ordering::Relaxed);
                 }
             });
         match handle {
             Ok(handle) => Worker {
                 tx: Some(tx),
                 handle: Some(handle),
+                pending,
             },
             // Without a thread, every value drops inline, as before.
             Err(e) => {
@@ -83,6 +104,7 @@ impl Worker {
                 Worker {
                     tx: None,
                     handle: None,
+                    pending,
                 }
             }
         }

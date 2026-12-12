@@ -1,3 +1,4 @@
+pub mod alloc;
 mod commands;
 mod config;
 mod data;

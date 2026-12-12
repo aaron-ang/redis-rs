@@ -185,9 +185,15 @@ impl Server {
                 .object_encoding(key)
                 .map_or(Value::Null, |encoding| Value::Bulk(encoding.to_owned()))
         } else if is_option(subcommand, b"idletime") {
-            store.object_idletime(key).map_or(Value::Null, |idle| {
-                Value::Integer(i64::try_from(idle).unwrap_or(i64::MAX))
-            })
+            let Some(idle) = store.object_idletime(key) else {
+                return Ok(Value::Null);
+            };
+            if store.lfu_policy() {
+                bail!(
+                    "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."
+                );
+            }
+            Value::Integer(i64::try_from(idle).unwrap_or(i64::MAX))
         } else if is_option(subcommand, b"refcount") {
             // Values are never shared between keys as Redis counts it.
             if store.object_exists(key) {
@@ -196,14 +202,12 @@ impl Server {
                 Value::Null
             }
         } else if is_option(subcommand, b"freq") {
-            if !store.object_exists(key) {
-                return Ok(Value::Null);
+            match store.object_freq(key) {
+                Ok(freq) => freq.map_or(Value::Null, |freq| Value::Integer(freq.into())),
+                Err(()) => bail!(
+                    "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."
+                ),
             }
-            // As Redis under its default `noeviction` policy, the only one
-            // here.
-            bail!(
-                "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."
-            )
         } else {
             bail!(RedisError::UnknownSubcommand(
                 quotable(subcommand),

@@ -3,6 +3,7 @@ mod databases;
 pub mod dataset_digest;
 mod db;
 mod dump;
+mod evict;
 pub(crate) mod idmp;
 mod keyspace;
 mod lazy_free;
@@ -19,8 +20,12 @@ mod stream;
 mod string;
 
 pub use databases::{Databases, DEFAULT_DATABASES};
-pub use db::{BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady, Value};
+pub use db::{
+    snapshots_alive, BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady,
+    Value,
+};
 pub use dump::{check_dump, load_dump};
+pub use evict::{EvictionPool, Policy};
 pub use list::{set_packed_threshold, Element};
 pub use sort::SortSource;
 pub use sorted_set::{

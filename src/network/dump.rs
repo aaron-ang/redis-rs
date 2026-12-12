@@ -38,15 +38,14 @@ struct RestoreOptions {
     absttl: bool,
     /// `IDLETIME`, in seconds.
     idle: Option<i64>,
+    /// `FREQ`, the access count kept under an LFU policy.
+    freq: Option<u8>,
 }
 
 /// Parse the options as Redis does: `IDLETIME` and `FREQ` exclude each
-/// other, and each value is checked as it is read. `FREQ` is not kept: as
-/// in Redis under an LRU or no eviction policy, it is ignored, and
-/// redis-rs has no LFU policy.
+/// other, and each value is checked as it is read.
 fn restore_options(args: &[Bytes]) -> Result<RestoreOptions> {
     let mut options = RestoreOptions::default();
-    let mut freq = false;
     let mut i = 0;
     while i < args.len() {
         let word = &args[i][..];
@@ -55,7 +54,7 @@ fn restore_options(args: &[Bytes]) -> Result<RestoreOptions> {
             options.replace = true;
         } else if is_option(word, b"absttl") {
             options.absttl = true;
-        } else if is_option(word, b"idletime") && has_value && !freq {
+        } else if is_option(word, b"idletime") && has_value && options.freq.is_none() {
             i += 1;
             let idle = parse_ll(&args[i])?;
             if idle < 0 {
@@ -64,10 +63,10 @@ fn restore_options(args: &[Bytes]) -> Result<RestoreOptions> {
             options.idle = Some(idle);
         } else if is_option(word, b"freq") && has_value && options.idle.is_none() {
             i += 1;
-            if !(0..=255).contains(&parse_ll(&args[i])?) {
+            let Ok(freq) = u8::try_from(parse_ll(&args[i])?) else {
                 bail!("ERR Invalid FREQ value, must be >= 0 and <= 255");
-            }
-            freq = true;
+            };
+            options.freq = Some(freq);
         } else {
             bail!(RedisError::SyntaxError);
         }
@@ -126,7 +125,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
         return Ok(Propagate::Nothing);
     }
     let expiry = expire_at.map(|at| UNIX_EPOCH + Duration::from_millis(at.cast_unsigned()));
-    store.restore(key, value, expiry, options.idle);
+    store.restore(key, value, expiry, options.idle, options.freq);
     Ok(match expire_at {
         // A relative TTL would restart when replayed, so it goes as the
         // time it ends, with `ABSTTL` added.

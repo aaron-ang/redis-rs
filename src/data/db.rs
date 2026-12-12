@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU64,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     time::SystemTime,
@@ -15,6 +15,7 @@ use ahash::RandomState;
 use anyhow::{bail, Result};
 use compact_str::CompactString;
 
+use super::evict::KeyClock;
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
@@ -151,6 +152,34 @@ pub struct Snapshot {
     /// The database the replication stream is in at the snapshot, if it is
     /// for a replica.
     pub(super) stream_db: Option<usize>,
+    /// Counts it among the snapshots alive, for as long as it lives.
+    pub(super) _live: Live,
+}
+
+/// How many snapshots are alive, which [`snapshots_alive`] reads.
+static SNAPSHOTS_ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// A snapshot's place in [`SNAPSHOTS_ALIVE`], given up when it drops.
+pub(super) struct Live;
+
+impl Live {
+    pub(super) fn new() -> Self {
+        SNAPSHOTS_ALIVE.fetch_add(1, Ordering::Relaxed);
+        Live
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        SNAPSHOTS_ALIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether any snapshot is alive, which may hold values the keyspace has
+/// let go of.
+#[must_use]
+pub fn snapshots_alive() -> bool {
+    SNAPSHOTS_ALIVE.load(Ordering::Relaxed) > 0
 }
 
 impl Snapshot {
@@ -251,7 +280,7 @@ pub struct Store {
     /// expiry: an element popped for a
     /// waiter is put back only if its list has not changed since (see
     /// [`InFlight::changed_at`]).
-    changes: Cell<u64>,
+    pub(super) changes: Cell<u64>,
     serving: Cell<bool>,
     /// The lists with elements popped for waiters not yet taken.
     in_flight: RefCell<Map<String, InFlight>>,
@@ -291,7 +320,7 @@ pub struct Store {
     /// What every database of the server shares. Declared last, so the
     /// lazy-free thread drops after the maps and has nothing left to wait
     /// for.
-    shared: Rc<Shared>,
+    pub(super) shared: Rc<Shared>,
 }
 
 /// What the databases of one server share (see [`Databases`]).
@@ -317,6 +346,11 @@ pub(super) struct Shared {
     /// Keys dropped because they had expired, by a lookup or the active
     /// expire cycle, as Redis' `stat_expiredkeys`.
     pub(super) expired_keys: Cell<u64>,
+    /// How keys keep the clock eviction reads (see [`KeyClock`]).
+    pub(super) key_clock: KeyClock,
+    /// The Unix seconds [`Shared::lru_clock`] was last cut from, for the
+    /// minutes an LFU key keeps.
+    pub(super) unix_secs: Cell<u64>,
 }
 
 impl Store {
@@ -339,9 +373,8 @@ impl Store {
     /// accessed, as Redis' `dbAddRDBLoad` stamps it, and its IDMP streams
     /// are tracked.
     fn loaded(&self) {
-        let clock = self.lru_clock();
         for (_, entry) in self.entries.borrow().iter() {
-            entry.touch(clock);
+            self.stamp_new(entry);
         }
         self.track_loaded_idmp_keys();
     }
@@ -405,11 +438,10 @@ impl Store {
                     bail!("duplicate key '{key}' in database {}", self.index);
                 }
             }
-            let clock = self.lru_clock();
             let mut replaced = Vec::new();
             for (key, entry) in loaded {
                 self.touch_watchers(&key, false);
-                entry.touch(clock);
+                self.stamp_new(&entry);
                 keys.push(key.clone());
                 if let Some(old) = entries.insert(Key::from(key), entry) {
                     replaced.push(old.value);
@@ -505,6 +537,7 @@ impl Store {
         Snapshot {
             dbs: vec![(self.index, self.snapshot_entries())],
             stream_db: None,
+            _live: Live::new(),
         }
     }
 
@@ -676,7 +709,7 @@ impl Store {
     /// Redis' `lookupKey`, it counts as an access for `OBJECT IDLETIME`.
     pub(super) fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
         let entry = self.live_untouched(key)?;
-        entry.touch(self.lru_clock());
+        self.accessed(&entry);
         Some(entry)
     }
 
@@ -697,6 +730,7 @@ impl Store {
     pub fn update_lru_clock(&self) {
         let seconds = unix_millis(SystemTime::now()).get() / 1000;
         let clock = u32::try_from(seconds & u64::from(Self::LRU_CLOCK_MAX)).unwrap_or(0);
+        self.shared.unix_secs.set(seconds);
         self.shared.lru_clock.set(clock);
     }
 
@@ -761,12 +795,13 @@ impl Store {
     /// Count a change to `key` and touch its watches (see [`Watch::touch`]).
     pub fn notify_watchers(&self, key: &str) {
         self.changed();
+        self.modified(key);
         self.list_changed(key);
         let gone = !self.entries.borrow().contains_key(key);
         self.touch_watchers(key, gone);
     }
 
-    fn touch_watchers(&self, key: &str, gone: bool) {
+    pub(super) fn touch_watchers(&self, key: &str, gone: bool) {
         if let Some(list) = self.watchers.borrow().get(key) {
             for watch in list {
                 watch.touch(gone);

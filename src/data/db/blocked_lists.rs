@@ -359,7 +359,7 @@ impl Store {
 
     /// [`Store::list_changed`], even while serving: the elements popped
     /// from `key` before stay popped.
-    pub(super) fn list_replaced(&self, key: &str) {
+    pub(in crate::data) fn list_replaced(&self, key: &str) {
         if let Some(list) = self.in_flight.borrow_mut().get_mut(key) {
             list.changed_at = self.changes.get();
             list.runs.clear();
