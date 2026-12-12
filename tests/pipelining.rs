@@ -642,6 +642,36 @@ async fn test_blpop_of_a_closed_client_takes_nothing() {
 }
 
 #[tokio::test]
+async fn requests_behind_an_unread_reply_still_run() {
+    // As Redis 8.12, which reads and runs a normal client's requests
+    // while its output waits for the socket, setting no limit on it.
+    let port = common::start_server(None);
+    let mut observer = Client::connect(port).await;
+    let value = "x".repeat(32 * 1024 * 1024);
+    assert_eq!(observer.call(&["SET", "big", &value]).await, ok());
+    let mut client = Client::connect(port).await;
+    client.send(&["GET", "big"]).await;
+    // Sent apart, so the reply is waiting for the socket before it.
+    sleep(Duration::from_millis(200)).await;
+    client.send(&["SET", "after", "1"]).await;
+    let mut ran = false;
+    for _ in 0..100 {
+        if observer.call(&["GET", "after"]).await == bulk("1") {
+            ran = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ran, "the request behind the unread reply did not run");
+    let mut expected = format!("${}\r\n", value.len()).into_bytes();
+    expected.extend_from_slice(value.as_bytes());
+    expected.extend_from_slice(b"\r\n+OK\r\n");
+    // Compared without printing such a long value.
+    assert!(client.read_exact(expected.len()).await == expected);
+    client.finish().await;
+}
+
+#[tokio::test]
 async fn test_blpop_behind_an_unread_reply_of_a_closed_client_takes_nothing() {
     let port = common::start_server(None);
     let mut setter = Client::connect(port).await;

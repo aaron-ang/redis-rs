@@ -488,10 +488,10 @@ impl ClientConn {
     ///
     /// # Errors
     /// Returns an error if the connection fails.
-    pub async fn write_reply(&mut self, reply: &mut Reply) -> Result<()> {
+    pub fn write_reply(&mut self, reply: &mut Reply) -> Result<()> {
         match self {
             ClientConn::Direct(conn) => {
-                conn.write_reply(reply).await?;
+                conn.write_reply(reply)?;
                 // Clearing also releases shared values, so an idle connection holds none.
                 reply.clear();
             }
@@ -502,19 +502,48 @@ impl ClientConn {
         Ok(())
     }
 
+    /// Send `reply`, as [`ClientConn::write_reply`], once the socket has
+    /// taken it and what waits before it, as before a sync, whose snapshot
+    /// is written past what waits. On the I/O-thread path it is only
+    /// queued behind what waits, which the I/O thread writes in order.
+    ///
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub async fn write_reply_waiting(&mut self, reply: &mut Reply) -> Result<()> {
+        match self {
+            ClientConn::Direct(conn) => {
+                conn.write_reply_waiting(reply).await?;
+                reply.clear();
+            }
+            ClientConn::Threaded(conn) => {
+                conn.send_reply(std::mem::take(reply), Vec::new())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for the socket to take what waits for it, before the
+    /// connection closes after a reply. The I/O thread writes what is
+    /// queued before it closes the socket.
+    ///
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub async fn flush(&mut self) -> Result<()> {
+        match self {
+            ClientConn::Direct(conn) => conn.flush().await,
+            ClientConn::Threaded(_) => Ok(()),
+        }
+    }
+
     /// Send the replies for a finished batch of `requests`, leaving both
     /// empty for the next batch.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
-    pub async fn finish_batch(
-        &mut self,
-        reply: &mut Reply,
-        requests: &mut Vec<Request>,
-    ) -> Result<()> {
+    pub fn finish_batch(&mut self, reply: &mut Reply, requests: &mut Vec<Request>) -> Result<()> {
         match self {
             ClientConn::Direct(_) if reply.is_empty() => Ok(()),
-            ClientConn::Direct(_) => self.write_reply(reply).await,
+            ClientConn::Direct(_) => self.write_reply(reply),
             ClientConn::Threaded(conn) => {
                 conn.send_reply(std::mem::take(reply), std::mem::take(requests))
             }
@@ -543,8 +572,8 @@ impl ClientConn {
         }
     }
 
-    /// Write `parts` without waiting, behind what is queued, for a client
-    /// whose output is limited: see [`ClientState::output_limited`].
+    /// Write `parts` without waiting, behind what is queued: the client is
+    /// read on while the socket does not take them, as Redis does.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -1050,11 +1079,12 @@ async fn run_socket(
     // Writes wait here, so the socket is still read while one is under way:
     // a replica's acknowledgements are not held up by a long write to it.
     let to_write = Queue::default();
-    // Replies queued or being written. No more requests are parsed while
-    // replies wait, so a client that does not read them cannot grow them
-    // without bound, unless its output is limited: then, as Redis keeps
-    // reading it, it is closed once its output passes the limit. Pushed
-    // bytes are bounded by `MAX_UNWRITTEN`, or by that limit.
+    // Replies queued or being written. Once the socket stops taking them,
+    // requests are parsed on, as Redis keeps reading a client whose output
+    // waits: a subscriber, or a client that has not authenticated, is
+    // closed once its output passes its limit. A normal client's replies
+    // have no bound, as Redis sets no output limit for it; only pushed
+    // bytes wait while more than `MAX_UNWRITTEN` are unwritten.
     let replies = Cell::new(0_usize);
     // The reply or bytes being written wait for the socket to take them.
     let stalled = Cell::new(false);
@@ -1068,17 +1098,13 @@ async fn run_socket(
         let mut hung_up = false;
         loop {
             // Parse the next batch only once the command thread can take it
-            // and replies have drained, or, for a client whose replies are
-            // limited, wait for a socket that will not take them. Otherwise
-            // only buffer what arrives, so a close is still seen: while a
-            // command blocks, behind a reply the client does not read, or
-            // after a read error. A client that has not authenticated is
+            // and replies have drained, or wait for a socket that will not
+            // take them. Otherwise only buffer what arrives, so a close is
+            // still seen: while a command blocks, before the socket stalls
+            // on a reply, or after a read error. A client that has not authenticated is
             // read one batch at a time: see `may_parse`.
             let drained = replies.get() == 0;
-            let parse = reading
-                && credit
-                && reader.may_parse()
-                && (drained || (stalled.get() && reader.output_limited()));
+            let parse = reading && credit && reader.may_parse() && (drained || stalled.get());
             if parse {
                 reader.set_output_pending(!drained);
             }
@@ -1217,7 +1243,7 @@ async fn write_queued(
                 written
             }
             // A subscriber's messages, among others: a stalled write
-            // lets it be read on, as its output is limited.
+            // lets the client be read on.
             ToSocket::Bytes(bytes) => {
                 let written = watch_stall(writer.write_all(&bytes), stalled, reply_written).await;
                 written_out(unwritten, bytes.len());
