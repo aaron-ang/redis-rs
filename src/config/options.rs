@@ -378,6 +378,38 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["stop-writes-on-bgsave-error"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether writes are refused with `MISCONF` while the last `BGSAVE` \
+                failed and a `save` rule is set, as Redis' `stop-writes-on-bgsave-error`",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.live.set_stop_writes_on_bgsave_error(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.live.stop_writes_on_bgsave_error()),
+            set: Set::Bool(|config, on| config.live.set_stop_writes_on_bgsave_error(on)),
+        }),
+    },
+    ConfigOption {
+        names: &["rdb-del-sync-files"],
+        flag: Some(&Flag {
+            help: Some(
+                "Accepted as Redis' `rdb-del-sync-files`, which removes the RDB files \
+                a sync wrote: replication here writes none",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.live.set_rdb_del_sync_files(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.live.rdb_del_sync_files()),
+            set: Set::Bool(|config, on| config.live.set_rdb_del_sync_files(on)),
+        }),
+    },
+    ConfigOption {
         names: &["appendonly"],
         flag: Some(&Flag {
             help: None,
@@ -1509,6 +1541,8 @@ mod tests {
             ("dir", "/var/data", "/var/data"),
             ("dbfilename", "x.rdb", "x.rdb"),
             ("save", "100 5", "100 5"),
+            ("stop-writes-on-bgsave-error", "no", "no"),
+            ("rdb-del-sync-files", "yes", "yes"),
             ("appendonly", "YES", "yes"),
             ("appenddirname", "ad", "ad"),
             ("appendfilename", "af.aof", "af.aof"),

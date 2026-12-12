@@ -15,6 +15,6 @@ pub use data::{Databases, ExpiryMode, Store, XReadLimits, DEFAULT_DATABASES};
 /// in `tests/model_replication.rs` share.
 pub use network::replication_decide;
 pub use network::{
-    command_runtime, serve, start_following, AofReplayer, AofSink, AofWriter, AppendFsync,
-    InputLimits, PubSub, ReplicaType, ReplicationHub, Request, Role, Server,
+    command_runtime, serve, shut_down_on_signals, start_following, AofReplayer, AofSink, AofWriter,
+    AppendFsync, InputLimits, PubSub, ReplicaType, ReplicationHub, Request, Role, Server,
 };

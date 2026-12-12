@@ -922,3 +922,128 @@ async fn a_restart_loads_what_shutdown_saved_to_the_default_path() {
     assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
     conn.finish().await;
 }
+
+/// Send `signal`, such as `-TERM`, to the server.
+fn signal(server: &Server, signal: &str) {
+    let status = Command::new("kill")
+        .args([signal, &server.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Wait for the server to exit, and return its status.
+fn wait_for_exit(server: &mut Server) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server still runs"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SIGTERM and SIGINT shut the server down as a SHUTDOWN without options
+/// does, as in Redis: saving with the default rules, but not without
+/// rules.
+#[tokio::test]
+async fn a_signal_shuts_down_as_shutdown_does() {
+    for (name, args, saves) in [
+        ("-TERM", &[][..], true),
+        ("-INT", &[][..], true),
+        ("-TERM", &["--save", ""][..], false),
+        ("-INT", &["--save", ""][..], false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, mut conn) = start_without_aof(dir.path(), args).await;
+        assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+        signal(&server, name);
+        let (read, _) = conn.read_to_close().await;
+        assert_eq!(String::from_utf8_lossy(&read), "", "{name} {args:?}");
+        assert!(wait_for_exit(&mut server).success(), "{name} {args:?}");
+        assert_eq!(
+            dir.path().join("dump.rdb").exists(),
+            saves,
+            "{name} {args:?}"
+        );
+    }
+}
+
+/// A shutdown a signal asked for that cannot save leaves the server
+/// running, as in Redis, and another signal tries again.
+#[tokio::test]
+async fn a_signal_whose_shutdown_fails_leaves_the_server_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let (mut server, mut conn) = start_without_aof(&data, &[]).await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    std::fs::remove_dir(&data).unwrap();
+    for name in ["-TERM", "-INT"] {
+        signal(&server, name);
+        sleep(Duration::from_millis(300)).await;
+        assert!(server.0.try_wait().unwrap().is_none(), "{name}");
+        assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
+    }
+    std::fs::create_dir(&data).unwrap();
+    signal(&server, "-TERM");
+    assert!(wait_for_exit(&mut server).success());
+    assert!(data.join("dump.rdb").exists());
+}
+
+/// A second SIGINT while a signal's shutdown waits for a lagging replica
+/// exits at once, with an error and without saving, as in Redis.
+#[tokio::test]
+async fn a_second_sigint_exits_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, mut conn) = start_without_aof(dir.path(), &[]).await;
+    let port = conn.peer_port();
+    // A replica that never acknowledges what it is sent.
+    let mut replica = Client::connect(port).await;
+    replica
+        .send_many(&[
+            &["PING"],
+            &["REPLCONF", "listening-port", "7777"],
+            &["REPLCONF", "capa", "psync2"],
+            &["PSYNC", "?", "-1"],
+        ])
+        .await;
+    replica.read_until(b"FULLRESYNC").await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    signal(&server, "-INT");
+    // It waits for the replica, for up to `shutdown-timeout`, with writes
+    // paused, which shows the first SIGINT was handled before the second
+    // is sent. A write that is slow to answer is only taken as paused once
+    // a read, which is not paused, has been answered after it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "writes never paused");
+        let mut probe = Client::connect(port).await;
+        let write = probe.call(&["SET", "p", "1"]);
+        tokio::pin!(write);
+        if timeout(Duration::from_millis(200), &mut write)
+            .await
+            .is_ok()
+        {
+            sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        let mut reader = Client::connect(port).await;
+        let read = timeout(Duration::from_secs(5), reader.call(&["GET", "k"]));
+        assert_eq!(read.await.expect("reads are not paused"), bulk("v"));
+        if timeout(Duration::from_millis(50), &mut write)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert!(server.0.try_wait().unwrap().is_none());
+    signal(&server, "-INT");
+    assert_eq!(wait_for_exit(&mut server).code(), Some(1));
+    assert!(!dir.path().join("dump.rdb").exists());
+}

@@ -1294,7 +1294,8 @@ impl Server {
     /// As in Redis with `replica-read-only yes`: a replica's data comes
     /// only from its leader. Also, as Redis' `writeCommandsDeniedByDiskError`,
     /// writes and `PING` are refused while the AOF cannot be written, so
-    /// none is applied that the file might never hold. Commands run by
+    /// none is applied that the file might never hold, or while the last
+    /// `BGSAVE` failed under `stop-writes-on-bgsave-error`. Commands run by
     /// EXEC were checked when it started, so it is not cut short.
     /// [`check_writable`](Self::check_writable), or the refusal it gave as
     /// the pause check ran: an AOF retry in between must not let a write
@@ -1308,8 +1309,17 @@ impl Server {
 
     fn check_writable(&self, command: Command, args: &[Bytes]) -> Result<()> {
         // A transaction that writes is discarded so even if it was queued
-        // before the AOF failed or the server became a replica.
+        // before the AOF or a `BGSAVE` failed or the server became a
+        // replica.
         let writes = command.writes(args) || (command == Command::Exec && self.queued_writes());
+        // As Redis' `writeCommandsDeniedByDiskError`, which looks at the
+        // RDB before the AOF, and refuses a `PING` too.
+        if (writes || command == Command::Ping)
+            && !self.in_exec
+            && self.config.persistence.refuses_writes(&self.config)
+        {
+            bail!(RedisError::BgsaveError);
+        }
         if let Some(aof) = self.config.aof.writer() {
             if (writes || command == Command::Ping) && !self.in_exec {
                 aof.check()?;

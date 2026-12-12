@@ -558,7 +558,8 @@ impl Follower {
 
     /// As Redis' `processCommand` checks `writeCommandsDeniedByDiskError`
     /// for its master client: a write from the leader, or an `EXEC` of a
-    /// block that writes, while the AOF cannot be written, ends the
+    /// block that writes, while the AOF cannot be written or the last
+    /// `BGSAVE` failed under `stop-writes-on-bgsave-error`, ends the
     /// server, as Redis' `serverPanic`, with nothing applied, unless
     /// `replica-ignore-disk-write-errors` is set. With it, the write is
     /// applied, as a `PING` always is, and the replica says so, at most
@@ -584,7 +585,10 @@ impl Follower {
         if !writes && command != Command::Ping {
             return Ok(());
         }
-        if self.aof().is_none_or(|aof| aof.check().is_ok()) {
+        // As `writeCommandsDeniedByDiskError` looks at the RDB first.
+        if !self.config.persistence.refuses_writes(&self.config)
+            && self.aof().is_none_or(|aof| aof.check().is_ok())
+        {
             return Ok(());
         }
         if writes && !self.config.live.replica_ignore_disk_write_errors() {
