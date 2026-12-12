@@ -446,10 +446,10 @@ async fn set_with_a_past_expiry_deletes_a_list_made_ready_for_blpop() {
     let mut blocked = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
 
-    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "k", "0"]).await;
     // Let the BLPOP block before the writer runs.
-    sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     // EXEC runs both writes before the blocked client resumes.
     writer
         .send_many(&[
@@ -495,9 +495,9 @@ async fn wait_after_a_served_blpop_covers_its_pop() {
     let mut blocked = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
 
-    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "k", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     assert_eq!(writer.call(&["RPUSH", "k", "a"]).await, int(1));
     assert_eq!(blocked.reply().await, array(vec![bulk("k"), bulk("a")]));
     assert_eq!(blocked.call(&["WAIT", "1", "100"]).await, int(0));
@@ -514,9 +514,9 @@ async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
     let mut blocked = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
 
-    assert_eq!(blocked.call(&["PING"]).await, simple("PONG"));
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "k", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
     let before = repl_offset(&mut writer).await;
     let before: usize = before["master_repl_offset:".len()..].parse().unwrap();
     let push = encode(&["RPUSH", "k", "a"]);
@@ -548,14 +548,12 @@ async fn blocked_clients_are_served_in_order_once_a_transaction_ends() {
     let mut a = Client::connect(leader_port).await;
     let mut b = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
-    for client in [&mut a, &mut b] {
-        assert_eq!(client.call(&["PING"]).await, simple("PONG"));
-    }
+    let (a_id, b_id) = (a.id().await, b.id().await);
 
     a.send(&["BLPOP", "k", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(a_id).await;
     b.send(&["BLPOP", "x", "k", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(b_id).await;
     writer
         .send_many(&[
             &["MULTI"],
@@ -839,9 +837,9 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     let mut waiters = Vec::new();
     for _ in 0..3 {
         let mut waiter = Client::connect(leader_port).await;
-        assert_eq!(waiter.call(&["PING"]).await, simple("PONG"));
+        let id = waiter.id().await;
         waiter.send(&["BLPOP", "k", "0"]).await;
-        sleep(Duration::from_millis(50)).await;
+        writer.wait_until_blocked(id).await;
         waiters.push(waiter);
     }
 
@@ -927,9 +925,9 @@ async fn the_element_of_a_gone_client_goes_back_with_its_lists_expiry() {
     wait_for_key(&mut replica, "warmup").await;
 
     let mut waiter = Client::connect(leader_port).await;
-    assert_eq!(waiter.call(&["PING"]).await, simple("PONG"));
+    let id = waiter.id().await;
     waiter.send(&["BLPOP", "k", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    writer.wait_until_blocked(id).await;
 
     let mut pusher = Client::connect(leader_port).await;
     let mut other = Client::connect(leader_port).await;
