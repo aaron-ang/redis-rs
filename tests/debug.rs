@@ -227,12 +227,11 @@ async fn debug_object_shows_encodings_and_quicklist_nodes() {
     c.call(&["set", "n", "12345"]).await;
     assert_eq!(
         debug_object(&mut c, "ql").await,
-        // Redis' serialized length is smaller, as it compresses with LZF.
-        "refcount:1 encoding:quicklist serializedlength:26931 ql_nodes:4 ql_avg_node:500.00 ql_listpack_max:-2 ql_compressed:0 ql_uncompressed_size:26918"
+        "refcount:1 encoding:quicklist serializedlength:10122 ql_nodes:4 ql_avg_node:500.00 ql_listpack_max:-2 ql_compressed:0 ql_uncompressed_size:26918"
     );
     assert_eq!(
         debug_object(&mut c, "big").await,
-        "refcount:1 encoding:quicklist serializedlength:9028 ql_nodes:3 ql_avg_node:1.00 ql_listpack_max:-2 ql_compressed:0 ql_uncompressed_size:9020"
+        "refcount:1 encoding:quicklist serializedlength:142 ql_nodes:3 ql_avg_node:1.00 ql_listpack_max:-2 ql_compressed:0 ql_uncompressed_size:9020"
     );
     assert_eq!(
         debug_object(&mut c, "s").await,

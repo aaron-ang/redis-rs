@@ -913,6 +913,23 @@ static OPTIONS: &[ConfigOption] = &[
             set: Set::Refused(IMMUTABLE),
         }),
     },
+    // After `databases`, whose flag replaces the databases that keep it.
+    ConfigOption {
+        names: &["rdbcompression"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether snapshots and `DUMP` payloads LZF-compress strings longer than \
+                20 bytes, as Redis' `rdbcompression`",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.dbs.set_rdb_compression(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.dbs.rdb_compression()),
+            set: Set::Bool(|config, on| config.dbs.set_rdb_compression(on)),
+        }),
+    },
     // After `databases`, which replaces the databases that keep the policy.
     ConfigOption {
         names: &["maxmemory"],
@@ -2218,6 +2235,7 @@ mod tests {
 
     /// Each flag sets its option, which `CONFIG GET` then shows.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn every_flag_sets_its_option() {
         let cases: &[(&str, &str, &str)] = &[
             ("port", "7000", ""),
@@ -2250,6 +2268,7 @@ mod tests {
             ("backupdirname", "bd", "bd"),
             ("backup-sealed-ttl", "60", "60"),
             ("databases", "5", "5"),
+            ("rdbcompression", "no", "no"),
             ("maxmemory", "10K", "10000"),
             ("maxmemory-clients", "10%", "10%"),
             ("maxmemory-policy", "ALLKEYS-LFU", "allkeys-lfu"),

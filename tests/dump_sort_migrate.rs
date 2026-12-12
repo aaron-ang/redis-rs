@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
-use redis_rs::{AofSink, AofWriter, AppendFsync};
+use redis_rs::{AofSink, AofWriter, AppendFsync, ProtectedAction};
 use tokio::time::{sleep, Instant};
 
 /// Redis 8.12's `DUMP` of `RPUSH l a b c`, a quicklist.
@@ -112,6 +112,90 @@ async fn a_list_dumps_as_redis_dumps_it() {
     let mut c = Client::connect(common::start_server(None)).await;
     assert_eq!(c.call(&["RPUSH", "l", "a", "b", "c"]).await, int(3));
     assert_eq!(dump(&mut c, "l").await, Some(unhex(REDIS_LIST)));
+}
+
+/// Redis 8.12's `DUMP`s with `rdbcompression` on, its default, then off,
+/// of: 300 `a`s, 20 `a`s, 21 `a`s, the alphabet, `RPUSH l` of 12
+/// elements `element-{i % 4}` then `pad` 5 times, and `ZADD z 1
+/// member-one-{q * 20} 2 member-two-{q * 20}`.
+const REDIS_COMPRESSED: [&str; 6] = [
+    "00c30c412c016161e0ff00e017000161611100dca1d5f6be4da5af",
+    "001461616161616161616161616161616161616161611100140e7ccaf71aee4d",
+    "00c30615016161e00a0011006ab6a4fceb4a7dd4",
+    "001a6162636465666768696a6b6c6d6e6f707172737475767778797a110009a128a047f71dc5",
+    "120102c34040413f123f0100000c0098656c656d656e742d30706164e003020019e000190031e00316200be001190032200de00302e001190033e00316200be00119e0bd670119ff110021e8939b41ef0491",
+    "11c328404d124d00000004009f6d656d6265722d6f6e652d71e00a0002200101c0220274776fe00d22020201ff11002fc8dbd292a750ec",
+];
+const REDIS_UNCOMPRESSED: [&str; 6] = [
+    "00412c6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161611100b023e644c69b0f07",
+    "001461616161616161616161616161616161616161611100140e7ccaf71aee4d",
+    "00156161616161616161616161616161616161616161611100805fb2b48e18b6c2",
+    "001a6162636465666768696a6b6c6d6e6f707172737475767778797a110009a128a047f71dc5",
+    "120102413f3f0100000c0098656c656d656e742d307061647061647061647061647061641998656c656d656e742d317061647061647061647061647061641998656c656d656e742d327061647061647061647061647061641998656c656d656e742d337061647061647061647061647061641998656c656d656e742d307061647061647061647061647061641998656c656d656e742d317061647061647061647061647061641998656c656d656e742d327061647061647061647061647061641998656c656d656e742d337061647061647061647061647061641998656c656d656e742d307061647061647061647061647061641998656c656d656e742d317061647061647061647061647061641998656c656d656e742d327061647061647061647061647061641998656c656d656e742d3370616470616470616470616470616419ff1100425a295909ee0b01",
+    "11404d4d00000004009f6d656d6265722d6f6e652d71717171717171717171717171717171717171712001019f6d656d6265722d74776f2d7171717171717171717171717171717171717171200201ff110041e47f5da3e3d1f7",
+];
+
+/// `DUMP` compresses strings, list nodes and sorted set listpacks as Redis
+/// 8.12 does, byte for byte: a string over 20 bytes, when LZF saves at
+/// least 4 bytes. With `rdbcompression` off nothing is compressed, and
+/// `DEBUG OBJECT` counts the serialized length either way, as Redis does.
+#[tokio::test]
+async fn dump_compresses_as_rdbcompression_says() {
+    let port = common::start_server_with(None, |config| {
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut c = Client::connect(port).await;
+    assert_eq!(
+        c.call(&["CONFIG", "GET", "rdbcompression"]).await,
+        bulks(&["rdbcompression", "yes"])
+    );
+    let a300 = "a".repeat(300);
+    let a20 = "a".repeat(20);
+    let a21 = "a".repeat(21);
+    assert_eq!(c.call(&["SET", "s300", &a300]).await, ok());
+    assert_eq!(c.call(&["SET", "s20", &a20]).await, ok());
+    assert_eq!(c.call(&["SET", "s21", &a21]).await, ok());
+    let alphabet = "abcdefghijklmnopqrstuvwxyz";
+    assert_eq!(c.call(&["SET", "alpha", alphabet]).await, ok());
+    let elements: Vec<String> = (0..12)
+        .map(|i| format!("element-{}{}", i % 4, "pad".repeat(5)))
+        .collect();
+    let mut rpush = vec!["RPUSH", "l"];
+    rpush.extend(elements.iter().map(String::as_str));
+    assert_eq!(c.call(&rpush).await, int(12));
+    let one = format!("member-one-{}", "q".repeat(20));
+    let two = format!("member-two-{}", "q".repeat(20));
+    assert_eq!(c.call(&["ZADD", "z", "1", &one, "2", &two]).await, int(2));
+    let keys = ["s300", "s20", "s21", "alpha", "l", "z"];
+    for (setting, expected, zset_len) in [
+        ("yes", REDIS_COMPRESSED, "44"),
+        ("no", REDIS_UNCOMPRESSED, "79"),
+    ] {
+        assert_eq!(
+            c.call(&["CONFIG", "SET", "rdbcompression", setting]).await,
+            ok()
+        );
+        for (key, payload) in keys.iter().zip(expected) {
+            let payload = unhex(payload);
+            assert_eq!(
+                dump(&mut c, key).await.as_ref(),
+                Some(&payload),
+                "{setting} {key}"
+            );
+            let copy = format!("{key}-copy");
+            let restore = [&b"RESTORE"[..], copy.as_bytes(), b"0", &payload];
+            assert_eq!(call_bytes(&mut c, &restore).await, ok());
+            assert_eq!(dump(&mut c, &copy).await, Some(payload), "{setting} {copy}");
+            assert_eq!(c.call(&["DEL", &copy]).await, int(1));
+        }
+        let Value::String(object) = c.call(&["DEBUG", "OBJECT", "z"]).await else {
+            panic!("DEBUG OBJECT replies with a status");
+        };
+        assert!(
+            object.contains(&format!(" serializedlength:{zset_len} ")),
+            "{object}"
+        );
+    }
 }
 
 /// Redis 8.12's `DUMP` of `ZADD s -inf a 0.1 -5 1e300 c -2.5e-10 d
