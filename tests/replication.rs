@@ -1496,18 +1496,20 @@ async fn a_replica_skips_a_command_that_fails() {
 async fn a_replica_resyncs_after_its_link_breaks() {
     let leader_port = common::start_server(None);
     let cut = Arc::new(Notify::new());
-    let open = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
-    let proxy_port = proxy(leader_port, Arc::clone(&cut), open).await;
+    let gate = Arc::new(Semaphore::new(1));
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
     let replica_port = common::start_server(Some(proxy_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
 
+    // The replica connects again at once, so it is held at the gate.
     cut.notify_waiters();
     wait_for_link_status(&mut replica, "master_link_status:down").await;
     assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());
     assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
+    gate.add_permits(1);
 
     wait_for_link_status(&mut replica, "master_link_status:up").await;
     assert_eq!(wait_for_key(&mut replica, "during").await, bulk("2"));
@@ -2661,4 +2663,199 @@ async fn a_leader_paused_for_writes_sends_one_getack_once_the_pause_ends() {
     assert_eq!(offset(&mut leader).await, before + GETACK);
     leader.finish().await;
     replica.finish().await;
+}
+
+/// The value of `name` in a `CLIENT LIST` line.
+fn client_field<'a>(line: &'a str, name: &str) -> &'a str {
+    let prefix = format!("{name}=");
+    line.split(' ')
+        .find_map(|field| field.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("{name} in {line}"))
+}
+
+/// The replica's `CLIENT LIST TYPE MASTER`, a line or none.
+async fn master_client(replica: &mut Client) -> Option<String> {
+    let Value::Bulk(list) = replica.call(&["CLIENT", "LIST", "TYPE", "MASTER"]).await else {
+        panic!("CLIENT LIST is not a bulk string");
+    };
+    let mut lines = list.lines().map(str::to_owned);
+    let line = lines.next();
+    assert!(lines.next().is_none(), "one link: {list}");
+    line
+}
+
+/// As Redis lists its master client: a replica's synced link to its leader
+/// is a client of type `master`, flagged `M`, running as no user, which
+/// counts in `connected_clients` but not as a connection received.
+#[tokio::test]
+async fn a_replicas_leader_link_is_listed_as_its_master_client() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    assert_eq!(leader.call(&["SELECT", "3"]).await, ok());
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    let line = master_client(&mut replica)
+        .await
+        .expect("the link is listed");
+    assert_eq!(client_field(&line, "flags"), "M");
+    assert_eq!(client_field(&line, "user"), "(superuser)");
+    assert_eq!(client_field(&line, "db"), "3");
+    // The `GETACK` of the `WAIT`.
+    assert_eq!(client_field(&line, "cmd"), "replconf");
+    let leader_port = leader.peer_port().to_string();
+    assert!(
+        client_field(&line, "addr").ends_with(&format!(":{leader_port}")),
+        "{line}"
+    );
+    assert!(client_field(&line, "tot-cmds").parse::<u64>().unwrap() >= 3);
+    let id = client_field(&line, "id");
+    let Value::Bulk(by_id) = replica.call(&["CLIENT", "LIST", "ID", id]).await else {
+        panic!("CLIENT LIST ID is not a bulk string");
+    };
+    assert_eq!(by_id.lines().count(), 1, "{by_id}");
+    assert_eq!(info_number(&mut replica, "connected_clients").await, 2);
+    assert_eq!(
+        info_number(&mut replica, "total_connections_received").await,
+        1
+    );
+    // Not the default user's, so `USER` does not reach it.
+    assert_eq!(
+        replica
+            .call(&["CLIENT", "KILL", "USER", "default", "SKIPME", "yes"])
+            .await,
+        int(0)
+    );
+    assert!(master_client(&mut replica).await.is_some());
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// As in Redis, `CLIENT KILL TYPE MASTER` drops the link, which connects
+/// again at once and continues the stream, as the same client.
+#[tokio::test]
+async fn killing_the_master_client_reconnects_as_the_same_client() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    let line = master_client(&mut replica)
+        .await
+        .expect("the link is listed");
+    let id = client_field(&line, "id").to_owned();
+    let laddr = client_field(&line, "laddr").to_owned();
+    let replid = info_field(&mut replica, "master_replid").await;
+    assert_eq!(
+        replica.call(&["CLIENT", "KILL", "TYPE", "MASTER"]).await,
+        int(1)
+    );
+    let start = Instant::now();
+    let line = loop {
+        assert!(start.elapsed() < Duration::from_secs(5), "never relinked");
+        if let Some(line) = master_client(&mut replica).await {
+            if client_field(&line, "laddr") != laddr {
+                break line;
+            }
+        }
+        sleep(Duration::from_millis(10)).await;
+    };
+    // Sooner than the second a failed attempt waits.
+    assert!(start.elapsed() < Duration::from_millis(900));
+    assert_eq!(client_field(&line, "id"), id);
+    assert_eq!(info_field(&mut replica, "master_replid").await, replid);
+    assert_eq!(leader.call(&["SET", "after", "1"]).await, ok());
+    assert_eq!(wait_for_key(&mut replica, "after").await, bulk("1"));
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// `slave_read_repl_offset`, `slave_repl_offset` and `master_repl_offset`
+/// from one `INFO replication`.
+async fn replica_offsets(replica: &mut Client) -> (u64, u64, u64) {
+    let Value::Bulk(info) = replica.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let field = |name: &str| -> u64 {
+        let prefix = format!("{name}:");
+        let value = info.lines().find_map(|l| l.strip_prefix(&prefix));
+        value
+            .unwrap_or_else(|| panic!("{name} in {info}"))
+            .parse()
+            .unwrap()
+    };
+    (
+        field("slave_read_repl_offset"),
+        field("slave_repl_offset"),
+        field("master_repl_offset"),
+    )
+}
+
+/// As Redis' master client's `read_reploff` and `reploff`: what a paused
+/// replica reads of its leader's stream moves on, and what it applies
+/// does not until the pause ends.
+#[tokio::test]
+async fn a_paused_replica_reports_the_offset_read_past_the_one_applied() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    // Once the replica has read all the leader sent, `WAIT`'s `GETACK`
+    // among it.
+    let sent = info_number(&mut leader, "master_repl_offset").await as u64;
+    let start = Instant::now();
+    while replica_offsets(&mut replica).await != (sent, sent, sent) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never caught up");
+        sleep(Duration::from_millis(10)).await;
+    }
+    let offset = sent;
+    assert_eq!(
+        replica.call(&["CLIENT", "PAUSE", "20000", "WRITE"]).await,
+        ok()
+    );
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    let sent = info_number(&mut leader, "master_repl_offset").await as u64;
+    let start = Instant::now();
+    while replica_offsets(&mut replica).await != (sent, offset, offset) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never read");
+        sleep(Duration::from_millis(10)).await;
+    }
+    let line = master_client(&mut replica)
+        .await
+        .expect("the link is listed");
+    assert_eq!(client_field(&line, "flags"), "Mb");
+    assert_eq!(client_field(&line, "cmd"), "set");
+    assert_eq!(replica.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    let sent = info_number(&mut leader, "master_repl_offset").await as u64;
+    let start = Instant::now();
+    while replica_offsets(&mut replica).await != (sent, sent, sent) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never applied");
+        sleep(Duration::from_millis(10)).await;
+    }
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// Without a synced link, a replica reports 1 for both offsets, as Redis
+/// without a master client, or the offset it has reached, if the next
+/// link may continue from it, as Redis' cached master's.
+#[tokio::test]
+async fn a_replica_without_a_link_reports_its_cached_offsets_or_one() {
+    // A leader that never answers, so the link stays in its handshake.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    let replica_port = common::start_server(Some(silent_port));
+    let mut replica = Client::connect(replica_port).await;
+    assert_eq!(replica_offsets(&mut replica).await, (1, 1, 0));
+    assert_eq!(
+        info_field(&mut replica, "master_sync_in_progress").await,
+        "0"
+    );
+    assert!(master_client(&mut replica).await.is_none());
+
+    // A leader made a replica may continue its own stream.
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let offset = info_number(&mut leader, "master_repl_offset").await as u64;
+    let port = silent_port.to_string();
+    assert_eq!(leader.call(&["REPLICAOF", "127.0.0.1", &port]).await, ok());
+    assert_eq!(replica_offsets(&mut leader).await, (offset, offset, offset));
+    assert_ne!(offset, 1);
+    replica.finish().await;
+    leader.finish().await;
 }

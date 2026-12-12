@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -12,13 +12,12 @@ use tokio::task::AbortHandle;
 
 use crate::config::Config;
 
-use super::clients::Unblock;
+use super::clients::{Client, Clients, Peer, Unblock};
 use super::failover::Failover;
 use super::follower::{spawn_aof_restart, Follower};
 use super::replication::ReplicaType;
 
 /// A replica's link to its leader, as `INFO` reports it.
-#[derive(Default)]
 pub struct LeaderLink {
     /// Whether the link is synced and open: `master_link_status`.
     pub up: Cell<bool>,
@@ -27,6 +26,73 @@ pub struct LeaderLink {
     pub heard: Arc<AtomicU64>,
     /// Where the link is, for `ROLE`.
     pub state: Cell<LinkState>,
+    /// The bytes read over the link's connections.
+    pub read: Arc<AtomicU64>,
+    /// While the synced link is open, the offset of the leader's stream
+    /// less the bytes `read` had counted where it began, so that the two
+    /// add up to the offset read so far.
+    read_base: Cell<Option<u64>>,
+    /// The client the synced link runs as, as Redis' master client, while
+    /// it is open, and after, as Redis' cached master, for a link that
+    /// continues the stream to take up again.
+    client: RefCell<Option<Rc<Client>>>,
+    clients: Rc<Clients>,
+}
+
+impl LeaderLink {
+    fn new(clients: &Rc<Clients>, client: Option<Rc<Client>>) -> Self {
+        Self {
+            up: Cell::new(false),
+            heard: Arc::default(),
+            state: Cell::new(LinkState::Connect),
+            read: Arc::default(),
+            read_base: Cell::new(None),
+            client: RefCell::new(client),
+            clients: Rc::clone(clients),
+        }
+    }
+
+    /// List the client the synced link runs as, over the connection at
+    /// `peer`, from offset `offset` of the stream, which `read` reached at
+    /// `read`. A link that continues the stream takes up the client the
+    /// last one ran as, as Redis takes up its cached master; one after a
+    /// full resync is a new client, as Redis discards its cached master.
+    pub(super) fn open_client(&self, peer: Peer, continued: bool, offset: u64) -> Rc<Client> {
+        let cached = self.client.borrow_mut().take().filter(|_| continued);
+        let client = match cached {
+            Some(client) => {
+                client.relink(peer);
+                self.clients.link(&client);
+                client
+            }
+            None => self.clients.register_master(peer),
+        };
+        *self.client.borrow_mut() = Some(Rc::clone(&client));
+        let read = self.read.load(Ordering::Relaxed);
+        self.read_base.set(Some(offset.wrapping_sub(read)));
+        client
+    }
+
+    /// Unlist the link's client, as the link closes, keeping it for the
+    /// next link to take up, as Redis' `replicationCacheMaster`, which
+    /// drops its query buffer and transaction.
+    pub(super) fn close_client(&self) {
+        self.read_base.set(None);
+        if let Some(client) = &*self.client.borrow() {
+            self.clients.remove(client.id);
+            client.end_batch();
+            client.set_multi(None);
+            client.set_blocked(None);
+        }
+    }
+
+    /// The offset of the leader's stream read so far, while the synced
+    /// link is open, as Redis' master client's `read_reploff`.
+    #[must_use]
+    pub fn read_offset(&self) -> Option<u64> {
+        let base = self.read_base.get()?;
+        Some(base.wrapping_add(self.read.load(Ordering::Relaxed)))
+    }
 }
 
 /// Where a replica's link to its leader is, as Redis' `repl_state` shows
@@ -145,6 +211,9 @@ impl Role {
         };
         following.task.abort();
         following.link.up.set(false);
+        // Gone at once, as Redis frees its master client, though the
+        // follower task is dropped only once it runs again.
+        following.link.close_client();
         true
     }
 }
@@ -158,7 +227,7 @@ impl Role {
 pub fn start_following(config: &Config) -> Result<()> {
     if let Some(replicaof) = config.replicaof.as_deref() {
         let (host, port) = parse_replicaof(replicaof)?;
-        follow(config, host, port);
+        follow(config, host, port, None);
     }
     Ok(())
 }
@@ -180,6 +249,7 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     {
         return false;
     }
+    let old_link = role.link();
     if !role.stop_following() {
         // As Redis' `replicationCacheMasterUsingMyself`: a new leader that
         // was this server's replica may continue its stream. Not while the
@@ -188,6 +258,9 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
         let replid = (!role.aof_stale.get()).then(|| config.replication.replid());
         role.set_psync_replid(replid);
     }
+    // As Redis keeps its cached master as it moves to another leader, for
+    // the link to the new one to take up if it continues the stream.
+    let cached = old_link.and_then(|link| link.client.borrow_mut().take());
     for client in config.clients.all() {
         client.unblock(Unblock::RoleChange);
     }
@@ -198,7 +271,7 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
     for store in config.dbs.iter() {
         store.end_returns();
     }
-    follow(config, host.to_owned(), port);
+    follow(config, host.to_owned(), port, cached);
     true
 }
 
@@ -255,13 +328,14 @@ pub(super) fn restart_stale_aof(config: &Config) {
     }
 }
 
-/// Start the follower task for the leader at `host` and `port`.
-fn follow(config: &Config, host: String, port: u16) {
+/// Start the follower task for the leader at `host` and `port`, whose
+/// link may take up `cached`, the client the last leader's ran as.
+fn follow(config: &Config, host: String, port: u16, cached: Option<Rc<Client>>) {
     config.replication.become_replica();
     // Expired keys stay until the leader's `DEL`, as in Redis. Set before
     // any client runs again, rather than once the task starts.
     config.clients.set_role_expiry(false, &config.dbs);
-    let link = Rc::new(LeaderLink::default());
+    let link = Rc::new(LeaderLink::new(&config.clients, cached));
     let follower = Follower::new(config, (host.clone(), port), Rc::clone(&link));
     let task = tokio::task::spawn_local(follower.run()).abort_handle();
     *config.role.following.borrow_mut() = Some(Following {

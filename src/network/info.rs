@@ -16,6 +16,7 @@ use super::{
     clients::{flag, Blocked, ClientType, REDIS_VERSION},
     io_threads::clock,
     maxmemory, memory, rewrite,
+    role::LinkState,
 };
 use crate::config::Config;
 
@@ -288,6 +289,23 @@ fn replication(config: &Config, info: &mut Info) {
             info.field("master_link_status", "down");
             info.field("master_last_io_seconds_ago", -1);
         }
+        info.field(
+            "master_sync_in_progress",
+            u8::from(link.state.get() == LinkState::Sync),
+        );
+        // As Redis' master client's `read_reploff` and `reploff`: the
+        // offsets read and applied while the synced link is open, both the
+        // applied one while the next link may continue from it, as Redis'
+        // cached master's, and 1 otherwise. The applied offset stays before
+        // a block until its `EXEC`, and before a request a pause holds.
+        let applied = u64::try_from(hub.offset()).unwrap_or(u64::MAX);
+        let (read, applied) = match link.read_offset() {
+            Some(read) => (read, applied),
+            None if role.psync_replid().is_some() => (applied, applied),
+            None => (1, 1),
+        };
+        info.field("slave_read_repl_offset", read);
+        info.field("slave_repl_offset", applied);
     }
     info.field("connected_slaves", hub.num_replicas());
     info.field("master_failover_state", role.failover.state());
