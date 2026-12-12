@@ -294,8 +294,8 @@ async fn load_aof(config: &Config) -> Result<()> {
         tokio::task::yield_now().await;
         // Each followed by `key-load-delay`, as in Redis.
         for command in commands {
-            let failed = replayer.replay(std::slice::from_ref(command))?;
-            config.commandstats.add_unexpected_errors(failed);
+            let outcome = replayer.replay(std::slice::from_ref(command))?;
+            config.commandstats.loaded(&outcome);
             key_load_delay(config.live.key_load_delay());
         }
         loaded += len(commands);

@@ -31,11 +31,12 @@ pub(super) enum Section {
     Replication,
     Cpu,
     Commandstats,
+    Errorstats,
     Keyspace,
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    const ALL: [Section; 10] = [
         Section::Server,
         Section::Clients,
         Section::Memory,
@@ -44,6 +45,7 @@ impl Section {
         Section::Replication,
         Section::Cpu,
         Section::Commandstats,
+        Section::Errorstats,
         Section::Keyspace,
     ];
 
@@ -58,6 +60,7 @@ impl Section {
             Section::Replication => "replication",
             Section::Cpu => "cpu",
             Section::Commandstats => "commandstats",
+            Section::Errorstats => "errorstats",
             Section::Keyspace => "keyspace",
         }
     }
@@ -73,6 +76,7 @@ impl Section {
             Section::Replication => "Replication",
             Section::Cpu => "CPU",
             Section::Commandstats => "Commandstats",
+            Section::Errorstats => "Errorstats",
             Section::Keyspace => "Keyspace",
         }
     }
@@ -180,6 +184,7 @@ pub(super) fn write_section(config: &Config, section: Section, info: &mut Info) 
         Section::Replication => replication(config, info),
         Section::Cpu => cpu(info),
         Section::Commandstats => config.commandstats.info(info),
+        Section::Errorstats => config.commandstats.errors_info(info),
         Section::Keyspace => keyspace(config, info),
     }
 }
@@ -309,6 +314,7 @@ fn stats(config: &Config, info: &mut Info) {
         "unexpected_error_replies",
         config.commandstats.unexpected_errors(),
     );
+    info.field("total_error_replies", config.commandstats.total_errors());
     for (name, count) in config.acl.info_fields() {
         info.field(name, count);
     }

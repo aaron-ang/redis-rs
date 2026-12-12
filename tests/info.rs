@@ -6,7 +6,7 @@ mod common;
 use common::{bulk, int, ok, Client, Value};
 
 /// The sections this server gives, in the order Redis gives them.
-const ALL: [&str; 9] = [
+const ALL: [&str; 10] = [
     "Server",
     "Clients",
     "Memory",
@@ -15,6 +15,7 @@ const ALL: [&str; 9] = [
     "Replication",
     "CPU",
     "Commandstats",
+    "Errorstats",
     "Keyspace",
 ];
 

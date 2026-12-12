@@ -229,13 +229,16 @@ impl Server {
 
     /// Run a command `EXEC` queued, counting it as it ends. Return its
     /// reply, none if `CLIENT REPLY` drops it, and whether it appended to
-    /// the AOF.
+    /// the AOF. A refusal of the last command counts against the `EXEC`
+    /// (see `late_error`), as no `call()` of a later command counts it.
     async fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
         self.log.logged = false;
         let command = extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let subscribed_before = self.subscriber.is_some();
         let reply = Box::pin(self.execute(command, cmd)).await;
+        // Each command runs or is refused with an error.
+        self.late_error.set(self.ran == 0 && reply.is_error());
         self.client.count_commands(std::mem::take(&mut self.ran));
         // So the commands after it in `EXEC` see the subscriptions it
         // changed, as Redis' do.

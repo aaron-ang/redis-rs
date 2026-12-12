@@ -162,6 +162,37 @@ impl Response {
         }
     }
 
+    /// The errors this reply holds, as Redis replies each with
+    /// `addReplyError`, but those of the commands an `EXEC` ran, which
+    /// were counted as each ended.
+    fn errors(&self) -> Vec<&str> {
+        match self {
+            Response::Value(Value::Error(message)) => vec![message],
+            Response::Static(bytes) if bytes.starts_with(b"-") => {
+                let message = bytes[1..].strip_suffix(b"\r\n").unwrap_or(&bytes[1..]);
+                vec![std::str::from_utf8(message).unwrap_or("ERR")]
+            }
+            Response::Many(values) => values
+                .iter()
+                .filter_map(|value| match value {
+                    Value::Error(message) => Some(message.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            Response::Messages(_, reply)
+            | Response::Then(reply, _)
+            | Response::Logged(reply)
+            | Response::Pushed(reply)
+            | Response::In(_, reply) => reply.errors(),
+            Response::Value(_)
+            | Response::Static(_)
+            | Response::Bulk(_)
+            | Response::Array(_)
+            | Response::Unframed(_)
+            | Response::Replicate(_) => Vec::new(),
+        }
+    }
+
     /// The length of the reply encoded in `proto`, which counts toward a
     /// subscriber's output limit.
     fn encoded_len(&self, proto: Proto) -> usize {
@@ -299,6 +330,12 @@ pub struct Server {
     /// The running command passed the checks that would refuse it, as
     /// Redis' `processCommand` does before `call`: `HOTKEYS` counts it.
     dispatched: bool,
+    /// An error was replied after the last command the running one ran,
+    /// which Redis' `call()` counts against the running one as failed: a
+    /// refusal, inside an `EXEC`, of a queued command after the last one
+    /// it ran, or a failure after the last block that `DEBUG LOADAOF`
+    /// loaded ran.
+    late_error: Cell<bool>,
 }
 
 /// The output waiting for a client, as a subscriber or as a monitor: one
@@ -728,6 +765,7 @@ impl Server {
             output: None,
             replica_addr: (None, 0),
             dispatched: false,
+            late_error: Cell::new(false),
         }
     }
 
@@ -736,7 +774,9 @@ impl Server {
     async fn report_read_error(&mut self, e: &anyhow::Error) {
         eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
-            let reply = Value::Error(format!("ERR {parse_error}"));
+            let error = format!("ERR {parse_error}");
+            self.config.commandstats.error_replied(&error);
+            let reply = Value::Error(error);
             self.client
                 .replied(encoded_len(&reply, self.client.proto()));
             if let Some(output) = self.output.as_ref() {
@@ -981,7 +1021,7 @@ impl Server {
                             let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
                         }
                         if let Some(error) = self.sync_refusal(&psync) {
-                            self.hold(known, Value::Error(error).into());
+                            self.refuse_sync(known, error);
                             continue;
                         }
                         self.client.set_flag(flag::REPLICA, true);
@@ -1116,7 +1156,9 @@ impl Server {
     /// command since the last, and a batch that appended nothing does no
     /// AOF I/O. With `appendfsync always`, a failed flush turns the reply
     /// of each command that appended into the error, unless what it
-    /// appended was written before, by another flush or a retry.
+    /// appended was written before, by another flush or a retry. That
+    /// error is not counted in `errorstats` or as a failed call: Redis
+    /// exits instead.
     fn release_replies(&mut self, out: &mut Reply) {
         // Paid once: after an error reply, later batches do not retry it.
         let owed = std::mem::take(&mut self.log.aof_owed);
@@ -1151,6 +1193,8 @@ impl Server {
         let accepted = Rc::clone(&self.accepted);
         // Whether it ran, as `tot-cmds` counts it.
         let ran_before = self.ran;
+        // As Redis' `call()` starts counting errors anew.
+        self.late_error.set(false);
         let mut timing = None;
         // Invalidations for this client that go before its reply.
         let mut before = Vec::new();
@@ -1210,12 +1254,21 @@ impl Server {
             },
             Err(e) => Err(self.reject(None, e)),
         };
+        self.refuse_on_wake(known, args, &response, ran_before);
         let ran = self.ran > ran_before;
+        // The error `DEBUG ERROR` replies is none, as Redis sends it raw.
+        let raw_error = ran
+            && known == Some(Command::Debug)
+            && args.len() == 2
+            && args
+                .first()
+                .is_some_and(|arg| arg.eq_ignore_ascii_case(b"error"));
         // The command's own time, as Redis' `c->duration`, without serving
         // the clients it unblocked or propagating it below.
         let busy = timing.as_ref().map_or(Duration::ZERO, |timing| timing.busy);
         if let (true, Some(command), Some(timing)) = (ran, known, timing) {
-            let failed = response.as_ref().map_or(true, Response::is_error);
+            let late = self.late_error.take();
+            let failed = (response.as_ref().map_or(true, Response::is_error) && !raw_error) || late;
             self.record_call(command, request, &timing, failed);
         }
         // As in Redis, blocked clients are served once the command, or the
@@ -1241,10 +1294,43 @@ impl Server {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
         });
+        // Even if `CLIENT REPLY` drops it, as Redis counts it.
+        for error in response.errors().into_iter().filter(|_| !raw_error) {
+            self.config.commandstats.error_replied(error);
+        }
         if let Some(measure) = measure {
             self.end_hotkeys(&measure, request, &response, busy);
         }
         self.after_invalidations(before, response)
+    }
+
+    /// As Redis runs a command that a write woke again, and so refuses one
+    /// woken on a replica that has turned read only since it blocked: not
+    /// run, but refused, given `response` and what `self.ran` was as the
+    /// command started.
+    fn refuse_on_wake(
+        &mut self,
+        known: Option<Command>,
+        args: &[Bytes],
+        response: &Result<Response>,
+        ran_before: usize,
+    ) {
+        let Some(command) = known.filter(|command| command.may_block()) else {
+            return;
+        };
+        let read_only = matches!(
+            response,
+            Err(e) if matches!(e.downcast_ref(), Some(RedisError::ReadOnlyReplica))
+        );
+        if read_only && self.ran > ran_before {
+            self.ran = ran_before;
+            // Nor measured, as a refused command is not.
+            self.dispatched = false;
+            let spec = running_spec(command, args);
+            if spec.is_implemented() {
+                self.config.commandstats.rejected(spec.name);
+            }
+        }
     }
 
     /// `response`, after `before`, the invalidations of keys its command
@@ -1532,7 +1618,7 @@ impl Server {
 
     /// Run the command in its family's module, as Redis groups it. A
     /// new command is added there, and to the generated table. A new Redis
-    /// group adds its module, an arm here and in `apply_write`, and its enum
+    /// group adds its module, an arm here and in `replay_write`, and its enum
     /// to the `commands` exports and their family test.
     async fn dispatch(&mut self, call: &mut Call<'_>) -> Result<Response> {
         match call.command.family() {
@@ -2080,22 +2166,22 @@ pub(crate) trait StoreCommands {
     }
 
     /// Apply a write command from the AOF, without replying, returning
-    /// whether it succeeded. A command that fails is logged and skipped,
-    /// as Redis ignores the error reply, so one bad command does not stop
-    /// the load.
-    fn dispatch_write(&self, command: Command, args: &[Bytes]) -> bool {
-        if let Err(e) = self.apply_write(command, args) {
-            eprintln!("Skipped {command}: {e}");
-            return false;
+    /// the error it replied, if any. A command that fails is logged and
+    /// skipped, as Redis ignores the error reply, so one bad command does
+    /// not stop the load. One that is not a write changes nothing, so is
+    /// skipped too, without an error.
+    fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Option<String> {
+        match self.replay_write(command, args) {
+            Ok(true) => None,
+            Ok(false) => {
+                eprintln!("Skipped {command}: not a write command");
+                None
+            }
+            Err(e) => {
+                eprintln!("Skipped {command}: {e}");
+                Some(e.to_string())
+            }
         }
-        true
-    }
-
-    fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
-        if !self.replay_write(command, args)? {
-            bail!("not a write command: {command}");
-        }
-        Ok(())
     }
 
     /// Apply a write command without replying, returning whether it is

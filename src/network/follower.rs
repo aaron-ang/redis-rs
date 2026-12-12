@@ -50,6 +50,10 @@ const RECONNECT_DELAY: time::Duration = time::Duration::from_secs(1);
 /// it cannot write them to disk says so, as Redis' `processCommand`.
 const DISK_ERROR_LOG_INTERVAL: time::Duration = time::Duration::from_secs(10);
 
+/// The error a block gets that a command failed to queue in, as Redis'
+/// `EXEC` replies to its master client: counted under its code.
+const EXECABORT: &str = "EXECABORT Transaction discarded because of previous errors.";
+
 thread_local! {
     /// When the replica last said it applies a write it cannot write to
     /// disk (see `Follower::check_disk`): for the server, whose commands
@@ -451,10 +455,10 @@ impl Follower {
         let rejected = command
             .as_ref()
             .ok()
-            .and_then(|command| self.refusal(*command, request));
-        if let Some(reason) = rejected {
+            .and_then(|&command| Some((command, self.refusal(command, request)?)));
+        if let Some((command, reason)) = rejected {
             eprintln!("Refused {name} from the leader: {reason}");
-            self.refused(command.as_ref().ok().copied(), request);
+            self.refused(command, request, reason);
             return Ok(());
         }
         let mut woke = false;
@@ -471,11 +475,11 @@ impl Follower {
                 // Not timing the send: Redis' only queues the ACK.
                 let started = Instant::now();
                 self.count_commands(1);
-                self.count_call(Command::ReplConf, request, started, false);
+                self.count_call(Command::ReplConf, request, started, None);
             }
             (Ok(Command::Multi), None) => {
                 self.transaction = Some(Transaction::default());
-                runs = Some((Command::Multi, Instant::now(), false));
+                runs = Some((Command::Multi, Instant::now(), None));
             }
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
@@ -495,8 +499,9 @@ impl Follower {
                 let open = self.hub.offset();
                 self.ran(command, request);
                 // A block a command failed to queue in gets `EXECABORT`.
-                let failed = command == Command::Exec && transaction.aborted;
-                self.count_call(command, request, started, failed);
+                let aborted = command == Command::Exec && transaction.aborted;
+                let error = aborted.then_some(EXECABORT);
+                self.count_call(command, request, started, error);
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
                 self.serve_woken_readers(woke).await;
@@ -515,11 +520,17 @@ impl Follower {
             // Errors that Redis replies to without marking the block.
             (Ok(command @ (Command::Multi | Command::Watch)), Some(_)) => {
                 eprintln!("{name} from the leader inside MULTI: ignored");
-                runs = Some((command, Instant::now(), true));
+                let error = if command == Command::Multi {
+                    "ERR MULTI calls can not be nested"
+                } else {
+                    "ERR WATCH inside MULTI is not allowed"
+                };
+                runs = Some((command, Instant::now(), Some(error.to_owned())));
             }
             (Ok(command @ (Command::Exec | Command::Discard)), None) => {
                 eprintln!("{command} from the leader without MULTI: ignored");
-                runs = Some((command, Instant::now(), true));
+                let error = format!("ERR {command} without MULTI");
+                runs = Some((command, Instant::now(), Some(error)));
             }
             (Ok(_), Some(transaction)) => {
                 if !transaction.aborted {
@@ -535,19 +546,21 @@ impl Follower {
                 }
                 self.serve_blocked_lists();
                 woke = self.dbs.end_leader_command();
-                runs = Some((command, started, result.is_err()));
+                runs = Some((command, started, result.err().map(|e| e.to_string())));
             }
             (Err(_), transaction) => {
                 eprintln!("Unknown command {name} from the leader");
-                self.config.commandstats.unexpected_error();
+                self.config
+                    .commandstats
+                    .unexpected_error("ERR unknown command");
                 if let Some(transaction) = transaction {
                     transaction.aborted = true;
                 }
             }
         }
-        if let Some((command, started, failed)) = runs {
+        if let Some((command, started, error)) = runs {
             self.ran(command, request);
-            self.count_call(command, request, started, failed);
+            self.count_call(command, request, started, error.as_deref());
         }
         // Without yielding since the command was applied, so a snapshot
         // taken for a replica of this one holds exactly the stream up to the
@@ -558,21 +571,25 @@ impl Follower {
     }
 
     /// Pass on `request`, a `command` from the leader refused before it
-    /// ran, or an unknown one, which an open block fails with, as Redis'
-    /// `rejectCommand` does with its master client's.
-    fn refused(&mut self, command: Option<Command>, request: &Request) {
-        if let Some(command) = command {
-            self.count_rejected(command, request);
-        }
-        self.config.commandstats.unexpected_error();
+    /// ran with Redis' error `reason`, which an open block fails with, as
+    /// Redis' `rejectCommand` does with its master client's.
+    fn refused(&mut self, command: Command, request: &Request, reason: &str) {
+        self.count_rejected(command, request);
+        // As Redis' `rejectCommand` replies, with `EXECABORT` for `EXEC`.
+        let error = if command == Command::Exec {
+            EXECABORT
+        } else {
+            reason
+        };
+        self.config.commandstats.unexpected_error(error);
         // As Redis' `execCommandAbort` shows it.
-        if command == Some(Command::Exec) {
+        if command == Command::Exec {
             self.feed_monitors(Command::Exec, request);
         }
         // Not counted as run, as Redis' `call` does not run it.
         match (command, &mut self.transaction) {
             // As Redis' `execCommandAbort`: the block ends, unapplied.
-            (Some(Command::Exec), Some(_)) => {
+            (Command::Exec, Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
                 transaction.bytes.extend_from_slice(request.raw());
                 self.hub.publish(&transaction.bytes);
@@ -590,12 +607,12 @@ impl Follower {
     /// arguments is neither applied nor logged. Inside a block, `PSYNC` is
     /// refused too, as Redis refuses its `no-multi` commands. Redis queues
     /// a master's `SUBSCRIBE`. The reason is a fixed one, since the check's
-    /// error may quote an argument.
+    /// error may quote an argument, but under the code of Redis' error.
     fn refusal(&self, command: Command, request: &Request) -> Option<&'static str> {
         if check_arity(command, request.args()).is_err() {
-            Some("wrong number of arguments or unknown subcommand")
+            Some("ERR wrong number of arguments or unknown subcommand")
         } else if command == Command::PSync && self.transaction.is_some() {
-            Some("not allowed inside a transaction")
+            Some("ERR Command not allowed inside a transaction")
         } else {
             None
         }
@@ -801,7 +818,7 @@ impl Follower {
                 if command == Command::ReplConf {
                     // Counted as run here, as Redis runs it inside `EXEC`.
                     self.ran(command, request);
-                    self.count_call(command, request, started, false);
+                    self.count_call(command, request, started, None);
                     getacks += 1;
                     continue;
                 }
@@ -811,7 +828,8 @@ impl Follower {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
                 self.ran(command, request);
-                self.count_call(command, request, started, result.is_err());
+                let error = result.err().map(|e| e.to_string());
+                self.count_call(command, request, started, error.as_deref());
             }
         }
         if let (Some(block), Some(aof)) = (self.exec_log.take(), self.aof()) {
@@ -861,16 +879,22 @@ impl Follower {
 
     /// Count `request`, a `command` from the leader that ran from
     /// `started`, in its `commandstats`, as Redis' `call` does for its
-    /// master client. A failure is an error replied to the leader, which
+    /// master client. A failure is an `error` replied to the leader, which
     /// Redis counts as unexpected.
-    fn count_call(&self, command: Command, request: &Request, started: Instant, failed: bool) {
+    fn count_call(
+        &self,
+        command: Command,
+        request: &Request,
+        started: Instant,
+        error: Option<&str>,
+    ) {
         let spec = server::running_spec(command, request.args());
         let stats = &self.config.commandstats;
         if spec.is_implemented() {
-            stats.called(spec.name, started.elapsed(), failed);
+            stats.called(spec.name, started.elapsed(), error.is_some());
         }
-        if failed {
-            stats.unexpected_error();
+        if let Some(error) = error {
+            stats.unexpected_error(error);
         }
     }
 
