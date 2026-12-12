@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, proxy, simple, Client, Value};
-use redis_rs::{AofSink, AofWriter, AppendFsync, ReplicationHub};
+use redis_rs::{AofSink, AofWriter, AppendFsync, ProtectedAction, ReplicationHub};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
@@ -2388,16 +2388,19 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut sub, "foo").await, bulk("bar"));
 
-    // The GETACK shows that the replica has read the start of the block.
-    // It answers at once, with the offset before the block, which the
-    // write ahead of it makes one no earlier ACK carries. Leaders send
-    // none inside a block: here it serves only as a sync point.
+    // The `WATCH`, refused inside a block without failing it, shows on a
+    // monitor that the replica has read the start of the block. The ACK
+    // with the offset before the block, which the write ahead of it makes
+    // no earlier one carries, comes each second.
+    let mut monitor = Client::connect(replica_port).await;
+    assert_eq!(monitor.call(&["MONITOR"]).await, ok());
     let mut start = encode(&["SET", "marker", "1"]);
     let open = (before + start.len()).to_string();
     start.extend(encode(&["MULTI"]));
     start.extend(encode(&["SET", "t1", "x"]));
-    start.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    start.extend(encode(&["WATCH", "t1"]));
     conn.raw_write(&start).await;
+    monitor.read_until(b"\"WATCH\" \"t1\"").await;
     conn.read_until(&common::ack(&open)).await;
     assert_eq!(replica.call(&["TYPE", "t1"]).await, simple("none"));
     assert_eq!(info_field(&mut replica, "master_repl_offset").await, open);
@@ -2458,6 +2461,161 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     replica.finish().await;
     sub.finish().await;
     late.finish().await;
+}
+
+/// A `GETACK` inside a block from the leader is queued, as Redis queues
+/// it, and answered when `EXEC` runs the block, with the offset before the
+/// `MULTI`, where Redis' master client's applied offset stays until the
+/// block ends. A block that ends in `DISCARD`, or that `EXEC` discards
+/// because a command failed to queue, never answers it, as Redis never
+/// runs it.
+#[tokio::test]
+async fn a_replica_answers_a_getack_inside_a_block_only_if_the_block_runs() {
+    // Many, so the ACKs sent each second cannot make up the count.
+    const GETACKS: usize = 100;
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut conn = full_resync(&leader, &[]).await;
+    let getack = encode(&["REPLCONF", "GETACK", "*"]);
+
+    let mut stream = Vec::new();
+    let mut before_block = Vec::new();
+    for (marker, failing, end) in [
+        ("exec", None, "EXEC"),
+        ("discard", None, "DISCARD"),
+        ("aborted", Some("NOSUCHCOMMAND"), "EXEC"),
+    ] {
+        // A write ahead of each block gives it an offset of its own.
+        stream.extend(encode(&["SET", marker, "1"]));
+        before_block.push(100 + getack.len() + stream.len());
+        stream.extend(encode(&["MULTI"]));
+        stream.extend(failing.map_or_default(|name| encode(&[name])));
+        stream.extend(getack.repeat(GETACKS));
+        stream.extend(encode(&[end]));
+    }
+    stream.extend(encode(&["SET", "after", "1"]));
+    let end = 100 + getack.len() + stream.len();
+    stream.extend(&getack);
+    conn.raw_write(&stream).await;
+    let acks = conn.read_until(&common::ack(&end.to_string())).await;
+
+    let count = |offset: usize| {
+        let needle = common::ack(&offset.to_string());
+        acks.windows(needle.len()).filter(|w| *w == needle).count()
+    };
+    let [exec, discard, aborted] = before_block[..] else {
+        unreachable!("three blocks")
+    };
+    assert!(count(exec) >= GETACKS, "{} ACKs at EXEC", count(exec));
+    assert!(
+        count(discard) < GETACKS,
+        "{} ACKs at DISCARD",
+        count(discard)
+    );
+    assert!(
+        count(aborted) < GETACKS,
+        "{} ACKs at an aborted EXEC",
+        count(aborted)
+    );
+}
+
+/// With `appendfsync always`, a `GETACK` inside a block acknowledges, as
+/// fsynced too, no further than the block's `MULTI`, as Redis' fsynced
+/// offset moves past the block only after its `EXEC`. The block is still
+/// fsynced: the next ACK covers it.
+#[tokio::test]
+async fn a_getack_inside_a_block_acknowledges_the_fsync_of_the_block_after_it() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let replica_port = common::start_server_with_aof_dir(
+        Some(leader.local_addr().unwrap().port()),
+        dir.path().to_owned(),
+        AppendFsync::Always,
+    );
+    let mut conn = full_resync(&leader, &[]).await;
+    let mut replica = Client::connect(replica_port).await;
+    // Until the AOF restart of the full resync ends, nothing counts as
+    // fsynced.
+    wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
+
+    let getack = encode(&["REPLCONF", "GETACK", "*"]);
+    let open = 100 + getack.len();
+    let mut stream = encode(&["MULTI"]);
+    stream.extend(encode(&["SET", "t", "1"]));
+    stream.extend(&getack);
+    stream.extend(encode(&["EXEC"]));
+    let end = open + stream.len();
+    stream.extend(&getack);
+    conn.raw_write(&stream).await;
+    let fack = |offset: usize| {
+        let offset = offset.to_string();
+        let mut frame = common::ack(&offset);
+        frame.extend(&encode(&["FACK", &offset])[4..]);
+        frame
+    };
+    // The ACKs sent each second may carry the first before the block is
+    // even read: only the second shows the block fsynced.
+    conn.read_until(&fack(open)).await;
+    conn.read_until(&fack(end)).await;
+}
+
+/// After a stall longer than the replication timeout, a replica reads what
+/// its leader sent meanwhile before it checks the timeout, as a Redis
+/// replica's event loop reads before its cron checks it, so it keeps a
+/// leader that pinged through the stall. The ACK due by then goes out
+/// first, and its send does not end the link either.
+#[tokio::test]
+async fn a_replica_keeps_a_leader_that_pinged_through_a_stall() {
+    // Each stall leaves two or three ACKs due, and each of those ended
+    // the link half the time when the timeout won.
+    const STALLS: usize = 4;
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server_with_config(|config| {
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut replica = Client::connect(replica_port).await;
+    let leader_port = leader.local_addr().unwrap().port().to_string();
+    assert_eq!(
+        replica
+            .call(&["REPLICAOF", "127.0.0.1", &leader_port])
+            .await,
+        ok()
+    );
+    let mut conn = full_resync(&leader, &[]).await;
+    // The leader pings throughout, on a task of its own, so the link only
+    // goes silent while the replica stalls.
+    let stop = Arc::new(Notify::new());
+    let pinger = tokio::spawn({
+        let stop = Arc::clone(&stop);
+        async move {
+            let ping = encode(&["PING"]);
+            let mut offset = 100 + encode(&["REPLCONF", "GETACK", "*"]).len();
+            let mut ticks = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    () = stop.notified() => return (conn, offset),
+                    _ = ticks.tick() => {
+                        conn.raw_write(&ping).await;
+                        offset += ping.len();
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(
+        replica.call(&["CONFIG", "SET", "repl-timeout", "1"]).await,
+        ok()
+    );
+    for _ in 0..STALLS {
+        // The whole server stops, its link to the leader too.
+        assert_eq!(replica.call(&["DEBUG", "SLEEP", "2.5"]).await, ok());
+        assert_eq!(link_status(&mut replica).await, "master_link_status:up");
+    }
+    stop.notify_one();
+    let (mut conn, offset) = pinger.await.unwrap();
+    // Only a link still up acknowledges every ping.
+    conn.raw_write(&encode(&["REPLCONF", "GETACK", "*"])).await;
+    conn.read_until(&common::ack(&offset.to_string())).await;
 }
 
 /// A list keeps its quicklist nodes through the snapshot of a full resync,
