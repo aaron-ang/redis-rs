@@ -707,10 +707,21 @@ const VALUES: &[&str] = &[
     "9223372036854775807",
     "-9223372036854775808",
 ];
-const MEMBERS: &[&str] = &["a", "b", "c", "d", "e"];
+/// The last member is longer than a listpack holds, so a sorted set with
+/// it is a B+ tree in Redis.
+const MEMBERS: &[&str] = &[
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+];
 const SCORES: &[&str] = &["0", "1", "2", "-1", "1.5", "10", "+inf", "-inf", "abc"];
-const SCORE_BOUNDS: &[&str] = &["-inf", "+inf", "0", "1", "(1", "2", "(2", "1.5", "x"];
-const LEX_BOUNDS: &[&str] = &["-", "+", "[a", "(a", "[c", "(c", "[e", "a"];
+const SCORE_BOUNDS: &[&str] = &[
+    "-inf", "+inf", "0", "1", "(1", "2", "(2", "1.5", "x", "(-inf", "", "1e999", " 1", "nan",
+];
+const LEX_BOUNDS: &[&str] = &["-", "+", "[a", "(a", "[c", "(c", "[e", "a", "", "+x"];
 /// Integers include forms that Redis' parser refuses and Rust's
 /// `str::parse` may not: a sign, a leading zero, a space.
 const INDICES: &[&str] = &[
@@ -736,8 +747,6 @@ const DBS: &[&str] = &["0", "1", "2"];
 
 /// Whether to generate options that redis-rs does not implement yet:
 ///
-/// - `ZRANGE` with `BYSCORE`, `BYLEX` or `REV`, a syntax error, and so
-///   `LIMIT`, which needs one of the first two;
 /// - `ZRANK` with `WITHSCORE`, an arity error.
 fn known_gaps() -> bool {
     static GAPS: OnceLock<bool> = OnceLock::new();
@@ -1014,7 +1023,7 @@ fn zset_command(rng: &mut Rng) -> Vec<String> {
         3 => vec!["ZCARD".into(), k],
         4..=6 => {
             let mut c = vec!["ZRANGE".into(), k];
-            let by = if known_gaps() { rng.below(3) } else { 0 };
+            let by = rng.below(3);
             let (bounds, keyword) = match by {
                 0 => (INDICES, None),
                 1 => (SCORE_BOUNDS, Some("BYSCORE")),
@@ -1023,14 +1032,14 @@ fn zset_command(rng: &mut Rng) -> Vec<String> {
             c.push(rng.pick(bounds).into());
             c.push(rng.pick(bounds).into());
             c.extend(keyword.map(Into::into));
-            if known_gaps() && rng.chance(30) {
+            if rng.chance(30) {
                 c.push("REV".into());
             }
             if by > 0 && rng.chance(30) {
                 c.extend(args(&[
                     "LIMIT",
-                    rng.pick(&["0", "1"]),
-                    rng.pick(&["1", "2", "-1"]),
+                    rng.pick(&["0", "1", "-1", "5", "-9223372036854775808"]),
+                    rng.pick(&["1", "2", "-1", "0", "-9223372036854775808"]),
                 ]));
             }
             if rng.chance(30) {

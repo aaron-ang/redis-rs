@@ -25,6 +25,143 @@ struct Entry {
     member: Arc<str>,
 }
 
+impl Entry {
+    /// The member's bytes, as a range by member compares them.
+    fn lex(&self) -> &[u8] {
+        self.member.as_bytes()
+    }
+}
+
+/// Two members, or a member and a bound, compared as Redis' `sdscmp`:
+/// byte by byte as `memcmp`, then the shorter first. Every comparison of
+/// a range by member goes through here. The btree search also relies on
+/// `Entry`'s derived order ranking members the same way, so a change to
+/// one must change the other.
+fn lex_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.cmp(b)
+}
+
+/// A score interval, as Redis' `zslParseRange` reads one: each end is
+/// open when its bound was given after a `(`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreRange {
+    pub min: f64,
+    pub min_open: bool,
+    pub max: f64,
+    pub max_open: bool,
+}
+
+impl ScoreRange {
+    fn above_min(&self, score: f64) -> bool {
+        if self.min_open {
+            score > self.min
+        } else {
+            score >= self.min
+        }
+    }
+
+    fn below_max(&self, score: f64) -> bool {
+        if self.max_open {
+            score < self.max
+        } else {
+            score <= self.max
+        }
+    }
+}
+
+/// One end of a lexicographic interval, as Redis' `zslParseLexRangeItem`
+/// reads it: `-` and `+`, which sort before and after every member, or a
+/// member after `[` (closed) or `(` (open).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LexBound {
+    Min,
+    Max,
+    Closed(Vec<u8>),
+    Open(Vec<u8>),
+}
+
+impl LexBound {
+    /// Whether the bound excludes the value it names, as Redis' `minex` or
+    /// `maxex`, which `-` and `+` set.
+    fn open(&self) -> bool {
+        !matches!(self, LexBound::Closed(_))
+    }
+
+    /// `value` compared with the bound, as Redis' `sdscmplex`.
+    fn cmp_value(&self, value: &[u8]) -> std::cmp::Ordering {
+        match self {
+            LexBound::Min => std::cmp::Ordering::Greater,
+            LexBound::Max => std::cmp::Ordering::Less,
+            LexBound::Closed(bound) | LexBound::Open(bound) => lex_cmp(value, bound),
+        }
+    }
+}
+
+/// A lexicographic interval for `ZRANGE ... BYLEX`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LexRange {
+    pub min: LexBound,
+    pub max: LexBound,
+}
+
+impl LexRange {
+    fn above_min(&self, value: &[u8]) -> bool {
+        let cmp = self.min.cmp_value(value);
+        if self.min.open() {
+            cmp.is_gt()
+        } else {
+            cmp.is_ge()
+        }
+    }
+
+    fn below_max(&self, value: &[u8]) -> bool {
+        let cmp = self.max.cmp_value(value);
+        if self.max.open() {
+            cmp.is_lt()
+        } else {
+            cmp.is_le()
+        }
+    }
+
+    /// Whether no member can fall between the bounds, as the test at the
+    /// top of Redis' `zzlIsInLexRange`.
+    fn always_empty(&self) -> bool {
+        use std::cmp::Ordering;
+        let cmp = match (&self.min, &self.max) {
+            (LexBound::Min, LexBound::Min) | (LexBound::Max, LexBound::Max) => Ordering::Equal,
+            (LexBound::Min, _) | (_, LexBound::Max) => Ordering::Less,
+            (LexBound::Max, _) | (_, LexBound::Min) => Ordering::Greater,
+            (
+                LexBound::Closed(min) | LexBound::Open(min),
+                LexBound::Closed(max) | LexBound::Open(max),
+            ) => lex_cmp(min, max),
+        };
+        cmp.is_gt() || (cmp.is_eq() && (self.min.open() || self.max.open()))
+    }
+}
+
+/// What `ZRANGE` selects: members by rank, by score, or by member.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeBy {
+    /// From index `start` to `stop` inclusive; negative ones count from
+    /// the end. As in Redis, a start before the first member is clamped
+    /// to it, but a stop before it selects nothing.
+    Rank(i64, i64),
+    Score(ScoreRange),
+    Lex(LexRange),
+}
+
+/// A `ZRANGE` query: what to select, in which direction, and, for a range
+/// by score or member, how many members to skip and the most to return,
+/// where a negative `limit` sets none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeQuery {
+    pub by: RangeBy,
+    pub rev: bool,
+    pub offset: i64,
+    pub limit: i64,
+}
+
 /// Which members `ZADD` may touch: any, only new ones (NX), or only
 /// existing ones (XX).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,6 +235,21 @@ const BTREE_PAGES_MAX: usize = 4096;
 /// The bytes a B+ tree set's member costs beyond its length: its score,
 /// and its slots in the tree and in the member index.
 const BTREE_MEMBER_OVERHEAD: usize = 12;
+
+/// Which positions a `ZRANGE` query selects.
+enum Positions<'a> {
+    None,
+    /// `count` members from `start`, in order.
+    Forward(usize, usize),
+    /// `count` members from `first`, in reverse order.
+    Backward(usize, usize),
+    /// Members from `start`, towards the far bound of `range`, while they
+    /// are within it and the query's limit is not reached.
+    Walk {
+        start: usize,
+        range: &'a LexRange,
+    },
+}
 
 #[derive(Clone, Default)]
 pub struct SortedSetRecord {
@@ -247,42 +399,230 @@ impl SortedSetRecord {
         self.by_score.iter_from(0).map(|e| &*e.member)
     }
 
-    /// The members of `range_with_scores`, without their scores.
+    /// The members ranked `start` to `end`, without their scores.
     #[cfg(test)]
     pub fn range(&self, start: i64, end: i64) -> Vec<String> {
-        self.range_with_scores(start, end)
-            .into_iter()
-            .map(|(member, _)| member)
-            .collect()
+        self.query(&RangeQuery {
+            by: RangeBy::Rank(start, end),
+            rev: false,
+            offset: 0,
+            limit: -1,
+        })
+        .into_iter()
+        .map(|(member, _)| member)
+        .collect()
     }
 
-    /// The members from index `start` to `end` inclusive, with their
-    /// scores, where negative indices count from the end. As in Redis, a
-    /// start before the first member is clamped to it, but an end before
-    /// it selects nothing.
-    pub fn range_with_scores(&self, start: i64, end: i64) -> Vec<(String, f64)> {
+    /// The members `query` selects, with their scores, in the order Redis'
+    /// `zrangeGenericCommand` replies with them.
+    pub fn query(&self, query: &RangeQuery) -> Vec<(String, f64)> {
+        let len = self.by_score.len();
+        let positions = match &query.by {
+            RangeBy::Rank(start, stop) => self.rank_positions(*start, *stop, query.rev),
+            // A bad offset selects nothing, as Redis checks before it
+            // looks for the range.
+            _ if query.offset < 0 => Positions::None,
+            _ if usize::try_from(query.offset).is_ok_and(|offset| offset > 0 && offset >= len) => {
+                Positions::None
+            }
+            RangeBy::Score(range) => self.score_positions(range, query),
+            RangeBy::Lex(range) if self.btree => self.btree_lex_positions(range, query),
+            RangeBy::Lex(range) => self.listpack_lex_positions(range, query),
+        };
+        let take = |start: usize, count: usize| {
+            self.by_score
+                .iter_from(start)
+                .take(count)
+                .map(|e| (String::from(&*e.member), e.score.into_inner()))
+        };
+        match positions {
+            Positions::None => Vec::new(),
+            Positions::Forward(start, count) => take(start, count).collect(),
+            Positions::Backward(first, count) => {
+                let mut members: Vec<_> = take(first, count).collect();
+                members.reverse();
+                members
+            }
+            Positions::Walk { start, range } => {
+                let rev = query.rev;
+                let keep = |member: &[u8]| {
+                    if rev {
+                        range.above_min(member)
+                    } else {
+                        range.below_max(member)
+                    }
+                };
+                let mut members = Vec::new();
+                let mut limit = query.limit;
+                let mut at = Some(start);
+                while let Some(i) = at {
+                    if limit == 0 {
+                        break;
+                    }
+                    let Some(entry) = self.by_score.iter_from(i).next() else {
+                        break;
+                    };
+                    if !keep(entry.lex()) {
+                        break;
+                    }
+                    members.push((String::from(&*entry.member), entry.score.into_inner()));
+                    // A negative limit sets none, as Redis' count never
+                    // reaches zero from below.
+                    if limit > 0 {
+                        limit -= 1;
+                    }
+                    at = if rev { i.checked_sub(1) } else { Some(i + 1) };
+                }
+                members
+            }
+        }
+    }
+
+    /// The positions of members ranked `start` to `stop`, as Redis'
+    /// `genericZrangebyrankCommand` sanitises them; with `rev`, ranked from
+    /// the last member.
+    fn rank_positions(&self, start: i64, stop: i64, rev: bool) -> Positions<'static> {
         let len = i64::try_from(self.by_score.len()).unwrap_or(i64::MAX);
-        let from_end = |idx: i64| {
-            if idx < 0 {
-                idx.saturating_add(len)
-            } else {
-                idx
+        let start = if start < 0 { len + start } else { start }.max(0);
+        let stop = if stop < 0 { len + stop } else { stop };
+        if start > stop || start >= len {
+            return Positions::None;
+        }
+        let stop = stop.min(len - 1);
+        let count = usize::try_from(stop - start + 1).unwrap_or(0);
+        if rev {
+            Positions::Backward(usize::try_from(len - 1 - stop).unwrap_or(0), count)
+        } else {
+            Positions::Forward(usize::try_from(start).unwrap_or(0), count)
+        }
+    }
+
+    /// The positions of the members with scores in `range`, after the
+    /// offset, at most `limit` of them. The members are in score order, so
+    /// those in range lie between two lower bounds.
+    fn score_positions(&self, range: &ScoreRange, query: &RangeQuery) -> Positions<'static> {
+        let low = self
+            .by_score
+            .count_below(|e| !range.above_min(e.score.into_inner()));
+        let high = self
+            .by_score
+            .count_below(|e| range.below_max(e.score.into_inner()));
+        if low >= high {
+            return Positions::None;
+        }
+        let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
+        let wanted = usize::try_from(query.limit).unwrap_or(usize::MAX);
+        let count = (high - low).saturating_sub(offset).min(wanted);
+        if count == 0 {
+            return Positions::None;
+        }
+        if query.rev {
+            Positions::Backward(high - offset - count, count)
+        } else {
+            Positions::Forward(low + offset, count)
+        }
+    }
+
+    /// Where Redis' listpack walk for a range by member starts: the first
+    /// member not below the near bound, searched from that end, which must
+    /// also be within the far bound, as `zzlFirstInLexRange` and
+    /// `zzlLastInLexRange` find it. The members need not be in member
+    /// order, as when their scores differ, so the walk is followed as is.
+    fn listpack_lex_positions<'a>(&self, range: &'a LexRange, query: &RangeQuery) -> Positions<'a> {
+        let members: Vec<&[u8]> = self.by_score.iter_from(0).map(Entry::lex).collect();
+        let (Some(first), Some(last)) = (members.first(), members.last()) else {
+            return Positions::None;
+        };
+        if range.always_empty() || !range.above_min(last) || !range.below_max(first) {
+            return Positions::None;
+        }
+        let found = if query.rev {
+            members.iter().rposition(|m| range.below_max(m))
+        } else {
+            members.iter().position(|m| range.above_min(m))
+        };
+        let Some(found) = found else {
+            return Positions::None;
+        };
+        let inside = if query.rev {
+            range.above_min(members[found])
+        } else {
+            range.below_max(members[found])
+        };
+        if !inside {
+            return Positions::None;
+        }
+        self.walk_from(found, range, query)
+    }
+
+    /// Where Redis' B+ tree seek for a range by member starts: the near
+    /// bound, searched as a member with the first member's score, as
+    /// `zbtreeIteratorSeekLex` does.
+    fn btree_lex_positions<'a>(&self, range: &'a LexRange, query: &RangeQuery) -> Positions<'a> {
+        let len = self.by_score.len();
+        let Some(first) = self.by_score.iter_from(0).next() else {
+            return Positions::None;
+        };
+        let score = first.score;
+        let bound = if query.rev { &range.max } else { &range.min };
+        let found = match (bound, query.rev) {
+            (LexBound::Max, true) => len - 1,
+            (LexBound::Min, false) => 0,
+            (LexBound::Min, true) | (LexBound::Max, false) => return Positions::None,
+            (LexBound::Closed(member) | LexBound::Open(member), rev) => {
+                let at = self.by_score.count_below(|e| {
+                    e.score
+                        .cmp(&score)
+                        .then_with(|| lex_cmp(e.lex(), member))
+                        .is_lt()
+                });
+                let equal = self
+                    .by_score
+                    .iter_from(at)
+                    .next()
+                    .is_some_and(|e| lex_cmp(e.lex(), member).is_eq());
+                let open = bound.open();
+                if rev {
+                    if !equal || open {
+                        let Some(at) = at.checked_sub(1) else {
+                            return Positions::None;
+                        };
+                        at
+                    } else {
+                        at
+                    }
+                } else {
+                    let at = if equal && open { at + 1 } else { at };
+                    if at == len {
+                        return Positions::None;
+                    }
+                    at
+                }
             }
         };
-        let start = from_end(start).max(0);
-        let end = from_end(end).min(len - 1);
-        if start > end {
-            return Vec::new();
-        }
-        let (Ok(start), Ok(count)) = (usize::try_from(start), usize::try_from(end - start + 1))
-        else {
-            return Vec::new();
+        self.walk_from(found, range, query)
+    }
+
+    /// Skip `query.offset` members from `found`, then walk towards the far
+    /// bound, as Redis does once it has found where a range by member
+    /// starts.
+    fn walk_from<'a>(
+        &self,
+        found: usize,
+        range: &'a LexRange,
+        query: &RangeQuery,
+    ) -> Positions<'a> {
+        let len = self.by_score.len();
+        let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
+        let start = if query.rev {
+            found.checked_sub(offset)
+        } else {
+            found.checked_add(offset).filter(|&start| start < len)
         };
-        self.by_score
-            .iter_from(start)
-            .take(count)
-            .map(|e| (String::from(&*e.member), e.score.into_inner()))
-            .collect()
+        let Some(start) = start else {
+            return Positions::None;
+        };
+        Positions::Walk { start, range }
     }
 
     pub fn rank(&self, member: &str) -> Option<i64> {
@@ -378,16 +718,35 @@ impl Store {
         Ok(sorted_set.len())
     }
 
+    /// The members ranked `start` to `end`, with their scores.
+    ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<(String, f64)>> {
+        self.zrange_by(
+            key,
+            &RangeQuery {
+                by: RangeBy::Rank(start, end),
+                rev: false,
+                offset: 0,
+                limit: -1,
+            },
+        )
+    }
+
+    /// The members `query` selects from the set at `key`, with their
+    /// scores, as `ZRANGE` replies with them.
+    ///
+    /// # Errors
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn zrange_by(&self, key: &str, query: &RangeQuery) -> Result<Vec<(String, f64)>> {
         let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
             bail!(RedisError::WrongType);
         };
-        Ok(sorted_set.range_with_scores(start, end))
+        Ok(sorted_set.query(query))
     }
 
     /// # Errors
