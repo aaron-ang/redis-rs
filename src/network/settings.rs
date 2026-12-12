@@ -27,7 +27,7 @@ enum Checked {
     SaveRules(Vec<SaveRule>, fn(&Config, Vec<SaveRule>)),
     Classes(Classes, fn(&Config, Classes)),
     ShutdownFlags(ShutdownFlags, fn(&Config, ShutdownFlags)),
-    Applied(Box<Checked>, fn(&Config) -> Result<(), &'static str>),
+    Applied(Box<Checked>, fn(&Config) -> Result<(), String>),
     Tls(TlsField, TlsValue),
 }
 
@@ -166,7 +166,7 @@ fn set_all(
     for (value, &(_, name)) in checked.iter().zip(settings) {
         if let Err(reason) = value.apply(config, in_exec) {
             restore(config, settings, &old, in_exec);
-            bail!(set_failed(name, reason));
+            bail!(set_failed(name, &reason));
         }
     }
     // As Redis' `clientsCron` checks every client against new output
@@ -233,9 +233,9 @@ impl Checked {
     ///
     /// # Errors
     /// Returns Redis' reason the value cannot be applied.
-    fn apply(&self, config: &Config, in_exec: bool) -> Result<(), &'static str> {
+    fn apply(&self, config: &Config, in_exec: bool) -> Result<(), String> {
         match self {
-            Checked::Toggle(on, apply) => apply(config, *on, in_exec),
+            Checked::Toggle(on, apply) => apply(config, *on, in_exec).map_err(ToOwned::to_owned),
             Checked::Applied(_, apply) => apply(config),
             _ => Ok(()),
         }
@@ -664,7 +664,7 @@ mod tests {
             NUMBER.set(n);
         }
 
-        pub(super) fn resize(_: &Config) -> Result<(), &'static str> {
+        pub(super) fn resize(_: &Config) -> Result<(), String> {
             log(format!("resize {}", NUMBER.get()));
             Ok(())
         }

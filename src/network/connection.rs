@@ -2,8 +2,11 @@
 
 use std::collections::VecDeque;
 use std::io::IoSlice;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
@@ -107,6 +110,10 @@ pub struct ClientState {
     /// The client has authenticated, or need not. Until it has, its input
     /// is held to Redis' tighter limits.
     authenticated: AtomicBool,
+    /// When bytes last came from or went to the socket, by [`clock`], as
+    /// Redis' `readQueryFromClient` and `writeToClient` set
+    /// `lastinteraction`, even for part of a request or reply.
+    last_io: AtomicU64,
 }
 
 impl ClientState {
@@ -115,7 +122,27 @@ impl ClientState {
         Self {
             queued: AtomicUsize::new(0),
             authenticated: AtomicBool::new(authenticated),
+            last_io: AtomicU64::new(clock()),
         }
+    }
+
+    /// Bytes last came from or went to the socket `ago`, as for a TLS
+    /// client whose handshake, which counts for nothing, began then.
+    pub fn idle_for(&self, ago: Duration) {
+        let ago = u64::try_from(ago.as_nanos()).unwrap_or(u64::MAX);
+        self.last_io
+            .store(clock().saturating_sub(ago), Ordering::Relaxed);
+    }
+
+    /// Bytes came from or went to the socket now.
+    fn touch(&self) {
+        self.last_io.store(clock(), Ordering::Relaxed);
+    }
+
+    /// How long since bytes last came from or went to the socket.
+    #[must_use]
+    pub fn since_io(&self) -> Duration {
+        Duration::from_nanos(clock().saturating_sub(self.last_io.load(Ordering::Relaxed)))
     }
 
     /// Set the bytes of the arguments queued in `MULTI`.
@@ -327,6 +354,69 @@ pub struct Reader<'a> {
 /// The writing end of a [`Connection`].
 pub struct Writer<'a> {
     stream: socket::WriteHalf<'a>,
+    state: Arc<ClientState>,
+}
+
+/// A writing end that notes in `state` each write that takes bytes, as
+/// Redis' `writeToClient` sets `lastinteraction`.
+struct Touching<'a, W> {
+    write: &'a mut W,
+    state: &'a ClientState,
+}
+
+impl<'a, W> Touching<'a, W> {
+    fn new(write: &'a mut W, state: &'a ClientState) -> Self {
+        Self { write, state }
+    }
+
+    fn noted(&self, written: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if let Poll::Ready(Ok(1..)) = written {
+            self.state.touch();
+        }
+        written
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Touching<'_, W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut *this.write).poll_write(cx, buf);
+        this.noted(written)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut *this.write).poll_write_vectored(cx, bufs);
+        this.noted(written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.write.is_write_vectored()
+    }
+
+    /// Noted too once done, as for TLS it writes what the stream held. It
+    /// runs only next to a write, or while the stream holds bytes, so it
+    /// notes no time the socket was idle.
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut *this.write).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = flushed {
+            this.state.touch();
+        }
+        flushed
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().write).poll_shutdown(cx)
+    }
 }
 
 /// Write `unsent` as the socket takes it, keeping what it counts up to
@@ -415,6 +505,12 @@ impl Connection {
         &self.input.state
     }
 
+    /// The same, shared.
+    #[must_use]
+    pub fn shared_state(&self) -> Arc<ClientState> {
+        Arc::clone(&self.input.state)
+    }
+
     /// The bytes of those written without waiting that the socket has
     /// not taken yet, each part counted in full until it has taken all of
     /// it, kept current as it takes them.
@@ -425,13 +521,17 @@ impl Connection {
 
     /// Split into ends that can read and write at the same time.
     pub fn split(&mut self) -> (Reader<'_>, Writer<'_>) {
+        let state = Arc::clone(&self.input.state);
         let (read, write) = self.stream.split();
         (
             Reader {
                 stream: read,
                 input: &mut self.input,
             },
-            Writer { stream: write },
+            Writer {
+                stream: write,
+                state,
+            },
         )
     }
 
@@ -485,7 +585,9 @@ impl Connection {
     /// writing to a client that is blocked or paused. Cancel-safe.
     pub async fn closed(&mut self) {
         while self.has_unsent() && !self.read_ahead_full() {
+            let state = Arc::clone(&self.input.state);
             let (mut read, mut write) = self.stream.split();
+            let mut write = Touching::new(&mut write, &state);
             let written = write_unsent(&mut write, &mut self.unsent);
             let failed = tokio::select! {
                 biased;
@@ -511,8 +613,10 @@ impl Connection {
     /// RESP (after the requests before it have been returned).
     pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
         while self.has_unsent() {
+            let state = Arc::clone(&self.input.state);
             self.input.output_pending = true;
             let (mut read, mut write) = self.stream.split();
+            let mut write = Touching::new(&mut write, &state);
             let written = write_unsent(&mut write, &mut self.unsent);
             tokio::select! {
                 // Writes first, so replies the socket can take now are not
@@ -536,7 +640,8 @@ impl Connection {
     /// as the client does not read.
     async fn flush_unsent(&mut self) -> Result<()> {
         // Counted down as the socket takes it, for `CLIENT LIST`.
-        write_unsent(&mut self.stream, &mut self.unsent).await
+        let mut write = Touching::new(&mut self.stream, &self.input.state);
+        write_unsent(&mut write, &mut self.unsent).await
     }
 
     /// Write `parts` without waiting, keeping what the socket does not
@@ -581,6 +686,7 @@ impl Connection {
             match self.stream.try_write_vectored(remaining) {
                 Ok(0) => bail!("Connection closed while writing"),
                 Ok(n) => {
+                    self.input.state.touch();
                     sent += n;
                     IoSlice::advance_slices(&mut remaining, n);
                 }
@@ -689,8 +795,9 @@ impl Connection {
 
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         self.flush_unsent().await?;
-        self.stream.write_all(bytes).await?;
-        self.stream.flush().await?;
+        let mut stream = Touching::new(&mut self.stream, &self.input.state);
+        stream.write_all(bytes).await?;
+        stream.flush().await?;
         Ok(())
     }
 
@@ -715,7 +822,11 @@ impl Connection {
     pub async fn write_reply_waiting(&mut self, reply: &Reply) -> Result<()> {
         self.input.count_reply(reply)?;
         self.flush_unsent().await?;
-        write_reply(&mut self.stream, reply).await
+        write_reply(
+            &mut Touching::new(&mut self.stream, &self.input.state),
+            reply,
+        )
+        .await
     }
 
     /// Wait for the socket to take what waits for it, as before the
@@ -734,7 +845,11 @@ impl Connection {
         let mut reply = Reply::default();
         reply.push_value(value, Proto::Resp2);
         self.flush_unsent().await?;
-        write_reply(&mut self.stream, &reply).await
+        write_reply(
+            &mut Touching::new(&mut self.stream, &self.input.state),
+            &reply,
+        )
+        .await
     }
 }
 
@@ -758,6 +873,7 @@ impl Input {
         if read == 0 {
             bail!("Connection closed")
         }
+        self.state.touch();
         if let Some(count) = &self.read_count {
             count.fetch_add(read as u64, Ordering::Relaxed);
         }
@@ -1065,15 +1181,16 @@ impl Writer<'_> {
     /// # Errors
     /// Returns an error if the connection fails.
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        self.stream.write_all(bytes).await?;
-        self.stream.flush().await?;
+        let mut stream = Touching::new(&mut self.stream, &self.state);
+        stream.write_all(bytes).await?;
+        stream.flush().await?;
         Ok(())
     }
 
     /// # Errors
     /// Returns an error if the connection fails.
     pub async fn write_reply(&mut self, reply: &Reply) -> Result<()> {
-        write_reply(&mut self.stream, reply).await
+        write_reply(&mut Touching::new(&mut self.stream, &self.state), reply).await
     }
 
     /// Write `reply`, telling `written` the length of each of its
@@ -1086,11 +1203,12 @@ impl Writer<'_> {
         reply: &Reply,
         mut written: impl FnMut(usize),
     ) -> Result<()> {
+        let mut stream = Touching::new(&mut self.stream, &self.state);
         // The usual reply, which fits in one part.
         if let Some(bytes) = reply.as_contiguous() {
             if bytes.len() <= PROTO_REPLY_CHUNK_BYTES {
-                self.stream.write_all(bytes).await?;
-                self.stream.flush().await?;
+                stream.write_all(bytes).await?;
+                stream.flush().await?;
                 written(bytes.len());
                 return Ok(());
             }
@@ -1102,7 +1220,7 @@ impl Writer<'_> {
         let mut slices = reply.io_slices();
         let mut remaining = &mut slices[..];
         while !remaining.is_empty() {
-            let n = self.stream.write_vectored(remaining).await?;
+            let n = stream.write_vectored(remaining).await?;
             if n == 0 {
                 bail!("Connection closed while writing");
             }
@@ -1113,7 +1231,7 @@ impl Writer<'_> {
                 written(part);
             }
         }
-        self.stream.flush().await?;
+        stream.flush().await?;
         Ok(())
     }
 }

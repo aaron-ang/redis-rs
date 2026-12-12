@@ -92,7 +92,7 @@ pub(crate) enum Set {
     /// fails. `apply` returns Redis' reason for a failure.
     Applied {
         set: &'static Set,
-        apply: fn(&Config) -> Result<(), &'static str>,
+        apply: fn(&Config) -> Result<(), String>,
     },
     /// One of `values`, in any case, which `apply` is given the index of.
     Enum {
@@ -509,7 +509,7 @@ static OPTIONS: &[ConfigOption] = &[
             get: |config| config.tls.settings().port.to_string(),
             set: Set::Applied {
                 set: &Set::Tls(TlsField::Port),
-                apply: |config| config.tls.apply_port(),
+                apply: |config| config.tls.apply_port().map_err(Into::into),
             },
         }),
     },
@@ -525,7 +525,7 @@ static OPTIONS: &[ConfigOption] = &[
             get: |config| config.tls.settings().cert_file.clone().unwrap_or_default(),
             set: Set::Applied {
                 set: &Set::Tls(TlsField::CertFile),
-                apply: |config| config.tls.apply_context(),
+                apply: |config| config.tls.apply_context().map_err(Into::into),
             },
         }),
     },
@@ -541,7 +541,7 @@ static OPTIONS: &[ConfigOption] = &[
             get: |config| config.tls.settings().key_file.clone().unwrap_or_default(),
             set: Set::Applied {
                 set: &Set::Tls(TlsField::KeyFile),
-                apply: |config| config.tls.apply_context(),
+                apply: |config| config.tls.apply_context().map_err(Into::into),
             },
         }),
     },
@@ -567,7 +567,7 @@ static OPTIONS: &[ConfigOption] = &[
             },
             set: Set::Applied {
                 set: &Set::Tls(TlsField::CaCertFile),
-                apply: |config| config.tls.apply_context(),
+                apply: |config| config.tls.apply_context().map_err(Into::into),
             },
         }),
     },
@@ -590,7 +590,7 @@ static OPTIONS: &[ConfigOption] = &[
             },
             set: Set::Applied {
                 set: &Set::Tls(TlsField::CaCertDir),
-                apply: |config| config.tls.apply_context(),
+                apply: |config| config.tls.apply_context().map_err(Into::into),
             },
         }),
     },
@@ -625,7 +625,12 @@ static OPTIONS: &[ConfigOption] = &[
             get: |config| config.tls.settings().protocols.clone().unwrap_or_default(),
             set: Set::Applied {
                 set: &Set::Tls(TlsField::Protocols),
-                apply: |config| config.tls.apply_list(TlsField::Protocols),
+                apply: |config| {
+                    config
+                        .tls
+                        .apply_list(TlsField::Protocols)
+                        .map_err(Into::into)
+                },
             },
         }),
     },
@@ -651,7 +656,12 @@ static OPTIONS: &[ConfigOption] = &[
             },
             set: Set::Applied {
                 set: &Set::Tls(TlsField::Ciphersuites),
-                apply: |config| config.tls.apply_list(TlsField::Ciphersuites),
+                apply: |config| {
+                    config
+                        .tls
+                        .apply_list(TlsField::Ciphersuites)
+                        .map_err(Into::into)
+                },
             },
         }),
     },
@@ -1113,6 +1123,58 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: Some(Runtime {
             get: |config| config.live.input_limits().query_buffer.to_string(),
             set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["maxclients"],
+        flag: Some(&Flag {
+            help: Some(
+                "Most clients connected at once, past which a connection is refused, as \
+                Redis' `maxclients`: from 1, lowered at startup to what the open files \
+                limit allows",
+            ),
+            default: Some("10000"),
+            parser: || value_parser!(u32).range(1..=i64::from(u32::MAX)),
+            apply: |config, maxclients| config.live.set_maxclients(maxclients),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.maxclients().to_string(),
+            set: Set::Applied {
+                set: &Set::Integer {
+                    min: 1,
+                    max: u32::MAX as i64,
+                    apply: |config, maxclients| {
+                        let maxclients = u32::try_from(maxclients).unwrap_or(u32::MAX);
+                        config.live.set_maxclients(maxclients);
+                    },
+                },
+                apply: crate::network::update_maxclients,
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["timeout"],
+        flag: Some(&Flag {
+            help: Some(
+                "Seconds a client may be idle before it is closed, or 0 for ever, as Redis' \
+                `timeout`. Replicas, the link to a leader, and blocked and subscribed \
+                clients are never closed for it",
+            ),
+            default: None,
+            parser: || value_parser!(u32).range(0..=i64::from(i32::MAX)),
+            apply: |config, seconds| config.live.set_timeout(seconds),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.timeout().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, seconds| {
+                    config
+                        .live
+                        .set_timeout(u32::try_from(seconds).unwrap_or_default());
+                },
+            },
         }),
     },
     ConfigOption {
@@ -2144,6 +2206,8 @@ mod tests {
                 "normal 0 0 0 slave 268435456 67108864 60 pubsub 1048576 2000 3",
             ),
             ("client-query-buffer-limit", "3M", "3000000"),
+            ("maxclients", "77", "77"),
+            ("timeout", "30", "30"),
             ("repl-diskless-load", "SWAPDB", "swapdb"),
             ("tracking-table-max-keys", "5", "5"),
             ("repl-ping-replica-period", "7", "7"),

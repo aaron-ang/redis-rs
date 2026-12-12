@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{sync::Notify, time::Instant};
@@ -161,7 +162,7 @@ pub struct Client {
     peer: RefCell<Peer>,
     /// The I/O thread that reads the client, or 0 for the command thread.
     io_thread: usize,
-    created: Instant,
+    created: Cell<Instant>,
     last_interaction: Cell<Instant>,
     name: RefCell<Option<String>>,
     lib_name: RefCell<Option<String>>,
@@ -214,6 +215,10 @@ pub struct Client {
     kill: Notify,
     /// Drops the output queued for the client's socket.
     abort_output: RefCell<Option<Box<dyn Fn()>>>,
+    /// How long since bytes last came from or went to the socket, which
+    /// the thread that reads and writes it notes: see
+    /// [`idle`](Self::idle).
+    since_io: RefCell<Option<Box<dyn Fn() -> Duration>>>,
     /// Removes the client from the replication hub, if it is a replica.
     unregister_replica: RefCell<Option<Box<dyn Fn()>>>,
     /// A check of how many bytes of the replication stream queued for the
@@ -297,7 +302,38 @@ impl Client {
 
     #[must_use]
     pub fn age_secs(&self) -> u64 {
-        self.created.elapsed().as_secs()
+        self.created.get().elapsed().as_secs()
+    }
+
+    /// Whether the client has been idle past `timeout` seconds at `now`:
+    /// see [`idle_past`].
+    #[must_use]
+    pub fn idle_past(&self, now: SystemTime, timeout: u32) -> bool {
+        idle_past(
+            now.checked_sub(self.idle()).unwrap_or(UNIX_EPOCH),
+            now,
+            timeout,
+        )
+    }
+
+    /// How long since the client last sent or was sent something, as
+    /// Redis' `lastinteraction` tells: since a command, a reply, or bytes
+    /// from or to its socket, even part of a request or reply.
+    #[must_use]
+    pub fn idle(&self) -> Duration {
+        let idle = self.last_interaction.get().elapsed();
+        match &*self.since_io.borrow() {
+            Some(since_io) => idle.min(since_io()),
+            None => idle,
+        }
+    }
+
+    /// The client's connection was accepted at `at`, before it was made, as
+    /// for a TLS client after its handshake: Redis makes the client at the
+    /// accept, so its age and idle time count from there.
+    pub fn accepted_at(&self, at: Instant) {
+        self.created.set(at);
+        self.last_interaction.set(at);
     }
 
     /// The client sent or was sent something now, as Redis'
@@ -548,6 +584,11 @@ impl Client {
         *self.abort_output.borrow_mut() = Some(abort);
     }
 
+    /// See [`idle`](Self::idle).
+    pub fn set_since_io(&self, since_io: Box<dyn Fn() -> Duration>) {
+        *self.since_io.borrow_mut() = Some(since_io);
+    }
+
     #[must_use]
     pub fn is_killed(&self) -> bool {
         self.killed.get()
@@ -676,7 +717,7 @@ impl Client {
         };
         let events = if omem > 0 { "rw" } else { "r" };
         let redir = if tracking.on { tracking.redirect } else { -1 };
-        let idle = self.last_interaction.get().elapsed().as_secs();
+        let idle = self.idle().as_secs();
         let user = self.user_name();
         let peer = self.peer.borrow();
         let mut line = String::with_capacity(400);
@@ -850,6 +891,36 @@ pub struct Clients {
     eviction_setting: Cell<i64>,
     /// The clients evicted for `maxmemory-clients`: `evicted_clients`.
     evicted: Cell<u64>,
+    /// The connections refused past `maxclients`: `rejected_connections`.
+    rejected: Cell<u64>,
+    /// TLS connections accepted whose handshake is not done: see
+    /// [`Handshake`].
+    handshaking: Cell<usize>,
+}
+
+/// Whether something last active at `then` has been idle past `timeout`
+/// seconds at `now`, as Redis' `clientsCronHandleTimeout` tells: more
+/// whole seconds between the second of `then` and that of `now`, as Redis
+/// keeps both in whole seconds.
+#[must_use]
+pub fn idle_past(then: SystemTime, now: SystemTime, timeout: u32) -> bool {
+    let secs = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    };
+    secs(now).saturating_sub(secs(then)) > u64::from(timeout)
+}
+
+/// A TLS connection accepted whose handshake is not done yet, counted
+/// against `maxclients` until this drops, as Redis makes its client before
+/// the handshake. Dropped as the client is registered, or as the
+/// handshake fails.
+pub struct Handshake(Rc<Clients>);
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.0.handshaking.set(self.0.handshaking.get() - 1);
+    }
 }
 
 /// The least `maxmemory-clients` is taken as, as Redis keeps a limit too
@@ -931,7 +1002,7 @@ impl Clients {
             id,
             peer: RefCell::new(peer),
             io_thread,
-            created: now,
+            created: Cell::new(now),
             last_interaction: Cell::new(now),
             name: RefCell::default(),
             lib_name: RefCell::default(),
@@ -963,6 +1034,7 @@ impl Clients {
             killed: Cell::new(false),
             kill: Notify::new(),
             abort_output: RefCell::new(None),
+            since_io: RefCell::new(None),
             unregister_replica: RefCell::new(None),
             replica_queued: RefCell::new(None),
             unblock: Cell::new(None),
@@ -987,6 +1059,56 @@ impl Clients {
     #[must_use]
     pub fn evicted(&self) -> u64 {
         self.evicted.get()
+    }
+
+    /// A TLS connection was accepted, and its handshake starts.
+    #[must_use]
+    pub fn handshake(self: &Rc<Self>) -> Handshake {
+        self.handshaking.set(self.handshaking.get() + 1);
+        Handshake(Rc::clone(self))
+    }
+
+    /// The connections that count against `maxclients`: the clients, and
+    /// the TLS connections whose handshake is not done.
+    #[must_use]
+    pub fn admitted(&self) -> usize {
+        self.len() + self.handshaking.get()
+    }
+
+    /// A connection was refused past `maxclients`.
+    pub fn count_rejected(&self) {
+        self.rejected.set(self.rejected.get() + 1);
+    }
+
+    /// The connections refused past `maxclients`, as Redis'
+    /// `rejected_connections`.
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected.get()
+    }
+
+    /// Close each normal client idle for more than `timeout` seconds, as
+    /// Redis' `clientsCronHandleTimeout`, unless `timeout` is 0. Replicas
+    /// and monitors, the link to a leader, and blocked and subscribed
+    /// clients are never closed for it: a blocked one is held to its own
+    /// timeout.
+    pub fn close_idle(&self, timeout: u32) {
+        if timeout == 0 {
+            return;
+        }
+        let now = SystemTime::now();
+        for client in self.all() {
+            let exempt = matches!(
+                client.client_type(),
+                ClientType::Replica | ClientType::Master
+            ) || client.has(flag::MONITOR)
+                || client.blocked().is_some()
+                || client.has(flag::PUBSUB);
+            if !exempt && !client.is_killed() && client.idle_past(now, timeout) {
+                println!("Closing idle client");
+                client.kill();
+            }
+        }
     }
 
     /// Evict clients, largest first, while the normal and pubsub clients
