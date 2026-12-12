@@ -276,6 +276,12 @@ fn stats(config: &Config, info: &mut Info) {
     active_expire::info(config, info);
     maxmemory::info_stats(config, info);
     info.field("pubsub_channels", config.pubsub.channels());
+    // Redis' comes after pubsub, fork and `MIGRATE` socket fields this
+    // server does not track.
+    info.field(
+        "slave_expires_tracked_keys",
+        config.dbs.replica_keys_tracked(),
+    );
     // Redis' come after fields this server does not track.
     for (name, count) in config.acl.info_fields() {
         info.field(name, count);
