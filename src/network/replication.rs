@@ -1466,15 +1466,33 @@ impl ReplicationHub {
 /// that time: `heard` holds the [`clock`] time bytes last arrived on the
 /// link. The limit is read again at least once a second, as Redis' cron
 /// reads `repl-timeout`, so a new one applies to a link already waiting.
+///
+/// A deadline found passed is checked again only after the runtime has
+/// polled its I/O driver, as Redis' event loop handles the reads epoll
+/// reports before its cron checks the timeout. After a stall of the
+/// thread, the link's task can run before the driver has seen the bytes
+/// that arrived meanwhile, so its read is still pending though they wait
+/// in the socket. A timer fires only when the driver turns, after it has
+/// handed out what epoll reported, so once a short one has fired, a read
+/// made ready by then is taken first, and one made on an I/O thread has
+/// moved `heard` on. Another wake of the task in the meantime does not
+/// end that wait, as it would end a yield. A turn hands out at most the
+/// runtime's limit of events, unlike Redis, which takes every one, so a
+/// stall with more sockets ready than that can still miss the link's.
 pub(super) async fn silence(heard: &AtomicU64, limit: impl Fn() -> Duration) -> Duration {
+    let silent = || clock().saturating_sub(heard.load(Ordering::Relaxed));
     loop {
         let timeout = limit();
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        let silent = clock().saturating_sub(heard.load(Ordering::Relaxed));
-        if silent >= nanos {
+        let left = nanos.saturating_sub(silent());
+        if left > 0 {
+            sleep(Duration::from_nanos(left).min(Duration::from_secs(1))).await;
+            continue;
+        }
+        sleep(Duration::from_millis(1)).await;
+        if silent() >= nanos {
             return timeout;
         }
-        sleep(Duration::from_nanos(nanos - silent).min(Duration::from_secs(1))).await;
     }
 }
 
@@ -1483,6 +1501,55 @@ mod tests {
     use std::sync::mpsc as std_mpsc;
 
     use super::*;
+
+    /// After a stall of the thread, bytes that arrived meanwhile are read
+    /// before the timeout is checked, even when the link's task runs
+    /// before the runtime has polled its I/O driver, and is woken again
+    /// before it does.
+    #[tokio::test]
+    async fn bytes_that_arrived_in_a_stall_win_over_the_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut leader = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (link, _) = listener.accept().await.unwrap();
+        let heard = Arc::new(AtomicU64::new(clock()));
+        let wake = Arc::new(Notify::new());
+        let nudge = Arc::new(AtomicBool::new(false));
+        let limit = Duration::from_millis(100);
+        let follower = tokio::spawn({
+            let (heard, wake, nudge) = (Arc::clone(&heard), Arc::clone(&wake), Arc::clone(&nudge));
+            async move {
+                // Wakes the task once more when set, completing nothing.
+                let nudged = std::future::poll_fn(|cx| {
+                    if nudge.swap(false, Ordering::Relaxed) {
+                        cx.waker().wake_by_ref();
+                    }
+                    std::task::Poll::<()>::Pending
+                });
+                tokio::pin!(nudged);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = wake.notified() => {}
+                        () = &mut nudged => {}
+                        _ = link.readable() => return true,
+                        _ = silence(&heard, || limit) => return false,
+                    }
+                }
+            }
+        });
+        // Waiting on all three.
+        tokio::task::yield_now().await;
+        tokio::io::AsyncWriteExt::write_all(&mut leader, b"+PING\r\n")
+            .await
+            .unwrap();
+        // Queued to run next, before the driver sees the bytes.
+        wake.notify_one();
+        nudge.store(true, Ordering::Relaxed);
+        std::thread::sleep(limit * 2);
+        assert!(follower.await.unwrap(), "timed out with bytes waiting");
+    }
 
     type Encoder = Box<dyn FnOnce(&AtomicBool) -> Result<Vec<u8>> + Send>;
 
