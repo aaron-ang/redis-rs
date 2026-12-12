@@ -28,8 +28,9 @@ pub enum ReplicaType {
     Follower,
 }
 
-/// Bytes queued for one replica at which it is dropped, like Redis'
-/// default `client-output-buffer-limit replica` hard limit.
+/// Bytes queued for one replica at which it is dropped, Redis' default
+/// `client-output-buffer-limit replica` hard limit, before a hub raises it
+/// to its `repl-backlog-size`.
 const MAX_QUEUED: usize = 256 * 1024 * 1024;
 
 /// Redis' default `client-output-buffer-limit replica 256mb 64mb 60`. The
@@ -115,7 +116,8 @@ fn new_replid() -> String {
 #[derive(Default)]
 struct FeedState {
     queued: Cell<usize>,
-    /// The replica's soft limit, below which `soft_since` starts over.
+    /// The replica's soft limit, its hub's `replica_limit.soft`, below
+    /// which `soft_since` starts over.
     soft_limit: usize,
     /// When `queued` was first seen at or past the soft limit, since
     /// which it has stayed there.
@@ -406,11 +408,6 @@ struct PreviousId {
     end: usize,
 }
 
-/// The most a replica may start with queued, joining a snapshot or
-/// continuing from the backlog, so it has room for the writes made while
-/// it catches up.
-const MAX_JOIN_BACKLOG: usize = MAX_QUEUED / 2;
-
 impl PendingSync {
     fn new(snapshot: &Rc<SharedSnapshot>) -> Self {
         Self {
@@ -600,6 +597,13 @@ impl ReplicationHub {
         self
     }
 
+    /// The most a replica may start with queued, joining a snapshot or
+    /// continuing from the backlog, so it has room under its hard limit
+    /// for the writes made while it catches up.
+    fn max_join_backlog(&self) -> usize {
+        self.replica_limit.hard / 2
+    }
+
     /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
     #[must_use]
     pub fn backlog_size(&self) -> usize {
@@ -733,10 +737,9 @@ impl ReplicationHub {
         let mut pending = self.pending.borrow_mut();
         // A replica joining later would soon be dropped for queueing too
         // much, so it had better take a snapshot of its own.
-        if pending
-            .as_ref()
-            .is_some_and(|p| p.joinable().is_none() || p.writes.len + msg.len() > MAX_JOIN_BACKLOG)
-        {
+        if pending.as_ref().is_some_and(|p| {
+            p.joinable().is_none() || p.writes.len + msg.len() > self.max_join_backlog()
+        }) {
             *pending = None;
         }
         let mut replicas = self.replicas.borrow_mut();
@@ -910,7 +913,7 @@ impl ReplicationHub {
     /// `masterTryPartialResynchronization`. Return its ID and its feed,
     /// which starts with the rest of the stream, as `run_replica` takes.
     ///
-    /// Unlike Redis, a replica further behind than `MAX_JOIN_BACKLOG`
+    /// Unlike Redis, a replica further behind than `max_join_backlog`
     /// resyncs in full: it would soon be dropped for queueing too much, and
     /// would only ask to continue from the same point again.
     #[must_use]
@@ -929,7 +932,7 @@ impl ReplicationHub {
         self.expire_backlog();
         let backlog = self.backlog.borrow();
         let (rest, len) = backlog.as_ref()?.after(has)?;
-        if len > MAX_JOIN_BACKLOG {
+        if len > self.max_join_backlog() {
             return None;
         }
         Some(self.register(rest, len))
@@ -1509,23 +1512,40 @@ mod tests {
     }
 
     /// A replica so far behind a large backlog that it would start with
-    /// more than `MAX_JOIN_BACKLOG` queued resyncs in full rather than
+    /// more than `max_join_backlog` queued resyncs in full rather than
     /// continuing only to be dropped for queueing too much.
     #[test]
     fn a_replica_too_far_behind_a_large_backlog_resyncs_in_full() {
-        let hub = ReplicationHub::default().with_backlog(2 * MAX_JOIN_BACKLOG, BACKLOG_TTL);
+        let hub = ReplicationHub::default().with_backlog(MAX_QUEUED, BACKLOG_TTL);
+        let max_join = hub.max_join_backlog();
         hub.adopt("id", 0);
         let write = vec![b'x'; BACKLOG_CHUNK * 16];
-        while hub.offset() <= MAX_JOIN_BACKLOG + write.len() {
+        while hub.offset() <= max_join + write.len() {
             hub.publish(&write);
         }
         let end = hub.offset();
         assert!(hub.partial_sync("id", 1).is_none());
-        let from = end - MAX_JOIN_BACKLOG;
+        let from = end - max_join;
         let (_, feed) = hub
             .partial_sync("id", i64::try_from(from + 1).unwrap())
             .unwrap();
-        assert_eq!(feed.state.queued.get(), MAX_JOIN_BACKLOG);
+        assert_eq!(feed.state.queued.get(), max_join);
+    }
+
+    /// A backlog larger than the hard limit raises it, and with it how far
+    /// behind a replica may be and still continue, as Redis raises a
+    /// replica's limits to `repl-backlog-size` so it is not dropped after
+    /// a successful partial sync.
+    #[test]
+    fn a_backlog_past_the_hard_limit_lets_a_replica_continue_further_behind() {
+        let hub = ReplicationHub::default().with_backlog(MAX_QUEUED + MAX_QUEUED / 4, BACKLOG_TTL);
+        hub.adopt("id", 0);
+        let write = vec![b'x'; BACKLOG_CHUNK * 16];
+        while hub.offset() <= MAX_QUEUED / 2 + write.len() {
+            hub.publish(&write);
+        }
+        let (_, feed) = hub.partial_sync("id", 1).unwrap();
+        assert_eq!(feed.state.queued.get(), hub.offset());
     }
 
     /// Kept writes give the right bytes from any point: inside a chunk, at
@@ -1705,7 +1725,7 @@ mod tests {
         let (gate, encoder) = gated(b"rdb");
         let (_, _feed, snapshot) = hub.full_sync_with(|| encoder);
         assert!(hub.saving());
-        hub.publish(&vec![b'x'; MAX_JOIN_BACKLOG + 1]);
+        hub.publish(&vec![b'x'; hub.max_join_backlog() + 1]);
         assert!(hub.pending.borrow().is_none());
         assert!(hub.saving());
         gate.send(()).unwrap();
@@ -1782,6 +1802,28 @@ mod tests {
         tokio::time::advance(REPLICA_LIMIT.soft_time + Duration::from_secs(1)).await;
         hub.publish(b"y");
         assert_eq!(hub.num_replicas(), 0, "kept past the backlog's size");
+        drop(feed);
+    }
+
+    /// With a large backlog, a replica whose queue drains below the raised
+    /// soft limit, though not below the default one, has its time start
+    /// over.
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_that_drains_below_a_raised_soft_limit_starts_its_time_over() {
+        const MIB: usize = 1024 * 1024;
+        let hub = ReplicationHub::default().with_backlog(80 * MIB, BACKLOG_TTL);
+        let (_, feed) = hub.register([], 0);
+        let write = vec![b'x'; MIB];
+        for _ in 0..80 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        feed.state.taken(10 * MIB);
+        // At once, so no check sees the queue below the soft limit.
+        hub.publish(&vec![b'x'; 10 * MIB]);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 1);
         drop(feed);
     }
 
