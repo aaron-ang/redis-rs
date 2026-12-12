@@ -80,7 +80,7 @@ impl Databases {
         };
         if let Some(file) = file {
             let file = io::BufReader::new(file);
-            let mut loaded = rdb::load_dbs(file)?.0;
+            let mut loaded = self.load(file)?.0;
             if leader {
                 let now = Store::clock_ms().get();
                 for entries in loaded.values_mut() {
@@ -149,7 +149,7 @@ impl Databases {
     /// # Errors
     /// As [`Databases::load_rdb`].
     pub fn replace_from_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
-        let (dbs, stream_db) = rdb::load_dbs(rdb)?;
+        let (dbs, stream_db) = self.load(rdb)?;
         self.replace(dbs)?;
         if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
             eprintln!("Snapshot stream is in database {db}, past the last one: ignored");
@@ -174,7 +174,7 @@ impl Databases {
         if flush {
             self.flush(false);
         }
-        let mut loaded = rdb::load_dbs(rdb)?.0;
+        let mut loaded = self.load(rdb)?.0;
         if let Some((&last, _)) = loaded.last_key_value() {
             ensure!(
                 last < self.len(),
@@ -194,6 +194,14 @@ impl Databases {
             }
         }
         Ok(())
+    }
+
+    /// Read an RDB snapshot (see [`rdb::load_dbs`]), each key's eviction
+    /// clock stamped from what it saved, under the policy now set, as
+    /// Redis' `rdbLoad` does.
+    fn load(&self, r: impl io::Read) -> Result<(rdb::Databases, Option<usize>)> {
+        let store = self.db(0);
+        rdb::load_dbs(r, |entry, idle, freq| store.stamp_loaded(entry, idle, freq))
     }
 
     fn replace(&self, mut loaded: rdb::Databases) -> Result<()> {
@@ -220,6 +228,7 @@ impl Databases {
                 .map(|db| (db.index(), db.snapshot_entries()))
                 .collect(),
             stream_db: None,
+            usage: self.db(0).usage(),
             _live: Live::new(),
         }
     }

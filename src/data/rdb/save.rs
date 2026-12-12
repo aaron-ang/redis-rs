@@ -12,11 +12,12 @@ use anyhow::{Context, Result};
 
 use super::crc64::crc64;
 use super::{
-    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, KEY_NOEVICT, QUICKLIST_NODE_PACKED,
-    QUICKLIST_NODE_PLAIN, RDB_VERSION, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS,
-    TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING,
-    TYPE_ZSET_2,
+    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, FREQ, IDLE, KEY_NOEVICT,
+    QUICKLIST_NODE_PACKED, QUICKLIST_NODE_PLAIN, RDB_VERSION, REPL_STREAM_DB, SELECTDB,
+    STREAM_ITEM_SAMEFIELDS, TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4,
+    TYPE_STRING, TYPE_ZSET_2,
 };
+use crate::data::evict::Usage;
 use crate::data::idmp::Idmp;
 use crate::data::list::{as_integer, ListRecord};
 use crate::data::sorted_set::SortedSetRecord;
@@ -35,15 +36,15 @@ const HEADER: &[u8] = b"REDIS0011";
 const STREAM_NODE_ENTRIES: usize = 100;
 const STREAM_NODE_BYTES: usize = 4096;
 
-/// Write every key in `entries`, with its expiry, as database 0 (see
-/// [`save_dbs`]).
+/// Write every key in `entries`, with its expiry, as database 0, saving
+/// none of their eviction clocks (see [`save_dbs`]).
 #[cfg(test)]
 pub(in crate::data) fn save(
     w: &mut impl Write,
     entries: impl IntoIterator<Item = (impl AsRef<str>, impl Borrow<Entry>)>,
     stream_db: Option<usize>,
 ) -> Result<()> {
-    save_dbs(w, [(0, entries)], stream_db)
+    save_dbs(w, [(0, entries)], stream_db, Usage::None)
 }
 
 /// Write the keys of each database in `dbs`, with their expiries, a
@@ -51,11 +52,12 @@ pub(in crate::data) fn save(
 /// soon as they are written. With `stream_db`, record it in the
 /// `repl-stream-db` aux field, as Redis does: the database the replication
 /// stream is in at the snapshot, which a replica loading it starts the
-/// stream in.
+/// stream in. Each key's eviction clock is saved as `usage` says.
 pub(in crate::data) fn save_dbs<E>(
     w: &mut impl Write,
     dbs: impl IntoIterator<Item = (usize, E)>,
     stream_db: Option<usize>,
+    usage: Usage,
 ) -> Result<()>
 where
     E: IntoIterator,
@@ -76,7 +78,7 @@ where
         write_len(w, db)?;
         for item in entries {
             let (key, entry) = item.parts();
-            write_entry(w, key, entry)?;
+            write_entry(w, key, entry, usage)?;
         }
     }
     w.write_all(&[EOF])?;
@@ -95,8 +97,8 @@ impl<K: AsRef<str>, E: Borrow<Entry>> KeyEntry for (K, E) {
     }
 }
 
-/// One key, with its expiry.
-fn write_entry(w: &mut impl Write, key: &str, entry: &Entry) -> Result<()> {
+/// One key, with its expiry and what `usage` saves of its eviction clock.
+fn write_entry(w: &mut impl Write, key: &str, entry: &Entry, usage: Usage) -> Result<()> {
     if let Some(expiry) = entry.expiry {
         // Redis reads the time as signed: a later one, which only the
         // library can set, is saved as the latest it can hold.
@@ -104,8 +106,16 @@ fn write_entry(w: &mut impl Write, key: &str, entry: &Entry) -> Result<()> {
         w.write_all(&[EXPIRETIME_MS])?;
         w.write_all(&ms.to_le_bytes())?;
     }
-    // As Redis' `rdbSaveKeyValuePair`, a blessed key is flagged by the
-    // opcode alone, after its expiry.
+    // As Redis' `rdbSaveKeyValuePair`, its idle time or access count
+    // comes after its expiry.
+    if let Some(idle) = usage.idle(entry.lru()) {
+        w.write_all(&[IDLE])?;
+        write_u64(w, idle)?;
+    }
+    if let Some(freq) = usage.freq(entry.lru()) {
+        w.write_all(&[FREQ, freq])?;
+    }
+    // A blessed key is flagged by the opcode alone, after those.
     if entry.no_evict {
         w.write_all(&[KEY_NOEVICT])?;
     }
@@ -493,6 +503,43 @@ mod tests {
         }
     }
 
+    /// As Redis 8.12 writes a key: its expiry, then its idle time or its
+    /// decayed access count, then the `NO-EVICT` flag, then the key. The
+    /// loader passes on what was saved.
+    #[test]
+    fn eviction_clocks_are_saved_before_the_key_and_loaded() {
+        let saved = |usage: Usage, lru: u32| {
+            let mut entry = Entry::new(
+                Value::String(b"v".to_vec().into()),
+                Some(UNIX_EPOCH + Duration::from_millis(1)),
+            );
+            entry.no_evict = true;
+            entry.touch(lru);
+            let mut rdb = Vec::new();
+            save_dbs(&mut rdb, [(0, [("k", &entry)])], None, usage).unwrap();
+            let mut hints = Vec::new();
+            let stamp = |_: &Entry, idle, freq| hints.push((idle, freq));
+            load_dbs(&rdb[..], stamp).unwrap();
+            let start = rdb.iter().position(|&b| b == EXPIRETIME_MS).unwrap() + 9;
+            (rdb[start..rdb.len() - 9].to_vec(), hints)
+        };
+        let key = [KEY_NOEVICT, TYPE_STRING, 1, b'k', 1, b'v'];
+        let (bytes, hints) = saved(Usage::Idle { lru_clock: 5000 }, 4000);
+        // 1000 as a 14-bit length.
+        assert_eq!(bytes, [&[IDLE, 0x43, 0xe8][..], &key].concat());
+        assert_eq!(hints, [(Some(1000), None)]);
+        let freq = Usage::Freq {
+            minutes: 100,
+            decay_time: 1,
+        };
+        let (bytes, hints) = saved(freq, (97 << 8) + 10);
+        assert_eq!(bytes, [&[FREQ, 7][..], &key].concat());
+        assert_eq!(hints, [(None, Some(7))]);
+        let (bytes, hints) = saved(Usage::None, 4000);
+        assert_eq!(bytes, key);
+        assert_eq!(hints, [(None, None)]);
+    }
+
     /// The stream database a snapshot is saved with loads back, beside the
     /// keys; a snapshot saved without one has none.
     #[test]
@@ -509,7 +556,7 @@ mod tests {
                 stream_db,
             )
             .unwrap();
-            let (loaded, loaded_db) = load_dbs(&rdb[..]).unwrap();
+            let (loaded, loaded_db) = load_dbs(&rdb[..], |_, _, _| {}).unwrap();
             assert_eq!(loaded_db, stream_db);
             assert_eq!(loaded[&0].len(), 1);
         }

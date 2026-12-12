@@ -84,9 +84,7 @@ impl Store {
         };
         self.notify_watchers(key);
         let entry = Entry::new(value, expiry);
-        if !self.set_lru_or_lfu(&entry, freq, idle) {
-            self.stamp_new(&entry);
-        }
+        self.stamp_loaded(&entry, idle, freq);
         let old = self.entries.borrow_mut().insert(Key::from(key), entry);
         let replaced = old.map(|old| {
             let replaced = old.value.type_name();

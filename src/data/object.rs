@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use super::db::{Entry, Store, Value};
+use super::db::{Store, Value};
 use super::list::QuicklistStats;
 use super::rdb;
 
@@ -89,17 +89,5 @@ impl Store {
     #[must_use]
     pub fn object_exists(&self, key: &str) -> bool {
         self.live_untouched(key).is_some()
-    }
-
-    /// How many seconds ago `entry` was last looked up, as Redis'
-    /// `estimateObjectIdleTime`, which allows for the clock wrapping.
-    pub(super) fn idle_seconds(&self, entry: &Entry) -> u64 {
-        let now = self.lru_clock();
-        let then = entry.lru();
-        if now >= then {
-            u64::from(now - then)
-        } else {
-            u64::from(now) + u64::from(Self::LRU_CLOCK_MAX - then)
-        }
     }
 }
