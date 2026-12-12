@@ -1061,9 +1061,10 @@ async fn timeout_closes_an_idle_tls_client_and_a_stalled_handshake() {
 
 /// A TLS client's idle time counts from its accept, not from the end of
 /// its handshake, as Redis makes the client at the accept. Here the
-/// handshake takes longer than the `timeout` set once it is done, so the
-/// client is closed at once; counted from the end of the handshake, it
-/// would last the whole `timeout` more.
+/// client sends its first handshake byte only after more than the
+/// `timeout` set once the handshake is done, so the client is closed at
+/// once; counted from the end of the handshake, it would last the whole
+/// `timeout` more.
 #[tokio::test]
 async fn a_tls_client_is_idle_from_its_accept() {
     let certs = Certs::new();
@@ -1073,9 +1074,13 @@ async fn a_tls_client_is_idle_from_its_accept() {
     .await;
     // Once the TLS listener is up.
     drop(tls(&certs, tls_port, &WITH_CERT).await);
+    wait_for_clients(&mut tcp, 1).await;
     let socket = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
     sleep(Duration::from_secs(5)).await;
     let mut c = try_tls_over(&certs, socket, &WITH_CERT).await.unwrap();
+    // Until the server has the client, so the close below is the
+    // registered client's, not the handshake's.
+    wait_for_clients(&mut tcp, 2).await;
     // Set from another client, so this one sends nothing.
     assert_eq!(tcp.call(&["CONFIG", "SET", "timeout", "3"]).await, ok());
     let set = Instant::now();
