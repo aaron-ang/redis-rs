@@ -18,7 +18,8 @@ use crate::config::{
 };
 use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
-    memtoull, parse_output_limits, AppendFsync, ClientClass, InputLimits, ReplicationHub,
+    memory_or_percent, memory_or_percent_text, memtoull, parse_output_limits, AppendFsync,
+    ClientClass, InputLimits, ReplicationHub,
 };
 
 /// One option.
@@ -69,6 +70,10 @@ pub(crate) enum Set {
     /// An amount of memory up to `u64::MAX`, read as Redis' `memtoull`
     /// reads it, as Redis takes its `unsigned long long` memory settings.
     UnsignedMemory(fn(&Config, u64)),
+    /// An amount of memory, or a percentage of `maxmemory` such as `10%`,
+    /// which `apply` is given as its negative, as [`memory_or_percent`]
+    /// reads it.
+    MemoryOrPercent(fn(&Config, i64)),
     /// `yes` or `no`.
     Bool(fn(&Config, bool)),
     /// `yes` or `no`, which starts or stops something and may fail, so
@@ -584,6 +589,23 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: Some(Runtime {
             get: |config| config.maxmemory.limit().to_string(),
             set: Set::UnsignedMemory(|config, bytes| config.maxmemory.set_limit(bytes)),
+        }),
+    },
+    ConfigOption {
+        names: &["maxmemory-clients"],
+        flag: Some(&Flag {
+            help: Some(
+                "Most memory the clients together may use before the largest are \
+                evicted, such as `64mb`, or a percentage of `maxmemory` such as `5%`, \
+                or 0 for no limit, as Redis' `maxmemory-clients`",
+            ),
+            default: None,
+            parser: || parse_maxmemory_clients,
+            apply: |config, n| config.clients.set_maxmemory_clients(n),
+        }),
+        runtime: Some(Runtime {
+            get: |config| memory_or_percent_text(config.clients.maxmemory_clients()),
+            set: Set::MemoryOrPercent(|config, n| config.clients.set_maxmemory_clients(n)),
         }),
     },
     ConfigOption {
@@ -1256,6 +1278,11 @@ fn parse_maxmemory(s: &str) -> Result<u64, String> {
     memtoull(s.as_bytes()).ok_or_else(|| "argument must be a memory value".to_owned())
 }
 
+/// Parse `maxmemory-clients`, as `CONFIG SET` reads it.
+fn parse_maxmemory_clients(s: &str) -> Result<i64, String> {
+    memory_or_percent(s.as_bytes())
+}
+
 /// Parse `maxmemory-policy`, in any case.
 fn parse_policy(s: &str) -> Result<Policy, String> {
     Policy::from_name(s.as_bytes()).ok_or_else(|| {
@@ -1553,6 +1580,7 @@ mod tests {
             ("backup-sealed-ttl", "60", "60"),
             ("databases", "5", "5"),
             ("maxmemory", "10K", "10000"),
+            ("maxmemory-clients", "10%", "10%"),
             ("maxmemory-policy", "ALLKEYS-LFU", "allkeys-lfu"),
             ("maxmemory-samples", "64", "64"),
             ("maxmemory-eviction-tenacity", "100", "100"),

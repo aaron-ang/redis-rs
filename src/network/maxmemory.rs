@@ -242,6 +242,7 @@ pub(crate) fn info_stats(config: &Config, info: &mut Info) {
     let (total, current) = maxmemory.exceeded_ms();
     info.field("evicted_keys", maxmemory.evicted_keys());
     info.field("blessed_keys", config.dbs.blessed_keys());
+    info.field("evicted_clients", config.clients.evicted());
     info.field("total_eviction_exceeded_time", total);
     info.field("current_eviction_exceeded_time", current);
 }
