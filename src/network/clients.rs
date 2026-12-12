@@ -670,10 +670,11 @@ impl Client {
             multi_mem,
             omem,
             replica_queued,
-            // TODO(#12): `tot-mem` differs from Redis: an idle client counts a fixed
-            // `REPLY_BUFFER_SIZE` (about 17.4K in all) where Redis shrinks its reply buffer and
-            // shows about 2.3K, and a shared-object reply (a GET of a big string) counts in full in
-            // `omem` where Redis leaves it out. `maxmemory-clients` eviction uses this figure.
+            // TODO(#12): `tot-mem` differs from Redis: an idle client counts a fixed 16K
+            // `REPLY_BUFFER_SIZE`, about 17.4K `tot-mem` in all, where Redis shrinks its reply
+            // buffer and shows about 2.3K, and a shared-object reply (a GET of a big string) counts
+            // in full in `omem` where Redis leaves it out. `maxmemory-clients` eviction uses this
+            // figure.
             total: qbuf
                 + qbuf_free
                 + argv_mem

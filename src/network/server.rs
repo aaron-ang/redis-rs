@@ -1031,12 +1031,12 @@ impl Server {
                         // buffer.
                         self.client.replied(out.len());
                         self.conn.write_reply_waiting(&mut out).await?;
-                        // Handed over, so not charged to a subscription
-                        // after a refused sync.
                         // TODO(#12): this calls `reply_bytes_handed_over` but not
                         // `output.replies_written()`, so a shared output's held count stays
                         // inflated until the next batch ends. Call `replies_written` here too, as
                         // `replies_handed_over` does.
+                        // Handed over, so not charged to a subscription
+                        // after a refused sync.
                         self.reply_bytes_handed_over();
                         // A client that hung up may not have sent the
                         // elements it put back yet (see `propagate_returns`):

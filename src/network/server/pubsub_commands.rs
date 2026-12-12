@@ -140,7 +140,7 @@ impl Server {
         // `UNSUBSCRIBE a`, `SUBSCRIBE b` outside `EXEC` under-counts the output limit. The messages
         // taken here, and the replies made while subscribed (not counted by `hold` in
         // connection_commands.rs), are charged only to the dropped subscriber's outbox, so the
-        // second subscription is not charged for them, as Redis would.
+        // second subscription is not charged for them, where Redis charges them.
         // Messages published before this ran go out ahead of its reply, as
         // Redis already has them in the output buffer, so none arrives
         // from a channel after the reply that ends its subscription.

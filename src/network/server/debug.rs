@@ -334,7 +334,8 @@ impl Server {
             }
         }
         // TODO(#12): this runs while a background save is in progress. Redis refuses it with `-ERR
-        // Background save already in progress` (debug.c:804).
+        // Background save already in progress` when it is to save first (not with NOSAVE) and an
+        // RDB child runs (debug.c:804); an AOF rewrite does not block it.
         self.refuse_while_loading()?;
         // As Redis: the dataset reloaded is not the one the backup's incr
         // file follows.
