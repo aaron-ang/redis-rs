@@ -232,7 +232,9 @@ impl Store {
         let Some(list) = waiters.get(key) else {
             return;
         };
-        let by_leader = self.expiry_mode() == ExpiryMode::Ignore;
+        // An AOF replayed with readers held signals as a client's command
+        // does, for the command that loads to serve them once it ends.
+        let by_leader = self.expiry_mode() == ExpiryMode::Ignore && !self.shared.readers_held.get();
         // Each of the key's waiters is signalled at once, so the first
         // tells whether the key is already listed for this command.
         let listed = list
@@ -548,6 +550,11 @@ impl Store {
             while rx.recv().await.is_some() {
                 if let Some(found) = waiting.take_served() {
                     return found.map(served);
+                }
+                // Its signals kept, for the command that loads to serve it
+                // (see `Databases::hold_readers`).
+                if self.shared.readers_held.get() {
+                    continue;
                 }
                 // As in Redis, which runs the whole command again, every
                 // key's type is checked before any stream is read, so a key

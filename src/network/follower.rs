@@ -19,6 +19,7 @@ use crate::network::resp::{Proto, Value};
 use crate::types::{Command, RedisError};
 
 use super::aof::{AofWriter, AppendFsync};
+use super::appendonly;
 use super::args::check_arity;
 use super::block::Block;
 use super::clients::{Blocked, Client, Peer};
@@ -390,22 +391,38 @@ impl Follower {
                         if result.is_err() {
                             break;
                         }
+                        // Nothing is applied while a `DEBUG RELOAD` or
+                        // `DEBUG LOADAOF` loads, which would load over it.
+                        // Unlike Redis, which refuses its master client's
+                        // commands with `-LOADING` then, and so loses them,
+                        // they wait, as Redis' do for a busy script.
                         // As Redis postpones its master client like any
                         // other: what the leader sent after waits too, and
                         // nothing of it is applied, passed on or
-                        // acknowledged until the pause ends.
-                        if let Some(may_replicate) = self.held(request) {
-                            result = self.wait_for_pause(leader, restart, &mut ack, may_replicate).await;
-                            if result.is_err() {
+                        // acknowledged until the pause ends. Each is
+                        // checked again once the other ends, as a load may
+                        // start during a pause, or a pause during a load.
+                        loop {
+                            if self.config.loading.active() {
+                                let loading = Rc::clone(&self.config.loading);
+                                result = self.wait_held(leader, restart, &mut ack, loading.until_idle(), None).await;
+                            } else if let Some(may_replicate) = self.held(request) {
+                                result = self.wait_for_pause(leader, restart, &mut ack, may_replicate).await;
+                            } else {
                                 break;
                             }
                             // Checked again, as Redis runs a postponed
                             // client's command through `processCommand`
                             // anew.
-                            result = self.check_disk(request);
+                            if result.is_ok() {
+                                result = self.check_disk(request);
+                            }
                             if result.is_err() {
                                 break;
                             }
+                        }
+                        if result.is_err() {
+                            break;
                         }
                         let at = start + request.offset();
                         self.pass_on_skipped(at);
@@ -721,18 +738,37 @@ impl Follower {
         may_replicate: bool,
     ) -> Result<()> {
         let clients = Rc::clone(&self.config.clients);
+        // As `CLIENT LIST` shows Redis' master client while it is paused.
+        let released = clients.until_released(may_replicate);
+        self.wait_held(leader, restart, ack, released, Some(Blocked::Paused))
+            .await
+    }
+
+    /// Wait until `released` completes, reading and acknowledging as
+    /// [`wait_for_pause`](Self::wait_for_pause) does, the link's client
+    /// shown as `blocked` meanwhile, if given.
+    async fn wait_held(
+        &mut self,
+        leader: &mut Connection,
+        restart: &mut Option<(String, PendingRestart)>,
+        ack: &mut time::Interval,
+        released: impl Future<Output = ()>,
+        blocked: Option<Blocked>,
+    ) -> Result<()> {
         let hub = Rc::clone(&self.hub);
         let client = Rc::clone(self.client.as_ref().expect("the link's client is open"));
         // Read on past the read-ahead limit, as the link has no query
         // buffer limit, as Redis exempts its master client.
         leader.set_waiting(true);
-        // As `CLIENT LIST` shows Redis' master client while it is paused.
-        client.set_blocked(Some(Blocked::Paused));
+        if blocked.is_some() {
+            client.set_blocked(blocked);
+        }
+        let mut released = std::pin::pin!(released);
         let waited = async {
             loop {
                 tokio::select! {
                     biased;
-                    () = clients.until_released(may_replicate) => return Ok(()),
+                    () = &mut released => return Ok(()),
                     () = client.killed() => bail!("The link was killed by CLIENT KILL"),
                     _ = ack.tick() => self.ack(leader).await?,
                     written = restarted(restart) => {
@@ -749,7 +785,9 @@ impl Follower {
         }
         .await;
         leader.set_waiting(false);
-        client.set_blocked(None);
+        if blocked.is_some() {
+            client.set_blocked(None);
+        }
         waited
     }
 
@@ -1033,6 +1071,11 @@ impl Follower {
                 self.role.set_psync_replid(None);
                 self.link.syncing();
                 let stream_db = self.load_snapshot(leader, replid).await?;
+                // As Redis' `restartAOFAfterSYNC` starts the AOF only if
+                // `appendonly` is on by then: one set while it loaded
+                // takes effect now, before the AOF restarts from the
+                // snapshot.
+                appendonly::apply_deferred(&self.config, false);
                 // Until the AOF restarts from the snapshot, it holds the
                 // dataset the snapshot replaced, as Redis'
                 // `AOF_WAIT_REWRITE`, which only a successful load starts.
@@ -1107,6 +1150,7 @@ impl Follower {
                 link.transferred(size, read);
             })
             .await?;
+            self.until_no_load(leader).await;
             self.prepare_to_load(true);
             let path = self.config.dir.join(&self.config.dbfilename);
             received.install(&path)?;
@@ -1136,6 +1180,10 @@ impl Follower {
         }
         let swap = mode == DisklessLoad::Swapdb;
         let asynchronous = swap && self.hub.replid() == replid;
+        // The snapshot waits unread meanwhile, so a long load may stall
+        // the leader's writes past its `repl-timeout`, and the sync start
+        // over, the newlines notwithstanding.
+        self.until_no_load(leader).await;
         let _loading = self
             .config
             .loading
@@ -1176,6 +1224,26 @@ impl Follower {
         // dataset without a save.
         self.dbs.dirtied(1);
         Ok(stream_db)
+    }
+
+    /// Wait until no `DEBUG RELOAD` or `DEBUG LOADAOF` loads, so the
+    /// snapshot does not load over it, where Redis would nest the loads.
+    /// Meanwhile the link counts as heard from, and the leader is sent a
+    /// keepalive newline each second, as during a load of the snapshot.
+    async fn until_no_load(&self, leader: &mut Connection) {
+        let loading = Rc::clone(&self.config.loading);
+        let mut idle = std::pin::pin!(loading.until_idle());
+        let mut ticks = time::interval(time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut idle => return,
+                _ = ticks.tick() => {
+                    self.link.heard.store(clock(), Ordering::Relaxed);
+                    send_newline(leader);
+                }
+            }
+        }
     }
 
     /// Read the snapshot `r` holds, serving clients as it goes (see

@@ -266,3 +266,64 @@ async fn the_loading_settings_are_hidden() {
         )
     );
 }
+
+/// `CONFIG SET appendonly yes` while the RDB file loads at startup only
+/// turns the AOF on, with its first rewrite, once it has loaded, as
+/// Redis applies it then.
+#[tokio::test]
+async fn appendonly_yes_while_loading_takes_effect_once_loaded() {
+    let dir = saved().await;
+    let (_server, mut c) = start_loading(dir.path(), &[]).await;
+    assert_eq!(c.call(&["CONFIG", "SET", "appendonly", "yes"]).await, ok());
+    assert_eq!(
+        c.call(&["CONFIG", "GET", "appendonly"]).await,
+        array(vec![bulk("appendonly"), bulk("yes")])
+    );
+    assert_eq!(field(&mut c, "aof_enabled").await, "0");
+    assert_eq!(field(&mut c, "loading").await, "1", "loaded too soon");
+
+    wait_loaded(&mut c).await;
+    assert_eq!(field(&mut c, "aof_enabled").await, "1");
+    let start = Instant::now();
+    while field(&mut c, "aof_rewrite_in_progress").await != "0" {
+        assert!(start.elapsed() < Duration::from_secs(10), "never rewrote");
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(field(&mut c, "aof_last_bgrewrite_status").await, "ok");
+    assert_eq!(c.call(&["DBSIZE"]).await, int(KEYS.parse().unwrap()));
+}
+
+/// `CONFIG SET appendonly no` while the AOF loads at startup turns the
+/// AOF off once it has loaded, rather than being lost to the load.
+#[tokio::test]
+async fn appendonly_no_while_loading_the_aof_takes_effect_once_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (_server, mut c) = start_without_aof(
+            dir.path(),
+            &["--appendonly", "yes", "--enable-debug-command", "yes"],
+        )
+        .await;
+        assert_eq!(c.call(&["DEBUG", "POPULATE", KEYS]).await, ok());
+        assert_eq!(
+            c.call(&["BGREWRITEAOF"]).await,
+            simple("Background append only file rewriting started")
+        );
+        let start = Instant::now();
+        while field(&mut c, "aof_rewrite_in_progress").await != "0" {
+            assert!(start.elapsed() < Duration::from_secs(10), "never rewrote");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let (_server, mut c) = start_loading(dir.path(), &["--appendonly", "yes"]).await;
+    assert_eq!(c.call(&["CONFIG", "SET", "appendonly", "no"]).await, ok());
+    assert_eq!(field(&mut c, "loading").await, "1", "loaded too soon");
+
+    wait_loaded(&mut c).await;
+    assert_eq!(field(&mut c, "aof_enabled").await, "0");
+    assert_eq!(
+        c.call(&["CONFIG", "GET", "appendonly"]).await,
+        array(vec![bulk("appendonly"), bulk("no")])
+    );
+    assert_eq!(c.call(&["DBSIZE"]).await, int(KEYS.parse().unwrap()));
+}
