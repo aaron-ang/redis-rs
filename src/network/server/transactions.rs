@@ -142,7 +142,6 @@ impl Server {
                 self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
-                self.exec_unheld = 0;
                 self.ran = exec_ran;
                 // A `BGSAVE` in the block was scheduled, to start now.
                 self.config.persistence.start_scheduled(&self.config);
@@ -236,8 +235,8 @@ impl Server {
         // As Redis adds the reply to the output buffer, and checks the
         // limit of a subscribed client then, before a later command in
         // `EXEC` can end the subscription. One made while not subscribed
-        // counts toward a subscription later in this `EXEC` only, which
-        // Redis checks as the `EXEC` ends, not toward one after it.
+        // counts toward a subscription later in this batch, as Redis
+        // still has it in the output buffer then.
         if let ClientMode::Subscribed { subscriber } = &self.mode {
             let bytes = reply.encoded_len();
             self.exec_reply_bytes += bytes;
@@ -248,7 +247,7 @@ impl Server {
                 subscriber.check();
             }
         } else {
-            self.exec_unheld += reply.encoded_len();
+            self.unheld_reply_bytes += reply.encoded_len();
         }
         // Marked per command, so a failed AOF flush errors only the
         // replies of the commands that appended to it.

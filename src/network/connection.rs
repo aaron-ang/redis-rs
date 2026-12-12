@@ -15,7 +15,7 @@ use tokio::{
 
 use super::io_threads::clock;
 
-use super::reply::Reply;
+use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
 use super::resp::find_crlf;
 
@@ -168,9 +168,80 @@ pub struct Connection {
     /// without waiting, as Redis keeps reading such a client while its
     /// output waits, so that it can close the client once that output
     /// passes its limit. Sent before any other write, and while reading.
-    unsent: BytesMut,
-    /// The length of `unsent`, for a subscriber's limit to count.
-    unsent_len: Arc<AtomicUsize>,
+    unsent: Unsent,
+}
+
+/// The output of a [`Connection`] the socket would not take yet.
+#[derive(Default)]
+struct Unsent {
+    bytes: BytesMut,
+    /// The length of each part of the output in `bytes`, in order: the
+    /// first in full, though the socket may have taken some of it.
+    parts: VecDeque<usize>,
+    /// The bytes of the first of `parts` the socket has taken.
+    head_sent: usize,
+    /// The sum of `parts`.
+    total: usize,
+    /// `total`, for a subscriber's limit and `CLIENT LIST`
+    /// to count: as Redis counts a reply in full until all of it is
+    /// written, whether it holds it in a reply block of its own or as a
+    /// reference to the string it sends.
+    counted: Arc<AtomicUsize>,
+}
+
+impl Unsent {
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Keep what the socket did not take of `slices`, of which it took
+    /// the first `sent` bytes, behind what is already kept. `parts` are
+    /// the lengths of the parts of `slices` counted in full until all of
+    /// each is written.
+    fn keep(&mut self, slices: &[IoSlice<'_>], parts: &[usize], sent: usize) {
+        let mut skip = sent;
+        for slice in slices {
+            if skip < slice.len() {
+                self.bytes.extend_from_slice(&slice[skip..]);
+            }
+            skip = skip.saturating_sub(slice.len());
+        }
+        let mut skip = sent;
+        for &part in parts {
+            if skip >= part {
+                skip -= part;
+                continue;
+            }
+            if self.parts.is_empty() {
+                self.head_sent = skip;
+            }
+            self.parts.push_back(part);
+            self.total += part;
+            skip = 0;
+        }
+        self.publish();
+    }
+
+    /// The socket took the first `n` bytes.
+    fn advance(&mut self, mut n: usize) {
+        self.bytes.advance(n);
+        while let Some(&part) = self.parts.front() {
+            let left = part - self.head_sent;
+            if n < left {
+                self.head_sent += n;
+                break;
+            }
+            n -= left;
+            self.parts.pop_front();
+            self.total -= part;
+            self.head_sent = 0;
+        }
+        self.publish();
+    }
+
+    fn publish(&self) {
+        self.counted.store(self.total, Ordering::Release);
+    }
 }
 
 /// What a connection has read but not yet returned.
@@ -233,20 +304,15 @@ pub struct Writer<'a> {
     stream: tcp::WriteHalf<'a>,
 }
 
-/// Write `unsent` as the socket takes it, keeping `unsent_len` up to
+/// Write `unsent` as the socket takes it, keeping what it counts up to
 /// date. Cancel-safe: what was written is gone from `unsent`.
-async fn write_unsent(
-    write: &mut (impl AsyncWrite + Unpin),
-    unsent: &mut BytesMut,
-    unsent_len: &AtomicUsize,
-) -> Result<()> {
+async fn write_unsent(write: &mut (impl AsyncWrite + Unpin), unsent: &mut Unsent) -> Result<()> {
     while !unsent.is_empty() {
-        let n = write.write(unsent).await?;
+        let n = write.write(&unsent.bytes).await?;
         if n == 0 {
             bail!("Connection closed while writing");
         }
         unsent.advance(n);
-        unsent_len.store(unsent.len(), Ordering::Release);
     }
     Ok(())
 }
@@ -292,8 +358,7 @@ impl Connection {
                 read_replies: 0,
                 output_pending: false,
             },
-            unsent: BytesMut::new(),
-            unsent_len: Arc::default(),
+            unsent: Unsent::default(),
         }
     }
 
@@ -302,11 +367,12 @@ impl Connection {
         &self.input.state
     }
 
-    /// The bytes the socket has not taken yet of those written without
-    /// waiting, kept current as it takes them.
+    /// The bytes of those written without waiting that the socket has
+    /// not taken yet, each part counted in full until it has taken all of
+    /// it, kept current as it takes them.
     #[must_use]
     pub fn unsent_len(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.unsent_len)
+        Arc::clone(&self.unsent.counted)
     }
 
     /// Split into ends that can read and write at the same time.
@@ -351,7 +417,7 @@ impl Connection {
     pub async fn closed(&mut self) {
         while !self.unsent.is_empty() && !self.read_ahead_full() {
             let (mut read, mut write) = self.stream.split();
-            let written = write_unsent(&mut write, &mut self.unsent, &self.unsent_len);
+            let written = write_unsent(&mut write, &mut self.unsent);
             let failed = tokio::select! {
                 biased;
                 written = written => written.is_err(),
@@ -377,7 +443,7 @@ impl Connection {
         while !self.unsent.is_empty() {
             self.input.output_pending = true;
             let (mut read, mut write) = self.stream.split();
-            let written = write_unsent(&mut write, &mut self.unsent, &self.unsent_len);
+            let written = write_unsent(&mut write, &mut self.unsent);
             tokio::select! {
                 // Writes first, so replies the socket can take now are not
                 // counted as waiting, as Redis writes before it reads again.
@@ -396,7 +462,7 @@ impl Connection {
     /// as Redis sets no limit for a normal client.
     async fn flush_unsent(&mut self) -> Result<()> {
         // Counted down as the socket takes it, for `CLIENT LIST`.
-        write_unsent(&mut self.stream, &mut self.unsent, &self.unsent_len).await
+        write_unsent(&mut self.stream, &mut self.unsent).await
     }
 
     /// Write `parts` without waiting, keeping what the socket does not
@@ -405,30 +471,42 @@ impl Connection {
     /// # Errors
     /// Returns an error if the connection fails.
     pub fn write_now(&mut self, parts: &[Bytes]) -> Result<()> {
-        let mut slices: Vec<IoSlice<'_>> = parts.iter().map(|part| IoSlice::new(part)).collect();
-        self.write_slices_now(&mut slices)
+        let slices: Vec<IoSlice<'_>> = parts.iter().map(|part| IoSlice::new(part)).collect();
+        self.write_slices_now(&slices, || parts.iter().map(Bytes::len).collect())
     }
 
     /// Write `reply` without waiting, keeping what the socket does not take
     /// in `unsent`, behind what is already there.
     fn write_reply_now(&mut self, reply: &Reply) -> Result<()> {
-        self.write_slices_now(&mut reply.io_slices())
+        self.write_slices_now(&reply.io_slices(), || reply.counted_parts())
     }
 
-    fn write_slices_now(&mut self, slices: &mut [IoSlice<'_>]) -> Result<()> {
-        let mut remaining = slices;
+    /// Write `slices` without waiting, counting what the socket does not
+    /// take by `parts`, only made then: see [`Unsent::keep`].
+    fn write_slices_now(
+        &mut self,
+        slices: &[IoSlice<'_>],
+        parts: impl FnOnce() -> Vec<usize>,
+    ) -> Result<()> {
+        // Advanced on a copy, as that shortens the slices it takes from,
+        // and what is kept is counted by the parts in full.
+        let mut copy = slices.to_vec();
+        let mut remaining = &mut copy[..];
+        let mut sent = 0;
         while self.unsent.is_empty() && !remaining.is_empty() {
             match self.stream.try_write_vectored(remaining) {
                 Ok(0) => bail!("Connection closed while writing"),
-                Ok(n) => IoSlice::advance_slices(&mut remaining, n),
+                Ok(n) => {
+                    sent += n;
+                    IoSlice::advance_slices(&mut remaining, n);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
         }
-        for slice in remaining.iter() {
-            self.unsent.extend_from_slice(slice);
+        if !remaining.is_empty() {
+            self.unsent.keep(slices, &parts(), sent);
         }
-        self.unsent_len.store(self.unsent.len(), Ordering::Release);
         Ok(())
     }
 
@@ -785,6 +863,45 @@ impl Writer<'_> {
     pub async fn write_reply(&mut self, reply: &Reply) -> Result<()> {
         write_reply(&mut self.stream, reply).await
     }
+
+    /// Write `reply`, telling `written` the length of each of its
+    /// [counted parts](Reply::counted_parts) once all of it is written.
+    ///
+    /// # Errors
+    /// Returns an error if the connection fails.
+    pub async fn write_reply_counted(
+        &mut self,
+        reply: &Reply,
+        mut written: impl FnMut(usize),
+    ) -> Result<()> {
+        // The usual reply, which fits in one part.
+        if let Some(bytes) = reply.as_contiguous() {
+            if bytes.len() <= PROTO_REPLY_CHUNK_BYTES {
+                self.stream.write_all(bytes).await?;
+                written(bytes.len());
+                return Ok(());
+            }
+        }
+        let parts = reply.counted_parts();
+        let mut parts = parts.iter().copied().peekable();
+        // The bytes written past the parts already told.
+        let mut sent = 0;
+        let mut slices = reply.io_slices();
+        let mut remaining = &mut slices[..];
+        while !remaining.is_empty() {
+            let n = self.stream.write_vectored(remaining).await?;
+            if n == 0 {
+                bail!("Connection closed while writing");
+            }
+            IoSlice::advance_slices(&mut remaining, n);
+            sent += n;
+            while let Some(part) = parts.next_if(|&part| part <= sent) {
+                sent -= part;
+                written(part);
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<()> {
@@ -812,12 +929,36 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        ClientState, Connection, InputLimits, OutputBufferLimit, Reply, READ_BUFFER_SIZE,
+        ClientState, Connection, InputLimits, OutputBufferLimit, Reply, Unsent, READ_BUFFER_SIZE,
         UNAUTHENTICATED_QUERY_BUFFER, UNAUTHENTICATED_READ_AHEAD,
     };
 
     const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
     const NOAUTH: &[u8] = b"-NOAUTH Authentication required.\r\n";
+
+    #[test]
+    fn unsent_counts_each_part_in_full_until_all_of_it_is_sent() {
+        let mut unsent = Unsent::default();
+        let counted = |unsent: &Unsent| unsent.counted.load(std::sync::atomic::Ordering::Acquire);
+        let (a, b) = (vec![b'a'; 10], vec![b'b'; 20]);
+        // The socket took 4 bytes of the first part.
+        unsent.keep(
+            &[std::io::IoSlice::new(&a), std::io::IoSlice::new(&b)],
+            &[10, 20],
+            4,
+        );
+        assert_eq!(unsent.bytes.len(), 26);
+        assert_eq!(counted(&unsent), 30);
+        unsent.advance(5);
+        assert_eq!(counted(&unsent), 30);
+        unsent.advance(1);
+        assert_eq!(counted(&unsent), 20);
+        unsent.advance(19);
+        assert_eq!(counted(&unsent), 20);
+        unsent.advance(1);
+        assert_eq!(counted(&unsent), 0);
+        assert!(unsent.is_empty());
+    }
 
     /// Parse the next request of a client that has not authenticated, and
     /// count a `NOAUTH` reply to it.

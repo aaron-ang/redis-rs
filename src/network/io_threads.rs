@@ -1190,8 +1190,15 @@ async fn write_queued(
     while let Some(msg) = to_write.recv().await {
         let written = match msg {
             ToSocket::Reply(reply, _requests) => {
-                let written = watch_stall(writer.write_reply(&reply), stalled, reply_written).await;
-                written_out(unwritten, reply.len());
+                // Counted down part by part, as Redis frees each reply
+                // block once it is written.
+                let mut told = 0;
+                let write = writer.write_reply_counted(&reply, |part| {
+                    told += part;
+                    written_out(unwritten, part);
+                });
+                let written = watch_stall(write, stalled, reply_written).await;
+                written_out(unwritten, reply.len() - told);
                 replies.set(replies.get() - 1);
                 reply_written.notify_one();
                 written
