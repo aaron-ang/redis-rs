@@ -71,6 +71,12 @@ Options:
           Seconds a leader with no replicas keeps its backlog, or 0 for ever
       --replica-ignore-disk-write-errors <REPLICA_IGNORE_DISK_WRITE_ERRORS>
           Whether a replica applies its leader's writes while it cannot write them to its AOF, rather than exit as it does by default
+      --replica-priority <REPLICA_PRIORITY>
+          The priority a replica reports to Sentinel in `INFO`, as Redis' `replica-priority`: lower is preferred, and 0 never promoted
+      --replica-read-only <REPLICA_READ_ONLY>
+          Whether a replica refuses writes from its clients, as Redis' `replica-read-only`. Writes a replica takes stay on it and its AOF
+      --replica-announced <REPLICA_ANNOUNCED>
+          Whether a replica asks Sentinel to announce it, which it reports in `INFO`, as Redis' `replica-announced`
       --shutdown-timeout <SHUTDOWN_TIMEOUT>
           Seconds a `SHUTDOWN` waits for lagging replicas, as Redis' `shutdown-timeout`, or 0 not to wait
       --shutdown-on-sigint <FLAGS>...

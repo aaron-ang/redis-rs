@@ -52,10 +52,18 @@ pub struct LeaderLink {
     /// and the bytes of it read so far, as Redis' `repl_transfer_size`
     /// and `repl_transfer_read`.
     transfer: Cell<(Option<u64>, u64)>,
+    /// The time this server has spent without a link to a leader, which
+    /// outlives the link.
+    disconnects: Rc<Disconnects>,
 }
 
 impl LeaderLink {
-    fn new(clients: &Rc<Clients>, client: Option<Rc<Client>>, down_since: Option<i64>) -> Self {
+    fn new(
+        clients: &Rc<Clients>,
+        client: Option<Rc<Client>>,
+        down_since: Option<i64>,
+        disconnects: Rc<Disconnects>,
+    ) -> Self {
         Self {
             up: Cell::new(false),
             heard: Arc::default(),
@@ -68,6 +76,7 @@ impl LeaderLink {
             up_since: Cell::new(None),
             down_since: Cell::new(down_since),
             transfer: Cell::new((None, 0)),
+            disconnects,
         }
     }
 
@@ -95,12 +104,18 @@ impl LeaderLink {
         self.state.set(LinkState::Connected);
         self.down_since.set(None);
         self.up_since.set(Some(unix_secs()));
+        self.disconnects.reconnected();
     }
 
     /// Mark the link waiting to connect again. A synced link that goes
     /// down notes when, and starts its count of attempts again, as Redis'
     /// `replicationHandleMasterDisconnection`.
     pub(super) fn went_down(&self) {
+        // As Redis' `replicationAbortSyncTransfer` notes a snapshot cut
+        // short, and `replicationHandleMasterDisconnection` a synced link.
+        if self.up.get() || self.state.get() == LinkState::Sync {
+            self.disconnects.disconnected();
+        }
         if self.up.replace(false) {
             self.down_since.set(Some(unix_secs()));
             self.attempts.set((0, self.attempts.get().1));
@@ -125,6 +140,13 @@ impl LeaderLink {
     #[must_use]
     pub fn down_for(&self) -> Option<i64> {
         self.down_since.get().map(|since| unix_secs() - since)
+    }
+
+    /// The seconds of each disconnection from a leader since ended, as
+    /// Redis' `repl_total_disconnect_time`.
+    #[must_use]
+    pub fn disconnected_before(&self) -> i64 {
+        self.disconnects.total.get()
     }
 
     /// The length of the snapshot coming, once known, and the bytes of
@@ -220,6 +242,36 @@ struct Following {
     task: AbortHandle,
 }
 
+/// The time a server has spent without a link to a leader, as Redis'
+/// `repl_disconnect_start_time` and `repl_total_disconnect_time`. Neither
+/// is reset: a disconnection runs from when a synced link, or a snapshot
+/// coming, was cut, until the next link is synced, though the server led
+/// meanwhile, as in Redis.
+#[derive(Default)]
+struct Disconnects {
+    /// The Unix time in seconds the current disconnection began.
+    since: Cell<Option<i64>>,
+    /// The seconds of the disconnections since ended.
+    total: Cell<i64>,
+}
+
+impl Disconnects {
+    /// Note that a disconnection began now, unless one is under way.
+    fn disconnected(&self) {
+        if self.since.get().is_none() {
+            self.since.set(Some(unix_secs()));
+        }
+    }
+
+    /// End the disconnection under way, if any, adding its seconds to the
+    /// total.
+    fn reconnected(&self) {
+        if let Some(since) = self.since.take() {
+            self.total.set(self.total.get() + unix_secs() - since);
+        }
+    }
+}
+
 /// The server's replication role, shared by every connection: a leader,
 /// or a replica of the leader it follows.
 #[derive(Default)]
@@ -235,6 +287,8 @@ pub struct Role {
     aof_stale: Cell<bool>,
     /// A `FAILOVER` under way.
     pub failover: Failover,
+    /// The time spent without a link to a leader, which each link adds to.
+    disconnects: Rc<Disconnects>,
 }
 
 impl Role {
@@ -438,7 +492,13 @@ fn follow(
     // Expired keys stay until the leader's `DEL`, as in Redis. Set before
     // any client runs again, rather than once the task starts.
     config.clients.set_role_expiry(false, &config.dbs);
-    let link = Rc::new(LeaderLink::new(&config.clients, cached, down_since));
+    let disconnects = Rc::clone(&config.role.disconnects);
+    let link = Rc::new(LeaderLink::new(
+        &config.clients,
+        cached,
+        down_since,
+        disconnects,
+    ));
     let follower = Follower::new(config, (host.clone(), port), Rc::clone(&link));
     let task = tokio::task::spawn_local(follower.run()).abort_handle();
     *config.role.following.borrow_mut() = Some(Following {

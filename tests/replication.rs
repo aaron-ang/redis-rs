@@ -3096,6 +3096,15 @@ const LINK_FIELDS: [&str; 11] = [
     "master_total_sync_attempts",
 ];
 
+/// The fields every replica reports last, after those of its link, as
+/// Redis 8.12 orders them.
+const REPLICA_FIELDS: [&str; 4] = [
+    "total_disconnect_time_sec",
+    "slave_priority",
+    "slave_read_only",
+    "replica_announced",
+];
+
 const TRANSFER_FIELDS: [&str; 5] = [
     "master_sync_total_bytes",
     "master_sync_read_bytes",
@@ -3122,6 +3131,7 @@ async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
     let mut replica = Client::connect(replica_port).await;
     let mut expected = LINK_FIELDS.to_vec();
     expected.push("master_link_down_since_seconds");
+    expected.extend(REPLICA_FIELDS);
     let fields = wait_for_link_fields(&mut replica, |f| {
         value(f, "master_total_sync_attempts")
             .parse::<u64>()
@@ -3148,6 +3158,7 @@ async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
     let mut expected = LINK_FIELDS.to_vec();
     expected.extend(TRANSFER_FIELDS);
     expected.push("master_link_down_since_seconds");
+    expected.extend(REPLICA_FIELDS);
     assert_eq!(names(&fields), expected);
     for (name, before_length) in [
         ("master_sync_total_bytes", "-1"),
@@ -3181,6 +3192,7 @@ async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
         wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;
     let mut expected = LINK_FIELDS.to_vec();
     expected.extend(["master_link_up_since_seconds", "master_client_io_thread"]);
+    expected.extend(REPLICA_FIELDS);
     assert_eq!(names(&fields), expected);
     assert_eq!(value(&fields, "master_sync_in_progress"), "0");
     assert!(recent(value(&fields, "master_link_up_since_seconds")));
@@ -3199,6 +3211,7 @@ async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
     .await;
     let mut expected = LINK_FIELDS.to_vec();
     expected.push("master_link_down_since_seconds");
+    expected.extend(REPLICA_FIELDS);
     assert_eq!(names(&fields), expected);
     assert_eq!(value(&fields, "master_current_sync_attempts"), "1");
     assert!(recent(value(&fields, "master_link_down_since_seconds")));
@@ -3245,5 +3258,100 @@ async fn a_replica_keeps_when_its_link_went_down_until_it_leads() {
     .await;
     assert_eq!(value(&fields, "master_link_down_since_seconds"), "-1");
     leader.finish().await;
+    replica.finish().await;
+}
+
+/// As Redis 8.12: a replica reports what Sentinel reads to choose one to
+/// promote, which `CONFIG SET` changes under either name, after the fields
+/// of its link. A leader reports none of them.
+#[tokio::test]
+async fn a_replica_reports_its_priority_read_only_and_announced() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    let fields = link_fields(&mut replica).await;
+    let tail: Vec<&str> = names(&fields).split_off(fields.len() - REPLICA_FIELDS.len());
+    assert_eq!(tail, REPLICA_FIELDS);
+    for (name, default) in [
+        ("total_disconnect_time_sec", "0"),
+        ("slave_priority", "100"),
+        ("slave_read_only", "1"),
+        ("replica_announced", "1"),
+    ] {
+        assert_eq!(value(&fields, name), default, "{name}");
+    }
+    for (name, setting) in [
+        ("slave-priority", "7"),
+        ("slave-read-only", "no"),
+        ("replica-announced", "no"),
+    ] {
+        assert_eq!(replica.call(&["CONFIG", "SET", name, setting]).await, ok());
+    }
+    let fields = link_fields(&mut replica).await;
+    assert_eq!(value(&fields, "slave_priority"), "7");
+    assert_eq!(value(&fields, "slave_read_only"), "0");
+    assert_eq!(value(&fields, "replica_announced"), "0");
+    assert_eq!(
+        replica.call(&["CONFIG", "GET", "replica-priority"]).await,
+        array(vec![bulk("replica-priority"), bulk("7")])
+    );
+    assert_eq!(
+        replica.call(&["CONFIG", "GET", "replica-read-only"]).await,
+        array(vec![bulk("replica-read-only"), bulk("no")])
+    );
+    let Value::Bulk(info) = leader.call(&["INFO", "replication"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    for name in REPLICA_FIELDS {
+        assert!(!info.contains(name), "{name} on a leader: {info}");
+    }
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// As Redis 8.12's `total_disconnect_time_sec`: the time since the synced
+/// link went down while it is, and once a link is synced again, the time
+/// from the disconnection to then, which is kept, though the server led
+/// meanwhile.
+#[tokio::test]
+async fn a_replica_counts_its_time_without_a_link() {
+    // Long enough for the Unix time in seconds to move on by two.
+    const DOWN: Duration = Duration::from_millis(2200);
+    let leader_port = common::start_server(None);
+    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;
+    let leader_port = leader_port.to_string();
+    let seconds = |fields: &[(String, String)], name| value(fields, name).parse::<i64>().unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port().to_string();
+    let other = ["REPLICAOF", "127.0.0.1", &silent_port];
+    let started = Instant::now();
+    assert_eq!(replica.call(&other).await, ok());
+    let _conn = silent.accept().await.unwrap();
+    sleep(DOWN).await;
+    let fields = link_fields(&mut replica).await;
+    let down = seconds(&fields, "master_link_down_since_seconds");
+    assert!(down >= 2, "{fields:?}");
+    assert_eq!(seconds(&fields, "total_disconnect_time_sec"), down);
+
+    let back = ["REPLICAOF", "127.0.0.1", &leader_port];
+    assert_eq!(replica.call(&back).await, ok());
+    let fields =
+        wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;
+    let first = seconds(&fields, "total_disconnect_time_sec");
+    // No more than the test has taken, whatever a loaded machine adds.
+    let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap();
+    assert!((down..=elapsed + 1).contains(&first), "{fields:?}");
+    sleep(DOWN).await;
+    let fields = link_fields(&mut replica).await;
+    assert_eq!(seconds(&fields, "total_disconnect_time_sec"), first);
+
+    assert_eq!(replica.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
+    sleep(DOWN).await;
+    assert_eq!(replica.call(&back).await, ok());
+    let fields =
+        wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;
+    assert!(
+        seconds(&fields, "total_disconnect_time_sec") >= first + 2,
+        "{fields:?}"
+    );
     replica.finish().await;
 }

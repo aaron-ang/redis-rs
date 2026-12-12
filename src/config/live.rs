@@ -39,6 +39,12 @@ pub struct Live {
     /// leader's writes while it cannot write them to disk, rather than
     /// exit, as Redis' `serverPanic`.
     replica_ignore_disk_write_errors: AtomicBool,
+    /// `replica-priority`, which a replica reports to Sentinel in `INFO`.
+    replica_priority: AtomicU32,
+    /// `replica-read-only`: whether a replica refuses its clients' writes.
+    replica_read_only: AtomicBool,
+    /// `replica-announced`, which a replica reports to Sentinel in `INFO`.
+    replica_announced: AtomicBool,
     /// `stop-writes-on-bgsave-error`: whether writes are refused while the
     /// last `BGSAVE` failed and a `save` rule is set.
     stop_writes_on_bgsave_error: AtomicBool,
@@ -179,6 +185,8 @@ fn parse_digits(digits: &[u8], negative: bool) -> Option<i64> {
 const DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE: u32 = 100;
 /// Redis' default `auto-aof-rewrite-min-size`: 64 MiB.
 const DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE: u64 = 64 * 1024 * 1024;
+/// Redis' default `replica-priority`.
+const DEFAULT_REPLICA_PRIORITY: u32 = 100;
 
 impl Default for Live {
     /// Redis' defaults.
@@ -195,6 +203,9 @@ impl Default for Live {
             save_rules: Mutex::new(DEFAULT_SAVE_RULES.to_vec()),
             notify_keyspace_events: AtomicU32::new(Classes::NONE.bits()),
             replica_ignore_disk_write_errors: AtomicBool::new(false),
+            replica_priority: AtomicU32::new(DEFAULT_REPLICA_PRIORITY),
+            replica_read_only: AtomicBool::new(true),
+            replica_announced: AtomicBool::new(true),
             stop_writes_on_bgsave_error: AtomicBool::new(true),
             rdb_del_sync_files: AtomicBool::new(false),
             shutdown_on_sigint: AtomicU8::new(0),
@@ -345,6 +356,39 @@ impl Live {
     pub fn set_stop_writes_on_bgsave_error(&self, on: bool) {
         self.stop_writes_on_bgsave_error
             .store(on, Ordering::Relaxed);
+    }
+
+    /// `replica-priority`.
+    #[must_use]
+    pub fn replica_priority(&self) -> u32 {
+        self.replica_priority.load(Ordering::Relaxed)
+    }
+
+    /// Set `replica-priority`.
+    pub fn set_replica_priority(&self, priority: u32) {
+        self.replica_priority.store(priority, Ordering::Relaxed);
+    }
+
+    /// `replica-read-only`.
+    #[must_use]
+    pub fn replica_read_only(&self) -> bool {
+        self.replica_read_only.load(Ordering::Relaxed)
+    }
+
+    /// Set `replica-read-only`.
+    pub fn set_replica_read_only(&self, on: bool) {
+        self.replica_read_only.store(on, Ordering::Relaxed);
+    }
+
+    /// `replica-announced`.
+    #[must_use]
+    pub fn replica_announced(&self) -> bool {
+        self.replica_announced.load(Ordering::Relaxed)
+    }
+
+    /// Set `replica-announced`.
+    pub fn set_replica_announced(&self, on: bool) {
+        self.replica_announced.store(on, Ordering::Relaxed);
     }
 
     /// `rdb-del-sync-files`.
