@@ -15,7 +15,7 @@ use super::{
     shard_map::ShardMap,
 };
 use crate::fpconv::d2string;
-use crate::geo::{decode, get_distance};
+use crate::geo::{decode_score, get_distance, is_geohash_score};
 use crate::types::RedisError;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -426,7 +426,6 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geodist(&self, key: &str, member1: &str, member2: &str) -> Result<Option<f64>> {
         let (score1, score2) = {
             let Some(entry) = self.live(key) else {
@@ -439,8 +438,8 @@ impl Store {
         };
         match (score1, score2) {
             (Some(score1), Some(score2)) => {
-                let (lat1, lon1) = decode(score1 as u64);
-                let (lat2, lon2) = decode(score2 as u64);
+                let (lat1, lon1) = decode_score(score1);
+                let (lat2, lon2) = decode_score(score2);
                 let distance = get_distance(lon1, lat1, lon2, lat2);
                 Ok(Some(distance))
             }
@@ -450,7 +449,6 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
         let Some(entry) = self.live(key) else {
             return Ok(vec![None; members.len()]);
@@ -462,7 +460,7 @@ impl Store {
             .iter()
             .map(|member| {
                 sorted_set.score(member).map(|score| {
-                    let (latitude, longitude) = decode(score as u64);
+                    let (latitude, longitude) = decode_score(score);
                     (latitude, longitude)
                 })
             })
@@ -472,7 +470,6 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn geosearch(
         &self,
         key: &str,
@@ -489,8 +486,9 @@ impl Store {
 
         let results = sorted_set
             .entries()
+            .filter(|&(_, score)| is_geohash_score(score))
             .filter_map(|(member, score)| {
-                let (lat, lon) = decode(score as u64);
+                let (lat, lon) = decode_score(score);
                 let distance = get_distance(from_lon, from_lat, lon, lat);
                 (distance <= radius_m).then(|| member.to_owned())
             })
