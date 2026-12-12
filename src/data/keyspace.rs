@@ -345,7 +345,7 @@ mod tests {
             store.del(&["src", "dst"]);
             source.del(&["src"]);
 
-            let fields = vec![("f".into(), "v".to_owned())];
+            let fields = vec![(b"f"[..].into(), b"v"[..].into())];
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let read = read_after(&store, "dst", "$", || {

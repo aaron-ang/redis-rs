@@ -8,6 +8,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::commands::KeyspaceCommand;
+use crate::data::bytes_until_nul;
 use crate::network::args::{arg_str, is_option, Args};
 use crate::network::dump::{handle_dump, handle_restore, Propagate};
 use crate::network::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
@@ -426,12 +427,4 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
         _ => return Ok(false),
     }
     Ok(true)
-}
-
-/// `bytes` up to its first NUL, as a C string reads it.
-fn bytes_until_nul(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .position(|&b| b == 0)
-        .map_or(bytes, |end| &bytes[..end])
 }

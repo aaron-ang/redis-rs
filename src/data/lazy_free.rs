@@ -197,7 +197,9 @@ mod tests {
         let mut stream = StreamRecord::new();
         for i in 0..=LAZYFREE_THRESHOLD {
             set.add(i.to_string().as_bytes(), 0.0);
-            stream.xadd("*", vec![("f".into(), "v".into())]).unwrap();
+            stream
+                .xadd("*", vec![(b"f"[..].into(), b"v"[..].into())])
+                .unwrap();
         }
         for value in [
             Value::List(Arc::new(list)),

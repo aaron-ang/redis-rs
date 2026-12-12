@@ -332,13 +332,13 @@ fn stream_node(entries: &[(&StreamEntryId, &StreamFields)]) -> Result<(Vec<u8>, 
         items.int(seq.wrapping_sub(master_seq).cast_signed());
         if same {
             for (_, value) in fields {
-                items.string(value.as_bytes());
+                items.string(value);
             }
         } else {
             items.int(i64::try_from(fields.len())?);
             for (field, value) in fields {
-                items.string(field.as_bytes());
-                items.string(value.as_bytes());
+                items.string(field);
+                items.string(value);
             }
         }
         // The entry's element count, so the listpack can be read backwards.
@@ -352,7 +352,7 @@ fn stream_node(entries: &[(&StreamEntryId, &StreamFields)]) -> Result<(Vec<u8>, 
     lp.int(0); // Deleted entries.
     lp.int(i64::try_from(master_fields.len())?);
     for (field, _) in master_fields {
-        lp.string(field.as_bytes());
+        lp.string(field);
     }
     lp.int(0);
     lp.body.extend_from_slice(&items.body);
@@ -456,7 +456,9 @@ mod tests {
     use crate::data::list::ListRecord;
 
     fn fields(kv: &[(&str, &str)]) -> StreamFields {
-        kv.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+        kv.iter()
+            .map(|&(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
+            .collect()
     }
 
     fn round_trip(entries: &HashMap<String, Entry>) -> HashMap<String, Entry> {
@@ -709,7 +711,7 @@ mod tests {
         let names: Vec<*const u8> = x.entries().map(|(_, f)| f[0].0.as_ptr()).collect();
         assert_eq!(names.len(), 50);
         assert!(names.iter().all(|&p| p == names[0]), "names are copied");
-        assert!(x.entries().all(|(_, f)| *f[0].0 == *name));
+        assert!(x.entries().all(|(_, f)| *f[0].0 == *name.as_bytes()));
     }
 
     #[test]
