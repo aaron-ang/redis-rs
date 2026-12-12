@@ -1,4 +1,4 @@
-//! A pipeline of `SET`s and `GET`s sent to a server over its Unix socket,
+//! Pipelines of `SET`s and `GET`s sent to a server over its Unix socket,
 //! from the read of each request to the write of its reply.
 //!
 //! The server starts from the config the integration tests start theirs
