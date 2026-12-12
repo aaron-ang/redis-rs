@@ -30,9 +30,9 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
-use super::connection::{
-    self, ClientState, Connection, InputLimits, OutputBufferLimit, QueryBufferLimit,
-};
+use crate::config::Live;
+
+use super::connection::{self, ClientState, Connection, OutputBufferLimit, QueryBufferLimit};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
@@ -75,7 +75,7 @@ impl Drop for SocketEnd {
 
 /// How a new socket's input is limited: see [`Connection::with_limits`].
 struct Input {
-    limits: InputLimits,
+    limits: Arc<Live>,
     state: Arc<ClientState>,
 }
 
@@ -911,8 +911,8 @@ impl IoThreads {
         Ok(pool)
     }
 
-    /// Move `stream` to the next I/O thread, which reads it within
-    /// `limits` and what `state` says, and return the command thread's end
+    /// Move `stream` to the next I/O thread, which reads it within the
+    /// limits `limits` holds and what `state` says, and return the command thread's end
     /// of it.
     ///
     /// # Errors
@@ -920,7 +920,7 @@ impl IoThreads {
     pub fn assign(
         &self,
         stream: TcpStream,
-        limits: InputLimits,
+        limits: Arc<Live>,
         state: Arc<ClientState>,
     ) -> Result<ClientConn> {
         let i = self.next.get();
@@ -1302,9 +1302,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::LocalSet;
 
-    use super::{
-        average, command_runtime, is_busy, ClientState, InputLimits, IoThreads, MAX_UNWRITTEN,
-    };
+    use super::{average, command_runtime, is_busy, ClientState, IoThreads, MAX_UNWRITTEN};
 
     /// Bytes a peer that stops reading during a large write receives once
     /// it reads again, after the connection is dropped, aborted first if
@@ -1320,11 +1318,7 @@ mod tests {
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let mut conn = pool
-                .assign(
-                    stream,
-                    InputLimits::default(),
-                    Arc::new(ClientState::new(true)),
-                )
+                .assign(stream, Arc::default(), Arc::new(ClientState::new(true)))
                 .unwrap();
             let bytes = vec![0; LEN];
             let write = tokio::time::timeout(Duration::from_millis(200), conn.write_all(&bytes));

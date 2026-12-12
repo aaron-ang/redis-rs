@@ -439,7 +439,7 @@ async fn a_full_resync_fails_a_replica_backup() {
 async fn automatic_rewrites_wait_for_the_backup() {
     let dir = tempfile::tempdir().unwrap();
     let port = start_with(dir.path(), None, None, |config| {
-        config.auto_aof_rewrite_min_size = 0;
+        config.live.set_auto_aof_rewrite_min_size(0);
     });
     let mut conn = Client::connect(port).await;
     start_backup(&mut conn).await;

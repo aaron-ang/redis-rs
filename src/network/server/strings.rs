@@ -1263,7 +1263,7 @@ impl Server {
     /// The longest string a client's write may make, as Redis'
     /// `proto-max-bulk-len`.
     fn max_string_len(&self) -> usize {
-        self.config.input_limits.max_bulk_len
+        self.config.live.max_bulk_len()
     }
 
     /// Run a string command.

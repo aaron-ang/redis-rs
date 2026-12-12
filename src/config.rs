@@ -1,25 +1,23 @@
+mod live;
 pub(crate) mod options;
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, time::Instant};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
 use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    ActiveExpire, AofWriter, Backup, Clients, HotKeys, InputLimits, Latency, Persistence, PubSub,
+    ActiveExpire, AofWriter, AppendFsync, Backup, Clients, HotKeys, Latency, Persistence, PubSub,
     ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
 };
+
+pub use live::Live;
 
 pub(crate) const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
 const DEFAULT_APPENDFILENAME: &str = "appendonly.aof";
-const DEFAULT_APPENDFSYNC: &str = "everysec";
 /// Redis' default `backupdirname`.
 const DEFAULT_BACKUPDIRNAME: &str = "backupdir";
-/// Redis' default `auto-aof-rewrite-percentage`.
-pub const DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE: u32 = 100;
-/// Redis' default `auto-aof-rewrite-min-size`: 64 MiB.
-pub const DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Flag names by index; index i uses bit (1 << i). Index 0 reserved (empty).
 const FLAG_NAMES: &[&str] = &["", "nopass"];
@@ -121,7 +119,7 @@ pub struct AofOptions {
     pub appendonly: Option<bool>,
     pub appenddirname: Option<String>,
     pub appendfilename: Option<String>,
-    pub appendfsync: Option<String>,
+    pub appendfsync: Option<AppendFsync>,
 }
 
 #[derive(Clone)]
@@ -132,7 +130,6 @@ pub struct Config {
     pub appendonly: bool,
     pub appenddirname: String,
     pub appendfilename: String,
-    pub appendfsync: String,
     /// The directory in `dir` that `BACKUP` pins its files in, as Redis'
     /// `backupdirname`.
     pub backupdirname: String,
@@ -156,12 +153,9 @@ pub struct Config {
     pub aof: Option<Rc<AofWriter>>,
     /// The state of AOF rewrites, with the AOF on or off.
     pub aof_rewrites: Rc<Rewrites>,
-    /// How much the AOF must grow since the last rewrite, in percent, for
-    /// another to start, or 0 never to: `auto-aof-rewrite-percentage`.
-    pub auto_aof_rewrite_percentage: u32,
-    /// The size the AOF must pass for that: `auto-aof-rewrite-min-size`.
-    pub auto_aof_rewrite_min_size: u64,
-    pub input_limits: InputLimits,
+    /// The settings `CONFIG SET` changes while the server runs, which
+    /// every clone shares.
+    pub live: Arc<Live>,
     pub slowlog: Rc<SlowLog>,
     pub latency: Rc<Latency>,
     /// The RDB saves, and their state.
@@ -201,6 +195,10 @@ impl Config {
                 passwords: vec![],
             },
         );
+        let live = Live::default();
+        if let Some(policy) = aof.appendfsync {
+            live.set_appendfsync(policy);
+        }
         Config {
             port,
             dir: dir.unwrap_or_else(default_dir),
@@ -212,9 +210,6 @@ impl Config {
             appendfilename: aof
                 .appendfilename
                 .unwrap_or_else(|| DEFAULT_APPENDFILENAME.to_string()),
-            appendfsync: aof
-                .appendfsync
-                .unwrap_or_else(|| DEFAULT_APPENDFSYNC.to_string()),
             backupdirname: DEFAULT_BACKUPDIRNAME.to_string(),
             backup: Rc::default(),
             active_expire: Rc::default(),
@@ -227,9 +222,7 @@ impl Config {
             acl_users: Rc::new(RefCell::new(acl_users)),
             aof: None,
             aof_rewrites: Rc::default(),
-            auto_aof_rewrite_percentage: DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE,
-            auto_aof_rewrite_min_size: DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE,
-            input_limits: InputLimits::default(),
+            live: Arc::new(live),
             slowlog: Rc::default(),
             latency: Rc::default(),
             persistence: Rc::default(),

@@ -14,7 +14,7 @@ use clap::{value_parser, Arg, ArgMatches, Command};
 
 use crate::config::{AofOptions, Config, ProtectedAction};
 use crate::data::{idmp, Databases};
-use crate::network::ReplicationHub;
+use crate::network::{AppendFsync, InputLimits, ReplicationHub};
 
 /// One option.
 pub(crate) struct ConfigOption {
@@ -54,8 +54,20 @@ pub(crate) enum Set {
         max: i64,
         apply: fn(&Config, i64),
     },
+    /// An amount of memory in `min..=max`, read as Redis' `memtoull`
+    /// reads it, such as `64mb`.
+    Memory {
+        min: i64,
+        max: i64,
+        apply: fn(&Config, i64),
+    },
     /// `yes` or `no`.
     Bool(fn(&Config, bool)),
+    /// One of `values`, in any case, which `apply` is given the index of.
+    Enum {
+        values: &'static [&'static str],
+        apply: fn(&Config, usize),
+    },
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
 }
@@ -218,12 +230,22 @@ static OPTIONS: &[ConfigOption] = &[
         flag: Some(&Flag {
             help: None,
             default: None,
-            parser: StringValueParser::new,
-            apply: |config, policy| config.appendfsync = policy,
+            parser: || parse_appendfsync,
+            apply: |config, policy| config.live.set_appendfsync(policy),
         }),
         runtime: Some(Runtime {
-            get: |config| config.appendfsync.clone(),
-            set: Set::Refused(NOT_SETTABLE),
+            get: |config| config.live.appendfsync().name().to_owned(),
+            set: Set::Enum {
+                // In Redis' order, which its error lists them in.
+                values: &["everysec", "always", "no"],
+                apply: |config, i| {
+                    let policy = AppendFsync::ALL[i];
+                    config.live.set_appendfsync(policy);
+                    if let Some(aof) = &config.aof {
+                        aof.set_fsync(policy);
+                    }
+                },
+            },
         }),
     },
     ConfigOption {
@@ -235,11 +257,19 @@ static OPTIONS: &[ConfigOption] = &[
             ),
             default: None,
             parser: || value_parser!(u32).range(0..=i64::from(i32::MAX)),
-            apply: |config, percentage| config.auto_aof_rewrite_percentage = percentage,
+            apply: |config, percentage| config.live.set_auto_aof_rewrite_percentage(percentage),
         }),
         runtime: Some(Runtime {
-            get: |config| config.auto_aof_rewrite_percentage.to_string(),
-            set: Set::Refused(NOT_SETTABLE),
+            get: |config| config.live.auto_aof_rewrite_percentage().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, percentage| {
+                    config.live.set_auto_aof_rewrite_percentage(
+                        u32::try_from(percentage).unwrap_or_default(),
+                    );
+                },
+            },
         }),
     },
     ConfigOption {
@@ -248,11 +278,19 @@ static OPTIONS: &[ConfigOption] = &[
             help: Some("The size the AOF must pass for that, such as `64mb`"),
             default: None,
             parser: || parse_memory_or_zero,
-            apply: |config, size| config.auto_aof_rewrite_min_size = size as u64,
+            apply: |config, size| config.live.set_auto_aof_rewrite_min_size(size as u64),
         }),
         runtime: Some(Runtime {
-            get: |config| config.auto_aof_rewrite_min_size.to_string(),
-            set: Set::Refused(NOT_SETTABLE),
+            get: |config| config.live.auto_aof_rewrite_min_size().to_string(),
+            set: Set::Memory {
+                min: 0,
+                max: i64::MAX,
+                apply: |config, size| {
+                    config
+                        .live
+                        .set_auto_aof_rewrite_min_size(u64::try_from(size).unwrap_or_default());
+                },
+            },
         }),
     },
     ConfigOption {
@@ -314,11 +352,19 @@ static OPTIONS: &[ConfigOption] = &[
             help: Some("Longest argument a request may have, such as `512mb`"),
             default: None,
             parser: || parse_limit,
-            apply: |config, len| config.input_limits.max_bulk_len = len,
+            apply: |config, len| config.live.set_max_bulk_len(len),
         }),
         runtime: Some(Runtime {
-            get: |config| config.input_limits.max_bulk_len.to_string(),
-            set: Set::Refused(NOT_SETTABLE),
+            get: |config| config.live.max_bulk_len().to_string(),
+            set: Set::Memory {
+                min: 1024 * 1024,
+                max: i64::MAX,
+                apply: |config, len| {
+                    config
+                        .live
+                        .set_max_bulk_len(usize::try_from(len).unwrap_or(usize::MAX));
+                },
+            },
         }),
     },
     ConfigOption {
@@ -330,10 +376,16 @@ static OPTIONS: &[ConfigOption] = &[
             ),
             default: None,
             parser: || parse_limit,
-            apply: |config, limit| config.input_limits.query_buffer = limit,
+            apply: |config, limit| {
+                let limits = config.live.input_limits();
+                config.live.set_input_limits(InputLimits {
+                    query_buffer: limit,
+                    ..limits
+                });
+            },
         }),
         runtime: Some(Runtime {
-            get: |config| config.input_limits.query_buffer.to_string(),
+            get: |config| config.live.input_limits().query_buffer.to_string(),
             set: Set::Refused(NOT_SETTABLE),
         }),
     },
@@ -374,7 +426,14 @@ static OPTIONS: &[ConfigOption] = &[
         }),
         runtime: Some(Runtime {
             get: |config| config.replication.timeout().as_secs().to_string(),
-            set: Set::Refused(NOT_SETTABLE),
+            set: Set::Integer {
+                min: 1,
+                max: i32::MAX as i64,
+                apply: |config, secs| {
+                    let secs = u64::try_from(secs).unwrap_or(1);
+                    config.replication.set_timeout(Duration::from_secs(secs));
+                },
+            },
         }),
     },
     ConfigOption {
@@ -395,7 +454,14 @@ static OPTIONS: &[ConfigOption] = &[
         }),
         runtime: Some(Runtime {
             get: |config| config.replication.backlog_size().to_string(),
-            set: Set::Refused(NOT_SETTABLE),
+            set: Set::Memory {
+                min: 1,
+                max: i64::MAX,
+                apply: |config, size| {
+                    let size = usize::try_from(size).unwrap_or(usize::MAX);
+                    config.replication.set_backlog_size(size);
+                },
+            },
         }),
     },
     ConfigOption {
@@ -727,6 +793,11 @@ fn parse_databases(s: &str) -> Result<usize, String> {
         .filter(|&n| n >= 1)
         .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| format!("argument must be between 1 and 2147483647 inclusive: '{s}'"))
+}
+
+/// Parse an `appendfsync` policy, in any case.
+fn parse_appendfsync(s: &str) -> Result<AppendFsync, String> {
+    s.parse().map_err(|e: anyhow::Error| e.to_string())
 }
 
 /// Parse an input limit, an amount of memory of at least 1 MiB, as Redis
