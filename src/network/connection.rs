@@ -395,9 +395,8 @@ impl Connection {
     /// subscribed mode, this waits as long as the client does not read,
     /// as Redis sets no limit for a normal client.
     async fn flush_unsent(&mut self) -> Result<()> {
-        self.stream.write_all_buf(&mut self.unsent).await?;
-        self.unsent_len.store(0, Ordering::Release);
-        Ok(())
+        // Counted down as the socket takes it, for `CLIENT LIST`.
+        write_unsent(&mut self.stream, &mut self.unsent, &self.unsent_len).await
     }
 
     /// Write `parts` without waiting, keeping what the socket does not
