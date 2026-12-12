@@ -100,7 +100,8 @@ async fn spawn(
     dir: &Path,
     loaded: bool,
 ) -> Option<(Server, Client)> {
-    let socket_dir = tempfile::tempdir().unwrap();
+    // In `/tmp`, whatever `TMPDIR` is, so the path fits in `sun_path`.
+    let socket_dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let socket = socket_dir.path().join("probe.sock");
     let mut child = command
         .arg("--unixsocket")
@@ -138,6 +139,7 @@ async fn spawn(
                 && (!loaded
                     || probe(&mut conn, b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n", deadline).await)
             {
+                drop(conn);
                 let conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 return Some((server, conn.into()));
             }
