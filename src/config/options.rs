@@ -637,7 +637,7 @@ static OPTIONS: &[ConfigOption] = &[
                 apply: |config| {
                     config
                         .tls
-                        .apply_list(TlsField::Protocols)
+                        .apply_if_changed(TlsField::Protocols)
                         .map_err(Into::into)
                 },
             },
@@ -668,7 +668,52 @@ static OPTIONS: &[ConfigOption] = &[
                 apply: |config| {
                     config
                         .tls
-                        .apply_list(TlsField::Ciphersuites)
+                        .apply_if_changed(TlsField::Ciphersuites)
+                        .map_err(Into::into)
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-replication"],
+        flag: Some(&Flag {
+            help: Some("Whether to connect to the leader over TLS, as Redis' `tls-replication`"),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.tls.settings_mut().replication = on,
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.tls.settings().replication),
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::Replication),
+                apply: |config| {
+                    config
+                        .tls
+                        .apply_if_changed(TlsField::Replication)
+                        .map_err(Into::into)
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["tls-cluster"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether MIGRATE connects to its target over TLS, as Redis' `tls-cluster`, \
+                which has no cluster bus to secure here",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.tls.settings_mut().cluster = on,
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.tls.settings().cluster),
+            set: Set::Applied {
+                set: &Set::Tls(TlsField::Cluster),
+                apply: |config| {
+                    config
+                        .tls
+                        .apply_if_changed(TlsField::Cluster)
                         .map_err(Into::into)
                 },
             },
@@ -2253,6 +2298,8 @@ mod tests {
                 "TLS_AES_128_GCM_SHA256",
                 "TLS_AES_128_GCM_SHA256",
             ),
+            ("tls-replication", "YES", "yes"),
+            ("tls-cluster", "yes", "yes"),
             ("replicaof", "127.0.0.1 7001", ""),
             ("dir", "/var/data", "/var/data"),
             ("dbfilename", "x.rdb", "x.rdb"),

@@ -215,7 +215,8 @@ impl Follower {
         let limit = || hub.timeout();
         let (host, port) = &self.leader_addr;
         self.link.connecting();
-        let stream = time::timeout(limit(), TcpStream::connect((host.as_str(), *port)))
+        let deadline = time::Instant::now() + limit();
+        let stream = time::timeout_at(deadline, TcpStream::connect((host.as_str(), *port)))
             .await
             .context("Timed out connecting to the leader")?
             .context("Connecting to the leader")?;
@@ -233,7 +234,20 @@ impl Follower {
             fd: stream.as_raw_fd(),
             unix: false,
         };
-        let mut leader = Connection::new(stream);
+        // Over TLS while `tls-replication` is on, as Redis' replica
+        // connects, its handshake within the same time as the connect, as
+        // `replicationCron` times both from when the connect started.
+        let mut leader = match self.config.tls.replication_connector()? {
+            Some(connector) => {
+                let name = leader_name(host, stream.peer_addr()?.ip());
+                let stream = time::timeout_at(deadline, connector.connect(name, stream.into()))
+                    .await
+                    .context("Timed out in the TLS handshake with the leader")?
+                    .context("TLS handshake with the leader")?;
+                Connection::new(tokio_rustls::TlsStream::from(stream))
+            }
+            None => Connection::new(stream),
+        };
         self.link.state.set(LinkState::Handshake);
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
@@ -915,7 +929,17 @@ impl Follower {
     /// full resync, for `replicate` to adopt once the AOF is restarted.
     async fn connect_to_leader(&mut self, leader: &mut Connection) -> Result<Option<String>> {
         ping_leader(leader).await?;
-        let port = self.port.to_string();
+        // The port a replica of this server connects to, as Redis'
+        // `slaveGetPortStr`: `tls-port` while replication runs over TLS.
+        let port = {
+            let tls = self.config.tls.settings();
+            if tls.replication && tls.port != 0 {
+                tls.port
+            } else {
+                self.port
+            }
+        };
+        let port = port.to_string();
         command(leader, &["REPLCONF", "listening-port", &port], "OK").await?;
         // Without `capa eof`, a Redis leader sends a length-prefixed RDB
         // rather than a diskless stream.
@@ -1432,11 +1456,38 @@ impl StoreCommands for Follower {
     }
 }
 
+/// The name a TLS handshake with the leader at `host` gives: its address,
+/// or else its host name, which names it to the leader, as Redis' sets SNI
+/// only for a host that is not an address. A host that is neither, such
+/// as a scoped IPv6 address, gives the address connected to, `peer`, so
+/// that TLS takes every host TCP does: the name is not checked.
+fn leader_name(host: &str, peer: std::net::IpAddr) -> rustls::pki_types::ServerName<'static> {
+    rustls::pki_types::ServerName::try_from(host.to_owned())
+        .unwrap_or_else(|_| rustls::pki_types::ServerName::IpAddress(peer.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
 
-    use super::PsyncRefused;
+    use rustls::pki_types::ServerName;
+
+    use super::{leader_name, PsyncRefused};
+
+    /// A leader host TLS cannot name, as a scoped IPv6 address, is named
+    /// by the address connected to, so the link still runs over TLS.
+    #[test]
+    fn a_leader_tls_cannot_name_is_named_by_its_address() {
+        let peer = "fe80::1".parse().unwrap();
+        assert_eq!(
+            leader_name("fe80::1%eth0", peer),
+            ServerName::IpAddress(peer.into())
+        );
+        assert_eq!(
+            leader_name("localhost", peer),
+            ServerName::try_from("localhost").unwrap()
+        );
+    }
 
     /// `run` tells a refused `PSYNC` from a lost link by downcasting, which
     /// must still work should the error gain context on its way up.
