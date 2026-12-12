@@ -1,5 +1,6 @@
 /*
- * Redis' long double arithmetic for INCRBYFLOAT and INCREX's BYFLOAT.
+ * Redis' long double arithmetic for INCRBYFLOAT and INCREX's BYFLOAT, and
+ * its reading of a timeout in seconds, as BLPOP's.
  *
  * Redis adds, compares and formats these values as C long double, which is
  * 80-bit extended on x86_64 and 128-bit quad on aarch64 Linux. Stable Rust
@@ -45,6 +46,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -292,4 +294,23 @@ ld_status redis_rs_increx_float(const char *value, size_t value_len,
         !format_human(delta, out_delta, out_delta_len))
         return LD_FORMAT_FAILED;
     return LD_OK;
+}
+
+/* A timeout in seconds, as Redis' getTimeoutFromObjectOrReply reads one
+ * with UNIT_SECONDS, up to adding the current time: the milliseconds,
+ * rounded up, go into ms. Returns 0, or 1 if s is not a float, or 2 if the
+ * milliseconds are past LLONG_MAX. */
+int redis_rs_timeout_seconds_ms(const char *s, size_t len, long long *ms) {
+    long double ftval;
+    if (!string2ld(s, len, &ftval)) return 1;
+    ftval *= 1000.0;  /* seconds => millisec */
+    if (ftval > (long double)LLONG_MAX) return 2;
+    /* Redis casts any value, which C leaves undefined below LLONG_MIN;
+     * the reference builds saturate there, as this does. */
+    if (ftval < (long double)LLONG_MIN) {
+        *ms = LLONG_MIN;
+        return 0;
+    }
+    *ms = (long long) ceill(ftval);
+    return 0;
 }

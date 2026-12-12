@@ -536,6 +536,29 @@ async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
     writer.finish().await;
 }
 
+/// A replica's `REPLCONF ACK` offset is read as Redis' `string2ll` reads
+/// it, so `+5` is no offset at all.
+#[tokio::test]
+async fn ack_offsets_are_read_as_redis_reads_them() {
+    let leader_port = common::start_server(None);
+    let mut replica = fake_replica(leader_port).await;
+    let mut writer = Client::connect(leader_port).await;
+    assert_eq!(writer.call(&["SET", "k", "v"]).await, ok());
+    let offset = repl_offset(&mut writer).await;
+    let offset = &offset["master_repl_offset:".len()..];
+
+    replica
+        .raw_write(&encode(&["REPLCONF", "ACK", &format!("+{offset}")]))
+        .await;
+    // Long enough for the ACK to arrive, had it been read.
+    assert_eq!(writer.call(&["WAIT", "1", "500"]).await, int(0));
+    replica
+        .raw_write(&encode(&["REPLCONF", "ACK", offset]))
+        .await;
+    assert_eq!(writer.call(&["WAIT", "1", "2000"]).await, int(1));
+    writer.finish().await;
+}
+
 /// Blocked `BLPOP`s are served once a transaction ends, oldest first, with
 /// what their keys hold then, as in Redis: `B`, woken by `x` mid-way, does
 /// not take the element meant for `A`. Each pop reaches the replica as an
