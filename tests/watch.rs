@@ -155,7 +155,7 @@ async fn wait_for(c: &mut Client, command: &[&str], want: &Value) {
 /// a change, but does count the key being set again after it.
 #[tokio::test]
 async fn a_replica_watching_an_expired_key_ignores_its_cleanup() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let replica_port = common::start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
@@ -248,7 +248,7 @@ async fn exec_aborts_when_a_watched_key_expired_since() {
 
 #[tokio::test]
 async fn a_paused_leader_watching_an_expired_key_ignores_its_cleanup() {
-    let port = common::start_server(None);
+    let port = common::start_server_without_active_expiry(None);
     let mut c = Client::connect(port).await;
     let mut admin = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "v", "PX", "100"]).await, ok());

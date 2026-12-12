@@ -124,6 +124,9 @@ impl Server {
                 let exec_ran = std::mem::take(&mut self.ran);
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
+                // Its commands may yield; no active expiry `DEL` may land
+                // before the block that holds their writes.
+                let _expiry_held = self.config.active_expire.hold_for_exec();
                 // What `begin_exec` sends for others, before the block,
                 // marks no reply: none of the commands below made it.
                 self.log.begin_exec(&self.config);

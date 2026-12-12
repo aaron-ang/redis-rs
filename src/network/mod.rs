@@ -1,3 +1,4 @@
+mod active_expire;
 mod aof;
 pub(crate) mod args;
 mod backup;
@@ -30,6 +31,7 @@ mod settings;
 mod slowlog;
 mod sort;
 
+pub use active_expire::ActiveExpire;
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
 pub use backup::Backup;
 pub use clients::Clients;

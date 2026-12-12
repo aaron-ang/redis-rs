@@ -48,6 +48,15 @@ pub fn start_server_with_config(setup: impl FnOnce(&mut Config) + Send + 'static
     start(None, setup)
 }
 
+/// Start a server as [`start_server`] does, but with the active expire
+/// cycle off, as Redis' tests turn it off with `DEBUG SET-ACTIVE-EXPIRE 0`
+/// to see what lookups do with keys that have expired.
+pub fn start_server_without_active_expiry(leader_port: Option<u16>) -> u16 {
+    start(leader_port, |config| {
+        config.active_expire.set_enabled(false);
+    })
+}
+
 /// Start a leader that drops a replica after `timeout` without progress.
 pub fn start_server_with_repl_timeout(timeout: Duration) -> u16 {
     start(None, move |config| {

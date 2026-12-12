@@ -251,6 +251,12 @@ mod tests {
                     Value::String("OK".to_owned()),
                     "{name} {value}"
                 );
+                // `hz` is kept from 1 to 500, as Redis' `updateHZ` keeps it.
+                let value = match (name, value.as_str()) {
+                    ("hz", "0") => "1".to_owned(),
+                    ("hz", _) => "500".to_owned(),
+                    _ => value,
+                };
                 assert_eq!(shown(&config, name), pair(name, &value), "{name}");
             }
         }

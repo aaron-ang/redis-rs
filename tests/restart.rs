@@ -289,7 +289,9 @@ async fn a_write_after_expiry_survives_a_restart() {
 #[tokio::test]
 async fn a_failed_write_after_expiry_logs_only_the_del() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, mut conn) = start(dir.path()).await;
+    let (server, mut conn) = start_with(dir.path(), &["--enable-debug-command", "yes"]).await;
+    // BLPOP must find `s`, so the active expire cycle must not drop it first.
+    assert_eq!(conn.call(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]).await, ok());
     assert_eq!(conn.call(&["SET", "s", "v", "PX", "1"]).await, ok());
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(conn.call(&["SET", "t", "v"]).await, ok());

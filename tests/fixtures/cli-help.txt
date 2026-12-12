@@ -47,6 +47,10 @@ Options:
           Who may run `MODULE LOAD`, `LOADEX` and `UNLOAD`, as Redis' `enable-module-command` [default: no]
       --io-threads <IO_THREADS>
           Threads for socket I/O, counting the one that runs commands, as in Redis [default: 1]
+      --hz <HZ>
+          How many times a second background tasks such as the active expire cycle run, as Redis' `hz`: kept from 1 to 500
+      --active-expire-effort <ACTIVE_EXPIRE_EFFORT>
+          How hard the active expire cycle works to drop expired keys, as Redis' `active-expire-effort`: from 1 to 10
   -h, --help
           Print help
   -V, --version
