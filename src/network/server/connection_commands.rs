@@ -63,8 +63,10 @@ impl Server {
             b"reply" => {
                 let mode = &args[1];
                 if is_option(mode, b"on") {
+                    // As Redis: it ends a skip of its own reply, but not a
+                    // `SKIP` in the same `EXEC`, for the command after it.
                     self.reply_mode.off = false;
-                    self.reply_mode.skip_next = false;
+                    self.reply_mode.skip_this = false;
                     OK
                 } else if is_option(mode, b"off") {
                     self.reply_mode.off = true;
