@@ -910,3 +910,117 @@ async fn the_binary_serves_tls_as_its_flags_say() {
     // TLS is set up before the Unix socket, as in Redis, so none is left.
     assert!(!dir.path().join("redis.sock").exists());
 }
+
+/// Wait until `c` sees `count` clients in `CLIENT LIST`: a closed one
+/// leaves once its connection's task ends.
+async fn wait_for_clients(c: &mut Client, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Value::Bulk(list) = c.call(&["CLIENT", "LIST"]).await else {
+            panic!("CLIENT LIST replied with no text");
+        };
+        if list.lines().count() == count {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never {count} clients: {list}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `rejected_connections`, as `c` reads it.
+async fn rejected(c: &mut Client) -> u64 {
+    let Value::Bulk(info) = c.call(&["INFO", "stats"]).await else {
+        panic!("INFO replied with no text");
+    };
+    info.lines()
+        .find_map(|line| line.strip_prefix("rejected_connections:"))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// As Redis 8.12, which makes a TLS client before its handshake: a TLS
+/// connection counts against `maxclients` from its accept, and one past
+/// it is closed before its handshake with nothing written, and counted in
+/// `rejected_connections`.
+#[tokio::test]
+async fn a_tls_connection_counts_against_maxclients_from_accept() {
+    let certs = Certs::new();
+    // A handshake deadline long past the test, so the stalled handshake
+    // below holds its place throughout.
+    let (mut tcp, tls_port) = start_tls_with(&certs, redis_rs::AuthClients::Yes, |config| {
+        config.tls.set_handshake_timeout(Duration::from_secs(60));
+    })
+    .await;
+    drop(tls(&certs, tls_port, &WITH_CERT).await);
+    wait_for_clients(&mut tcp, 1).await;
+    assert_eq!(tcp.call(&["CONFIG", "SET", "maxclients", "2"]).await, ok());
+    let before = rejected(&mut tcp).await;
+
+    // Its handshake not started, it takes the last place, once the server
+    // has accepted it.
+    let stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let port = tcp.peer_port();
+    loop {
+        let mut other = Client::connect(port).await;
+        let read = other.read_up_to(64, Duration::from_millis(500)).await;
+        if read == b"-ERR max number of clients reached\r\n" {
+            break;
+        }
+        // Accepted before the TLS connection was: wait until it leaves.
+        drop(other);
+        wait_for_clients(&mut tcp, 1).await;
+        assert!(
+            Instant::now() < deadline,
+            "the TLS connection never counted"
+        );
+    }
+
+    // A TLS client past it, closed with nothing written.
+    let refused = try_tls(&certs, tls_port, &WITH_CERT).await;
+    assert!(refused.is_err(), "a TLS client past maxclients was served");
+    assert!(rejected(&mut tcp).await >= before + 2);
+
+    // Once the stalled handshake fails, its place is free.
+    drop(stalled);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !served(&certs, tls_port, &WITH_CERT).await {
+        assert!(
+            Instant::now() < deadline,
+            "the stalled handshake kept its place"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `timeout` closes a TLS client idle past it, as any other. One whose
+/// handshake is not done is not yet a client, so `timeout` does not reach
+/// it: the handshake deadline closes it instead.
+#[tokio::test]
+async fn timeout_closes_an_idle_tls_client_and_the_deadline_a_stalled_handshake() {
+    let certs = Certs::new();
+    let (mut tcp, tls_port) = start_tls(&certs, redis_rs::AuthClients::Yes).await;
+    let mut idle = tls(&certs, tls_port, &WITH_CERT).await;
+    assert_eq!(idle.call(&["PING"]).await, Value::String("PONG".to_owned()));
+    let idle_since = Instant::now();
+    let mut stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let stalled_since = Instant::now();
+    assert_eq!(tcp.call(&["CONFIG", "SET", "timeout", "1"]).await, ok());
+
+    let (read, end) = idle.read_to_close().await;
+    assert_eq!(read, b"");
+    assert!(end.is_ok(), "{end:?}");
+    assert!(idle_since.elapsed() > Duration::from_millis(900));
+
+    let mut buf = [0; 16];
+    let read = tokio::time::timeout(HANDSHAKE_TIMEOUT * 5, stalled.read(&mut buf))
+        .await
+        .expect("the stalled handshake was kept open");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    assert!(
+        stalled_since.elapsed() >= HANDSHAKE_TIMEOUT - Duration::from_millis(100),
+        "closed for timeout after {:?}",
+        stalled_since.elapsed()
+    );
+}

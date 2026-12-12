@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{sync::Notify, time::Instant};
@@ -215,6 +215,10 @@ pub struct Client {
     kill: Notify,
     /// Drops the output queued for the client's socket.
     abort_output: RefCell<Option<Box<dyn Fn()>>>,
+    /// How long since bytes last came from or went to the socket, which
+    /// the thread that reads and writes it notes: see
+    /// [`idle`](Self::idle).
+    since_io: RefCell<Option<Box<dyn Fn() -> Duration>>>,
     /// Removes the client from the replication hub, if it is a replica.
     unregister_replica: RefCell<Option<Box<dyn Fn()>>>,
     /// A check of how many bytes of the replication stream queued for the
@@ -306,14 +310,24 @@ impl Client {
     /// that of the last interaction, as Redis keeps both in whole seconds.
     #[must_use]
     pub fn idle_whole_secs(&self, now: SystemTime) -> u64 {
-        let then = now
-            .checked_sub(self.last_interaction.get().elapsed())
-            .unwrap_or(UNIX_EPOCH);
+        let then = now.checked_sub(self.idle()).unwrap_or(UNIX_EPOCH);
         let secs = |time: SystemTime| {
             time.duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs())
         };
         secs(now).saturating_sub(secs(then))
+    }
+
+    /// How long since the client last sent or was sent something, as
+    /// Redis' `lastinteraction` tells: since a command, a reply, or bytes
+    /// from or to its socket, even part of a request or reply.
+    #[must_use]
+    pub fn idle(&self) -> Duration {
+        let idle = self.last_interaction.get().elapsed();
+        match &*self.since_io.borrow() {
+            Some(since_io) => idle.min(since_io()),
+            None => idle,
+        }
     }
 
     /// The client sent or was sent something now, as Redis'
@@ -564,6 +578,11 @@ impl Client {
         *self.abort_output.borrow_mut() = Some(abort);
     }
 
+    /// See [`idle`](Self::idle).
+    pub fn set_since_io(&self, since_io: Box<dyn Fn() -> Duration>) {
+        *self.since_io.borrow_mut() = Some(since_io);
+    }
+
     #[must_use]
     pub fn is_killed(&self) -> bool {
         self.killed.get()
@@ -692,7 +711,7 @@ impl Client {
         };
         let events = if omem > 0 { "rw" } else { "r" };
         let redir = if tracking.on { tracking.redirect } else { -1 };
-        let idle = self.last_interaction.get().elapsed().as_secs();
+        let idle = self.idle().as_secs();
         let user = self.user_name();
         let peer = self.peer.borrow();
         let mut line = String::with_capacity(400);
@@ -868,6 +887,21 @@ pub struct Clients {
     evicted: Cell<u64>,
     /// The connections refused past `maxclients`: `rejected_connections`.
     rejected: Cell<u64>,
+    /// TLS connections accepted whose handshake is not done: see
+    /// [`Handshake`].
+    handshaking: Cell<usize>,
+}
+
+/// A TLS connection accepted whose handshake is not done yet, counted
+/// against `maxclients` until this drops, as Redis makes its client before
+/// the handshake. Dropped as the client is registered, or as the
+/// handshake fails.
+pub struct Handshake(Rc<Clients>);
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.0.handshaking.set(self.0.handshaking.get() - 1);
+    }
 }
 
 /// The least `maxmemory-clients` is taken as, as Redis keeps a limit too
@@ -981,6 +1015,7 @@ impl Clients {
             killed: Cell::new(false),
             kill: Notify::new(),
             abort_output: RefCell::new(None),
+            since_io: RefCell::new(None),
             unregister_replica: RefCell::new(None),
             replica_queued: RefCell::new(None),
             unblock: Cell::new(None),
@@ -1005,6 +1040,20 @@ impl Clients {
     #[must_use]
     pub fn evicted(&self) -> u64 {
         self.evicted.get()
+    }
+
+    /// A TLS connection was accepted, and its handshake starts.
+    #[must_use]
+    pub fn handshake(self: &Rc<Self>) -> Handshake {
+        self.handshaking.set(self.handshaking.get() + 1);
+        Handshake(Rc::clone(self))
+    }
+
+    /// The connections that count against `maxclients`: the clients, and
+    /// the TLS connections whose handshake is not done.
+    #[must_use]
+    pub fn admitted(&self) -> usize {
+        self.len() + self.handshaking.get()
     }
 
     /// A connection was refused past `maxclients`.

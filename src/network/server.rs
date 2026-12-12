@@ -470,6 +470,12 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 let Some(acceptor) = tls.acceptor() else {
                     continue;
                 };
+                // Before the handshake, as Redis admits a TLS client, and
+                // counted from now on against `maxclients`.
+                if !maxclients::admit(&config, None) {
+                    continue;
+                }
+                let pending = config.clients.handshake();
                 // In its own task, so a slow client holds up no other, and
                 // within a deadline, so one that stalls holds no socket. A
                 // shutdown ends it, so no client is served once the server
@@ -488,6 +494,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     let failure = match handshake {
                         Ok(Ok(stream)) => {
                             let stream = TlsStream::from(stream).into();
+                            // Counted as a client from here on.
+                            drop(pending);
                             serve_client(&config, threads.as_ref().as_ref(), stream, peer);
                             return;
                         }
@@ -591,6 +599,7 @@ impl Server {
             .clients
             .register(peer, conn.io_thread(), conn.unwritten_check());
         client.set_abort_output(conn.abort_handle());
+        client.set_since_io(conn.since_io_check());
         client.set_user(Some(config.acl.default_user()));
         Server {
             config,

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{bulk, encode, err, ok, Client, Value};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, TcpSocket, UnixStream};
 use tokio::time::{sleep, Instant};
 
 const REFUSED: &[u8] = b"-ERR max number of clients reached\r\n";
@@ -27,6 +27,19 @@ fn start(dir: &Path) -> u16 {
 /// it fits in `sun_path`.
 fn short_dir() -> tempfile::TempDir {
     tempfile::Builder::new().tempdir_in("/tmp").unwrap()
+}
+
+/// The hard open files limit of process `pid`, or `self`, unless it is
+/// unlimited.
+fn hard_open_files(pid: &str) -> Option<u64> {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .ok()
 }
 
 /// `field` of `INFO section`, as `c` reads it.
@@ -67,10 +80,13 @@ async fn connections_past_maxclients_are_refused() {
     let dir = short_dir();
     let port = start(dir.path());
     let mut first = Client::connect(port).await;
-    assert_eq!(
-        info_field(&mut first, "clients", "maxclients").await,
-        "10000"
-    );
+    // The default, unless the open files limit lowered it at startup.
+    if hard_open_files("self").is_none_or(|hard| hard >= 10_032) {
+        assert_eq!(
+            info_field(&mut first, "clients", "maxclients").await,
+            "10000"
+        );
+    }
     assert_eq!(
         first.call(&["CONFIG", "SET", "maxclients", "2"]).await,
         ok()
@@ -128,7 +144,7 @@ async fn connections_past_maxclients_are_refused() {
 #[tokio::test]
 async fn config_set_maxclients_needs_the_open_files_for_them() {
     let dir = tempfile::tempdir().unwrap();
-    let (_server, mut c) = common::binary::start_without_aof(dir.path(), &[]).await;
+    let (server, mut c) = common::binary::start_without_aof(dir.path(), &[]).await;
     assert_eq!(
         c.call(&["CONFIG", "SET", "maxclients", "0"]).await,
         err(
@@ -148,17 +164,11 @@ async fn config_set_maxclients_needs_the_open_files_for_them() {
     );
     assert_eq!(c.call(&["CONFIG", "SET", "maxclients", "100"]).await, ok());
 
-    // Past the hard limit, which only root may raise.
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+    // Past the hard limit, which only root may raise: the server's own,
+    // which it may have lowered as it started.
+    let Some(hard) = hard_open_files(&server.0.id().to_string()) else {
+        return;
     };
-    // SAFETY: `getrlimit` only writes the limit it is given.
-    assert_eq!(
-        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
-        0
-    );
-    let hard = limit.rlim_max;
     // SAFETY: `geteuid` reads only the process's user.
     if unsafe { libc::geteuid() } == 0 || hard >= u64::from(u32::MAX) {
         return;
@@ -199,6 +209,7 @@ async fn idle_clients_are_closed_after_timeout() {
     );
     let mut idle = Client::connect(port).await;
     assert_eq!(idle.call(&["PING"]).await, Value::String("PONG".to_owned()));
+    let idle_since = Instant::now();
     let mut subscriber = Client::connect(port).await;
     subscriber.send(&["SUBSCRIBE", "ch"]).await;
     subscriber.reply().await;
@@ -223,7 +234,7 @@ async fn idle_clients_are_closed_after_timeout() {
         }
         assert!(start.elapsed() < Duration::from_secs(4), "never closed");
     }
-    assert!(start.elapsed() > Duration::from_millis(900));
+    assert!(idle_since.elapsed() > Duration::from_millis(900));
 
     // The blocked client is still held to its own timeout.
     let mut timed = tokio::spawn(async move { timed.reply().await });
@@ -292,4 +303,47 @@ async fn the_link_to_a_leader_is_not_closed_for_timeout() {
         info_field(&mut replica, "replication", "master_link_status").await,
         "up"
     );
+}
+
+/// A client part way through sending a request, or taking a reply, is not
+/// idle, as Redis notes each read and write that moves bytes.
+#[tokio::test]
+async fn a_client_moving_bytes_is_not_idle() {
+    let port = common::start_server(None);
+    // Its receive buffer small, which stops the kernel growing it, so the
+    // server writes the reply below as it is taken.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 << 10).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut c = Client::from(stream);
+    assert_eq!(c.call(&["CONFIG", "SET", "timeout", "1"]).await, ok());
+
+    // A request sent a byte at a time, for longer than the timeout.
+    c.raw_write(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$8\r\n").await;
+    for byte in b"abcdefgh\r\n" {
+        sleep(Duration::from_millis(350)).await;
+        c.raw_write(&[*byte]).await;
+    }
+    assert_eq!(c.reply().await, ok());
+
+    // A reply taken a part at a time, for longer than the timeout: more
+    // than the kernel buffers, so the server writes as it is taken.
+    let len = 64 << 20;
+    assert_eq!(
+        c.call(&["SETRANGE", "big", &(len - 1).to_string(), "x"])
+            .await,
+        common::int(len)
+    );
+    c.send(&["GET", "big"]).await;
+    let start = Instant::now();
+    let header = format!("${len}\r\n");
+    let mut left = header.len() + usize::try_from(len).unwrap() + 2;
+    while left > 0 {
+        let take = left.min(2 << 20);
+        c.read_exact(take).await;
+        left -= take;
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(start.elapsed() > Duration::from_secs(2));
+    assert_eq!(c.call(&["PING"]).await, Value::String("PONG".to_owned()));
 }

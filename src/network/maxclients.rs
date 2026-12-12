@@ -3,7 +3,7 @@
 //! needs, as Redis' `adjustOpenFilesLimit` raises it.
 
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsFd;
 
 use anyhow::{bail, Result};
 
@@ -20,15 +20,17 @@ const REFUSED: &[u8] = b"-ERR max number of clients reached\r\n";
 
 /// Whether a connection just accepted may become a client, as Redis'
 /// `acceptCommonHandler`: not once as many clients as `maxclients` are
-/// connected, leader link and replicas included. A refused one is told so
-/// on `stream`, as far as it takes it without waiting, and counted in
+/// connected, leader link and replicas included, nor TLS connections
+/// whose handshake is not done. A refused one is told so on `stream`, as
+/// far as it takes it without waiting, and counted in
 /// `rejected_connections`; the caller drops it.
 ///
 /// This runs before anything else is done with the connection. A TLS one
-/// is to be admitted before its handshake, as Redis admits it, and passes
-/// no `stream`, as nothing can be written to it before the handshake.
+/// is admitted before its handshake, as Redis admits it, and passes no
+/// `stream`: as in Redis, it is closed with nothing written, since there
+/// is no channel to write on before the handshake.
 pub(super) fn admit(config: &Config, stream: Option<&Stream>) -> bool {
-    let connected = config.clients.len();
+    let connected = config.clients.admitted();
     if connected < usize::try_from(config.live.maxclients()).unwrap_or(usize::MAX) {
         return true;
     }
@@ -44,8 +46,12 @@ pub(super) fn admit(config: &Config, stream: Option<&Stream>) -> bool {
 /// with the runtime's `try_write`, which fails until the runtime has seen
 /// the socket writable, which a connection just accepted it has not.
 fn tell_refused(stream: &Stream) -> io::Result<()> {
-    // SAFETY: `stream` owns the descriptor and outlives this borrow.
-    let fd = unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) };
+    let fd = match stream {
+        Stream::Tcp(s) => s.as_fd(),
+        Stream::Unix(s) => s.as_fd(),
+        // Not admitted with a stream: see [`admit`].
+        Stream::Tls(_) => return Ok(()),
+    };
     // A copy of the descriptor, which shares the socket's non-blocking
     // mode, so this write does not wait.
     let mut socket = std::fs::File::from(fd.try_clone_to_owned()?);
