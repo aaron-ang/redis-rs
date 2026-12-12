@@ -628,6 +628,8 @@ impl Server {
                 let known = command.as_ref().ok().copied();
                 self.start_request(known, request, unrun);
                 unrun -= request.raw().len();
+                // Counted against the query buffer limit if it waits.
+                self.conn.set_unrun(unrun);
                 if !self
                     .wait_to_run(known, request, &mut out, subscribed_before)
                     .await?
