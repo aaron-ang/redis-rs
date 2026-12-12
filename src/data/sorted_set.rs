@@ -15,7 +15,7 @@ use super::{
     shard_map::ShardMap,
 };
 use crate::fpconv::d2string;
-use crate::geo::{decode_score, get_distance, is_geohash_score};
+use crate::geo::{decode_score, get_distance, search_boxes};
 use crate::types::RedisError;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -478,32 +478,49 @@ impl Store {
         Ok(positions)
     }
 
+    /// The members within `radius` meters of `longitude`, `latitude`, as
+    /// Redis' GEOSEARCH finds them: box by box, in the order
+    /// `membersOfAllNeighbors` scans the geohash boxes around the center,
+    /// and in score order within a box. `query` reads the arguments to
+    /// `(longitude, latitude, radius)`; as in Redis, it runs after the key
+    /// is looked up and its type checked, and before a missing key gives
+    /// no members.
+    ///
     /// # Errors
-    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    /// Returns `WrongType` if the key holds a non-sorted-set value, or the
+    /// error of `query`.
     pub fn geosearch(
         &self,
         key: &str,
-        from_lon: f64,
-        from_lat: f64,
-        radius_m: f64,
+        query: impl FnOnce() -> Result<(f64, f64, f64)>,
     ) -> Result<Vec<String>> {
-        let Some(entry) = self.live(key) else {
+        let entry = self.live(key);
+        let sorted_set = match entry.as_deref().map(|entry| &entry.value) {
+            None => None,
+            Some(Value::SortedSet(sorted_set)) => Some(sorted_set),
+            Some(_) => bail!(RedisError::WrongType),
+        };
+        let (longitude, latitude, radius) = query()?;
+        let Some(sorted_set) = sorted_set else {
             return Ok(Vec::new());
         };
-        let Value::SortedSet(sorted_set) = &entry.value else {
-            bail!(RedisError::WrongType);
-        };
 
-        let results = sorted_set
-            .entries()
-            .filter(|&(_, score)| is_geohash_score(score))
-            .filter_map(|(member, score)| {
+        let mut results = Vec::new();
+        for (min, max) in search_boxes(longitude, latitude, radius) {
+            let start = sorted_set
+                .by_score
+                .count_below(|e| e.score < OrderedFloat(min));
+            for entry in sorted_set.by_score.iter_from(start) {
+                let score = entry.score.into_inner();
+                if score >= max {
+                    break;
+                }
                 let (lat, lon) = decode_score(score);
-                let distance = get_distance(from_lon, from_lat, lon, lat);
-                (distance <= radius_m).then(|| member.to_owned())
-            })
-            .collect();
-
+                if get_distance(longitude, latitude, lon, lat) <= radius {
+                    results.push(String::from(&*entry.member));
+                }
+            }
+        }
         Ok(results)
     }
 }
