@@ -12,7 +12,7 @@ use strum::Display;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
-use crate::data::Snapshot;
+use crate::data::{string2ll, Snapshot};
 
 use super::aof::AofWriter;
 use super::block::{select_frame, Block};
@@ -1316,7 +1316,9 @@ impl ReplicationHub {
     /// replica `id`, as Redis' `replconfCommand`: the offset it applied,
     /// and the one its AOF is fsynced up to, if it has an AOF.
     fn record_acks(&self, id: usize, requests: &[Request]) {
-        let parse = |offset: &[u8]| std::str::from_utf8(offset).ok()?.parse::<usize>().ok();
+        // Read as Redis' `getLongLongFromObject` reads them. A negative
+        // offset is read, but is behind any offset already acknowledged.
+        let parse = |offset: &[u8]| std::str::from_utf8(offset).ok().and_then(string2ll);
         let mut acked = None;
         let mut aof_acked = None;
         for request in requests {
@@ -1329,10 +1331,10 @@ impl ReplicationHub {
             let Some(offset) = parse(offset) else {
                 continue;
             };
-            acked = acked.max(Some(offset));
+            acked = acked.max(usize::try_from(offset).ok());
             if let [fack, offset, ..] = rest {
                 if fack.eq_ignore_ascii_case(b"FACK") {
-                    aof_acked = aof_acked.max(parse(offset));
+                    aof_acked = aof_acked.max(parse(offset).and_then(|n| usize::try_from(n).ok()));
                 }
             }
         }

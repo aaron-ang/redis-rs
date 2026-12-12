@@ -7,7 +7,7 @@ use resp::Value;
 use crate::commands::SortedSetCommand;
 use crate::data::{ZAddCompare, ZAddOnly, ZAddRules};
 use crate::fpconv::d2string;
-use crate::network::args::{arg_str, integer_arg, parse_score, Args};
+use crate::network::args::{arg_str, float_arg, integer_arg, Args};
 use crate::types::RedisError;
 
 use super::{leading_options, Call, Response, Server, StoreCommands};
@@ -110,7 +110,7 @@ trait SortedSetWrites: StoreCommands {
         // Parse every pair first, so bad input changes nothing.
         let members = pairs
             .chunks(2)
-            .map(|pair| Ok((parse_score(&pair[0])?, arg_str(&pair[1])?)))
+            .map(|pair| Ok((float_arg(&pair[0])?, arg_str(&pair[1])?)))
             .collect::<Result<Vec<_>>>()?;
         let rules = ZAddRules {
             only: zadd_only(nx, xx),

@@ -1,6 +1,10 @@
 //! The list commands, as Redis' `t_list.c` runs them.
 
-use std::{borrow::Cow, rc::Rc};
+use std::{
+    borrow::Cow,
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
@@ -8,6 +12,7 @@ use resp::Value;
 
 use crate::commands::ListCommand;
 use crate::data::string2ll;
+use crate::long_double::{self, TimeoutError};
 use crate::network::args::{arg_str, integer_arg, Args};
 use crate::types::RedisError;
 
@@ -200,23 +205,29 @@ impl<T: StoreCommands + ?Sized> ListWrites for T {}
 /// The keys and timeout, in seconds, of `BLPOP key [key ...] timeout`.
 fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
     args.min_len(2)?;
-    let timeout = args.bulk(args.len() - 1)?.parse::<f64>()?;
-    // Checked in Redis' order.
-    if timeout.is_nan() {
-        bail!("ERR timeout is not a float or out of range");
+    // Read as Redis' `getTimeoutFromObjectOrReply` reads it, in `long
+    // double`, its checks in the same order.
+    let ms = match long_double::timeout_seconds_ms(&args[args.len() - 1]) {
+        Ok(ms) => ms,
+        Err(TimeoutError::NotFloat) => bail!("ERR timeout is not a float or out of range"),
+        Err(TimeoutError::OutOfRange) => bail!(RedisError::TimeoutOutOfRange),
+    };
+    if ms < 0 {
+        bail!(RedisError::NegativeTimeout);
     }
-    #[allow(clippy::cast_precision_loss)]
-    if timeout * 1000.0 > i64::MAX as f64 {
-        bail!("ERR timeout is out of range");
-    }
-    if timeout < 0.0 {
-        bail!("ERR timeout is negative");
+    // Redis adds the timeout to the command's time, in Unix milliseconds.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| i64::try_from(now.as_millis()).unwrap_or(i64::MAX));
+    if ms > i64::MAX - now {
+        bail!(RedisError::TimeoutOutOfRange);
     }
     let keys = args[..args.len() - 1]
         .iter()
         .map(arg_str)
         .collect::<Result<_>>()?;
-    Ok((keys, timeout))
+    #[allow(clippy::cast_precision_loss, reason = "a wait, not a count")]
+    Ok((keys, ms as f64 / 1000.0))
 }
 
 /// Apply a write of Redis' `list` group from the AOF or the leader:

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
@@ -10,7 +10,7 @@ use crate::commands::GeoCommand;
 use crate::data::ZAddRules;
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
-use crate::network::args::{arg_str, parse_score, Args};
+use crate::network::args::{arg_str, float_arg, string2d, Args};
 use crate::network::resp::{encode_bulk_bytes, encode_header};
 use crate::types::RedisError;
 
@@ -78,9 +78,18 @@ impl Server {
     fn handle_geosearch(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(7)?;
         let key = args.bulk(0)?;
-        let from_lon = args.bulk(2)?.parse::<f64>()?;
-        let from_lat = args.bulk(3)?.parse::<f64>()?;
-        let radius = args.bulk(5)?.parse::<f64>()?;
+        // Read as Redis' `extractLongLatOrReply` and
+        // `extractDistanceOrReply` read them, their checks in the same
+        // order.
+        let from_lon = float_arg(&args[2])?;
+        let from_lat = float_arg(&args[3])?;
+        if !is_valid_coordinate(from_lat, from_lon) {
+            bail!(RedisError::InvalidCoordinates(from_lon, from_lat))
+        }
+        let radius = string2d(&args[5]).ok_or_else(|| anyhow!("ERR need numeric radius"))?;
+        if radius < 0.0 {
+            bail!("ERR radius cannot be negative");
+        }
         let radius_m = radius * unit_in_meters(&args[6])?;
 
         let results = self.store().geosearch(key, from_lon, from_lat, radius_m)?;
@@ -107,8 +116,8 @@ trait GeoWrites: StoreCommands {
 
         let mut hashes = Vec::with_capacity(triples.len() / 3);
         for chunk in triples.chunks(3) {
-            let longitude = parse_score(&chunk[0])?;
-            let latitude = parse_score(&chunk[1])?;
+            let longitude = float_arg(&chunk[0])?;
+            let latitude = float_arg(&chunk[1])?;
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }

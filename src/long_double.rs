@@ -1,5 +1,5 @@
 //! Redis' long double arithmetic, for `INCRBYFLOAT` and `INCREX`'s
-//! `BYFLOAT`.
+//! `BYFLOAT`, and its reading of a timeout in seconds, as `BLPOP`'s.
 //!
 //! Redis adds and formats these values as C `long double`, which stable
 //! Rust lacks, and its width differs by platform: 80-bit extended on
@@ -91,6 +91,8 @@ extern "C" {
         ub: *const c_char,
         ub_len: usize,
     ) -> c_int;
+
+    fn redis_rs_timeout_seconds_ms(s: *const c_char, len: usize, ms: *mut i64) -> c_int;
 
     #[allow(clippy::too_many_arguments)]
     fn redis_rs_increx_float(
@@ -245,6 +247,32 @@ pub fn increx(
             rejected: status == Status::Rejected,
         }),
         status => Err(status),
+    }
+}
+
+/// Why a timeout in seconds was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeoutError {
+    /// Not a float, as `string2ld` reads one.
+    NotFloat,
+    /// More milliseconds than an `i64` holds.
+    OutOfRange,
+}
+
+/// A timeout in seconds, as Redis' `getTimeoutFromObjectOrReply` reads one
+/// with `UNIT_SECONDS`, in `long double`: the milliseconds, rounded up.
+/// The caller checks the sign and adds the current time.
+///
+/// # Errors
+/// If `s` is not a float, or its milliseconds are past `i64::MAX`.
+pub fn timeout_seconds_ms(s: &[u8]) -> std::result::Result<i64, TimeoutError> {
+    let mut ms = 0_i64;
+    // SAFETY: `s` is valid for its length, and `ms` for one write.
+    let status = unsafe { redis_rs_timeout_seconds_ms(s.as_ptr().cast(), s.len(), &raw mut ms) };
+    match status {
+        0 => Ok(ms),
+        1 => Err(TimeoutError::NotFloat),
+        _ => Err(TimeoutError::OutOfRange),
     }
 }
 
