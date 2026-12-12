@@ -111,6 +111,9 @@ pub struct ClientMemory {
     pub multi_mem: usize,
     /// Its replies not yet written.
     pub omem: usize,
+    /// The part of `omem` that is the replication stream queued for it, if
+    /// it is a replica, mostly one copy shared with the other replicas.
+    pub replica_queued: usize,
     /// All of it, with the client's own struct and reply buffer: `tot-mem`.
     pub total: usize,
 }
@@ -179,6 +182,9 @@ pub struct Client {
     abort_output: RefCell<Option<Box<dyn Fn()>>>,
     /// Removes the client from the replication hub, if it is a replica.
     unregister_replica: RefCell<Option<Box<dyn Fn()>>>,
+    /// A check of how many bytes of the replication stream queued for the
+    /// client, if it is a replica, are not yet written to its connection.
+    replica_queued: RefCell<Option<Box<dyn Fn() -> usize>>>,
     unblock: Cell<Option<Unblock>>,
     unblock_notify: Notify,
     /// Whether the wait the client is in already has its result (see
@@ -408,6 +414,12 @@ impl Client {
         *self.unregister_replica.borrow_mut() = Some(unregister);
     }
 
+    /// How [`memory`](Self::memory) reads the replication stream queued
+    /// for the client, once it is a replica.
+    pub fn set_replica_queued(&self, queued: Box<dyn Fn() -> usize>) {
+        *self.replica_queued.borrow_mut() = Some(queued);
+    }
+
     /// How [`kill`](Self::kill) drops the output queued for the socket.
     pub fn set_abort_output(&self, abort: Box<dyn Fn()>) {
         *self.abort_output.borrow_mut() = Some(abort);
@@ -445,7 +457,15 @@ impl Client {
         } else {
             0
         };
-        let omem = (self.unwritten)();
+        // A replica's `omem` also counts the replication stream queued for
+        // it, as Redis counts the part of the shared replication buffer the
+        // replica has not taken.
+        let replica_queued = self
+            .replica_queued
+            .borrow()
+            .as_ref()
+            .map_or(0, |queued| queued());
+        let omem = (self.unwritten)() + replica_queued;
         let argv_mem = self.argv_mem.get();
         let multi_mem = self.multi_mem.get();
         ClientMemory {
@@ -454,6 +474,7 @@ impl Client {
             argv_mem,
             multi_mem,
             omem,
+            replica_queued,
             total: qbuf
                 + qbuf_free
                 + argv_mem
@@ -500,6 +521,7 @@ impl Client {
             multi_mem,
             omem,
             total: tot_mem,
+            ..
         } = self.memory();
         let multi = if flags & flag::MULTI != 0 {
             i64::try_from(self.multi.get()).unwrap_or(i64::MAX)
@@ -712,6 +734,7 @@ impl Clients {
             kill: Notify::new(),
             abort_output: RefCell::new(None),
             unregister_replica: RefCell::new(None),
+            replica_queued: RefCell::new(None),
             unblock: Cell::new(None),
             unblock_notify: Notify::new(),
             ready_check: RefCell::new(None),

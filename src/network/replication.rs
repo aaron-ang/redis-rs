@@ -133,6 +133,13 @@ impl ReplicaFeed {
     pub async fn dropped(&self) -> anyhow::Error {
         self.state.dropped().await
     }
+
+    /// A check of how many bytes are queued for this replica and not yet
+    /// written to its connection.
+    pub fn queued_check(&self) -> Box<dyn Fn() -> usize> {
+        let state = Rc::clone(&self.state);
+        Box::new(move || state.queued.get())
+    }
 }
 
 /// The outcome of encoding a snapshot, once there is one.
@@ -621,6 +628,17 @@ impl ReplicationHub {
     /// # Errors
     /// Returns an error if the write fails or stalls.
     pub async fn write_to_replica(&self, conn: &mut ConnWriter<'_>, bytes: &[u8]) -> Result<()> {
+        self.write_in_pieces(conn, bytes, |_| ()).await
+    }
+
+    /// [`write_to_replica`](Self::write_to_replica), calling `taken` with
+    /// the length of each piece once the connection has it.
+    async fn write_in_pieces(
+        &self,
+        conn: &mut ConnWriter<'_>,
+        bytes: &[u8],
+        mut taken: impl FnMut(usize),
+    ) -> Result<()> {
         /// Small enough that a reading replica finishes each piece well
         /// within the timeout.
         const PIECE: usize = 64 * 1024;
@@ -629,6 +647,7 @@ impl ReplicationHub {
                 bail!("Replica timed out: it took nothing for {:?}", self.timeout);
             };
             written?;
+            taken(piece.len());
         }
         Ok(())
     }
@@ -1199,8 +1218,12 @@ impl ReplicationHub {
                 if let Some(aof) = aof {
                     aof.until_written().await;
                 }
-                state.queued.set(state.queued.get() - msg.len());
-                self.write_to_replica(&mut writer, &msg).await?;
+                // Each piece is counted until the connection has it, for
+                // the limits and `omem`, which then counts it as unwritten.
+                self.write_in_pieces(&mut writer, &msg, |len| {
+                    state.queued.set(state.queued.get() - len);
+                })
+                .await?;
             }
             Ok(())
         };
