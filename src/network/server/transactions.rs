@@ -242,6 +242,8 @@ impl Server {
         if pubsub {
             self.client.set_channels(self.subscriptions());
         }
+        // So a `HELLO` in it lets the invalidations of those after it in.
+        self.sync_output();
         let reply = match reply {
             Response::Value(Value::Error(_)) => reply,
             reply if pubsub => Response::Pushed(Box::new(reply)),

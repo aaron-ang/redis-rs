@@ -298,6 +298,35 @@ impl Output {
         )
     }
 
+    /// Output for a client that speaks RESP3, to which invalidation
+    /// messages are pushed, joining `shared`, its output as a subscriber or
+    /// monitor, if it has one. See [`Output::new`] for `unwritten`.
+    #[must_use]
+    pub fn for_pushes(
+        pubsub: &PubSub,
+        unwritten: Option<Box<dyn Fn() -> usize>>,
+        shared: Option<&Output>,
+    ) -> Self {
+        Self::shared_or_new(pubsub, shared, unwritten)
+    }
+
+    /// The same output, for the registry to reach the client by.
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+
+    /// Whether `other` is this same output.
+    #[must_use]
+    pub fn same_as(&self, other: &Output) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Queue `message`, encoded, as `PUBLISH` queues one.
+    pub fn push(&self, message: Bytes) {
+        self.0.push(message, Instant::now());
+    }
+
     /// Wait until messages wait, or the client is closed. Cancel-safe.
     pub async fn next(&self) -> Event {
         loop {

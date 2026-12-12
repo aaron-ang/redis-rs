@@ -45,15 +45,16 @@ impl Server {
             let subscriber = Subscriber::new(
                 Rc::clone(&self.config.pubsub),
                 Some(self.conn.unwritten_check()),
-                self.monitor.as_deref(),
+                self.output.as_ref(),
             );
             subscriber.set_proto(self.client.proto());
             // The replies this batch gathered so far, and the messages an
             // earlier subscription in it let in, still wait to go out, so
-            // they count toward this one's limit. A monitor's output,
-            // shared, counts those of an earlier subscription already, but
-            // not the replies made while not subscribed.
-            let earlier = if self.monitor.is_none() {
+            // they count toward this one's limit. A shared output, a
+            // monitor's or a RESP3 client's, counts those of an earlier
+            // subscription already, but not the replies made while not
+            // subscribed.
+            let earlier = if self.output.is_none() {
                 self.exec_reply_bytes + self.exec_messages.len()
             } else {
                 0

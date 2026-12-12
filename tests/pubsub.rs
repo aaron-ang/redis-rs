@@ -365,6 +365,29 @@ async fn replies_of_an_earlier_exec_in_the_batch_count_toward_the_limit() {
 }
 
 #[tokio::test]
+async fn replies_of_an_earlier_exec_count_toward_the_limit_after_hello_3() {
+    // As above: the output a switch to RESP3 gives the client counts the
+    // first `EXEC` reply still waiting to go out.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(20 * MIB);
+    assert_eq!(client.call(&["SET", "p", &value]).await, common::ok());
+    let transaction: [&[&str]; 5] = [
+        &["MULTI"],
+        &["SUBSCRIBE", "a"],
+        &["GET", "p"],
+        &["UNSUBSCRIBE", "a"],
+        &["EXEC"],
+    ];
+    let hello: [&[&str]; 1] = [&["HELLO", "3"]];
+    client
+        .send_many(&[&transaction[..], &hello, &transaction].concat())
+        .await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 20 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
 async fn unsubscribe_names_each_channel_without_a_subscription() {
     // As Redis 8.12, also inside `EXEC`.
     let mut client = Client::connect(common::start_server(None)).await;

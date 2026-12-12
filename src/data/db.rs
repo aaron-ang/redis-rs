@@ -16,7 +16,7 @@ use anyhow::{bail, Result};
 use super::evict::{KeyClock, Usage};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
-use super::notify::Classes;
+use super::notify::{Classes, Invalidation};
 use super::rdb;
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
@@ -441,6 +441,7 @@ impl Store {
             let mut replaced = Vec::new();
             for (key, entry) in loaded {
                 self.touch_watchers(&key, false);
+                self.shared.notifier.invalidate(Invalidation::Written(&key));
                 keys.push(key.clone());
                 // Removed first, so the loaded key has its own NO-EVICT
                 // flag.
@@ -687,6 +688,7 @@ impl Store {
         self.changes.set(self.changes.get() + 1);
         self.list_replaced(key);
         self.touch_watchers(key, true);
+        self.shared.notifier.invalidate(Invalidation::Dropped(key));
         let expired = &self.shared.expired_keys;
         expired.set(expired.get() + 1);
         self.notify(Classes::EXPIRED, "expired", key);
@@ -833,6 +835,7 @@ impl Store {
         self.list_changed(key);
         let gone = !self.entries.borrow().contains_key(key);
         self.touch_watchers(key, gone);
+        self.shared.notifier.invalidate(Invalidation::Written(key));
     }
 
     pub(super) fn touch_watchers(&self, key: &[u8], gone: bool) {
@@ -864,14 +867,24 @@ impl Store {
     /// does. It does not wait for values already queued for the background
     /// thread. As in Redis, watchers of keys that existed count as modified.
     pub fn flush(&self) {
-        drop(self.empty());
+        self.empty_and_free(false);
+        self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
     /// Remove every key and free them in the background, as `FLUSHDB
     /// ASYNC` does. The keyspace is empty as soon as this returns.
     pub fn flush_async(&self) {
+        self.empty_and_free(true);
+        self.shared.notifier.invalidate(Invalidation::Flushed);
+    }
+
+    /// Remove every key, freeing them in the background if `lazy`, without
+    /// telling the clients that cache keys, as `FLUSHALL` tells them once.
+    pub(super) fn empty_and_free(&self, lazy: bool) {
         let emptied = self.empty();
-        self.free_entries(emptied);
+        if lazy {
+            self.free_entries(emptied);
+        }
     }
 
     /// `SWAPDB`: swap this database's keys with those of `other`, as Redis'

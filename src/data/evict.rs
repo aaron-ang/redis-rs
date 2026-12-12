@@ -418,6 +418,9 @@ impl Store {
         self.changes.set(self.changes.get() + 1);
         self.list_replaced(key);
         self.touch_watchers(key, true);
+        self.shared
+            .notifier
+            .invalidate(super::notify::Invalidation::Dropped(key));
         // A value another key shares, as `COPY` leaves it, frees nothing,
         // nor does one a snapshot holds until the snapshot is done. Only
         // the latter is kept track of: the former stays in the keyspace.

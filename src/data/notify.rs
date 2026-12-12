@@ -192,15 +192,46 @@ impl std::fmt::Display for Classes {
 /// needs nothing of pub/sub or of the settings.
 pub type Sink = Rc<dyn Fn(Classes, &str, &[u8], usize)>;
 
+/// What a change means to the clients that cache keys, as Redis tells
+/// its tracking table: what the server installs with
+/// [`Databases::set_tracking_sink`](super::Databases::set_tracking_sink).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalidation<'a> {
+    /// A write changed the key, as Redis' `signalModifiedKey` reports it.
+    Written(&'a [u8]),
+    /// The key expired or was evicted: dropped by the server, not by the
+    /// command running, so a client that caused it hears of it before
+    /// its reply.
+    Dropped(&'a [u8]),
+    /// A database was emptied, as Redis' `signalFlushedDb` reports it:
+    /// every key any client caches goes.
+    Flushed,
+}
+
+/// Takes each [`Invalidation`].
+pub type TrackingSink = Rc<dyn Fn(Invalidation<'_>)>;
+
 /// Where the events of every database of a server go.
 #[derive(Default)]
 pub(super) struct Notifier {
     sink: RefCell<Option<Sink>>,
+    tracking: RefCell<Option<TrackingSink>>,
 }
 
 impl Notifier {
     pub(super) fn set_sink(&self, sink: Sink) {
         *self.sink.borrow_mut() = Some(sink);
+    }
+
+    pub(super) fn set_tracking_sink(&self, sink: TrackingSink) {
+        *self.tracking.borrow_mut() = Some(sink);
+    }
+
+    /// Tell the tracking sink, if one is set, of `change`.
+    pub(super) fn invalidate(&self, change: Invalidation<'_>) {
+        if let Some(sink) = self.tracking.borrow().as_ref() {
+            sink(change);
+        }
     }
 }
 

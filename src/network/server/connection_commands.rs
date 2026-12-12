@@ -288,8 +288,10 @@ impl Server {
 
     // CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix ...] [BCAST]
     //                        [OPTIN] [OPTOUT] [NOLOOP]
-    /// As Redis' `CLIENT TRACKING`: the options are checked and kept, and
-    /// `CLIENT TRACKINGINFO` reports them, but no invalidation is sent.
+    /// As Redis' `CLIENT TRACKING`: the options are checked and kept, as
+    /// `CLIENT TRACKINGINFO` reports them, and the keys the client reads
+    /// from now on, or those under its `BCAST` prefixes, are invalidated
+    /// when they change.
     fn client_tracking(&self, args: &[Bytes]) -> Result<()> {
         let mut redirect = 0;
         let (mut bcast, mut optin, mut optout, mut noloop) = (false, false, false, false);
@@ -323,11 +325,12 @@ impl Server {
             }
             i += 1;
         }
-        let mut tracking = self.client.tracking_mut();
         if is_option(&args[0], b"off") {
-            *tracking = Tracking::default();
+            self.config.tracker.disable(&self.client);
+            *self.client.tracking_mut() = Tracking::default();
             return Ok(());
         }
+        let mut tracking = self.client.tracking_mut();
         if !is_option(&args[0], b"on") {
             bail!(RedisError::SyntaxError)
         }
@@ -359,6 +362,7 @@ impl Server {
         // so does `CACHING`.
         tracking.on = true;
         tracking.redirect = redirect;
+        tracking.broken_redirect = false;
         tracking.bcast = bcast;
         tracking.optin = optin;
         tracking.optout = optout;
@@ -371,6 +375,8 @@ impl Server {
                 .prefixes
                 .extend(prefixes.into_iter().map(<[u8]>::to_vec));
         }
+        drop(tracking);
+        self.config.tracker.enable(&self.client);
         Ok(())
     }
 
@@ -452,10 +458,10 @@ impl Server {
     /// queued for a subscriber or monitor go before the reply.
     fn handle_reset(&mut self) -> Response {
         let client = Rc::clone(&self.client);
+        self.config.tracker.disable(&client);
         *client.tracking_mut() = Tracking::default();
         self.select(0);
-        let messages = queued_output(self.subscriber.as_ref(), self.monitor.as_ref())
-            .map_or_else(Vec::new, Output::take_all);
+        let messages = self.output.as_ref().map_or_else(Vec::new, Output::take_all);
         // Dropping a subscriber unsubscribes it, without a reply.
         self.subscriber = None;
         self.mode = ClientMode::Normal;
@@ -480,7 +486,7 @@ impl Server {
     /// Encode the client's replies and messages in `proto` from now on.
     fn set_proto(&mut self, proto: Proto) {
         self.client.set_proto(proto);
-        if let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) {
+        if let Some(output) = self.output.as_ref() {
             output.set_proto(proto);
         }
     }
@@ -537,6 +543,43 @@ impl Server {
             .map_or(&[], |subscriber| subscriber.channels())
     }
 
+    /// Give a client that speaks RESP3 an output for the messages pushed to
+    /// it, and none to one that no longer does, and show the registry the
+    /// client's output, through which invalidations reach it.
+    pub(super) fn sync_output(&mut self) {
+        let shared = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+        let output = match (shared, self.output.take()) {
+            (Some(shared), Some(output)) if output.same_as(shared) => Some(output),
+            (Some(shared), _) => Some(shared.share()),
+            (None, output) if self.client.proto() == Proto::Resp3 => {
+                Some(output.unwrap_or_else(|| {
+                    let output = Output::for_pushes(
+                        &self.config.pubsub,
+                        Some(self.conn.unwritten_check()),
+                        None,
+                    );
+                    output.set_proto(Proto::Resp3);
+                    // What an earlier subscription in the batch counted
+                    // still waits to go out, as a later one must count.
+                    output.hold(self.exec_reply_bytes + self.exec_messages.len());
+                    output
+                }))
+            }
+            (None, _) => None,
+        };
+        let shown = self.client.output();
+        let same = match (&*shown, &output) {
+            (Some(shown), Some(output)) => shown.same_as(output),
+            (None, None) => true,
+            _ => false,
+        };
+        drop(shown);
+        if !same {
+            self.client.set_output(output.as_ref().map(Output::share));
+        }
+        self.output = output;
+    }
+
     /// Bring what the registry shows of this client up to date after a
     /// command.
     pub(super) fn after_command(&mut self, command: Option<Command>) {
@@ -553,6 +596,8 @@ impl Server {
         };
         client.set_multi(multi);
         client.set_watched(self.watched_keys.len());
+        self.sync_output();
+        let client = &self.client;
         // As Redis: `CLIENT CACHING` covers the next command or
         // transaction only.
         if multi.is_none() && command != Some(Command::Client) {
@@ -598,7 +643,7 @@ impl Server {
     pub(super) async fn wait_for_pause(&mut self, may_replicate: bool) -> bool {
         let clients = Rc::clone(&self.config.clients);
         self.client.set_blocked(Some(Blocked::Paused));
-        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+        let output = self.output.as_ref();
         let released = async {
             let limited = async {
                 match output {
@@ -850,6 +895,9 @@ fn tracking_info(tracking: &Tracking) -> Value {
     }
     if tracking.noloop {
         flags.push(bulk("noloop"));
+    }
+    if tracking.broken_redirect {
+        flags.push(bulk("broken_redirect"));
     }
     let redirect = if tracking.on { tracking.redirect } else { -1 };
     let prefixes = tracking

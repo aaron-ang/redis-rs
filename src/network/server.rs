@@ -264,6 +264,12 @@ pub struct Server {
     replica_id: Option<usize>,
     /// Set while the client is in `MONITOR` mode.
     monitor: Option<Monitor>,
+    /// What waits for the client's connection besides its replies: the
+    /// output `subscriber` and `monitor` share, or, for a client that
+    /// speaks RESP3, its own, for the messages pushed to it, such as
+    /// invalidations. Kept so by [`sync_output`](Self::sync_output) after
+    /// each command.
+    output: Option<Output>,
     /// The address `REPLCONF ip-address` gave, and the port `REPLCONF
     /// listening-port` gave, 0 until it does: how `FAILOVER TO` names the
     /// replica this connection becomes.
@@ -374,6 +380,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 cron.clients
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
                 cron.clients.evict(cron.maxmemory.limit());
+                // What keys expired or were evicted reach `BCAST` clients.
+                cron.tracker.before_sleep();
                 let persistence = Rc::clone(&cron.persistence);
                 persistence.start_automatic(&cron);
                 persistence.start_scheduled(&cron);
@@ -393,6 +401,11 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             }
         },
     ));
+    // Changes to keys clients cache invalidate them.
+    let tracker = Rc::clone(&config.tracker);
+    config
+        .dbs
+        .set_tracking_sink(Rc::new(move |change| tracker.invalidate(change)));
     // `MEMORY STATS` reports what was allocated once set up.
     memory::note_startup();
     // A replica passes on its leader's pings rather than sending its own,
@@ -592,6 +605,7 @@ impl Server {
             refused: None,
             replica_id: None,
             monitor: None,
+            output: None,
             replica_addr: (None, 0),
             dispatched: false,
         }
@@ -605,7 +619,7 @@ impl Server {
             let reply = Value::Error(format!("ERR {parse_error}"));
             self.client
                 .replied(encoded_len(&reply, self.client.proto()));
-            if let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) {
+            if let Some(output) = self.output.as_ref() {
                 // Its limit still closes a subscriber that does not read.
                 tokio::select! {
                     _ = self.conn.write_value(&reply) => {}
@@ -621,7 +635,7 @@ impl Server {
     /// the I/O-thread path, where `flush` returns at once, dropping the
     /// connection does.
     async fn flush_before_close(&mut self) {
-        if let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) {
+        if let Some(output) = self.output.as_ref() {
             // On the direct path, its limit still closes a subscriber that
             // does not read.
             tokio::select! {
@@ -756,7 +770,7 @@ impl Server {
     async fn serve_requests(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
-            let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+            let output = self.output.as_ref();
             let read = if let Some(output) = output {
                 // Also forward messages from subscribed channels, and
                 // the commands a monitor sees.
@@ -867,9 +881,7 @@ impl Server {
             }
             self.client.end_batch();
             self.release_replies(&mut out);
-            // As Redis' beforeSleep: a fast active expire cycle, if the
-            // last slow one ran out of time or many keys may have expired.
-            active_expire::run(&self.config, Cycle::Fast);
+            self.before_sleep();
             // Before the batch ends, so the next is parsed with the
             // limits for a client that has authenticated, or not.
             self.conn.state().set_authenticated(self.authenticated);
@@ -892,6 +904,15 @@ impl Server {
         Ok(())
     }
 
+    /// As Redis' `beforeSleep` once a batch has run: a fast active expire
+    /// cycle, if the last slow one ran out of time or many keys may have
+    /// expired, then the invalidations the tracker holds for after the
+    /// replies.
+    fn before_sleep(&self) {
+        active_expire::run(&self.config, Cycle::Fast);
+        self.config.tracker.before_sleep();
+    }
+
     /// Evict clients over `maxmemory-clients`. Return whether this one is
     /// left: one evicted is sent nothing more, not even replies handed to
     /// the connection but not yet written, of which Redis' `beforeSleep`
@@ -911,9 +932,7 @@ impl Server {
     /// `EXEC` can be, or by these replies: freed, as Redis frees it,
     /// without them.
     fn ready_to_hand_over(&mut self, replies: usize) -> Result<bool> {
-        if queued_output(self.subscriber.as_ref(), self.monitor.as_ref())
-            .is_some_and(Output::is_closed)
-        {
+        if self.output.as_ref().is_some_and(Output::is_closed) {
             self.forward_messages(&Event::Closed)?;
             return Ok(false);
         }
@@ -942,7 +961,7 @@ impl Server {
     /// the connection stays open.
     fn replies_handed_over(&mut self, subscribed_before: bool) -> Result<bool> {
         self.reply_bytes_handed_over();
-        let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) else {
+        let Some(output) = self.output.as_ref() else {
             return Ok(true);
         };
         output.replies_written();
@@ -965,7 +984,7 @@ impl Server {
     /// closes it, as passing its output limit does. Return whether the
     /// connection stays open.
     fn forward_messages(&mut self, event: &Event) -> Result<bool> {
-        let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) else {
+        let Some(output) = self.output.as_ref() else {
             return Ok(true);
         };
         forward(&mut self.conn, Some(&self.client), output, event)
@@ -1013,6 +1032,8 @@ impl Server {
         // Whether it ran, as `tot-cmds` counts it.
         let ran_before = self.ran;
         let mut timing = None;
+        // Invalidations for this client that go before its reply.
+        let mut before = Vec::new();
         let measure = self.begin_hotkeys(known, request);
         // Replies that what is propagated after them must not hold.
         let is_exec = matches!(command, Ok(Command::Exec));
@@ -1046,9 +1067,12 @@ impl Server {
                     // one sets it, even for a command that selects another.
                     let replica = self.replica_write(command, args);
                     let dbs = Rc::clone(&self.config.dbs);
-                    let (result, run) = at_command_time(
+                    let tracker = Rc::clone(&self.config.tracker);
+                    let id = self.client.id;
+                    let ((result, run), first) = at_command_time(
                         dbs.db(0),
                         command.may_block(),
+                        (&tracker, id),
                         timed(
                             self.process(command, request),
                             replica.as_ref(),
@@ -1058,6 +1082,7 @@ impl Server {
                         ),
                     )
                     .await;
+                    before = first;
                     timing = Some(run);
                     result.map_err(|e| name_arity_error(e, command, args))
                 }
@@ -1098,7 +1123,53 @@ impl Server {
         if let Some(measure) = measure {
             self.end_hotkeys(&measure, request, &response, busy);
         }
-        response
+        self.after_invalidations(before, response)
+    }
+
+    /// `response`, after `before`, the invalidations of keys its command
+    /// flushed or found expired, which Redis sends as they happen, so
+    /// before the reply; but those of an `EXEC` go after its whole reply,
+    /// as Redis sends them once the transaction ends.
+    fn after_invalidations(&self, before: Vec<u8>, response: Response) -> Response {
+        if before.is_empty() {
+            return response;
+        }
+        match response {
+            Response::Replicate(_) => {
+                if let Some(output) = self.client.output().as_ref() {
+                    output.push(Bytes::from(before));
+                }
+                response
+            }
+            response if response.is_array() => Response::Then(Box::new(response), before),
+            response => Response::Messages(before, Box::new(response)),
+        }
+    }
+
+    /// Remember the keys a read of a tracking client names, as Redis'
+    /// `trackingRememberKeys`: not in `BCAST` mode, and in `OPTIN` or
+    /// `OPTOUT` mode only as `CLIENT CACHING` said.
+    fn remember_tracked_keys(&self, command: Command, request: &Request) {
+        {
+            let tracking = self.client.tracking();
+            let caching = tracking.caching;
+            if !tracking.on
+                || tracking.bcast
+                || (tracking.optin && !caching)
+                || (tracking.optout && caching)
+            {
+                return;
+            }
+        }
+        let argv = request.argv();
+        let positions = super::command::key_positions(command, argv);
+        self.config.tracker.remember(
+            self.client.id,
+            positions
+                .iter()
+                .filter_map(|&at| argv.get(at))
+                .map(|key| &key[..]),
+        );
     }
 
     /// Refuse a known command before it runs, as Redis' `rejectCommand`
@@ -1290,6 +1361,10 @@ impl Server {
         // Run the command, keeping its error until expired keys it dropped
         // are propagated: they must reach replicas even if it failed.
         let response = self.dispatch(&mut call).await;
+        // As Redis' `call`, whether the read failed or not.
+        if self.client.tracking().on && spec.has_flag("readonly") {
+            self.remember_tracked_keys(command, request);
+        }
         // Whether it failed or not, with the database it left selected.
         if !blocks {
             self.feed_monitors(command, request);
@@ -1479,6 +1554,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.clear_watches();
+        self.config.tracker.disable(&self.client);
         self.config.clients.remove(self.client.id);
     }
 }
@@ -1517,19 +1593,32 @@ fn get_key(request: &Request) -> Option<&[u8]> {
 /// wakes, as Redis takes one each time it runs a blocked command again;
 /// any other keeps the time it began at, as an `EXEC` does for the
 /// commands in it.
-async fn at_command_time<F: Future>(store: &Store, rerun: bool, command: F) -> F::Output {
+///
+/// It also runs as client `id`'s for `tracker` (see
+/// [`Tracker::enter`](super::Tracker::enter)) whenever it is polled, and
+/// returns, with its output, the invalidations for that client that go
+/// before its reply.
+async fn at_command_time<F: Future>(
+    store: &Store,
+    rerun: bool,
+    (tracker, id): (&super::Tracker, u64),
+    command: F,
+) -> (F::Output, Vec<u8>) {
     let mut command = std::pin::pin!(command);
     let mut began = None;
-    poll_fn(|cx| {
+    let mut before = Vec::new();
+    let output = poll_fn(|cx| {
         let time = match began {
             Some(time) if !rerun => time,
             _ => Store::clock_ms(),
         };
         began = Some(time);
         let _restore = RestoreTime(store, store.set_command_time(Some(time)));
+        let _current = tracker.enter(id, &mut before);
         command.as_mut().poll(cx)
     })
-    .await
+    .await;
+    (output, before)
 }
 
 /// The parts of the server's config that [`ReplicaWrite`] reads each time
