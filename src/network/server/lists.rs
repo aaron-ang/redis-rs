@@ -8,7 +8,7 @@ use resp::Value;
 
 use crate::commands::ListCommand;
 use crate::data::string2ll;
-use crate::network::args::{arg_str, Args};
+use crate::network::args::{arg_str, integer_arg, Args};
 use crate::types::RedisError;
 
 use super::{lpop_frame, unless_closed, Call, Response, Server, StoreCommands, Waiter};
@@ -68,9 +68,10 @@ impl Server {
     // LRANGE key start stop
     fn handle_lrange(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(3)?;
+        // Parsed before the key is looked up, as in Redis.
+        let start = integer_arg(&args[1])?;
+        let end = integer_arg(&args[2])?;
         let key = args.bulk(0)?;
-        let start = args.bulk(1)?.parse::<i64>()?;
-        let end = args.bulk(2)?.parse::<i64>()?;
 
         let values = self.store().lrange(key, start, end)?;
         Ok(Value::Array(values.into_iter().map(Value::Bulk).collect()))
