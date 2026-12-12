@@ -4,10 +4,6 @@ on:
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
-  # TEMPORARY: run once on this branch, since GitHub dispatches only
-  # workflows on the default branch. Removed before merge.
-  push:
-    branches: [ci/github-actions]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,8 +24,8 @@ jobs:
       # Deeper than the tests' defaults. Each search holds every state it
       # has seen, so each depth is the deepest whose search fits a 4 GB
       # budget, with the tests run one at a time. deep_failover's state
-      # space ends before depth 40, so it is searched in full.
-      MODEL_DEPTH_DEEP_FAILOVER: 40
+      # space ends well before depth 50, so it is searched in full.
+      MODEL_DEPTH_DEEP_FAILOVER: 50
       MODEL_DEPTH_DEEP_FAILOVER_ABORT: 15
       MODEL_DEPTH_DEEP_REPLICAOF: 15
       MODEL_DEPTH_DEEP_LOSSY: 15
