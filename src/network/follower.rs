@@ -75,8 +75,8 @@ pub struct Follower {
     unwritten_from: Cell<Option<usize>>,
     /// The client the synced link runs as, while it is open.
     client: Option<Rc<Client>>,
-    /// Whether the last link synced, so that once it is lost the next is
-    /// tried at once.
+    /// Whether the last link synced, and its AOF restart, if any, did not
+    /// fail, so that once it is lost the next is tried at once.
     synced: bool,
     /// For a `FAILOVER` to end once the leader replies to `PSYNC`.
     config: Config,
@@ -864,6 +864,12 @@ impl Follower {
     /// the old dataset must be restarted by another full resync, never
     /// extended by a partial one. A failure drops the link, as above.
     fn finish_aof_restart(&mut self, replid: String, written: Result<()>) -> Result<()> {
+        if written.is_err() {
+            // The next full resync waits the usual second, so a lasting
+            // fault, such as a full disk, does not pull snapshot after
+            // snapshot.
+            self.synced = false;
+        }
         written.context("Cannot start the AOF from the leader's snapshot")?;
         self.role.set_psync_replid(Some(replid));
         Ok(())

@@ -750,10 +750,18 @@ impl Clients {
     /// thread and is sent no replies, as Redis' master client: it takes the
     /// next ID, but is not a connection accepted.
     pub fn register_master(&self, peer: Peer) -> Rc<Client> {
+        let client = self.new_master(peer);
+        self.link(&client);
+        client
+    }
+
+    /// A leader link's client, not listed until [`link`](Self::link)ed,
+    /// as Redis' `replicationCacheMasterUsingMyself` makes one for a leader
+    /// made a replica, for the link to its leader to take up.
+    pub fn new_master(&self, peer: Peer) -> Rc<Client> {
         let client = self.new_client(peer, 0, Box::new(|| 0));
         client.set_flag(flag::MASTER, true);
         self.link_ids.set(self.link_ids.get() + 1);
-        self.link(&client);
         client
     }
 

@@ -258,9 +258,15 @@ pub fn replicaof(config: &Config, host: &str, port: u16) -> bool {
         let replid = (!role.aof_stale.get()).then(|| config.replication.replid());
         role.set_psync_replid(replid);
     }
-    // As Redis keeps its cached master as it moves to another leader, for
-    // the link to the new one to take up if it continues the stream.
-    let cached = old_link.and_then(|link| link.client.borrow_mut().take());
+    // As Redis keeps its cached master as it moves to another leader, or
+    // makes one for a leader that may continue its own stream, for the
+    // link to the new one to take up if it continues the stream.
+    let cached = match old_link {
+        Some(link) => link.client.borrow_mut().take(),
+        None => role
+            .psync_replid()
+            .map(|_| config.clients.new_master(Peer::default())),
+    };
     for client in config.clients.all() {
         client.unblock(Unblock::RoleChange);
     }

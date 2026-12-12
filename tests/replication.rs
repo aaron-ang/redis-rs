@@ -2856,6 +2856,12 @@ async fn a_replica_without_a_link_reports_its_cached_offsets_or_one() {
     assert_eq!(leader.call(&["REPLICAOF", "127.0.0.1", &port]).await, ok());
     assert_eq!(replica_offsets(&mut leader).await, (offset, offset, offset));
     assert_ne!(offset, 1);
+    // That cached client took the next ID, as Redis' does, though it is
+    // not listed.
+    let mut next = Client::connect(leader_port).await;
+    assert_eq!(next.id().await, 3);
+    assert!(master_client(&mut leader).await.is_none());
+    next.finish().await;
     replica.finish().await;
     leader.finish().await;
 }
