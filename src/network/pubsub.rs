@@ -315,6 +315,25 @@ impl Output {
         self.0.check(Instant::now())
     }
 
+    /// Leave the limit to the next periodic check, as Redis' `clientsCron`
+    /// is the first to hold output added before the client subscribed to
+    /// the pubsub limits: by then the client may have read it. Return
+    /// whether the client is closed.
+    pub fn check_later(&self) -> bool {
+        let outbox = &self.0;
+        if outbox.limited.get()
+            && outbox.soft_since.get().is_none()
+            && outbox.pending() >= SOFT_LIMIT
+        {
+            // Past the soft limit, it is checked again after
+            // `SOFT_LIMIT_CHECK`, and closed if still past the hard limit.
+            let now = Instant::now();
+            outbox.soft_since.set(Some(now));
+            outbox.checked.set(now);
+        }
+        outbox.closed.get()
+    }
+
     /// Set whether the client, as a monitor, is fed nothing.
     pub fn set_muted(&self, muted: bool) {
         self.0.muted.set(muted);

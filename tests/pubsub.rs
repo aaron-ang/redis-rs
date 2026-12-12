@@ -221,6 +221,56 @@ async fn unsubscribe_names_each_channel_without_a_subscription() {
 }
 
 #[tokio::test]
+async fn replies_from_before_a_subscription_are_not_held_to_its_limit_at_once() {
+    // As Redis 8.12, which marks the client as a subscriber only after
+    // the `SUBSCRIBE` replies, and so checks the limit later, against
+    // what the client has not read by then.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(20 * MIB);
+    assert_eq!(client.call(&["SET", "p", &value]).await, common::ok());
+    client
+        .send_many(&[&["GET", "p"], &["GET", "p"], &["SUBSCRIBE", "a"]])
+        .await;
+    let reply = format!("${}\r\n{value}\r\n", value.len());
+    for _ in 0..2 {
+        // Compared without printing such a long value.
+        assert!(client.read_exact(reply.len()).await == reply.as_bytes());
+    }
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("subscribe"), bulk("a"), int(1)])
+    );
+    client.send(&["UNSUBSCRIBE", "a"]).await;
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("unsubscribe"), bulk("a"), int(0)])
+    );
+    client.finish().await;
+}
+
+#[tokio::test]
+async fn replies_from_before_a_subscription_it_does_not_read_close_it() {
+    // As Redis 8.12, whose periodic check finds them still waiting. A
+    // small receive buffer keeps what the kernel holds small.
+    let port = common::start_server(None);
+    let mut setter = Client::connect(port).await;
+    let value = "x".repeat(20 * MIB);
+    assert_eq!(setter.call(&["SET", "p", &value]).await, common::ok());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut client = Client::from(stream);
+    client
+        .send_many(&[&["GET", "p"], &["GET", "p"], &["SUBSCRIBE", "a"]])
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 40 * MIB, "{}", received.len());
+    setter.finish().await;
+}
+
+#[tokio::test]
 async fn a_subscriber_that_reads_is_not_closed() {
     // More than the hard limit in all, read as it arrives.
     const COUNT: usize = 48;
