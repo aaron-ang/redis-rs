@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
+  # TEMPORARY: run once on this branch, since GitHub dispatches only
+  # workflows on the default branch. Removed before merge.
+  push:
+    branches: [ci/github-actions]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
