@@ -15,7 +15,7 @@ use ahash::RandomState;
 use anyhow::{bail, Result};
 use compact_str::CompactString;
 
-use super::evict::KeyClock;
+use super::evict::{KeyClock, Usage};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::notify::Classes;
@@ -159,6 +159,8 @@ pub struct Snapshot {
     /// The database the replication stream is in at the snapshot, if it is
     /// for a replica.
     pub(super) stream_db: Option<usize>,
+    /// What it saves of each key's eviction clock.
+    pub(super) usage: Usage,
     /// Counts it among the snapshots alive, for as long as it lives.
     pub(super) _live: Live,
 }
@@ -216,7 +218,7 @@ impl Snapshot {
                 .take_while(|_| !cancelled.load(Ordering::Relaxed));
             (db, entries)
         });
-        rdb::save_dbs(&mut rdb, dbs, self.stream_db)?;
+        rdb::save_dbs(&mut rdb, dbs, self.stream_db, self.usage)?;
         if cancelled.load(Ordering::Relaxed) {
             bail!("Snapshot cancelled");
         }
@@ -378,16 +380,6 @@ impl Store {
         self.index
     }
 
-    /// Set up what a snapshot just loaded needs: each key counts as just
-    /// accessed, as Redis' `dbAddRDBLoad` stamps it, and its IDMP streams
-    /// are tracked.
-    fn loaded(&self) {
-        for (_, entry) in self.entries.borrow().iter() {
-            self.stamp_new(entry);
-        }
-        self.track_loaded_idmp_keys();
-    }
-
     /// Tracks every stream that holds IIDs, after a snapshot was loaded,
     /// as Redis' `streamKeyLoaded` does.
     fn track_loaded_idmp_keys(&self) {
@@ -433,7 +425,8 @@ impl Store {
     /// `replace` is not set: Redis' loader stops on a duplicate key.
     ///
     /// Only the keys loaded count as modified, for watchers, waiters and
-    /// popped elements, and as just accessed: the others did not change.
+    /// popped elements, with the eviction clocks the loader stamped: the
+    /// others did not change.
     pub(super) fn merge_entries(
         &self,
         loaded: HashMap<String, Entry>,
@@ -450,7 +443,6 @@ impl Store {
             let mut replaced = Vec::new();
             for (key, entry) in loaded {
                 self.touch_watchers(&key, false);
-                self.stamp_new(&entry);
                 keys.push(key.clone());
                 // Removed first, so the loaded key has its own NO-EVICT
                 // flag.
@@ -476,7 +468,7 @@ impl Store {
     /// What a database needs once keys were loaded into it: they count as
     /// changed for propagation and blocked readers.
     fn after_load(&self) {
-        self.loaded();
+        self.track_loaded_idmp_keys();
         self.changed();
         self.all_lists_changed();
         self.signal_loaded_waiters();
@@ -490,7 +482,9 @@ impl Store {
     /// Returns an error if the RDB cannot be parsed; the store is unchanged.
     #[cfg(test)]
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
-        let (mut dbs, stream_db) = rdb::load_dbs(rdb)?;
+        let (mut dbs, stream_db) = rdb::load_dbs(rdb, |entry, idle, freq| {
+            self.stamp_loaded(entry, idle, freq);
+        })?;
         self.replace_entries(dbs.remove(&0).unwrap_or_default());
         self.serve_blocked_lists();
         Ok(stream_db)
@@ -549,6 +543,7 @@ impl Store {
         Snapshot {
             dbs: vec![(self.index, self.snapshot_entries())],
             stream_db: None,
+            usage: self.usage(),
             _live: Live::new(),
         }
     }
