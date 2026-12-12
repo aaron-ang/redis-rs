@@ -15,6 +15,7 @@ mod notify;
 mod object;
 mod rank_tree;
 mod rdb;
+mod replica_keys;
 mod shard_map;
 mod sort;
 mod sorted_set;

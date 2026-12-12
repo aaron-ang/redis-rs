@@ -358,6 +358,8 @@ pub(super) struct Shared {
     pub(super) unix_secs: Cell<u64>,
     /// The keyspace notifications turned on, and where they go.
     pub(super) notifier: super::notify::Notifier,
+    /// The keys a writable replica's clients gave an expiry.
+    pub(super) replica_keys: super::replica_keys::ReplicaKeys,
 }
 
 impl Store {
@@ -1043,6 +1045,7 @@ impl Store {
             set
         };
         if set {
+            self.expiry_given(key);
             self.notify_watchers(key);
             self.notify(Classes::GENERIC, "expire", key);
             self.dirtied(1);

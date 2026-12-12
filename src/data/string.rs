@@ -169,6 +169,10 @@ impl Store {
         self.stamp_replacing(&entry, || entries.get(key).map(Entry::lru));
         let old = entries.insert(Key::from(key), entry);
         drop(entries);
+        // `KEEPTTL` keeps an expiry rather than give one, as in Redis.
+        if matches!(ttl, Ttl::At(_)) {
+            self.expiry_given(key);
+        }
         self.notify_watchers(key);
         self.dirtied(1);
         old.map(|old| {
@@ -367,6 +371,9 @@ impl Store {
     pub fn set(&self, key: &[u8], value: Arc<[u8]>, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
         self.dirtied(1);
+        if expiry.is_some() {
+            self.expiry_given(key);
+        }
         let entry = Entry::new(Value::String(value), expiry);
         let mut entries = self.entries.borrow_mut();
         // No lookup came before, so this is the access.

@@ -18,9 +18,10 @@ use tokio::{
 use tokio_rustls::TlsStream;
 
 use crate::commands::{CommandSpec, Family};
-use crate::config::Config;
+use crate::config::{Config, Live};
 use crate::data::{
-    idmp, keyspace_messages, string2ll, BlockedClient, Classes, Databases, Key, ListEffect, Store,
+    idmp, keyspace_messages, string2ll, BlockedClient, Classes, Databases, ExpiryMode, Key,
+    ListEffect, Store,
 };
 use crate::types::{quotable, Command, QuotedArgs, RedisError};
 
@@ -40,7 +41,7 @@ use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encoded_len, header_len, ParseError, Proto, Value};
 use super::rewrite;
-use super::role;
+use super::role::{self, Role};
 use super::slowlog::Logged;
 use super::socket::{Stream, UnixSocket};
 
@@ -1028,19 +1029,33 @@ impl Server {
             {
                 // The transaction's time holds for the commands in it.
                 Ok(()) if self.in_exec => {
-                    let (result, run) =
-                        timed(self.process(command, request), &latency, &accepted, event).await;
+                    let replica = self.replica_write(command, args);
+                    let (result, run) = timed(
+                        self.process(command, request),
+                        replica.as_ref(),
+                        &latency,
+                        &accepted,
+                        event,
+                    )
+                    .await;
                     timing = Some(run);
                     result.map_err(|e| name_arity_error(e, command, args))
                 }
                 Ok(()) => {
                     // Every database shares the command's time, so any
                     // one sets it, even for a command that selects another.
+                    let replica = self.replica_write(command, args);
                     let dbs = Rc::clone(&self.config.dbs);
                     let (result, run) = at_command_time(
                         dbs.db(0),
                         command.may_block(),
-                        timed(self.process(command, request), &latency, &accepted, event),
+                        timed(
+                            self.process(command, request),
+                            replica.as_ref(),
+                            &latency,
+                            &accepted,
+                            event,
+                        ),
                     )
                     .await;
                     timing = Some(run);
@@ -1374,6 +1389,17 @@ impl Server {
         self.log.propagate(&self.config, None);
     }
 
+    /// What [`ReplicaWrite`] needs, if `command` with `args` writes: the
+    /// server may be a replica by the time it runs, as after a pause.
+    fn replica_write(&self, command: Command, args: &[Bytes]) -> Option<Replica> {
+        let config = &self.config;
+        command.writes(args).then(|| Replica {
+            role: Rc::clone(&config.role),
+            live: Arc::clone(&config.live),
+            dbs: Rc::clone(&config.dbs),
+        })
+    }
+
     /// Whether the commands an `EXEC` would run write, as Redis judges an
     /// `EXEC` by the flags of the commands it queued.
     fn queued_writes(&self) -> bool {
@@ -1506,6 +1532,53 @@ async fn at_command_time<F: Future>(store: &Store, rerun: bool, command: F) -> F
     .await
 }
 
+/// The parts of the server's config that [`ReplicaWrite`] reads each time
+/// a client's write is polled, as the role or `replica-read-only` may
+/// change while it waits.
+struct Replica {
+    role: Rc<Role>,
+    live: Arc<Live>,
+    dbs: Rc<Databases>,
+}
+
+/// A writable replica's client write, while it is polled, run as Redis
+/// runs a write on a replica with `replica-read-only no`: an expired key
+/// it finds is dropped, its `DEL` going to the AOF alone, as Redis'
+/// lookups for a write force the deletion there, and a key it gives an
+/// expiry is tracked for the replica to expire (see
+/// [`Databases::expire_replica_keys`]). Puts the expiry mode and the
+/// tracking back when dropped, as the command yields, so other clients'
+/// reads still leave expired keys to the leader. A read that the write
+/// makes drops an expired key too, where Redis' would leave it.
+struct ReplicaWrite<'a> {
+    dbs: &'a Databases,
+    tracking: bool,
+}
+
+impl<'a> ReplicaWrite<'a> {
+    /// Begin, on a writable replica whose clients' reads hide expired
+    /// keys, or return `None`.
+    fn begin(replica: &'a Replica) -> Option<Self> {
+        let dbs = &*replica.dbs;
+        let writable_replica = !replica.role.is_leader() && !replica.live.replica_read_only();
+        if !writable_replica || dbs.expiry_mode() != ExpiryMode::Hide {
+            return None;
+        }
+        dbs.set_expiry_mode(ExpiryMode::Drop);
+        let tracking = dbs.track_replica_keys(true);
+        Some(Self { dbs, tracking })
+    }
+}
+
+impl Drop for ReplicaWrite<'_> {
+    fn drop(&mut self) {
+        if self.dbs.expiry_mode() == ExpiryMode::Drop {
+            self.dbs.set_expiry_mode(ExpiryMode::Hide);
+        }
+        self.dbs.track_replica_keys(self.tracking);
+    }
+}
+
 /// How long a command ran, as Redis times it in `call()`: only while it
 /// runs, not while it waits.
 struct Timing {
@@ -1517,12 +1590,15 @@ struct Timing {
     blocked: bool,
 }
 
-/// Run `command`, timing it. A run that marks `accepted` counts only from
-/// then, not the checks before it. Each run that ends waiting is noted in
-/// the latency monitor at once as `event`, as Redis' `call()` notes every
-/// run of a command, including one that blocks again after it wakes.
+/// Run `command`, timing it, and as a [`ReplicaWrite`] each time it is
+/// polled on a writable replica if it is a write, for which the caller
+/// gives `replica`. A run that marks `accepted` counts only from then,
+/// not the checks before it. Each run that ends waiting is noted in the
+/// latency monitor at once as `event`, as Redis' `call()` notes every run
+/// of a command, including one that blocks again after it wakes.
 async fn timed<F: Future>(
     command: F,
+    replica: Option<&Replica>,
     latency: &Latency,
     accepted: &Cell<Option<std::time::Instant>>,
     event: Option<&'static str>,
@@ -1537,7 +1613,9 @@ async fn timed<F: Future>(
         // An enclosing `EXEC`'s mark is set aside while a command in it runs.
         let outer = accepted.take();
         let start = std::time::Instant::now();
+        let write = replica.and_then(ReplicaWrite::begin);
         let poll = command.as_mut().poll(cx);
+        drop(write);
         let mine = accepted.replace(outer);
         let spent = mine.map_or(start, |at| at.max(start)).elapsed();
         timing.busy += spent;
@@ -1885,17 +1963,15 @@ impl Log {
     /// the order they happened in each database (see
     /// [`Databases::take_list_effects`]). Each goes after a `SELECT` if
     /// its sink is in another database. The AOF bytes are written by the
-    /// next flush, before any reply goes out. A replica's own drops are
-    /// not recorded: its leader sends the `DEL`s that count.
+    /// next flush, before any reply goes out. A replica drops keys only
+    /// for its own clients' writes (see [`ReplicaWrite`]), and sends
+    /// those `DEL`s to its AOF alone, as Redis does.
     fn propagate(&mut self, config: &Config, write: Option<(usize, &[u8])>) {
         let leader = config.role.is_leader();
         // Pops for blocked clients, and elements put back by those that
         // ended before taking theirs: made before the command's own write.
         for (db, mut lists) in config.dbs.take_list_effects() {
-            let mut expired = std::mem::take(&mut lists.expired);
-            if !leader {
-                expired.clear();
-            }
+            let expired = std::mem::take(&mut lists.expired);
             let Changes {
                 frame: prefix,
                 ends,

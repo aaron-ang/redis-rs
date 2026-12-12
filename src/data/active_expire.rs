@@ -109,8 +109,11 @@ impl Store {
         sample
     }
 
-    /// Drop `key`, which the active expire cycle found expired.
-    fn drop_expired(&self, key: &[u8]) {
+    /// Drop `key`, which the active expire cycle, or a replica's own (see
+    /// [`Databases::expire_replica_keys`]), found expired.
+    ///
+    /// [`Databases::expire_replica_keys`]: super::Databases::expire_replica_keys
+    pub(super) fn drop_expired(&self, key: &[u8]) {
         let entry = self.entries.borrow_mut().remove(key);
         if let Some(entry) = entry {
             self.free_value(entry.value);

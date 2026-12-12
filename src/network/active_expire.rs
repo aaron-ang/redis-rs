@@ -179,9 +179,17 @@ impl ActiveExpire {
 /// `CLIENT PAUSE`, a failover or a shutdown. Nor does it run while an
 /// `EXEC` runs or another client has changes still to send, whose
 /// `DEL`s and pops must reach replicas and the AOF before any it sends.
+/// On a replica the slow cycle expires instead the keys its own clients
+/// gave an expiry (see [`expire_replica_keys`]).
 pub fn run(config: &Config, kind: Cycle) {
     let state = &config.active_expire;
-    if !state.enabled.get() || !config.role.is_leader() {
+    if !state.enabled.get() {
+        return;
+    }
+    if !config.role.is_leader() {
+        if kind == Cycle::Slow {
+            expire_replica_keys(config);
+        }
         return;
     }
     let effort = Effort::new(state.effort());
@@ -333,6 +341,36 @@ impl ActiveExpire {
         };
         self.stale_perc
             .set(current * 0.05 + self.stale_perc.get() * 0.95);
+    }
+}
+
+/// Expire the keys a writable replica's own clients gave an expiry, as
+/// Redis' `expireSlaveKeys`: its leader never sends their `DEL`s, as it
+/// never had them. Not while the replica holds expiry back otherwise, as
+/// while it loads, nor while an `EXEC` runs or another client has changes
+/// still to log. Each `DEL` goes to the AOF only: a replica sends nothing
+/// to its own replicas, as in Redis.
+fn expire_replica_keys(config: &Config) {
+    let state = &config.active_expire;
+    let dbs = &config.dbs;
+    if dbs.replica_keys_tracked() == 0
+        || dbs.expiry_mode() != ExpiryMode::Hide
+        || state.execs.get() > 0
+        || !dbs.list_effects_taken()
+    {
+        return;
+    }
+    let aof = config.aof.writer();
+    let expired = dbs.expire_replica_keys(idmp::now_ms(), |db, key| {
+        if let Some(aof) = &aof {
+            aof.append_in(db, &del_frame([key]));
+        }
+    });
+    if expired > 0 {
+        state.expired.set(state.expired.get() + expired as u64);
+        if let Some(aof) = &aof {
+            let _ = aof.flush();
+        }
     }
 }
 
