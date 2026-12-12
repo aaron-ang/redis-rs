@@ -2190,9 +2190,10 @@ mod tests {
         fn lines(text: &str) -> Vec<&str> {
             text.lines().map(str::trim_end).collect()
         }
-        // Laid out as the binary prints it, each help on the line after
-        // its flag and unwrapped, whether or not clap's `wrap_help` is on,
-        // as the benchmarks' divan turns it on in test builds.
+        // Each help on the line after its flag and unwrapped, as the
+        // binary prints it while clap puts each on the next line, whether
+        // or not clap's `wrap_help` is on, as the benchmarks' divan turns
+        // it on in test builds.
         let help = command()
             .term_width(0)
             .next_line_help(true)

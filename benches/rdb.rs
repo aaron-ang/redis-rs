@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use redis_rs::Databases;
+use redis_rs::{Databases, Store};
 
 fn main() {
     divan::main();
@@ -23,24 +23,31 @@ fn dataset() -> Databases {
         store.set(format!("int:{n}").as_bytes(), value, None);
     }
     for list in 0..50 {
-        let len = if list % 2 == 0 { 16 } else { 512 };
+        let packed = list % 2 == 0;
+        let key = format!("list:{list}");
+        let len = if packed { 16 } else { 1024 };
         let elements: Vec<String> = (0..len).map(|n| format!("element:{n}")).collect();
-        store
-            .rpush(format!("list:{list}").as_bytes(), &elements)
-            .unwrap();
+        store.rpush(key.as_bytes(), &elements).unwrap();
+        assert_eq!(is_listpack(store, &key), packed);
     }
     for zset in 0..50 {
-        let len = if zset % 2 == 0 { 16 } else { 256 };
+        let packed = zset % 2 == 0;
+        let key = format!("zset:{zset}");
+        let len = if packed { 16 } else { 256 };
         let members: Vec<String> = (0..len).map(|n| format!("member:{n}")).collect();
         let pairs: Vec<(f64, &[u8])> = (0u32..)
             .zip(&members)
             .map(|(score, member)| (f64::from(score) / 3.0, member.as_bytes()))
             .collect();
-        store
-            .zadd(format!("zset:{zset}").as_bytes(), &pairs)
-            .unwrap();
+        store.zadd(key.as_bytes(), &pairs).unwrap();
+        assert_eq!(is_listpack(store, &key), packed);
     }
     dbs
+}
+
+/// Whether `key` is encoded as a listpack, as `OBJECT ENCODING` says.
+fn is_listpack(store: &Store, key: &str) -> bool {
+    store.object_encoding(key.as_bytes()) == Some("listpack")
 }
 
 /// The dataset written as an RDB file, compressed as `rdbcompression yes`.

@@ -28,12 +28,14 @@ fn sets(count: usize) -> Vec<u8> {
 /// Split every request off `input`, with a parser as each client gets.
 fn split(bencher: divan::Bencher, input: &[u8], requests: usize) {
     bencher
-        .with_inputs(|| (BytesMut::from(input), Vec::with_capacity(requests)))
-        .bench_local_values(|(mut buf, mut out)| {
-            let mut parser = RequestParser::new(MAX_BULK_LEN);
+        .with_inputs(|| {
+            let parser = RequestParser::new(MAX_BULK_LEN);
+            (parser, BytesMut::from(input), Vec::with_capacity(requests))
+        })
+        .bench_local_values(|(mut parser, mut buf, mut out)| {
             parser.split(&mut buf, &mut out).unwrap();
             assert_eq!(out.len(), requests);
-            out
+            (buf, out)
         });
 }
 
@@ -72,15 +74,18 @@ fn fragmented(bencher: divan::Bencher) {
     const READ: usize = 61;
     let input = sets(PIPELINE);
     bencher
-        .with_inputs(|| Vec::with_capacity(PIPELINE))
-        .bench_local_values(|mut out| {
-            let mut parser = RequestParser::new(MAX_BULK_LEN);
-            let mut buf = BytesMut::new();
+        .with_inputs(|| {
+            let parser = RequestParser::new(MAX_BULK_LEN);
+            // A read buffer as a connection keeps, large enough for all.
+            let buf = BytesMut::with_capacity(input.len());
+            (parser, buf, Vec::with_capacity(PIPELINE))
+        })
+        .bench_local_values(|(mut parser, mut buf, mut out)| {
             for chunk in input.chunks(READ) {
                 buf.extend_from_slice(chunk);
                 parser.split(&mut buf, &mut out).unwrap();
             }
             assert_eq!(out.len(), PIPELINE);
-            out
+            (buf, out)
         });
 }

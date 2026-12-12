@@ -36,8 +36,8 @@ fn mixed() -> usize {
         .sum()
 }
 
-/// Scores as a sorted set of fractional ranks holds them, which take
-/// `fpconv_dtoa`'s shortest-digits path rather than the integer one.
+/// Scores as a sorted set of fractional ranks holds them, most of which
+/// take `fpconv_dtoa`'s shortest-digits path rather than the integer one.
 #[divan::bench]
 fn scores() -> usize {
     (1..=1000u32)

@@ -94,6 +94,9 @@ fn incr_by(bencher: divan::Bencher) {
     let keys = keys(KEYS);
     let dbs = Databases::default();
     let store = dbs.db(0);
+    for key in &keys {
+        store.set(key, b"0".as_slice().into(), None);
+    }
     bencher.bench_local(|| {
         for key in &keys {
             store.incr_by(key, 1).unwrap();

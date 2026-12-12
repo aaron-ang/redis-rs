@@ -17,8 +17,8 @@ fn text(len: usize) -> Vec<u8> {
     words.iter().copied().cycle().take(len).collect()
 }
 
-/// Bytes with no repeats LZF can find, from a xorshift generator as the
-/// LZF unit tests use, which do not fit in the output.
+/// Bytes with almost no repeats LZF can find, from a xorshift generator as
+/// the LZF unit tests use, which do not fit in the output.
 fn noise(len: usize) -> Vec<u8> {
     let mut x = 0x1234_5678u32;
     (0..len)
@@ -39,10 +39,13 @@ fn compress(input: &[u8]) -> Option<Vec<u8>> {
 #[divan::bench(args = SIZES)]
 fn compress_text(bencher: divan::Bencher, len: usize) {
     let input = text(len);
+    // Also makes the thread's hash table, which the first call allocates,
+    // before CPU simulation measures the one call it runs, as below.
+    assert!(compress(&input).is_some());
     bencher.bench_local(|| compress(divan::black_box(&input)));
 }
 
-/// The worst case: the whole input is searched, then given up on.
+/// The worst case: nearly all of the input is searched, then given up on.
 #[divan::bench(args = SIZES)]
 fn compress_noise(bencher: divan::Bencher, len: usize) {
     let input = noise(len);
