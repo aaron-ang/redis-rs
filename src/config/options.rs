@@ -6,13 +6,15 @@
 //! Adding an option means adding its entry here, plus the code that reads
 //! it and, if it is new state, the field that holds it.
 
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::{ffi::OsString, rc::Rc, str::FromStr, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
-use clap::builder::{PathBufValueParser, StringValueParser, TypedValueParser};
+use clap::builder::{OsStringValueParser, PathBufValueParser, StringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 
+use crate::acl::ConfiguredUser;
 use crate::config::{
     parse_save_rules, save_rules_text, AofOptions, Config, ProtectedAction, SaveRule,
 };
@@ -261,6 +263,97 @@ impl CliFlag for ShutdownFlagsFlag {
             }
         }
     }
+}
+
+/// `--user`, a user's name then its rules, as Redis' `user` directive,
+/// given once for each user. Its words are joined into one value first
+/// (see [`join_user_words`]).
+struct UserFlag;
+
+impl CliFlag for UserFlag {
+    fn arg(&self, name: &'static str) -> Arg {
+        Arg::new(name)
+            .long(name)
+            .value_name("NAME RULES")
+            .help(
+                "A user, by name, with its ACL rules, such as `alice on >secret ~app:* +@read`, \
+                as Redis' `user` directive; given once for each user",
+            )
+            .num_args(1)
+            .allow_hyphen_values(true)
+            .action(ArgAction::Append)
+            .value_parser(OsStringValueParser::new())
+    }
+
+    fn apply(&self, name: &str, matches: &ArgMatches, config: &mut Config) {
+        let Some(occurrences) = matches.get_occurrences::<OsString>(name) else {
+            return;
+        };
+        for values in occurrences {
+            // Each word ended by a NUL, as [`join_user_words`] joins them.
+            let mut words: Vec<&[u8]> = values
+                .flat_map(|value| value.as_bytes().split(|&b| b == 0))
+                .collect();
+            if words.last().is_some_and(|last| last.is_empty()) {
+                words.pop();
+            }
+            // A duplicate is found before the rules are read, as in Redis.
+            let declared = match words.first() {
+                Some(first) if config.users.iter().any(|u| u.name.as_bytes() == *first) => {
+                    Err(ConfiguredUser::duplicate(&String::from_utf8_lossy(first)))
+                }
+                Some(_) => ConfiguredUser::parse(&words),
+                None => Err("a user needs a name".to_owned()),
+            };
+            match declared {
+                Ok(user) => config.users.push(user),
+                Err(reason) => clap::Error::raw(
+                    ErrorKind::InvalidValue,
+                    format!("invalid value for '--{name}': {reason}\n"),
+                )
+                .exit(),
+            }
+        }
+    }
+}
+
+/// The command line `args`, with the words after each `--user` joined
+/// into one value, each kept whole and ended by a NUL, which no argument
+/// holds. As Redis reads a directive from its command line, the words run
+/// up to the next argument that starts with `--`, the first word taken
+/// whatever it starts with: so a rule may start with `-`, as `-@all` does,
+/// and the flags after the words are still flags. `--user=NAME` starts
+/// the words with its name.
+fn join_user_words(args: impl IntoIterator<Item = impl Into<OsString>>) -> Vec<OsString> {
+    let mut joined: Vec<OsString> = Vec::new();
+    let mut words: Option<Vec<u8>> = None;
+    for arg in args {
+        let arg: OsString = arg.into();
+        let bytes = arg.as_bytes();
+        if let Some(open) = &mut words {
+            if open.is_empty() || !bytes.starts_with(b"--") {
+                open.extend_from_slice(bytes);
+                open.push(0);
+                continue;
+            }
+            joined.push(OsString::from_vec(std::mem::take(open)));
+            words = None;
+        }
+        if bytes == b"--user" {
+            words = Some(Vec::new());
+        } else if let Some(name) = bytes.strip_prefix(b"--user=") {
+            joined.push("--user".into());
+            let mut open = name.to_vec();
+            open.push(0);
+            words = Some(open);
+            continue;
+        }
+        joined.push(arg);
+    }
+    if let Some(open) = words {
+        joined.push(OsString::from_vec(open));
+    }
+    joined
 }
 
 /// As Redis refuses settings fixed at startup.
@@ -1113,6 +1206,27 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["aclfile"],
+        flag: Some(&Flag {
+            help: Some(
+                "The ACL file users are loaded from at startup, and that `ACL LOAD` and \
+                `ACL SAVE` use, relative to `dir` unless absolute, as Redis' `aclfile`",
+            ),
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, path| config.aclfile = path,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.aclfile.clone(),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["user"],
+        flag: Some(&UserFlag),
+        runtime: None,
+    },
+    ConfigOption {
         names: &["acllog-max-len"],
         flag: None,
         runtime: Some(Runtime {
@@ -1258,10 +1372,12 @@ impl Config {
     /// `--help` or `--version`, print as clap does and exit.
     ///
     /// # Errors
-    /// Returns an error if the RDB file cannot be read or parsed.
-    pub fn from_args(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> Result<Self> {
-        let matches = command().get_matches_from(args);
+    /// Returns an error if the ACL users cannot be loaded (see
+    /// [`Config::load_acl`]), or the RDB file cannot be read or parsed.
+    pub fn from_args(args: impl IntoIterator<Item = impl Into<OsString>>) -> Result<Self> {
+        let matches = command().get_matches_from(join_user_words(args));
         let config = Self::from_matches(&matches);
+        config.load_acl()?;
         if !config.aof.enabled() {
             let path = config.dir.join(&config.dbfilename);
             config.dbs.load_file(&path, config.replicaof.is_none())?;
@@ -1426,6 +1542,33 @@ fn parse_memory_or_zero(s: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_words_run_up_to_the_next_double_dash_flag() {
+        let joined = join_user_words([
+            "redis-rs", "--user", "alice", "on", "-@all", "+get", "--port", "0", "--user",
+        ]);
+        assert_eq!(
+            joined,
+            [
+                "redis-rs",
+                "--user",
+                "alice\0on\0-@all\0+get\0",
+                "--port",
+                "0",
+                "--user",
+                ""
+            ]
+            .map(OsString::from)
+        );
+        // The first word is taken whatever it starts with, and each word
+        // stays whole.
+        let joined = join_user_words(["--user", "--odd", "a b", "--user=bob", "on"]);
+        assert_eq!(
+            joined,
+            ["--user", "--odd\0a b\0", "--user", "bob\0on\0"].map(OsString::from)
+        );
+    }
 
     #[test]
     fn settings_are_in_order_of_name() {
@@ -1699,6 +1842,8 @@ mod tests {
             ("hz", "1000", "500"),
             ("active-expire-effort", "4", "4"),
             ("notify-keyspace-events", "KEA", "AKE"),
+            ("aclfile", "users.acl", "users.acl"),
+            ("user", "alice", ""),
         ];
         let flags: Vec<&str> = OPTIONS
             .iter()

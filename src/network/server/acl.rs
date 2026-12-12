@@ -2,6 +2,10 @@
 //! Redis' `aclCommand` and `ACLCheckAllPerm`. The users and their rules
 //! are in `crate::acl`.
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,11 +18,13 @@ use crate::acl::{
 };
 use crate::commands::{acl_commands, parse_command, CommandSpec};
 use crate::fpconv::d2string;
+use crate::network::aof::sync_dir;
 use crate::network::args::check_arity;
 use crate::network::command::find_keys;
 use crate::network::request::Request;
 use crate::network::resp::Value;
 use crate::network::settings::{help_reply, one_line};
+use crate::network::strerror;
 use crate::types::Command;
 
 use super::connection_commands::parse_ll;
@@ -266,12 +272,14 @@ impl Server {
                 None => Value::Null,
             },
             // As Redis without an `aclfile`.
-            (b"load" | b"save", _) => bail!(
+            (b"load" | b"save", _) if self.config.aclfile.is_empty() => bail!(
                 "ERR This Redis instance is not configured to use an ACL file. You may want to \
                  specify users via the ACL SETUSER command and then issue a CONFIG REWRITE \
                  (assuming you have a Redis configuration file set) in order to store users in \
                  the Redis configuration."
             ),
+            (b"load", 0) => self.acl_load()?,
+            (b"save", 0) => self.acl_save()?,
             (b"cat", 0) => Value::Array(
                 CATEGORIES
                     .iter()
@@ -288,6 +296,54 @@ impl Server {
                 one_line(&args[0])
             ),
         })
+    }
+
+    // ACL LOAD
+    /// As Redis' `ACLLoadFromFile`: all the file's users or, on any error,
+    /// none. The clients of users gone are closed, as are subscribers
+    /// whose users no longer allow their subscriptions.
+    fn acl_load(&mut self) -> Result<Value> {
+        let users = self
+            .config
+            .read_acl_file()
+            .map_err(|e| anyhow!("ERR {}", e.replace(['\r', '\n'], " ")))?;
+        let removed = self.config.acl.replace_all(users);
+        for user in &removed {
+            self.close_clients_of(user, |_| true);
+        }
+        for user in self.config.acl.users() {
+            let Some(patterns) = user.borrow().channel_patterns() else {
+                continue;
+            };
+            self.close_clients_of(&user, |client| {
+                client
+                    .channels()
+                    .iter()
+                    .any(|channel| !acl::subscription_allowed(&patterns, channel, false))
+            });
+        }
+        Ok(Value::String("OK".into()))
+    }
+
+    // ACL SAVE
+    /// As Redis' `ACLSaveToFile`: every user, in `ACL LIST`'s format, to a
+    /// file renamed over the ACL file once synced.
+    fn acl_save(&self) -> Result<Value> {
+        let mut text = Vec::new();
+        for user in self.config.acl.users() {
+            let user = user.borrow();
+            text.extend_from_slice(format!("user {} ", user.name).as_bytes());
+            text.extend(user.describe());
+            text.push(b'\n');
+        }
+        if let Err(reason) = save_acl_file(&self.config.aclfile_path(), &text) {
+            eprintln!("{reason}");
+            bail!(
+                "ERR There was an error trying to save the ACLs. Please check the server logs \
+                 for more information"
+            )
+        }
+        Ok(Value::String("OK".into()))
     }
 
     // ACL SETUSER username [rule ...]
@@ -455,6 +511,45 @@ impl Server {
             }
         })
     }
+}
+
+/// Write `text` to a new file beside `path`, then rename it over `path`,
+/// each synced, as Redis' `ACLSaveToFile`; the new file is removed on a
+/// failure.
+///
+/// # Errors
+/// Redis' log line for the step that failed.
+fn save_acl_file(path: &Path, text: &[u8]) -> std::result::Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}-{}", std::process::id(), unix_ms()));
+    let tmp = PathBuf::from(tmp);
+    let saved = write_and_rename(&tmp, path, text);
+    if saved.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    saved
+}
+
+fn write_and_rename(tmp: &Path, path: &Path, text: &[u8]) -> std::result::Result<(), String> {
+    let step = |what: &'static str| move |e: io::Error| format!("{what}: {}", strerror(&e));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(tmp)
+        .map_err(step("Opening temp ACL file for ACL SAVE"))?;
+    file.write_all(text)
+        .map_err(step("Writing ACL file for ACL SAVE"))?;
+    file.sync_all()
+        .map_err(step("Syncing ACL file for ACL SAVE"))?;
+    drop(file);
+    fs::rename(tmp, path).map_err(step("Renaming ACL file for ACL SAVE"))?;
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_dir(dir).map_err(step("Syncing ACL directory for ACL SAVE"))
 }
 
 // ACL CAT category

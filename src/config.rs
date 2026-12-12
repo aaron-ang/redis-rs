@@ -1,9 +1,11 @@
 mod live;
 pub(crate) mod options;
 
-use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, fs, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
-use crate::acl::Acl;
+use anyhow::{anyhow, bail, Result};
+
+use crate::acl::{self, Acl, ConfiguredUser, User};
 use crate::data::Databases;
 use crate::network::{
     ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency,
@@ -110,6 +112,12 @@ pub struct Config {
     pub clients: Rc<Clients>,
     /// The ACL users, and the ACL log.
     pub(crate) acl: Rc<Acl>,
+    /// The ACL file `ACL LOAD` and `ACL SAVE` use, and startup loads the
+    /// users from, as Redis' `aclfile`: relative to `dir` unless
+    /// absolute, as Redis, which moves to `dir`, opens it; empty for none.
+    pub aclfile: String,
+    /// The users declared at startup, as Redis' `user` directives.
+    pub(crate) users: Vec<ConfiguredUser>,
     /// Whether the AOF is on, and its writer, which `CONFIG SET
     /// appendonly` and `BACKUP` change while the server runs.
     pub aof: Rc<AppendOnly>,
@@ -181,6 +189,8 @@ impl Config {
             pubsub: Rc::new(PubSub::new(Arc::clone(&live))),
             clients: Rc::default(),
             acl: Rc::default(),
+            aclfile: String::new(),
+            users: Vec::new(),
             aof: Rc::new(appendonly),
             aof_rewrites: Rc::default(),
             live,
@@ -196,6 +206,53 @@ impl Config {
             run_id: crate::network::random_hex_id().into(),
             maxmemory: Rc::default(),
         }
+    }
+
+    /// Load the ACL users declared at startup, or those of the ACL file,
+    /// as Redis' `ACLLoadUsersAtStartup`.
+    ///
+    /// # Errors
+    /// Redis' reason to exit: users declared both ways, a rule refused,
+    /// or an ACL file that cannot be read or has errors.
+    pub fn load_acl(&self) -> Result<()> {
+        if !self.aclfile.is_empty() && !self.users.is_empty() {
+            bail!(
+                "Configuring Redis with users defined in redis.conf and at the same setting an \
+                 ACL file path is invalid. This setup is very likely to lead to configuration \
+                 errors and security holes, please define either an ACL file or declare users \
+                 directly in your redis.conf, but not both."
+            )
+        }
+        self.acl
+            .load_configured(&self.users)
+            .map_err(|e| anyhow!("{e}\nCritical error while loading ACLs. Exiting."))?;
+        if !self.aclfile.is_empty() {
+            let users = self
+                .read_acl_file()
+                .map_err(|e| anyhow!("Aborting Redis startup because of ACL errors: {e}"))?;
+            self.acl.replace_all(users);
+        }
+        Ok(())
+    }
+
+    /// Where the ACL file is.
+    pub(crate) fn aclfile_path(&self) -> PathBuf {
+        self.dir.join(&self.aclfile)
+    }
+
+    /// The users the ACL file declares, as Redis' `ACLLoadFromFile`.
+    ///
+    /// # Errors
+    /// Redis' errors, on one line, if the file cannot be read or has any.
+    pub(crate) fn read_acl_file(&self) -> Result<BTreeMap<String, User>, String> {
+        let text = fs::read(self.aclfile_path()).map_err(|e| {
+            format!(
+                "Error loading ACLs, opening file '{}': {}",
+                self.aclfile,
+                crate::network::strerror(&e)
+            )
+        })?;
+        acl::parse_acl_file(&text, &self.aclfile)
     }
 
     /// Set each class's output limits in `limits`, in order, so a later

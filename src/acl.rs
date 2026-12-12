@@ -807,20 +807,27 @@ impl User {
         Err(relevant)
     }
 
-    /// Whether the user may still have every subscription `old` allowed,
-    /// so its subscribers need not be checked, as Redis'
-    /// `getUpcomingChannelList`: `None` if so, else the channel patterns
-    /// its subscriptions must be among.
+    /// The channel patterns its subscriptions must be among, as Redis'
+    /// `getUpcomingChannelList`, or `None` if it may subscribe to any.
     #[must_use]
-    pub(crate) fn revoked_channels(&self, old: &User) -> Option<Vec<Vec<u8>>> {
+    pub(crate) fn channel_patterns(&self) -> Option<Vec<Vec<u8>>> {
         if self.selectors.iter().any(|s| s.allchannels) {
             return None;
         }
-        let upcoming: Vec<Vec<u8>> = self
-            .selectors
-            .iter()
-            .flat_map(|s| s.channels.iter().cloned())
-            .collect();
+        Some(
+            self.selectors
+                .iter()
+                .flat_map(|s| s.channels.iter().cloned())
+                .collect(),
+        )
+    }
+
+    /// Whether the user may still have every subscription `old` allowed,
+    /// so its subscribers need not be checked: `None` if so, else the
+    /// channel patterns its subscriptions must be among.
+    #[must_use]
+    pub(crate) fn revoked_channels(&self, old: &User) -> Option<Vec<Vec<u8>>> {
+        let upcoming = self.channel_patterns()?;
         let kept = old
             .selectors
             .iter()
@@ -903,6 +910,174 @@ pub(crate) fn set_user(user: Option<&User>, name: &str, args: &[&[u8]]) -> Resul
         })?;
     }
     Ok(changed)
+}
+
+/// A user declared at startup, as a `user` directive declares one in
+/// Redis' configuration: its rules, selectors merged, are applied once the
+/// server starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfiguredUser {
+    pub(crate) name: String,
+    rules: Vec<Vec<u8>>,
+}
+
+impl ConfiguredUser {
+    /// The user `words`, its name then its rules, declare, as Redis'
+    /// `ACLAppendUserForLoading`: the rules must apply to a new user, but
+    /// for the names of commands not known yet, which are refused when
+    /// the users are loaded.
+    ///
+    /// # Errors
+    /// Redis' error for the declaration.
+    pub(crate) fn parse(words: &[&[u8]]) -> Result<Self, String> {
+        let name = words[0];
+        // As Redis names the word at the refused rule's index among the
+        // merged rules, but counts it among the directive's words, the
+        // first two of which are `user` and the name.
+        let word = |i: usize| {
+            let directive = [&b"user"[..]].into_iter().chain(words.iter().copied());
+            String::from_utf8_lossy(directive.clone().nth(i).unwrap_or(name)).into_owned()
+        };
+        let declaration =
+            |i: usize, message: &str| format!("Error in user declaration '{}': {message}", word(i));
+        let Ok(text) = std::str::from_utf8(name) else {
+            return Err(declaration(1, "Usernames must be valid UTF-8"));
+        };
+        // As Redis names the word at the open parenthesis's index among
+        // the rules, counted among the directive's words.
+        let rules = merge_selectors(&words[1..]).map_err(|i| declaration(i, "Wrong format"))?;
+        let mut user = User::new(text);
+        for (i, rule) in rules.iter().enumerate() {
+            match user.apply(rule) {
+                Ok(()) | Err(RuleError::UnknownName) => {}
+                Err(e) => return Err(declaration(i, e.message())),
+            }
+        }
+        Ok(ConfiguredUser {
+            name: text.to_owned(),
+            rules,
+        })
+    }
+
+    /// The error for a second declaration of the user `name`, found
+    /// before its rules are read, as Redis' `ACLAppendUserForLoading`.
+    #[must_use]
+    pub(crate) fn duplicate(name: &str) -> String {
+        format!(
+            "Error in user declaration '{name}': Duplicate user found. A user can only be \
+             defined once in config files"
+        )
+    }
+}
+
+/// The users an ACL file declares, by name, as Redis' `ACLLoadFromFile`
+/// reads `text`, from the file `filename`: a `user` line for each, blank
+/// lines and `#` comments skipped. With the default user left out, it is
+/// as it starts.
+///
+/// # Errors
+/// Every problem found, on one line, as Redis gives them, when any is.
+pub(crate) fn parse_acl_file(
+    text: &[u8],
+    filename: &str,
+) -> Result<BTreeMap<String, User>, String> {
+    let mut users = BTreeMap::new();
+    let mut errors = String::new();
+    for (i, line) in text.split(|&b| b == b'\n').enumerate() {
+        let n = i + 1;
+        let line = trim_end(trim_start(line, b" \t\r\n"), b" \t\r\n");
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        // Split at each space, as Redis' `sdssplitlen`, so two spaces
+        // make an empty word, which is no rule.
+        let words: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+        if words[0] != b"user" || words.len() < 2 {
+            let _ = write!(
+                errors,
+                "{filename}:{n} should start with user keyword followed by the username. "
+            );
+            continue;
+        }
+        let name = match std::str::from_utf8(words[1]) {
+            Ok(name) if !has_spaces(words[1]) => name,
+            _ => {
+                let _ = write!(
+                    errors,
+                    "'{filename}:{n}: username '{}' contains invalid characters. ",
+                    String::from_utf8_lossy(words[1])
+                );
+                continue;
+            }
+        };
+        if users.contains_key(name) {
+            let _ = write!(
+                errors,
+                "WARNING: Duplicate user '{name}' found on line {n}. "
+            );
+            continue;
+        }
+        let mut user = User::new(name);
+        let Ok(rules) = merge_selectors(&words[2..]) else {
+            // Where Redis 8.12 crashes.
+            let _ = write!(
+                errors,
+                "{filename}:{n}: Unmatched parenthesis in selector definition."
+            );
+            continue;
+        };
+        let mut syntax_error = false;
+        for rule in &rules {
+            let rule = trim_end(trim_start(rule, b"\t\r\n"), b"\t\r\n");
+            match user.apply(rule) {
+                // Every unknown name, as they hold no secret.
+                Err(RuleError::UnknownName) => {
+                    let _ = write!(
+                        errors,
+                        "{filename}:{n}: Error in applying operation '{}': {}. ",
+                        String::from_utf8_lossy(rule),
+                        RuleError::UnknownName.message()
+                    );
+                }
+                // Only the first other error, which may cause the rest.
+                Err(e) if !syntax_error => {
+                    let _ = write!(errors, "{filename}:{n}: {}. ", e.message());
+                    syntax_error = true;
+                }
+                Ok(()) | Err(_) => {}
+            }
+        }
+        users.insert(name.to_owned(), user);
+    }
+    if !errors.is_empty() {
+        errors.push_str(
+            "WARNING: ACL errors detected, no change to the previously active ACL rules was \
+             performed",
+        );
+        return Err(errors);
+    }
+    users
+        .entry("default".to_owned())
+        .or_insert_with(User::default_user);
+    Ok(users)
+}
+
+/// `text` without any of `chars` at its start.
+fn trim_start<'a>(text: &'a [u8], chars: &[u8]) -> &'a [u8] {
+    let start = text
+        .iter()
+        .position(|b| !chars.contains(b))
+        .unwrap_or(text.len());
+    &text[start..]
+}
+
+/// `text` without any of `chars` at its end.
+fn trim_end<'a>(text: &'a [u8], chars: &[u8]) -> &'a [u8] {
+    let end = text
+        .iter()
+        .rposition(|b| !chars.contains(b))
+        .map_or(0, |i| i + 1);
+    &text[..end]
 }
 
 /// A user, shared by the clients authenticated as it, which see its rules
@@ -1061,6 +1236,60 @@ impl Acl {
                 .borrow_mut()
                 .insert(name, Rc::new(RefCell::new(user)));
         }
+    }
+
+    /// Apply the users declared at startup, as Redis'
+    /// `ACLLoadConfiguredUsers`: the default user, if declared, is reset
+    /// first.
+    ///
+    /// # Errors
+    /// Redis' log line for the first rule refused.
+    pub(crate) fn load_configured(&self, users: &[ConfiguredUser]) -> Result<(), String> {
+        for configured in users {
+            if has_spaces(configured.name.as_bytes()) {
+                return Err("Spaces not allowed in ACL usernames".to_owned());
+            }
+            let mut user = if configured.name == "default" {
+                let mut user = User::default_user();
+                user.apply(b"reset").expect("reset is a rule");
+                user
+            } else {
+                User::new(&configured.name)
+            };
+            for rule in &configured.rules {
+                user.apply(rule).map_err(|e| {
+                    format!(
+                        "Error loading ACL rule '{}' for the user named '{}': {}",
+                        String::from_utf8_lossy(rule),
+                        configured.name,
+                        e.message()
+                    )
+                })?;
+            }
+            self.store(user);
+        }
+        Ok(())
+    }
+
+    /// Put `users` in place of every user, as Redis' `ACL LOAD` does: a
+    /// user kept is changed in place, for its clients to see. Return the
+    /// users removed, whose clients are to be closed.
+    pub(crate) fn replace_all(&self, mut users: BTreeMap<String, User>) -> Vec<UserRef> {
+        let mut current = self.users.borrow_mut();
+        let mut removed = Vec::new();
+        current.retain(|name, user| {
+            if let Some(new) = users.remove(name) {
+                *user.borrow_mut() = new;
+                true
+            } else {
+                removed.push(Rc::clone(user));
+                false
+            }
+        });
+        for (name, user) in users {
+            current.insert(name, Rc::new(RefCell::new(user)));
+        }
+        removed
     }
 
     /// Remove the user named `name`, returning it.
