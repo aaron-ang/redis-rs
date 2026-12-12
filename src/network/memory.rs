@@ -15,6 +15,7 @@ use tikv_jemalloc_ctl::{epoch, raw, stats, stats_print};
 use super::{
     args::{arg_str, integer_arg, is_option},
     clients::ClientType,
+    info::{fixed2, Info},
 };
 use crate::{
     config::Config,
@@ -26,7 +27,7 @@ use crate::{
 /// `MEMORY USAGE`'s default for `SAMPLES` (`OBJ_COMPUTE_SIZE_DEF_SAMPLES`).
 const DEFAULT_SAMPLES: usize = 5;
 
-/// The allocator `MEMORY DOCTOR` names, as Redis' `ZMALLOC_LIB`.
+/// The allocator `MEMORY DOCTOR` and `INFO` name, as Redis' `ZMALLOC_LIB`.
 const ALLOCATOR: &str = "jemalloc-5.3.0";
 
 /// jemalloc's `MALLCTL_ARENAS_ALL`: all arenas at once.
@@ -353,6 +354,67 @@ fn stats(o: &Overhead) -> Vec<Value> {
         .collect()
 }
 
+/// `n` bytes as Redis' `bytesToHuman` writes them for `INFO`.
+#[allow(clippy::cast_precision_loss)]
+fn human(n: usize) -> String {
+    const UNITS: [char; 5] = ['K', 'M', 'G', 'T', 'P'];
+    let mut scale = 1024u128;
+    if n < 1024 {
+        return format!("{n}B");
+    }
+    for unit in UNITS {
+        if (n as u128) < scale * 1024 {
+            return format!("{:.2}{unit}", n as f64 / scale as f64);
+        }
+        scale *= 1024;
+    }
+    format!("{n}B")
+}
+
+/// `INFO memory`, from the figures `MEMORY STATS` gives, as Redis lays
+/// out the section. What this server has no counterpart for is left out.
+pub(super) fn info(config: &Config, info: &mut Info) {
+    let o = Overhead::read(config);
+    let a = &o.allocator;
+    let total = o.total();
+    let dataset = o.dataset();
+    let net = total.checked_sub(o.startup).filter(|&n| n > 0).unwrap_or(1);
+    info.field("used_memory", total);
+    info.field("used_memory_human", human(total));
+    info.field("used_memory_rss", a.rss);
+    info.field("used_memory_rss_human", human(a.rss));
+    info.field("used_memory_peak", o.peak);
+    info.field("used_memory_peak_human", human(o.peak));
+    info.field(
+        "used_memory_peak_perc",
+        format_args!("{}%", fixed2(ratio(total * 100, o.peak))),
+    );
+    info.field("used_memory_overhead", o.overhead());
+    info.field("used_memory_startup", o.startup);
+    info.field("used_memory_dataset", dataset);
+    info.field(
+        "used_memory_dataset_perc",
+        format_args!("{}%", fixed2(ratio(dataset * 100, net))),
+    );
+    info.field("allocator_allocated", a.allocated);
+    info.field("allocator_active", a.active);
+    info.field("allocator_resident", a.resident);
+    info.field("allocator_muzzy", a.muzzy);
+    info.field("allocator_frag_ratio", fixed2(ratio(a.active, a.allocated)));
+    info.field("allocator_frag_bytes", difference(a.active, a.allocated));
+    info.field("allocator_rss_ratio", fixed2(ratio(a.resident, a.active)));
+    info.field("allocator_rss_bytes", difference(a.resident, a.active));
+    info.field("rss_overhead_ratio", fixed2(ratio(a.rss, a.resident)));
+    info.field("rss_overhead_bytes", difference(a.rss, a.resident));
+    info.field("mem_fragmentation_ratio", fixed2(ratio(a.rss, total)));
+    info.field("mem_fragmentation_bytes", difference(a.rss, total));
+    info.field("mem_replication_backlog", o.backlog);
+    info.field("mem_clients_slaves", o.replicas);
+    info.field("mem_clients_normal", o.normal);
+    info.field("mem_aof_buffer", o.aof);
+    info.field("mem_allocator", ALLOCATOR);
+}
+
 /// `MEMORY DOCTOR`, as Redis' `getMemoryDoctorReport` judges the same
 /// figures. This server caches no scripts, so it never reports many.
 fn doctor(config: &Config) -> String {
@@ -480,4 +542,18 @@ fn help() -> Value {
         .map(|line| Value::String(line.to_owned()))
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_sizes_as_redis_bytes_to_human_does() {
+        assert_eq!(human(1023), "1023B");
+        assert_eq!(human(1024), "1.00K");
+        assert_eq!(human(1536), "1.50K");
+        assert_eq!(human(5 << 20), "5.00M");
+        assert_eq!(human(3 << 30), "3.00G");
+    }
 }

@@ -4,11 +4,7 @@
 //! `replication_commands.rs`, `DEBUG` in `debug.rs`, `HOTKEYS` in
 //! `hotkeys.rs` and `MONITOR` in `monitor.rs`.
 
-use std::{
-    fmt::Write as _,
-    sync::atomic::Ordering,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
@@ -21,7 +17,7 @@ use crate::network::backup::backup_command;
 use crate::network::clients::Blocked;
 use crate::network::command::handle_command;
 use crate::network::failover::failover_command;
-use crate::network::io_threads::clock;
+use crate::network::info::{self, Info, Section, Sections};
 use crate::network::lolwut::lolwut;
 use crate::network::persistence::ShutdownFlags;
 use crate::network::role::LinkState;
@@ -299,81 +295,19 @@ impl Server {
         Value::Integer(i64::try_from(self.store().db_size()).unwrap_or(i64::MAX))
     }
 
+    // INFO [section ...]
     fn handle_info(&mut self, args: &[Bytes]) -> Result<Value> {
-        // Like Redis, a replica reports right after its role whether its
-        // link to the leader is up.
-        let role = &self.config.role;
-        let link = match (role.leader(), role.link()) {
-            // As in Redis, how long ago bytes last came from the leader,
-            // which its pings keep from growing much past its
-            // `repl-ping-replica-period` on an idle link.
-            (Some((host, port)), Some(link)) => {
-                let status = if link.up.get() {
-                    let heard = link.heard.load(Ordering::Relaxed);
-                    let ago = clock().saturating_sub(heard) / 1_000_000_000;
-                    format!("up\r\nmaster_last_io_seconds_ago:{ago}")
-                } else {
-                    "down\r\nmaster_last_io_seconds_ago:-1".to_owned()
-                };
-                format!(
-                    "\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{status}"
-                )
-            }
-            _ => String::new(),
-        };
-        // On a replica, the ID and offset of the leader's stream it has
-        // applied, which its own replicas share.
-        let hub = &self.config.replication;
-        let backlog = hub.backlog_status();
-        // As Redis' `master_replid2` and `second_repl_offset` before the
-        // ID ever changed.
-        let (replid2, second_offset) = match hub.previous_replid() {
-            Some((id, end)) => (id, end.to_string()),
-            None => ("0".repeat(40), "-1".to_owned()),
-        };
-        let value = format!(
-            "role:{}{link}\r\nmaster_failover_state:{}\r\nmaster_replid:{}\r\n\
-             master_replid2:{replid2}\r\nmaster_repl_offset:{}\r\n\
-             second_repl_offset:{second_offset}\r\n\
-             repl_backlog_active:{}\r\nrepl_backlog_size:{}\r\n\
-             repl_backlog_first_byte_offset:{}\r\nrepl_backlog_histlen:{}\r\n\
-             connected_slaves:{}\r\n{}rdb_saves:{}{}",
-            role.kind(),
-            role.failover.state(),
-            hub.replid(),
-            hub.offset(),
-            u8::from(backlog.active),
-            backlog.size,
-            backlog.first_byte_offset,
-            backlog.histlen,
-            hub.num_replicas(),
-            self.config.persistence.info(&self.config.dbs),
-            hub.rdb_saves(),
-            rewrite::info(&self.config),
-        );
-        // As Redis' keyspace section, after a blank line: a line for each
-        // database that holds keys. Neither average TTLs nor field expiries
-        // are tracked here. Counting expiries visits every key, so only an
-        // `INFO` that asks for the section gets it, as `INFO replication`
-        // does not in Redis; the other sections are always given.
-        let keyspace = args.is_empty()
-            || args.iter().any(|section| {
-                ["keyspace", "default", "all", "everything"]
-                    .iter()
-                    .any(|name| section.eq_ignore_ascii_case(name.as_bytes()))
-            });
-        if !keyspace {
-            return Ok(Value::Bulk(value));
+        let sections = Sections::parse(args);
+        // Counting expiries visits every key, and may first wait for the
+        // AOF, so only an `INFO` that asks for the keyspace does it.
+        if sections.contains(Section::Keyspace) {
+            self.key_counts_barrier()?;
         }
-        self.key_counts_barrier()?;
-        let mut value = value + "\r\n\r\n# Keyspace";
-        for (db, keys, expires) in self.config.dbs.keyspace() {
-            let _ = write!(
-                value,
-                "\r\ndb{db}:keys={keys},expires={expires},avg_ttl=0,subexpiry=0"
-            );
+        let mut info = Info::default();
+        for section in sections.iter() {
+            info::write_section(&self.config, section, &mut info);
         }
-        Ok(Value::Bulk(value))
+        Ok(Value::Bulk(info.into_string()))
     }
 }
 

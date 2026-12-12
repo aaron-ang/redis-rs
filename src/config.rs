@@ -1,6 +1,6 @@
 pub(crate) mod options;
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, time::Instant};
 
 use ahash::RandomState;
 
@@ -175,6 +175,10 @@ pub struct Config {
     /// Threads for socket I/O, counting the one that runs commands, as
     /// `--io-threads` asks: what the binary passes to `serve`.
     pub io_threads: usize,
+    /// When the server was set up, for `INFO`'s uptime.
+    pub started: Instant,
+    /// The server's random ID for its run, as Redis' `run_id`.
+    pub run_id: Rc<str>,
 }
 
 impl Config {
@@ -231,6 +235,8 @@ impl Config {
             enable_module_command: ProtectedAction::default(),
             hotkeys: Rc::default(),
             io_threads: 1,
+            started: Instant::now(),
+            run_id: crate::network::random_hex_id().into(),
         }
     }
 }

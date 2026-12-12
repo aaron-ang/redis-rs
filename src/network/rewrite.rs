@@ -3,7 +3,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    fmt::Write,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,6 +17,7 @@ use tokio::task::AbortHandle;
 use crate::config::Config;
 
 use super::aof::{rewrite_without_aof, RestartedAof, RewriteCancelled};
+use super::info::Info;
 use super::server::propagate_pending;
 
 /// After this many rewrites in a row fail, as Redis'
@@ -333,43 +333,42 @@ pub(super) fn cron(config: &Config) {
     }
 }
 
-/// The `aof_*` fields of Redis' `INFO` persistence section, each after a
-/// line break, for the one block `INFO` gives here. Those of the AOF's
-/// size follow only with the AOF on.
-pub(super) fn info(config: &Config) -> String {
+/// The `aof_*` fields of Redis' `INFO` persistence section, and
+/// `backup_in_progress`. Those of the AOF's size follow only with the AOF
+/// on.
+pub(super) fn info(config: &Config, info: &mut Info) {
     let rewrites = &config.aof_rewrites;
     let aof = config.aof.as_deref();
     let current = rewrites.started.get().map_or(-1, |started| {
         i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX)
     });
     let status = |failed: bool| if failed { "err" } else { "ok" };
-    let mut info = format!(
-        "\r\naof_enabled:{}\r\naof_rewrite_in_progress:{}\r\naof_rewrite_scheduled:{}\r\n\
-         aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:{current}\r\n\
-         aof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\n\
-         aof_rewrites_consecutive_failures:{}\r\naof_last_write_status:{}\r\n\
-         aof_last_cow_size:0\r\nbackup_in_progress:{}",
-        u8::from(aof.is_some()),
-        u8::from(in_progress(config)),
-        u8::from(rewrites.scheduled.get()),
-        rewrites.last_secs.get(),
+    info.field("aof_enabled", u8::from(aof.is_some()));
+    info.field("aof_rewrite_in_progress", u8::from(in_progress(config)));
+    info.field("aof_rewrite_scheduled", u8::from(rewrites.scheduled.get()));
+    info.field("aof_last_rewrite_time_sec", rewrites.last_secs.get());
+    info.field("aof_current_rewrite_time_sec", current);
+    info.field(
+        "aof_last_bgrewrite_status",
         status(rewrites.last_failed.get()),
-        rewrites.count.get(),
-        rewrites.failures.get(),
-        status(aof.is_some_and(super::aof::AofWriter::write_failing)),
-        u8::from(config.backup.in_progress()),
     );
+    info.field("aof_rewrites", rewrites.count.get());
+    info.field("aof_rewrites_consecutive_failures", rewrites.failures.get());
+    info.field(
+        "aof_last_write_status",
+        status(aof.is_some_and(super::aof::AofWriter::write_failing)),
+    );
+    info.field("aof_last_cow_size", 0);
+    info.field("backup_in_progress", u8::from(config.backup.in_progress()));
     if let Some(aof) = aof {
         let (size, base) = aof.sizes();
-        let _ = write!(
-            info,
-            "\r\naof_current_size:{size}\r\naof_base_size:{base}\r\naof_pending_rewrite:{}\r\n\
-             aof_buffer_length:{}\r\naof_pending_bio_fsync:0\r\naof_delayed_fsync:0",
-            u8::from(rewrites.scheduled.get()),
-            aof.buffer_len(),
-        );
+        info.field("aof_current_size", size);
+        info.field("aof_base_size", base);
+        info.field("aof_pending_rewrite", u8::from(rewrites.scheduled.get()));
+        info.field("aof_buffer_length", aof.buffer_len());
+        info.field("aof_pending_bio_fsync", 0);
+        info.field("aof_delayed_fsync", 0);
     }
-    info
 }
 
 #[cfg(test)]
