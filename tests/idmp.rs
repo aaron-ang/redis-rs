@@ -458,5 +458,5 @@ fn the_aof_replays_iids() {
         .replay(&commands)
         .unwrap();
     let store = dbs.db(0);
-    assert_eq!(store.xlen("s").unwrap(), 3);
+    assert_eq!(store.xlen(b"s").unwrap(), 3);
 }

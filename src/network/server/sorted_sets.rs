@@ -47,14 +47,14 @@ impl Server {
     // ZCARD key
     fn handle_zcard(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        Ok(Value::Integer(self.store().zcard(args.bulk(0)?)?))
+        Ok(Value::Integer(self.store().zcard(args.key(0)?)?))
     }
 
     // ZRANGE key start stop [BYSCORE | BYLEX] [REV] [LIMIT offset count]
     // [WITHSCORES]
     fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
         let (query, withscores) = parse_zrange(args)?;
-        let members = self.store().zrange_by(args.bulk(0)?, &query)?;
+        let members = self.store().zrange_by(args.key(0)?, &query)?;
         let reply = if withscores {
             members
                 .into_iter()
@@ -77,7 +77,7 @@ impl Server {
     // ZRANK key member
     fn handle_zrank(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        match self.store().zrank(args.bulk(0)?, &args[1])? {
+        match self.store().zrank(args.key(0)?, &args[1])? {
             Some(rank) => Ok(Value::Integer(rank)),
             None => Ok(Value::Null),
         }
@@ -86,7 +86,7 @@ impl Server {
     // ZSCORE key member
     fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        match self.store().zscore(args.bulk(0)?, &args[1])? {
+        match self.store().zscore(args.key(0)?, &args[1])? {
             Some(score) => Ok(Value::Bulk(d2string(score))),
             None => Ok(Value::Null),
         }
@@ -99,7 +99,7 @@ trait SortedSetWrites: StoreCommands {
     //
     // The reply, and whether a member was added or its score changed.
     fn handle_zadd(&self, args: &[Bytes]) -> Result<(Value, bool)> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let ([nx, xx, gt, lt, ch, incr], first) =
             leading_options(args, 1, ["nx", "xx", "gt", "lt", "ch", "incr"]);
         // Checked in Redis' order: the pairs, the options, then the scores.
@@ -149,7 +149,7 @@ trait SortedSetWrites: StoreCommands {
     // ZREM key member [member ...]
     fn handle_zrem(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let members: Vec<&[u8]> = args[1..].iter().map(|member| &member[..]).collect();
         let removed = self.store().zrem(key, &members)?;
         Ok(Value::Integer(removed))

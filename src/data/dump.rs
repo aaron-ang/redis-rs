@@ -32,7 +32,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns an error if a stream ID does not fit the RDB format.
-    pub fn dump(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    pub fn dump(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let value = self.read(key).map(|entry| entry.value.clone());
         value.map(|value| rdb::dump(&value)).transpose()
     }
@@ -48,7 +48,7 @@ impl Store {
     /// Redis' `objectSetLRUOrLFU`, or as new.
     pub fn restore(
         &self,
-        key: &str,
+        key: &[u8],
         value: Value,
         expiry: Option<SystemTime>,
         idle: Option<i64>,
@@ -67,7 +67,7 @@ impl Store {
     /// value it replaced, if any.
     pub(super) fn put_restored(
         &self,
-        key: &str,
+        key: &[u8],
         value: Value,
         expiry: Option<SystemTime>,
         idle: Option<i64>,

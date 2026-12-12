@@ -570,7 +570,7 @@ pub(crate) fn strings(elements: Vec<Element>) -> Vec<String> {
 impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn rpush(&self, key: &str, elements: &[impl AsRef<[u8]>]) -> Result<i64> {
+    pub fn rpush(&self, key: &[u8], elements: &[impl AsRef<[u8]>]) -> Result<i64> {
         let len = self.with_value_mut(
             key,
             Some((Classes::LIST, "rpush")),
@@ -589,7 +589,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn lpop(&self, key: &str, count: usize) -> Result<Vec<Element>> {
+    pub fn lpop(&self, key: &[u8], count: usize) -> Result<Vec<Element>> {
         self.with_value_get_mut(
             key,
             Some((Classes::LIST, "lpop")),
@@ -613,7 +613,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn lpush(&self, key: &str, elements: &[impl AsRef<[u8]>]) -> Result<i64> {
+    pub fn lpush(&self, key: &[u8], elements: &[impl AsRef<[u8]>]) -> Result<i64> {
         let len = self.with_value_mut(
             key,
             Some((Classes::LIST, "lpush")),
@@ -632,7 +632,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn lrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<Element>> {
+    pub fn lrange(&self, key: &[u8], start: i64, end: i64) -> Result<Vec<Element>> {
         let Some(entry) = self.read(key) else {
             return Ok(Vec::new());
         };
@@ -656,7 +656,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
-    pub fn llen(&self, key: &str) -> Result<i64> {
+    pub fn llen(&self, key: &[u8]) -> Result<i64> {
         let Some(entry) = self.read(key) else {
             return Ok(0);
         };
@@ -861,8 +861,8 @@ mod tests {
     #[test]
     fn lrange_clamps_and_handles_empty_ranges() {
         let store = Store::default();
-        store.rpush("l", &["a", "b", "c"]).unwrap();
-        let range = |start, end| strings(store.lrange("l", start, end).unwrap());
+        store.rpush(b"l", &["a", "b", "c"]).unwrap();
+        let range = |start, end| strings(store.lrange(b"l", start, end).unwrap());
         let none: [&str; 0] = [];
         assert_eq!(range(0, -1), ["a", "b", "c"]);
         assert_eq!(range(-2, -1), ["b", "c"]);
@@ -872,9 +872,9 @@ mod tests {
         assert_eq!(range(3, 10), none);
         assert_eq!(range(-1, -2), none);
         assert_eq!(range(0, -4), none);
-        assert_eq!(strings(store.lrange("missing", 0, -1).unwrap()), none);
+        assert_eq!(strings(store.lrange(b"missing", 0, -1).unwrap()), none);
 
-        store.lpop("l", 3).unwrap();
+        store.lpop(b"l", 3).unwrap();
         assert_eq!(range(0, -1), none);
         assert_eq!(range(0, 0), none);
     }
@@ -894,38 +894,38 @@ mod tests {
         let store = Store::default();
         time("RPUSH of one element", N, || {
             for _ in 0..N {
-                store.rpush("l", &["element"]).unwrap();
+                store.rpush(b"l", &["element"]).unwrap();
             }
         });
         time("LPUSH of one element", N, || {
             for _ in 0..N {
-                store.lpush("l", &["element"]).unwrap();
+                store.lpush(b"l", &["element"]).unwrap();
             }
         });
         time("LRANGE of 100 elements", N / 10, || {
             for _ in 0..N / 10 {
-                store.lrange("l", 0, 99).unwrap();
+                store.lrange(b"l", 0, 99).unwrap();
             }
         });
         time("LRANGE of 100 elements from the middle", N / 10, || {
             for _ in 0..N / 10 {
-                store.lrange("l", 2_000_000, 2_000_099).unwrap();
+                store.lrange(b"l", 2_000_000, 2_000_099).unwrap();
             }
         });
         time("LPOP until empty", 2 * N, || {
             for _ in 0..2 * N {
-                store.lpop("l", 1).unwrap();
+                store.lpop(b"l", 1).unwrap();
             }
         });
         // A list whose length is a multiple of any chunk size up to 1024,
         // so each LPUSH may start a chunk and each LPOP drop it.
         let items: Vec<String> = (0..1024).map(|i| i.to_string()).collect();
         let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-        store.rpush("l", &refs).unwrap();
+        store.rpush(b"l", &refs).unwrap();
         time("LPUSH then LPOP at a chunk boundary", N, || {
             for _ in 0..N {
-                store.lpush("l", &["element"]).unwrap();
-                store.lpop("l", 1).unwrap();
+                store.lpush(b"l", &["element"]).unwrap();
+                store.lpop(b"l", 1).unwrap();
             }
         });
     }

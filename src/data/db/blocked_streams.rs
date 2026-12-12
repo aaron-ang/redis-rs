@@ -18,7 +18,7 @@ use crate::data::stream::{
 };
 use crate::types::{RedisError, XReadBlockType};
 
-use super::{Entry, ExpiryMode, Store, Value};
+use super::{Entry, ExpiryMode, Key, Store, Value};
 
 /// Wakes a blocked `XREAD`, which then reads the store again. A wake-up
 /// carries no entry, since the stream may change before the reader runs.
@@ -38,14 +38,14 @@ pub(super) type StreamWaiters =
 /// runs.
 pub(super) struct StreamServe {
     /// Each key read, in argument order, with the ID read after.
-    starts: Vec<(String, StreamEntryId)>,
+    starts: Vec<(Key, StreamEntryId)>,
     limits: XReadLimits,
     /// The entries, or the error, the read gave once it was served.
     served: RefCell<Option<StreamServed>>,
 }
 
 /// What a served `XREAD` read: entries by key, or the error it failed with.
-type StreamServed = Result<Vec<(String, StreamValue)>>;
+type StreamServed = Result<Vec<(Key, StreamValue)>>;
 
 /// How a key a blocked `XREAD` waits on was signalled since the reader
 /// last ran, and so how it is checked for a stream.
@@ -70,7 +70,7 @@ pub(super) struct StreamSignal {
 /// tell whether its read, run again now, would serve it.
 pub struct StreamReady {
     /// Each key waited on, once, with the signal set when it gets an entry.
-    signals: Vec<(String, Rc<Cell<StreamSignal>>)>,
+    signals: Vec<(Key, Rc<Cell<StreamSignal>>)>,
     serve: Rc<StreamServe>,
 }
 
@@ -78,7 +78,7 @@ pub struct StreamReady {
 struct StreamWait<'a> {
     store: &'a Store,
     /// Each key waited on, once, with the signal set when it gets an entry.
-    keys: Vec<(String, Rc<Cell<StreamSignal>>)>,
+    keys: Vec<(Key, Rc<Cell<StreamSignal>>)>,
     serve: Rc<StreamServe>,
     id: u64,
 }
@@ -87,7 +87,7 @@ impl<'a> StreamWait<'a> {
     /// Registers a wait on each of `keys`, which holds no key twice.
     fn register(
         store: &'a Store,
-        keys: &[&str],
+        keys: &[&[u8]],
         tx: &StreamSender,
         serve: Rc<StreamServe>,
     ) -> Self {
@@ -99,10 +99,10 @@ impl<'a> StreamWait<'a> {
             .map(|&key| {
                 let ready = Rc::new(Cell::default());
                 waiters
-                    .entry(key.to_owned())
+                    .entry(Key::from(key))
                     .or_default()
                     .insert(id, (Rc::clone(&ready), tx.clone(), Rc::clone(&serve)));
-                (key.to_owned(), ready)
+                (Key::from(key), ready)
             })
             .collect();
         Self {
@@ -199,7 +199,7 @@ impl Store {
                             // As the `XREAD` Redis runs again to serve it.
                             self.notify_miss(key);
                         }
-                        Ok((key.as_str(), *start, stream))
+                        Ok((key.as_bytes(), *start, stream))
                     })
                     .collect::<Result<Vec<_>>>()
                     .map(|streams| {
@@ -207,7 +207,7 @@ impl Store {
                             self.notify_miss(key);
                         })
                         .into_iter()
-                        .map(|(key, value)| (key.to_owned(), value))
+                        .map(|(key, value)| (Key::from(key), value))
                         .collect::<Vec<_>>()
                     });
                 if read.as_ref().is_ok_and(Vec::is_empty) {
@@ -227,7 +227,7 @@ impl Store {
     /// past it runs again too, and so fails if another of its keys now
     /// holds another type. Each stays registered until its read ends,
     /// since what it reads when it runs may still be nothing.
-    pub(in crate::data) fn notify_stream_waiters(&self, key: &str) {
+    pub(in crate::data) fn notify_stream_waiters(&self, key: &[u8]) {
         let waiters = self.stream_waiters.borrow();
         let Some(list) = waiters.get(key) else {
             return;
@@ -240,11 +240,11 @@ impl Store {
             .next()
             .is_some_and(|(ready, _, _)| ready.get().leader_pending);
         if by_leader && !listed {
-            self.leader_signalled.borrow_mut().push(key.to_owned());
+            self.leader_signalled.borrow_mut().push(Key::from(key));
             self.list_pending();
         }
-        if !by_leader && self.ready_stream_set.borrow_mut().insert(key.to_owned()) {
-            self.ready_streams.borrow_mut().push(key.to_owned());
+        if !by_leader && self.ready_stream_set.borrow_mut().insert(Key::from(key)) {
+            self.ready_streams.borrow_mut().push(Key::from(key));
             self.list_pending();
         }
         for (ready, tx, _) in list.values() {
@@ -263,7 +263,7 @@ impl Store {
 
     /// The stream at `key`, or `None` if the key is absent, has expired, or
     /// holds another type.
-    fn live_stream(&self, key: &str) -> Option<Arc<StreamRecord>> {
+    fn live_stream(&self, key: &[u8]) -> Option<Arc<StreamRecord>> {
         match &self.live_untouched(key)?.value {
             Value::Stream(stream) => Some(Arc::clone(stream)),
             _ => None,
@@ -302,7 +302,7 @@ impl Store {
 
     /// Whether `key` holds a stream, expired or not, as the leader's client
     /// sees it. Nothing is dropped, so only the leader's signals use it.
-    fn holds_stream(&self, key: &str) -> bool {
+    fn holds_stream(&self, key: &[u8]) -> bool {
         self.entries
             .borrow()
             .get(key)
@@ -333,7 +333,7 @@ impl Store {
             .serve
             .starts
             .iter()
-            .map(|(key, start)| Ok((key.as_str(), *start, self.peek_stream(key)?)))
+            .map(|(key, start)| Ok((key.as_bytes(), *start, self.peek_stream(key)?)))
             .collect::<Result<Vec<_>>>()
             .map_or(true, |streams| {
                 !Self::read_streams_after(streams, ready.serve.limits, |_| {}).is_empty()
@@ -346,7 +346,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
-    fn read_stream_in_place(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
+    fn read_stream_in_place(&self, key: &[u8]) -> Result<Option<Arc<StreamRecord>>> {
         if let Some(entry) = self.entries.borrow().get(key) {
             if !self.expired(entry) {
                 self.accessed(entry);
@@ -360,7 +360,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
-    fn peek_stream(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
+    fn peek_stream(&self, key: &[u8]) -> Result<Option<Arc<StreamRecord>>> {
         match self.entries.borrow().get(key) {
             Some(entry) if self.expired(entry) => Ok(None),
             Some(Entry {
@@ -377,7 +377,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
-    fn stream_to_read(&self, key: &str) -> Result<Option<Arc<StreamRecord>>> {
+    fn stream_to_read(&self, key: &[u8]) -> Result<Option<Arc<StreamRecord>>> {
         match self.read(key).as_deref() {
             Some(Entry {
                 value: Value::Stream(stream),
@@ -395,10 +395,10 @@ impl Store {
     /// taken is given to `miss`, for a read to report it as Redis' second
     /// lookup of each key does.
     fn read_streams_after<'k>(
-        streams: impl IntoIterator<Item = (&'k str, StreamEntryId, Option<Arc<StreamRecord>>)>,
+        streams: impl IntoIterator<Item = (&'k [u8], StreamEntryId, Option<Arc<StreamRecord>>)>,
         limits: XReadLimits,
-        mut miss: impl FnMut(&str),
-    ) -> Vec<(&'k str, StreamValue)> {
+        mut miss: impl FnMut(&[u8]),
+    ) -> Vec<(&'k [u8], StreamValue)> {
         let mut budget = XReadBudget::new(limits);
         let mut res = Vec::new();
         let mut streams = streams.into_iter();
@@ -452,11 +452,11 @@ impl Store {
     /// `before_wait` returns.
     pub async fn get_bulk_stream_entries<'k>(
         &self,
-        streams: &[(&'k str, &str)],
+        streams: &[(&'k [u8], &str)],
         block_option: XReadBlockType,
         limits: XReadLimits,
         before_wait: impl FnMut() -> Result<()>,
-    ) -> Result<Vec<(&'k str, StreamValue)>> {
+    ) -> Result<Vec<(&'k [u8], StreamValue)>> {
         self.read_streams_blocking(streams, block_option, limits, before_wait, |_| {})
             .await
     }
@@ -472,12 +472,12 @@ impl Store {
     /// As for [`get_bulk_stream_entries`](Self::get_bulk_stream_entries).
     pub async fn read_streams_blocking<'k>(
         &self,
-        streams: &[(&'k str, &str)],
+        streams: &[(&'k [u8], &str)],
         block_option: XReadBlockType,
         limits: XReadLimits,
         mut before_wait: impl FnMut() -> Result<()>,
         on_block: impl FnOnce(StreamReady),
-    ) -> Result<Vec<(&'k str, StreamValue)>> {
+    ) -> Result<Vec<(&'k [u8], StreamValue)>> {
         // `$` resolves once, at the call, so a woken read starts from the IDs
         // the call saw. As in Redis, every key's type and ID are checked
         // before any stream is read, so a reply that ends in an error is
@@ -505,7 +505,7 @@ impl Store {
             return Ok(res);
         }
         // Nothing was read, so every stream waits, a key named twice once.
-        let mut keys: Vec<&str> = starts.iter().map(|&(key, _)| key).collect();
+        let mut keys: Vec<&[u8]> = starts.iter().map(|&(key, _)| key).collect();
         keys.sort_unstable();
         keys.dedup();
         let (tx, mut rx) = mpsc::channel(1);
@@ -514,7 +514,7 @@ impl Store {
         let serve = Rc::new(StreamServe {
             starts: starts
                 .iter()
-                .map(|&(key, start)| (key.to_owned(), start))
+                .map(|&(key, start)| (Key::from(key), start))
                 .collect(),
             limits,
             served: RefCell::new(None),
@@ -529,11 +529,11 @@ impl Store {
         // the caller named them.
         // The read gives keys in argument order, a key named twice twice,
         // so one walk through the arguments finds each.
-        let served = |found: Vec<(String, StreamValue)>| {
+        let served = |found: Vec<(Key, StreamValue)>| {
             let mut names = starts.iter().map(|&(name, _)| name);
             found
                 .into_iter()
-                .filter_map(|(key, value)| Some((names.find(|&name| name == key)?, value)))
+                .filter_map(|(key, value)| Some((names.find(|&name| key == *name)?, value)))
                 .collect::<Vec<_>>()
         };
         // As in Redis, a reader is served right after the command that
@@ -604,7 +604,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("s", "$")],
+                                &[(b"s", "$")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || {
@@ -619,9 +619,9 @@ mod tests {
                 assert_eq!(waits.get(), 1);
 
                 // Wake the reader, but leave it an expired key to find.
-                store.add_stream_entry("s", "1-1", vec![]).unwrap();
+                store.add_stream_entry(b"s", "1-1", vec![]).unwrap();
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-                store.set("s", Arc::from(&b"v"[..]), past);
+                store.set(b"s", Arc::from(&b"v"[..]), past);
                 tokio::task::yield_now().await;
                 assert_eq!(waits.get(), 2);
                 assert_eq!(expired_keys(&store), ["s"]);
@@ -640,12 +640,12 @@ mod tests {
                 .add_stream_entry(key, id, vec![(b"f"[..].into(), b"v"[..].into())])
                 .unwrap();
         };
-        add("s", "1-1");
-        add("s", "2-1");
-        add("t", "1-1");
+        add(b"s", "1-1");
+        add(b"s", "2-1");
+        add(b"t", "1-1");
         let read = store
             .get_bulk_stream_entries(
-                &[("s", "0-0"), ("t", "0"), ("s", "1-1")],
+                &[(b"s", "0-0"), (b"t", "0"), (b"s", "1-1")],
                 XReadBlockType::NoWait,
                 XReadLimits::default(),
                 || Ok(()),
@@ -666,7 +666,7 @@ mod tests {
         // before the reader runs; the reply follows the arguments, not the
         // order the keys were written, and `d $` starts at the `1-0` the
         // call saw.
-        add("d", "1-0");
+        add(b"d", "1-0");
         tokio::task::LocalSet::new()
             .run_until(async {
                 let reader = tokio::task::spawn_local({
@@ -674,7 +674,7 @@ mod tests {
                     async move {
                         let read = store
                             .get_bulk_stream_entries(
-                                &[("e", "0-0"), ("d", "$"), ("e", "1-0"), ("d", "$")],
+                                &[(b"e", "0-0"), (b"d", "$"), (b"e", "1-0"), (b"d", "$")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -685,8 +685,8 @@ mod tests {
                     }
                 });
                 tokio::task::yield_now().await;
-                add("d", "2-0");
-                add("e", "2-0");
+                add(b"d", "2-0");
+                add(b"e", "2-0");
                 let two = || vec!["2-0".to_owned()];
                 assert_eq!(
                     reader.await.unwrap(),
@@ -697,9 +697,12 @@ mod tests {
     }
 
     /// Each reply entry of `XREAD` as its key and entry IDs, in order.
-    fn all_entry_ids<'k>(read: &[(&'k str, StreamValue)]) -> Vec<(&'k str, Vec<String>)> {
+    fn all_entry_ids<'k>(read: &[(&'k [u8], StreamValue)]) -> Vec<(&'k str, Vec<String>)> {
         read.iter()
-            .map(|(key, entries)| (*key, entries.iter().map(|(id, _)| id.to_string()).collect()))
+            .map(|(key, entries)| {
+                let key = std::str::from_utf8(key).unwrap();
+                (key, entries.iter().map(|(id, _)| id.to_string()).collect())
+            })
             .collect()
     }
 
@@ -709,7 +712,7 @@ mod tests {
     async fn a_reader_woken_by_a_snapshot_stays_registered() {
         let leader = Store::default();
         leader
-            .add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
+            .add_stream_entry(b"s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
@@ -721,7 +724,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("s", "5-0")],
+                                &[(b"s", "5-0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -735,13 +738,13 @@ mod tests {
                 tokio::task::yield_now().await;
                 assert!(!read.is_finished());
                 store
-                    .add_stream_entry("s", "6-1", vec![(b"f"[..].into(), b"v"[..].into())])
+                    .add_stream_entry(b"s", "6-1", vec![(b"f"[..].into(), b"v"[..].into())])
                     .unwrap();
                 let read = tokio::time::timeout(Duration::from_secs(1), read)
                     .await
                     .expect("XREAD still blocked")
                     .unwrap();
-                assert_eq!(entry_ids(&read, "s"), ["6-1"]);
+                assert_eq!(entry_ids(&read, b"s"), ["6-1"]);
             })
             .await;
     }
@@ -753,7 +756,7 @@ mod tests {
     async fn a_reader_woken_by_a_snapshot_is_served_what_it_loaded() {
         let leader = Store::default();
         leader
-            .add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
+            .add_stream_entry(b"s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
@@ -765,7 +768,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("s", "0")],
+                                &[(b"s", "0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -776,12 +779,12 @@ mod tests {
                 });
                 tokio::task::yield_now().await;
                 store.load_rdb(&rdb).unwrap();
-                store.del(&["s"]);
+                store.del(&[b"s"]);
                 let read = tokio::time::timeout(Duration::from_secs(1), read)
                     .await
                     .expect("XREAD still blocked")
                     .unwrap();
-                assert_eq!(entry_ids(&read, "s"), ["1-1"]);
+                assert_eq!(entry_ids(&read, b"s"), ["1-1"]);
             })
             .await;
     }
@@ -796,40 +799,44 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 // A stream that does not exist yet.
-                let read = read_after(&store, "new", "$", || add("new", "1-1")).await;
+                let read = read_after(&store, "new", "$", || add(b"new", "1-1")).await;
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
 
                 // A stream deleted, then created again.
-                add("del", "1-1");
+                add(b"del", "1-1");
                 let read = read_after(&store, "del", "$", || {
-                    store.del(&["del"]);
-                    add("del", "2-1");
+                    store.del(&[b"del"]);
+                    add(b"del", "2-1");
                 })
                 .await;
                 assert_eq!(read, Some(vec!["2-1".to_owned()]));
 
                 // A stream that expired, then created again.
-                add("exp", "1-1");
+                add(b"exp", "1-1");
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-                store.entries.borrow_mut().get_mut("exp").unwrap().expiry =
+                store.entries.borrow_mut().get_mut(b"exp").unwrap().expiry =
                     Entry::new(Value::List(Arc::default()), past).expiry;
-                let read = read_after(&store, "exp", "0", || add("exp", "1-1")).await;
+                let read = read_after(&store, "exp", "0", || add(b"exp", "1-1")).await;
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
 
                 // An entry appended to an expired stream, as a replica does
                 // before the leader's `DEL`, runs the read again, which finds
                 // the stream hidden and keeps waiting. Its recreation serves
                 // the reader.
-                add("hidden", "1-1");
-                store.entries.borrow_mut().get_mut("hidden").unwrap().expiry =
-                    Entry::new(Value::List(Arc::default()), past).expiry;
+                add(b"hidden", "1-1");
+                store
+                    .entries
+                    .borrow_mut()
+                    .get_mut(b"hidden")
+                    .unwrap()
+                    .expiry = Entry::new(Value::List(Arc::default()), past).expiry;
                 store.set_expiry_mode(ExpiryMode::Hide);
                 let reader = tokio::task::spawn_local({
                     let store = Rc::clone(&store);
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("hidden", "0")],
+                                &[(b"hidden", "0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -841,19 +848,19 @@ mod tests {
                 tokio::task::yield_now().await;
                 // A replica applies the leader's write, then serves clients.
                 store.set_expiry_mode(ExpiryMode::Ignore);
-                add("hidden", "2-1");
+                add(b"hidden", "2-1");
                 store.set_expiry_mode(ExpiryMode::Hide);
                 tokio::task::yield_now().await;
                 assert!(!reader.is_finished());
-                store.del(&["hidden"]);
-                add("hidden", "3-1");
+                store.del(&[b"hidden"]);
+                add(b"hidden", "3-1");
                 let read = reader.await.unwrap();
-                let ids = entry_ids(&read, "hidden");
+                let ids = entry_ids(&read, b"hidden");
                 assert_eq!(ids, ["3-1"]);
                 store.set_expiry_mode(ExpiryMode::Drop);
 
                 // Only an entry after the start ID wakes the reader.
-                let read = read_after(&store, "strict", "5-0", || add("strict", "5-0")).await;
+                let read = read_after(&store, "strict", "5-0", || add(b"strict", "5-0")).await;
                 assert_eq!(read, None);
                 tokio::task::yield_now().await;
 
@@ -863,7 +870,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("dup", "0-0"), ("dup", "100-0")],
+                                &[(b"dup", "0-0"), (b"dup", "100-0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -873,13 +880,13 @@ mod tests {
                     }
                 });
                 tokio::task::yield_now().await;
-                add("dup", "1-0");
+                add(b"dup", "1-0");
                 tokio::task::yield_now().await;
                 assert!(reader.is_finished());
                 let read = reader.await.unwrap();
                 // Only the first start has an entry after it.
                 assert_eq!(read.len(), 1);
-                assert_eq!(entry_ids(&read, "dup"), ["1-0"]);
+                assert_eq!(entry_ids(&read, b"dup"), ["1-0"]);
 
                 // Every read removed its waiters, woken or not.
                 assert!(store.stream_waiters.borrow().is_empty());
@@ -899,9 +906,9 @@ mod tests {
                 // A replica's reader is woken by the leader's append to a
                 // live stream, which expires before the reader runs. A new
                 // read would find no stream, so the reader keeps waiting.
-                add("s", "1-1");
+                add(b"s", "1-1");
                 let soon = Some(SystemTime::now() + std::time::Duration::from_secs(60));
-                store.entries.borrow_mut().get_mut("s").unwrap().expiry =
+                store.entries.borrow_mut().get_mut(b"s").unwrap().expiry =
                     Entry::new(Value::List(Arc::default()), soon).expiry;
                 store.set_expiry_mode(ExpiryMode::Hide);
                 let reader = tokio::task::spawn_local({
@@ -909,7 +916,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("s", "$")],
+                                &[(b"s", "$")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -920,28 +927,28 @@ mod tests {
                 });
                 tokio::task::yield_now().await;
                 store.set_expiry_mode(ExpiryMode::Ignore);
-                add("s", "2-1");
+                add(b"s", "2-1");
                 store.set_expiry_mode(ExpiryMode::Hide);
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-                store.entries.borrow_mut().get_mut("s").unwrap().expiry =
+                store.entries.borrow_mut().get_mut(b"s").unwrap().expiry =
                     Entry::new(Value::List(Arc::default()), past).expiry;
                 tokio::task::yield_now().await;
                 assert!(!reader.is_finished());
                 assert_eq!(store.db_size(), 1);
 
                 // It still waits after its start, which `$` fixed at 1-1.
-                store.del(&["s"]);
-                add("s", "1-2");
+                store.del(&[b"s"]);
+                add(b"s", "1-2");
                 let read = reader.await.unwrap();
-                assert_eq!(entry_ids(&read, "s"), ["1-2"]);
+                assert_eq!(entry_ids(&read, b"s"), ["1-2"]);
                 store.set_expiry_mode(ExpiryMode::Drop);
 
                 // It returns every entry after its start, not only the one
                 // that woke it, as Redis does.
-                add("many", "1-1");
+                add(b"many", "1-1");
                 let read = read_after(&store, "many", "$", || {
-                    add("many", "2-1");
-                    add("many", "3-1");
+                    add(b"many", "2-1");
+                    add(b"many", "3-1");
                 })
                 .await;
                 assert_eq!(read, Some(vec!["2-1".to_owned(), "3-1".to_owned()]));
@@ -949,9 +956,9 @@ mod tests {
                 // A key that holds another type when the reader runs does
                 // not serve it.
                 let read = read_after(&store, "typed", "$", || {
-                    add("typed", "1-1");
-                    store.del(&["typed"]);
-                    store.set("typed", Arc::from(&b"v"[..]), None);
+                    add(b"typed", "1-1");
+                    store.del(&[b"typed"]);
+                    store.set(b"typed", Arc::from(&b"v"[..]), None);
                 })
                 .await;
                 assert_eq!(read, None);
@@ -962,7 +969,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("gone", "$")],
+                                &[(b"gone", "$")],
                                 XReadBlockType::Wait(Duration::from_millis(50)),
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -972,8 +979,8 @@ mod tests {
                     }
                 });
                 tokio::task::yield_now().await;
-                add("gone", "1-1");
-                store.del(&["gone"]);
+                add(b"gone", "1-1");
+                store.del(&[b"gone"]);
                 assert!(reader.await.unwrap().is_empty());
 
                 tokio::task::yield_now().await;
@@ -982,20 +989,20 @@ mod tests {
             .await;
     }
 
-    fn add_entry(store: &Store, key: &str, id: &str) {
+    fn add_entry(store: &Store, key: &[u8], id: &str) {
         store
             .add_stream_entry(key, id, vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
     }
 
     /// Make `key` expired, as on a replica the leader's `DEL` is due for.
-    fn expire_now(store: &Store, key: &str) {
+    fn expire_now(store: &Store, key: &[u8]) {
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
         store.entries.borrow_mut().get_mut(key).unwrap().expiry =
             Entry::new(Value::List(Arc::default()), past).expiry;
     }
 
-    fn set_string(store: &Store, key: &str) {
+    fn set_string(store: &Store, key: &[u8]) {
         store.set(key, Arc::from(&b"v"[..]), None);
     }
 
@@ -1010,10 +1017,13 @@ mod tests {
         }
     }
 
+    /// What a blocked `XREAD` gives: each key read, with its entries.
+    type Read = Result<Vec<(&'static [u8], StreamValue)>>;
+
     fn block_xread(
         store: &Rc<Store>,
-        keys: &'static [(&'static str, &'static str)],
-    ) -> tokio::task::JoinHandle<Result<Vec<(&'static str, StreamValue)>>> {
+        keys: &'static [(&'static [u8], &'static str)],
+    ) -> tokio::task::JoinHandle<Read> {
         let store = Rc::clone(store);
         tokio::task::spawn_local(async move {
             store
@@ -1049,12 +1059,12 @@ mod tests {
                 // The leader sets the other key to a string, then appends
                 // to the stream. As in Redis, which looks the stream up as
                 // the leader's client, the read runs again and fails.
-                add_entry(&store, "s", "1-1");
-                expire_now(&store, "s");
-                let reader = block_xread(&store, &[("s", "0"), ("str", "0")]);
+                add_entry(&store, b"s", "1-1");
+                expire_now(&store, b"s");
+                let reader = block_xread(&store, &[(b"s", "0"), (b"str", "0")]);
                 tokio::task::yield_now().await;
-                leader_writes(&store, || set_string(&store, "str")).await;
-                leader_writes(&store, || add_entry(&store, "s", "2-1")).await;
+                leader_writes(&store, || set_string(&store, b"str")).await;
+                leader_writes(&store, || add_entry(&store, b"s", "2-1")).await;
                 tokio::task::yield_now().await;
                 assert!(reader.is_finished());
                 assert_wrongtype(reader.await.unwrap());
@@ -1062,14 +1072,14 @@ mod tests {
                 // The same when the leader's `DEL` of the stream arrives in
                 // the same batch, before the reader runs: Redis serves the
                 // reader after each of the leader's commands.
-                add_entry(&store, "b", "1-1");
-                expire_now(&store, "b");
-                let reader = block_xread(&store, &[("b", "0"), ("bstr", "0")]);
+                add_entry(&store, b"b", "1-1");
+                expire_now(&store, b"b");
+                let reader = block_xread(&store, &[(b"b", "0"), (b"bstr", "0")]);
                 tokio::task::yield_now().await;
-                leader_writes(&store, || set_string(&store, "bstr")).await;
-                leader_writes(&store, || add_entry(&store, "b", "2-1")).await;
+                leader_writes(&store, || set_string(&store, b"bstr")).await;
+                leader_writes(&store, || add_entry(&store, b"b", "2-1")).await;
                 leader_writes(&store, || {
-                    store.del(&["b"]);
+                    store.del(&[b"b"]);
                 })
                 .await;
                 tokio::task::yield_now().await;
@@ -1079,32 +1089,32 @@ mod tests {
                 // The read runs right after the leader's append, as in
                 // Redis, so a key the leader sets to a string later does
                 // not fail it, and does not wake it either.
-                add_entry(&store, "o", "1-1");
-                expire_now(&store, "o");
-                let reader = block_xread(&store, &[("o", "0"), ("ostr", "0")]);
+                add_entry(&store, b"o", "1-1");
+                expire_now(&store, b"o");
+                let reader = block_xread(&store, &[(b"o", "0"), (b"ostr", "0")]);
                 tokio::task::yield_now().await;
-                leader_writes(&store, || add_entry(&store, "o", "2-1")).await;
-                leader_writes(&store, || set_string(&store, "ostr")).await;
+                leader_writes(&store, || add_entry(&store, b"o", "2-1")).await;
+                leader_writes(&store, || set_string(&store, b"ostr")).await;
                 tokio::task::yield_now().await;
                 assert!(!reader.is_finished());
                 leader_writes(&store, || {
-                    store.del(&["ostr", "o"]);
-                    add_entry(&store, "o", "3-1");
+                    store.del(&[b"ostr", b"o"]);
+                    add_entry(&store, b"o", "3-1");
                 })
                 .await;
                 let read = reader.await.unwrap().unwrap();
-                assert_eq!(entry_ids(&read, "o"), ["3-1"]);
+                assert_eq!(entry_ids(&read, b"o"), ["3-1"]);
 
                 // A block that appends to the stream and then sets it to a
                 // string is checked after its last command, as Redis does
                 // after `EXEC`, so it does not serve the reader.
-                add_entry(&store, "m", "1-1");
-                expire_now(&store, "m");
-                let reader = block_xread(&store, &[("m", "0")]);
+                add_entry(&store, b"m", "1-1");
+                expire_now(&store, b"m");
+                let reader = block_xread(&store, &[(b"m", "0")]);
                 tokio::task::yield_now().await;
                 leader_writes(&store, || {
-                    add_entry(&store, "m", "2-1");
-                    set_string(&store, "m");
+                    add_entry(&store, b"m", "2-1");
+                    set_string(&store, b"m");
                 })
                 .await;
                 tokio::task::yield_now().await;
@@ -1115,20 +1125,20 @@ mod tests {
                 // With every key a stream, the read finds the expired
                 // stream missing, and keeps waiting until the leader's
                 // `DEL` and a new entry.
-                add_entry(&store, "t", "1-1");
-                expire_now(&store, "t");
-                let reader = block_xread(&store, &[("t", "0")]);
+                add_entry(&store, b"t", "1-1");
+                expire_now(&store, b"t");
+                let reader = block_xread(&store, &[(b"t", "0")]);
                 tokio::task::yield_now().await;
-                leader_writes(&store, || add_entry(&store, "t", "2-1")).await;
+                leader_writes(&store, || add_entry(&store, b"t", "2-1")).await;
                 tokio::task::yield_now().await;
                 assert!(!reader.is_finished());
                 leader_writes(&store, || {
-                    store.del(&["t"]);
-                    add_entry(&store, "t", "3-1");
+                    store.del(&[b"t"]);
+                    add_entry(&store, b"t", "3-1");
                 })
                 .await;
                 let read = reader.await.unwrap().unwrap();
-                assert_eq!(entry_ids(&read, "t"), ["3-1"]);
+                assert_eq!(entry_ids(&read, b"t"), ["3-1"]);
 
                 tokio::task::yield_now().await;
                 assert!(store.stream_waiters.borrow().is_empty());
@@ -1148,14 +1158,14 @@ mod tests {
                 // see it, so a stream in it that has expired does not
                 // serve the reader, as in Redis.
                 let snapshot = Store::default();
-                add_entry(&snapshot, "u", "1-1");
-                expire_now(&snapshot, "u");
-                set_string(&snapshot, "ustr");
+                add_entry(&snapshot, b"u", "1-1");
+                expire_now(&snapshot, b"u");
+                set_string(&snapshot, b"ustr");
                 let rdb = snapshot
                     .snapshot()
                     .into_rdb(&AtomicBool::new(false))
                     .unwrap();
-                let reader = block_xread(&store, &[("u", "0"), ("ustr", "0")]);
+                let reader = block_xread(&store, &[(b"u", "0"), (b"ustr", "0")]);
                 tokio::task::yield_now().await;
                 store.load_rdb(&rdb).unwrap();
                 tokio::task::yield_now().await;
@@ -1164,7 +1174,7 @@ mod tests {
                 // After the reader ran again and kept waiting, the
                 // leader's append looks the stream up as the leader's
                 // client.
-                leader_writes(&store, || add_entry(&store, "u", "2-1")).await;
+                leader_writes(&store, || add_entry(&store, b"u", "2-1")).await;
                 tokio::task::yield_now().await;
                 assert!(reader.is_finished());
                 assert_wrongtype(reader.await.unwrap());
@@ -1182,7 +1192,7 @@ mod tests {
         let store = Rc::new(Store::default());
         store.shared.lru_clock.set(100);
         store
-            .add_stream_entry("t", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
+            .add_stream_entry(b"t", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -1191,7 +1201,7 @@ mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("s", "0"), ("t", "5-0")],
+                                &[(b"s", "0"), (b"t", "5-0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -1201,15 +1211,15 @@ mod tests {
                     }
                 });
                 tokio::task::yield_now().await;
-                store.entries.borrow()["t"].touch(95);
-                assert_eq!(store.object_idletime("t"), Some(5));
+                store.entries.borrow()[b"t"].touch(95);
+                assert_eq!(store.object_idletime(b"t"), Some(5));
                 store
-                    .add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
+                    .add_stream_entry(b"s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
                     .unwrap();
                 store.serve_blocked_lists();
-                assert_eq!(store.object_idletime("t"), Some(0));
+                assert_eq!(store.object_idletime(b"t"), Some(0));
                 let read = read.await.unwrap();
-                assert_eq!(entry_ids(&read, "s"), ["1-1"]);
+                assert_eq!(entry_ids(&read, b"s"), ["1-1"]);
             })
             .await;
     }

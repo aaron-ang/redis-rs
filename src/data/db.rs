@@ -1,5 +1,4 @@
 use std::{
-    borrow::ToOwned,
     cell::{Cell, Ref, RefCell},
     collections::{HashMap, HashSet},
     num::NonZeroU64,
@@ -13,7 +12,6 @@ use std::{
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
-use compact_str::CompactString;
 
 use super::evict::{KeyClock, Usage};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
@@ -137,9 +135,7 @@ pub(super) fn unix_millis(time: SystemTime) -> NonZeroU64 {
     NonZeroU64::new(millis).unwrap_or(NonZeroU64::MIN)
 }
 
-/// Store key. Keys up to 24 bytes live inline in the map bucket, so a lookup
-/// compares them without chasing a pointer to a separate heap allocation.
-pub(super) type Key = CompactString;
+pub(super) use super::key::Key;
 
 /// The keys and their entries, sharded so `SCAN` can walk it in an order
 /// that its growing and shrinking leave unchanged (see [`ShardMap::scan`]),
@@ -272,12 +268,12 @@ pub struct Store {
     pub(super) entries: RefCell<Keyspace>,
     /// Blocked `BLPOP`s by the keys they wait on, each queue ordered by the
     /// ID of the `BLPOP`, oldest first.
-    list_waiters: RefCell<Map<String, ListWaiters>>,
+    list_waiters: RefCell<Map<Key, ListWaiters>>,
     /// Keys pushed to while a `BLPOP` waits on them, in the order they
     /// became ready, not yet served (see [`Store::serve_blocked_lists`]).
-    ready_lists: RefCell<Vec<String>>,
+    ready_lists: RefCell<Vec<Key>>,
     /// The keys in `ready_lists`, so marking one is not a scan.
-    ready_set: RefCell<HashSet<String, RandomState>>,
+    ready_set: RefCell<HashSet<Key, RandomState>>,
     /// List changes made for blocked `BLPOP`s, and keys dropped on access
     /// because they had expired, not yet taken by
     /// [`Store::take_list_effects`].
@@ -292,7 +288,7 @@ pub struct Store {
     pub(super) changes: Cell<u64>,
     serving: Cell<bool>,
     /// The lists with elements popped for waiters not yet taken.
-    in_flight: RefCell<Map<String, InFlight>>,
+    in_flight: RefCell<Map<Key, InFlight>>,
     /// The position of the next pop for a waiter in the order of the pops
     /// from its key (see `blocked_lists::Served::pop`).
     next_pop: Cell<u64>,
@@ -304,20 +300,20 @@ pub struct Store {
     /// on a missing, deleted or expired stream wakes once it is created.
     /// Each wakes for any entry, and reads again only if a key that was
     /// signalled still holds a stream.
-    stream_waiters: RefCell<Map<String, StreamWaiters>>,
+    stream_waiters: RefCell<Map<Key, StreamWaiters>>,
     /// The ID of the next blocked `XREAD`.
     next_stream_wait: Cell<u64>,
     /// Keys a client's write signalled while an `XREAD` waits on them, in
     /// the order they were signalled, not yet served (see
     /// [`Store::serve_blocked_lists`]).
-    ready_streams: RefCell<Vec<String>>,
+    ready_streams: RefCell<Vec<Key>>,
     /// The keys in `ready_streams`, so marking one is not a scan.
-    ready_stream_set: RefCell<HashSet<String, RandomState>>,
+    ready_stream_set: RefCell<HashSet<Key, RandomState>>,
     /// Keys the leader's writes signalled for blocked `XREAD`s since its
     /// command began (see [`Store::end_leader_command`]).
-    leader_signalled: RefCell<Vec<String>>,
+    leader_signalled: RefCell<Vec<Key>>,
     /// The `WATCH`es of each key.
-    watchers: RefCell<Map<String, Vec<Watch>>>,
+    watchers: RefCell<Map<Key, Vec<Watch>>>,
     /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
     /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
     /// emptied of IIDs leaves at the next visit.
@@ -401,13 +397,10 @@ impl Store {
     /// Replace this database's keys with `entries`, loaded from a snapshot,
     /// as a replica does on a full resync. Every watched key counts as
     /// modified.
-    pub(super) fn replace_entries(&self, entries: HashMap<String, Entry>) {
+    pub(super) fn replace_entries(&self, entries: HashMap<Key, Entry>) {
         let old = std::mem::replace(
             &mut *self.entries.borrow_mut(),
-            entries
-                .into_iter()
-                .map(|(key, data)| (Key::from(key), data))
-                .collect(),
+            entries.into_iter().collect(),
         );
         self.free_entries(old);
         for watch in self.watchers.borrow().values().flatten() {
@@ -427,17 +420,20 @@ impl Store {
     /// Only the keys loaded count as modified, for watchers, waiters and
     /// popped elements, with the eviction clocks the loader stamped: the
     /// others did not change.
-    pub(super) fn merge_entries(
-        &self,
-        loaded: HashMap<String, Entry>,
-        replace: bool,
-    ) -> Result<()> {
+    pub(super) fn merge_entries(&self, loaded: HashMap<Key, Entry>, replace: bool) -> Result<()> {
         let mut keys = Vec::with_capacity(loaded.len());
         {
             let mut entries = self.entries.borrow_mut();
             if !replace {
-                if let Some(key) = loaded.keys().find(|key| entries.contains_key(key.as_str())) {
-                    bail!("duplicate key '{key}' in database {}", self.index);
+                if let Some(key) = loaded
+                    .keys()
+                    .find(|key| entries.contains_key(key.as_bytes()))
+                {
+                    bail!(
+                        "duplicate key '{}' in database {}",
+                        String::from_utf8_lossy(key),
+                        self.index
+                    );
                 }
             }
             let mut replaced = Vec::new();
@@ -449,7 +445,7 @@ impl Store {
                 if let Some(old) = entries.remove(&key) {
                     replaced.push(old.value);
                 }
-                entries.insert(Key::from(key), entry);
+                entries.insert(key, entry);
             }
             drop(entries);
             for value in replaced {
@@ -495,14 +491,14 @@ impl Store {
     /// by [`Store::serve_blocked_lists`], as once the command or the whole
     /// transaction that loaded it has run.
     fn signal_loaded_waiters(&self) {
-        let lists: Vec<String> = self.list_waiters.borrow().keys().cloned().collect();
+        let lists: Vec<Key> = self.list_waiters.borrow().keys().cloned().collect();
         for key in lists {
             self.mark_list_ready(&key);
         }
         // Every waited key is signalled: one the snapshot did not load as a
         // stream is missing or of another type, which the woken reader
         // skips, as Redis skips a ready key of the wrong type.
-        let keys: Vec<String> = self.stream_waiters.borrow().keys().cloned().collect();
+        let keys: Vec<Key> = self.stream_waiters.borrow().keys().cloned().collect();
         for key in keys {
             self.notify_stream_waiters(&key);
         }
@@ -511,14 +507,14 @@ impl Store {
     /// Signal readers blocked on `keys`, which were just loaded over the
     /// dataset, as Redis' `dbAdd` signals each key it loads as ready. They
     /// are served later, as [`Store::signal_loaded_waiters`] says.
-    fn signal_waiters_on(&self, keys: &[String]) {
+    fn signal_waiters_on(&self, keys: &[Key]) {
         for key in keys {
-            if self.list_waiters.borrow().contains_key(key.as_str()) {
+            if self.list_waiters.borrow().contains_key(key.as_bytes()) {
                 self.mark_list_ready(key);
             }
         }
         for key in keys {
-            if self.stream_waiters.borrow().contains_key(key.as_str()) {
+            if self.stream_waiters.borrow().contains_key(key.as_bytes()) {
                 self.notify_stream_waiters(key);
             }
         }
@@ -576,11 +572,11 @@ impl Store {
     /// drops it now, and one still held, as on a replica or a paused
     /// leader, is flagged so its drop is not counted, as Redis'
     /// `watchForKey` does.
-    pub fn add_watcher(&self, key: &str, flag: Rc<Cell<bool>>) {
+    pub fn add_watcher(&self, key: &[u8], flag: Rc<Cell<bool>>) {
         let expired = self.expire_if_needed(key) && self.entries.borrow().contains_key(key);
         self.watchers
             .borrow_mut()
-            .entry(key.to_string())
+            .entry(Key::from(key))
             .or_default()
             .push(Watch {
                 dirty: flag,
@@ -592,7 +588,7 @@ impl Store {
     /// watched live, which aborts `EXEC` as Redis' `isWatchedKeyExpired`
     /// does.
     #[must_use]
-    pub fn watched_key_expired(&self, key: &str, flag: &Rc<Cell<bool>>) -> bool {
+    pub fn watched_key_expired(&self, key: &[u8], flag: &Rc<Cell<bool>>) -> bool {
         let watched_live = self.watchers.borrow().get(key).is_some_and(|list| {
             list.iter()
                 .any(|watch| Rc::ptr_eq(&watch.dirty, flag) && !watch.expired.get())
@@ -605,7 +601,7 @@ impl Store {
                 .is_some_and(|entry| self.expired(entry))
     }
 
-    pub fn remove_watcher(&self, key: &str, flag: &Rc<Cell<bool>>) {
+    pub fn remove_watcher(&self, key: &[u8], flag: &Rc<Cell<bool>>) {
         let mut watchers = self.watchers.borrow_mut();
         let Some(list) = watchers.get_mut(key) else {
             return;
@@ -672,12 +668,12 @@ impl Store {
     /// deletes the key before the write recreates it. An element popped
     /// from it for a waiter stays popped, even if the drop happens while
     /// serving `BLPOP`s, as Redis has propagated its `DEL`.
-    pub(super) fn expired_dropped(&self, key: &str) {
+    pub(super) fn expired_dropped(&self, key: &[u8]) {
         self.forget_expired(key);
         self.list_pending();
         let mut lists = self.list_effects.borrow_mut();
         let at = lists.effects.len();
-        lists.expired.push((at, key.to_owned()));
+        lists.expired.push((at, Key::from(key)));
     }
 
     /// What every drop of an expired key does, whether a lookup or the
@@ -685,7 +681,7 @@ impl Store {
     /// popped from it for a waiter stays popped, and it counts in
     /// `expired_keys`. Redis' `deleteExpiredKeyAndPropagate`, but for
     /// the `DEL`, which each caller sends its own way.
-    pub(super) fn forget_expired(&self, key: &str) {
+    pub(super) fn forget_expired(&self, key: &[u8]) {
         self.changes.set(self.changes.get() + 1);
         self.list_replaced(key);
         self.touch_watchers(key, true);
@@ -697,7 +693,7 @@ impl Store {
     /// Whether `key` holds an entry that has expired. Only a leader
     /// (`ExpiryMode::Drop`) removes it; a replica hides it until the
     /// leader's `DEL`.
-    pub(super) fn expire_if_needed(&self, key: &str) -> bool {
+    pub(super) fn expire_if_needed(&self, key: &[u8]) -> bool {
         let expired = self
             .entries
             .borrow()
@@ -715,7 +711,7 @@ impl Store {
 
     /// The entry at `key`, or `None` if it is absent or has expired. As
     /// Redis' `lookupKey`, it counts as an access for `OBJECT IDLETIME`.
-    pub(super) fn live(&self, key: &str) -> Option<Ref<'_, Entry>> {
+    pub(super) fn live(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = self.live_untouched(key)?;
         self.accessed(&entry);
         Some(entry)
@@ -723,7 +719,7 @@ impl Store {
 
     /// [`Store::live`] without counting an access, as Redis' lookups with
     /// `LOOKUP_NOTOUCH`, such as `TYPE`'s and `EXISTS`'s.
-    pub(super) fn live_untouched(&self, key: &str) -> Option<Ref<'_, Entry>> {
+    pub(super) fn live_untouched(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         if self.expire_if_needed(key) {
             return None;
         }
@@ -732,7 +728,7 @@ impl Store {
 
     /// [`Store::live`] for a read, which reports a missing key, as Redis'
     /// `lookupKeyRead` does with a `keymiss` event.
-    pub(super) fn read(&self, key: &str) -> Option<Ref<'_, Entry>> {
+    pub(super) fn read(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = self.live(key);
         if entry.is_none() {
             self.notify_miss(key);
@@ -741,7 +737,7 @@ impl Store {
     }
 
     /// [`Store::live_untouched`] for a read, as [`Store::read`].
-    pub(super) fn read_untouched(&self, key: &str) -> Option<Ref<'_, Entry>> {
+    pub(super) fn read_untouched(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = self.live_untouched(key);
         if entry.is_none() {
             self.notify_miss(key);
@@ -773,7 +769,7 @@ impl Store {
     /// key once for each time it is named, as Redis does. Unlike `EXISTS`,
     /// each counts as an access for `OBJECT IDLETIME`.
     #[must_use]
-    pub fn touch(&self, keys: &[&str]) -> usize {
+    pub fn touch(&self, keys: &[&[u8]]) -> usize {
         keys.iter().filter(|key| self.read(key).is_some()).count()
     }
 
@@ -781,14 +777,14 @@ impl Store {
     /// Redis' `lookupKeyWrite`: a key found counts as an access, and a
     /// missing one is not reported as a `keymiss`.
     #[must_use]
-    pub fn holds(&self, key: &str) -> bool {
+    pub fn holds(&self, key: &[u8]) -> bool {
         self.live(key).is_some()
     }
 
     /// `EXISTS`: how many of `keys` exist and have not expired, counting a
     /// key once for each time it is named, as Redis does.
     #[must_use]
-    pub fn exists(&self, keys: &[&str]) -> usize {
+    pub fn exists(&self, keys: &[&[u8]]) -> usize {
         keys.iter()
             .filter(|key| self.read_untouched(key).is_some())
             .count()
@@ -796,7 +792,7 @@ impl Store {
 
     /// `DEL`: remove `keys`, and return how many existed and had not
     /// expired.
-    pub fn del(&self, keys: &[&str]) -> usize {
+    pub fn del(&self, keys: &[&[u8]]) -> usize {
         // Even for absent keys: a key a served pop emptied must not come
         // back after a `DEL` of it.
         self.changed();
@@ -829,7 +825,7 @@ impl Store {
     }
 
     /// Count a change to `key` and touch its watches (see [`Watch::touch`]).
-    pub fn notify_watchers(&self, key: &str) {
+    pub fn notify_watchers(&self, key: &[u8]) {
         self.changed();
         self.modified(key);
         self.list_changed(key);
@@ -837,7 +833,7 @@ impl Store {
         self.touch_watchers(key, gone);
     }
 
-    pub(super) fn touch_watchers(&self, key: &str, gone: bool) {
+    pub(super) fn touch_watchers(&self, key: &[u8], gone: bool) {
         if let Some(list) = self.watchers.borrow().get(key) {
             for watch in list {
                 watch.touch(gone);
@@ -915,8 +911,8 @@ impl Store {
         let entries = self.entries.borrow();
         let replacing = other.entries.borrow();
         for (key, list) in self.watchers.borrow().iter() {
-            let here = entries.contains_key(key.as_str());
-            let incoming = replacing.get(key.as_str());
+            let here = entries.contains_key(key.as_bytes());
+            let incoming = replacing.get(key.as_bytes());
             let incoming_expired = incoming.is_some_and(|entry| other.expired(entry));
             if !here && incoming.is_none() {
                 continue;
@@ -942,11 +938,11 @@ impl Store {
     /// Signal each key a blocked `BLPOP` or `XREAD` waits on that holds a
     /// value, of whatever type: a waiter checks the type when it runs.
     fn signal_waited_keys_present(&self) {
-        let present = |waited: Vec<String>| -> Vec<String> {
+        let present = |waited: Vec<Key>| -> Vec<Key> {
             let entries = self.entries.borrow();
             waited
                 .into_iter()
-                .filter(|key| entries.contains_key(key.as_str()))
+                .filter(|key| entries.contains_key(key.as_bytes()))
                 .collect()
         };
         let lists = present(self.list_waiters.borrow().keys().cloned().collect());
@@ -969,7 +965,7 @@ impl Store {
         self.dirtied(emptied.len());
         self.all_lists_changed();
         for (key, list) in self.watchers.borrow().iter() {
-            if emptied.contains_key(key.as_str()) {
+            if emptied.contains_key(key.as_bytes()) {
                 for watch in list {
                     watch.touch(true);
                 }
@@ -999,7 +995,7 @@ impl Store {
     }
 
     #[must_use]
-    pub fn type_(&self, key: &str) -> String {
+    pub fn type_(&self, key: &[u8]) -> String {
         let Some(entry) = self.read_untouched(key) else {
             return "none".into();
         };
@@ -1010,7 +1006,7 @@ impl Store {
     /// looks keys up: `None` if the key is absent or has expired, and
     /// `Some(None)` if it has no expiry.
     #[must_use]
-    pub fn expiry(&self, key: &str) -> Option<Option<u64>> {
+    pub fn expiry(&self, key: &[u8]) -> Option<Option<u64>> {
         self.live(key)
             .map(|entry| entry.expiry.map(NonZeroU64::get))
     }
@@ -1018,7 +1014,7 @@ impl Store {
     /// [`Store::expiry`] as `TTL` looks keys up: not an access, as with
     /// Redis' `LOOKUP_NOTOUCH`.
     #[must_use]
-    pub fn expiry_untouched(&self, key: &str) -> Option<Option<u64>> {
+    pub fn expiry_untouched(&self, key: &[u8]) -> Option<Option<u64>> {
         self.live_untouched(key)
             .map(|entry| entry.expiry.map(NonZeroU64::get))
     }
@@ -1027,7 +1023,7 @@ impl Store {
     /// entry. A time at or before 1970 is kept as 1 ms, which has passed
     /// too. Watchers count the key as modified, even if the expiry is the
     /// same, as in Redis.
-    pub fn expire_at(&self, key: &str, when: i64) {
+    pub fn expire_at(&self, key: &[u8], when: i64) {
         let when = u64::try_from(when)
             .ok()
             .and_then(NonZeroU64::new)
@@ -1055,7 +1051,7 @@ impl Store {
 
     /// `PERSIST`: remove the expiry of `key`, if it is live and has one.
     /// Returns whether it did.
-    pub fn persist(&self, key: &str) -> bool {
+    pub fn persist(&self, key: &[u8]) -> bool {
         // Looked up as an access, as Redis' `lookupKeyWrite`.
         if self.live(key).is_none() {
             return false;
@@ -1089,7 +1085,7 @@ pub(super) mod tests {
 
     /// The expired keys [`Store::take_list_effects`] returns, without
     /// their places.
-    pub(in crate::data) fn expired_keys(store: &Store) -> Vec<String> {
+    pub(in crate::data) fn expired_keys(store: &Store) -> Vec<Key> {
         let expired = store.take_list_effects().expired;
         expired.into_iter().map(|(_, key)| key).collect()
     }
@@ -1098,27 +1094,27 @@ pub(super) mod tests {
     fn writes_treat_expired_keys_as_missing() {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-        store.set("k", Arc::from(&b"v"[..]), past);
-        assert_eq!(store.rpush("k", &["a"]).unwrap(), 1);
-        assert_eq!(store.type_("k"), "list");
+        store.set(b"k", Arc::from(&b"v"[..]), past);
+        assert_eq!(store.rpush(b"k", &["a"]).unwrap(), 1);
+        assert_eq!(store.type_(b"k"), "list");
 
-        store.set("k", Arc::from(&b"v"[..]), past);
-        assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new());
+        store.set(b"k", Arc::from(&b"v"[..]), past);
+        assert_eq!(strings(store.lpop(b"k", 1).unwrap()), Vec::<String>::new());
     }
 
     #[test]
     fn exists_and_xlen_treat_an_expired_stream_as_missing() {
         let store = Store::default();
-        store.add_stream_entry("s", "1-0", vec![]).unwrap();
-        store.set("a", Arc::from(&b"v"[..]), None);
-        assert_eq!(store.xlen("s").unwrap(), 1);
-        assert_eq!(store.exists(&["s", "s", "a", "missing"]), 3);
+        store.add_stream_entry(b"s", "1-0", vec![]).unwrap();
+        store.set(b"a", Arc::from(&b"v"[..]), None);
+        assert_eq!(store.xlen(b"s").unwrap(), 1);
+        assert_eq!(store.exists(&[b"s", b"s", b"a", b"missing"]), 3);
 
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-        store.entries.borrow_mut().get_mut("s").unwrap().expiry =
+        store.entries.borrow_mut().get_mut(b"s").unwrap().expiry =
             Entry::new(Value::List(Arc::default()), past).expiry;
-        assert_eq!(store.exists(&["s", "a"]), 1);
-        assert_eq!(store.xlen("s").unwrap(), 0);
+        assert_eq!(store.exists(&[b"s", b"a"]), 1);
+        assert_eq!(store.xlen(b"s").unwrap(), 0);
         // The leader drops it once, and propagates one `DEL`.
         assert_eq!(expired_keys(&store), ["s"]);
     }
@@ -1135,35 +1131,39 @@ pub(super) mod tests {
 
         // Each key expires after its watch starts.
         for key in ["popped", "failed", "read"] {
-            store.set(key, Arc::from(&b"v"[..]), None);
+            store.set(key.as_bytes(), Arc::from(&b"v"[..]), None);
         }
-        let (popped, failed, read) = (watch("popped"), watch("failed"), watch("read"));
+        let (popped, failed, read) = (watch(b"popped"), watch(b"failed"), watch(b"read"));
         for key in ["popped", "failed", "read"] {
-            store.entries.borrow_mut().get_mut(key).unwrap().expiry =
-                Entry::new(Value::List(Arc::default()), past).expiry;
+            store
+                .entries
+                .borrow_mut()
+                .get_mut(key.as_bytes())
+                .unwrap()
+                .expiry = Entry::new(Value::List(Arc::default()), past).expiry;
         }
 
         assert_eq!(
-            strings(store.lpop("popped", 1).unwrap()),
+            strings(store.lpop(b"popped", 1).unwrap()),
             Vec::<String>::new()
         );
         assert!(popped.get());
-        assert!(store.add_stream_entry("failed", "0-0", vec![]).is_err());
+        assert!(store.add_stream_entry(b"failed", "0-0", vec![]).is_err());
         assert!(failed.get());
-        assert!(store.with_string("read", |v| v.is_none()).unwrap());
+        assert!(store.with_string(b"read", |v| v.is_none()).unwrap());
         assert!(read.get());
 
-        let missing = watch("missing");
+        let missing = watch(b"missing");
         assert_eq!(
-            strings(store.lpop("missing", 1).unwrap()),
+            strings(store.lpop(b"missing", 1).unwrap()),
             Vec::<String>::new()
         );
         assert!(!missing.get());
 
         // A key that had expired before the watch changes nothing when dropped.
-        store.set("stale", Arc::from(&b"v"[..]), past);
-        let stale = watch("stale");
-        assert!(store.with_string("stale", |v| v.is_none()).unwrap());
+        store.set(b"stale", Arc::from(&b"v"[..]), past);
+        let stale = watch(b"stale");
+        assert!(store.with_string(b"stale", |v| v.is_none()).unwrap());
         assert!(!stale.get());
     }
 
@@ -1171,7 +1171,7 @@ pub(super) mod tests {
     pub(super) fn pair(popped: Option<Popped>) -> Option<(String, String)> {
         popped.map(|popped| {
             (
-                popped.key,
+                String::from_utf8(popped.key.into()).unwrap(),
                 String::from_utf8(popped.value.to_vec()).unwrap(),
             )
         })
@@ -1181,7 +1181,7 @@ pub(super) mod tests {
     /// the test decides when it is dropped.
     pub(in crate::data) async fn pending_pop<'a>(
         store: &'a Store,
-        keys: &'a [&'a str],
+        keys: &'a [&'a [u8]],
     ) -> Pin<Box<impl Future<Output = Result<Option<Popped>>> + 'a>> {
         let mut pop = Box::pin(store.blpop(keys, 0.0, || Ok(()), Box::new(|| false)));
         assert!(futures::poll!(pop.as_mut()).is_pending());
@@ -1191,41 +1191,41 @@ pub(super) mod tests {
     #[test]
     fn emptying_a_list_or_sorted_set_deletes_the_key() {
         let store = Store::default();
-        store.rpush("l", &["a", "b"]).unwrap();
-        assert_eq!(strings(store.lpop("l", 1).unwrap()), ["a"]);
-        assert_eq!(store.type_("l"), "list");
+        store.rpush(b"l", &["a", "b"]).unwrap();
+        assert_eq!(strings(store.lpop(b"l", 1).unwrap()), ["a"]);
+        assert_eq!(store.type_(b"l"), "list");
         let watched = Rc::new(Cell::new(false));
-        store.add_watcher("l", Rc::clone(&watched));
-        assert_eq!(strings(store.lpop("l", 5).unwrap()), ["b"]);
-        assert_eq!(store.type_("l"), "none");
+        store.add_watcher(b"l", Rc::clone(&watched));
+        assert_eq!(strings(store.lpop(b"l", 5).unwrap()), ["b"]);
+        assert_eq!(store.type_(b"l"), "none");
         assert!(watched.get());
 
-        store.rpush("b", &["v"]).unwrap();
+        store.rpush(b"b", &["v"]).unwrap();
         let popped =
-            futures::executor::block_on(store.blpop(&["b"], 0.0, || Ok(()), Box::new(|| false)))
+            futures::executor::block_on(store.blpop(&[b"b"], 0.0, || Ok(()), Box::new(|| false)))
                 .unwrap();
         let popped = pair(popped);
         assert_eq!(popped, Some(("b".to_owned(), "v".to_owned())));
-        assert_eq!(store.type_("b"), "none");
+        assert_eq!(store.type_(b"b"), "none");
 
         // Deleting an already-empty list notifies watchers, too.
-        store.rpush("e", &[] as &[&[u8]]).unwrap();
+        store.rpush(b"e", &[] as &[&[u8]]).unwrap();
         let empty = Rc::new(Cell::new(false));
-        store.add_watcher("e", Rc::clone(&empty));
-        assert_eq!(strings(store.lpop("e", 0).unwrap()), Vec::<String>::new());
-        assert_eq!(store.type_("e"), "none");
+        store.add_watcher(b"e", Rc::clone(&empty));
+        assert_eq!(strings(store.lpop(b"e", 0).unwrap()), Vec::<String>::new());
+        assert_eq!(store.type_(b"e"), "none");
         assert!(empty.get());
 
-        store.zadd("z", &[(1.0, &b"m"[..])]).unwrap();
-        assert_eq!(store.zrem("z", &[&b"other"[..]]).unwrap(), 0);
-        assert_eq!(store.type_("z"), "zset");
-        assert_eq!(store.zrem("z", &[&b"m"[..]]).unwrap(), 1);
-        assert_eq!(store.type_("z"), "none");
+        store.zadd(b"z", &[(1.0, &b"m"[..])]).unwrap();
+        assert_eq!(store.zrem(b"z", &[&b"other"[..]]).unwrap(), 0);
+        assert_eq!(store.type_(b"z"), "zset");
+        assert_eq!(store.zrem(b"z", &[&b"m"[..]]).unwrap(), 1);
+        assert_eq!(store.type_(b"z"), "none");
         assert_eq!(store.db_size(), 0);
     }
 
     /// The entry IDs `XREAD` returned for the first occurrence of `key`.
-    pub(super) fn entry_ids(read: &[(&str, StreamValue)], key: &str) -> Vec<String> {
+    pub(super) fn entry_ids(read: &[(&[u8], StreamValue)], key: &[u8]) -> Vec<String> {
         let (_, entries) = read.iter().find(|(k, _)| *k == key).expect("key in reply");
         entries.iter().map(|(id, _)| id.to_string()).collect()
     }
@@ -1243,7 +1243,7 @@ pub(super) mod tests {
             async move {
                 store
                     .get_bulk_stream_entries(
-                        &[(key, start)],
+                        &[(key.as_bytes(), start)],
                         XReadBlockType::WaitIndefinitely,
                         XReadLimits::default(),
                         || Ok(()),
@@ -1260,7 +1260,7 @@ pub(super) mod tests {
             return None;
         }
         let read = reader.await.unwrap();
-        Some(entry_ids(&read, key))
+        Some(entry_ids(&read, key.as_bytes()))
     }
 
     #[tokio::test]
@@ -1268,14 +1268,14 @@ pub(super) mod tests {
         let leader = Store::default();
         for id in ["1-1", "2-1"] {
             leader
-                .add_stream_entry("s", id, vec![(b"f"[..].into(), b"v"[..].into())])
+                .add_stream_entry(b"s", id, vec![(b"f"[..].into(), b"v"[..].into())])
                 .unwrap();
         }
         leader
-            .add_stream_entry("t", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
+            .add_stream_entry(b"t", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
-        leader.rpush("l", &["a"]).unwrap();
-        leader.set("str", Arc::from(&b"v"[..]), None);
+        leader.rpush(b"l", &["a"]).unwrap();
+        leader.set(b"str", Arc::from(&b"v"[..]), None);
         let rdb = leader.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
         let store = Rc::new(Store::default());
@@ -1289,7 +1289,7 @@ pub(super) mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("str", "0"), ("t", "0")],
+                                &[(b"str", "0"), (b"t", "0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -1304,7 +1304,7 @@ pub(super) mod tests {
                     async move {
                         pair(
                             store
-                                .blpop(&["l"], 0.0, || Ok(()), Box::new(|| false))
+                                .blpop(&[b"l"], 0.0, || Ok(()), Box::new(|| false))
                                 .await
                                 .unwrap(),
                         )
@@ -1318,7 +1318,7 @@ pub(super) mod tests {
                     async move {
                         store
                             .get_bulk_stream_entries(
-                                &[("s", "0"), ("t", "0")],
+                                &[(b"s", "0"), (b"t", "0")],
                                 XReadBlockType::WaitIndefinitely,
                                 XReadLimits::default(),
                                 || Ok(()),
@@ -1331,8 +1331,8 @@ pub(super) mod tests {
                 store.load_rdb(&rdb).unwrap();
                 let read = read.await.unwrap();
                 let ids = |key| entry_ids(&read, key);
-                assert_eq!(ids("s"), ["1-1", "2-1"]);
-                assert_eq!(ids("t"), ["1-1"]);
+                assert_eq!(ids(b"s"), ["1-1", "2-1"]);
+                assert_eq!(ids(b"t"), ["1-1"]);
                 let failed = tokio::time::timeout(Duration::from_secs(1), failed)
                     .await
                     .expect("XREAD still blocked");
@@ -1350,34 +1350,34 @@ pub(super) mod tests {
     fn hide_mode_writes_leave_an_expired_key() {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-        store.zadd("z", &[(1.0, &b"m"[..])]).unwrap();
-        store.entries.borrow_mut().get_mut("z").unwrap().expiry =
+        store.zadd(b"z", &[(1.0, &b"m"[..])]).unwrap();
+        store.entries.borrow_mut().get_mut(b"z").unwrap().expiry =
             Entry::new(Value::List(Arc::default()), past).expiry;
 
         store.set_expiry_mode(ExpiryMode::Hide);
-        assert_eq!(store.zrem("z", &[&b"m"[..]]).unwrap(), 0);
+        assert_eq!(store.zrem(b"z", &[&b"m"[..]]).unwrap(), 0);
         store.set_expiry_mode(ExpiryMode::Ignore);
-        assert_eq!(store.zcard("z").unwrap(), 1);
+        assert_eq!(store.zcard(b"z").unwrap(), 1);
     }
 
     #[test]
     fn expiry_modes_follow_redis() {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-        let read = |store: &Store| store.with_string("k", |v| v.is_some()).unwrap();
+        let read = |store: &Store| store.with_string(b"k", |v| v.is_some()).unwrap();
 
         // A replica hides an expired key from clients but keeps it.
-        store.set("k", Arc::from(&b"10"[..]), past);
+        store.set(b"k", Arc::from(&b"10"[..]), past);
         store.set_expiry_mode(ExpiryMode::Hide);
         assert!(!read(&store));
         assert_eq!(store.db_size(), 1);
         assert_eq!(store.keys(b"*"), Vec::<String>::new());
-        assert_eq!(store.type_("k"), "none");
+        assert_eq!(store.type_(b"k"), "none");
         assert_eq!(store.db_size(), 1);
 
         // The leader's next write finds it, as the leader did.
         store.set_expiry_mode(ExpiryMode::Ignore);
-        assert_eq!(store.incr_by("k", 1).unwrap(), 11);
+        assert_eq!(store.incr_by(b"k", 1).unwrap(), 11);
 
         // A leader drops it and records the drop.
         store.set_expiry_mode(ExpiryMode::Drop);
@@ -1400,14 +1400,14 @@ pub(super) mod tests {
 
         store.set_expiry_mode(ExpiryMode::Hide);
         assert_eq!(
-            strings(store.lrange("l", 0, -1).unwrap()),
+            strings(store.lrange(b"l", 0, -1).unwrap()),
             Vec::<String>::new()
         );
-        assert_eq!(store.llen("l").unwrap(), 0);
+        assert_eq!(store.llen(b"l").unwrap(), 0);
         assert_eq!(store.db_size(), 1);
 
         store.set_expiry_mode(ExpiryMode::Drop);
-        assert_eq!(store.llen("l").unwrap(), 0);
+        assert_eq!(store.llen(b"l").unwrap(), 0);
         assert_eq!(store.db_size(), 0);
         assert_eq!(expired_keys(&store), ["l"]);
     }
@@ -1418,7 +1418,7 @@ pub(super) mod tests {
         ))
     }
 
-    fn insert(store: &Store, key: &str, value: Value, expiry: Option<NonZeroU64>) {
+    fn insert(store: &Store, key: &[u8], value: Value, expiry: Option<NonZeroU64>) {
         store
             .entries
             .borrow_mut()
@@ -1428,13 +1428,13 @@ pub(super) mod tests {
     #[test]
     fn overwriting_or_deleting_a_large_value_frees_it_in_the_background() {
         let store = Store::default();
-        insert(&store, "k", big_list(), None);
-        store.set("k", Arc::from(&b"v"[..]), None);
+        insert(&store, b"k", big_list(), None);
+        store.set(b"k", Arc::from(&b"v"[..]), None);
         assert!(store.shared.lazy_free.is_started());
 
         let store = Store::default();
-        insert(&store, "k", big_list(), None);
-        assert_eq!(store.del(&["k"]), 1);
+        insert(&store, b"k", big_list(), None);
+        assert_eq!(store.del(&[b"k"]), 1);
         assert!(store.shared.lazy_free.is_started());
     }
 
@@ -1444,10 +1444,10 @@ pub(super) mod tests {
         let small = Value::List(Arc::new(
             (0..LAZYFREE_THRESHOLD).map(|i| i.to_string()).collect(),
         ));
-        insert(&store, "k", small, None);
-        store.set("k", Arc::from(&b"v"[..]), None);
-        store.set("k", Arc::from(&b"w"[..]), None);
-        assert_eq!(store.del(&["k"]), 1);
+        insert(&store, b"k", small, None);
+        store.set(b"k", Arc::from(&b"v"[..]), None);
+        store.set(b"k", Arc::from(&b"w"[..]), None);
+        assert_eq!(store.del(&[b"k"]), 1);
         assert!(!store.shared.lazy_free.is_started());
     }
 
@@ -1456,18 +1456,18 @@ pub(super) mod tests {
         let expired = Some(NonZeroU64::MIN);
         // Each way an expired key leaves the keyspace on access.
         let paths: [fn(&Store); 4] = [
-            |store| assert!(store.with_string("k", |rec| rec.is_none()).unwrap()),
+            |store| assert!(store.with_string(b"k", |rec| rec.is_none()).unwrap()),
             |store| assert_eq!(store.keys(b"*"), Vec::<String>::new()),
-            |store| assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new()),
+            |store| assert_eq!(strings(store.lpop(b"k", 1).unwrap()), Vec::<String>::new()),
             |store| {
                 store
-                    .add_stream_entry("k", "*", vec![(b"f"[..].into(), b"v"[..].into())])
+                    .add_stream_entry(b"k", "*", vec![(b"f"[..].into(), b"v"[..].into())])
                     .unwrap();
             },
         ];
         for path in paths {
             let store = Store::default();
-            insert(&store, "k", big_list(), expired);
+            insert(&store, b"k", big_list(), expired);
             path(&store);
             assert!(store.shared.lazy_free.is_started());
             assert_eq!(expired_keys(&store), ["k"]);
@@ -1478,8 +1478,8 @@ pub(super) mod tests {
     fn a_replica_keeps_expired_values_until_the_leader_deletes_them() {
         let store = Store::default();
         store.set_expiry_mode(ExpiryMode::Hide);
-        insert(&store, "k", big_list(), Some(NonZeroU64::MIN));
-        assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new());
+        insert(&store, b"k", big_list(), Some(NonZeroU64::MIN));
+        assert_eq!(strings(store.lpop(b"k", 1).unwrap()), Vec::<String>::new());
         assert_eq!(store.db_size(), 1);
         assert!(!store.shared.lazy_free.is_started());
     }
@@ -1488,10 +1488,10 @@ pub(super) mod tests {
     fn flushall_async_hands_off_a_large_keyspace() {
         let store = Store::default();
         for i in 0..=LAZYFREE_THRESHOLD {
-            store.set(&i.to_string(), Arc::from(&b"v"[..]), None);
+            store.set(i.to_string().as_bytes(), Arc::from(&b"v"[..]), None);
         }
         let flag = Rc::new(Cell::new(false));
-        store.add_watcher("0", flag.clone());
+        store.add_watcher(b"0", flag.clone());
         store.flush_async();
         assert_eq!(store.db_size(), 0);
         assert!(flag.get());
@@ -1501,7 +1501,7 @@ pub(super) mod tests {
     #[test]
     fn flushall_async_frees_a_small_keyspace_inline() {
         let store = Store::default();
-        store.set("k", Arc::from(&b"v"[..]), None);
+        store.set(b"k", Arc::from(&b"v"[..]), None);
         store.flush_async();
         assert_eq!(store.db_size(), 0);
         assert!(!store.shared.lazy_free.is_started());
@@ -1510,14 +1510,14 @@ pub(super) mod tests {
     #[test]
     fn flushall_sync_frees_inline() {
         let store = Store::default();
-        insert(&store, "k", big_list(), None);
+        insert(&store, b"k", big_list(), None);
         store.flush();
         assert_eq!(store.db_size(), 0);
         assert!(!store.shared.lazy_free.is_started());
     }
 
     /// Every value as a comparable string, by key.
-    fn dump(entries: &HashMap<String, Entry>) -> Vec<(String, String)> {
+    fn dump(entries: &HashMap<Key, Entry>) -> Vec<(Key, String)> {
         let mut out: Vec<_> = entries
             .iter()
             .map(|(key, entry)| {
@@ -1543,52 +1543,52 @@ pub(super) mod tests {
     #[test]
     fn a_snapshot_keeps_the_data_from_when_it_was_taken() {
         let store = Store::default();
-        store.set("s", Arc::from(&b"1"[..]), None);
-        store.rpush("l", &["a", "b"]).unwrap();
+        store.set(b"s", Arc::from(&b"1"[..]), None);
+        store.rpush(b"l", &["a", "b"]).unwrap();
         store
-            .zadd("z", &[(1.0, &b"m"[..]), (2.0, &b"n"[..])])
+            .zadd(b"z", &[(1.0, &b"m"[..]), (2.0, &b"n"[..])])
             .unwrap();
         store
-            .add_stream_entry("x", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
+            .add_stream_entry(b"x", "1-1", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
-        store.set("gone", Arc::from(&b"v"[..]), None);
+        store.set(b"gone", Arc::from(&b"v"[..]), None);
         let before = dump(
             &rdb::load(&store.snapshot().into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap(),
         );
 
         let snapshot = store.snapshot();
-        store.incr_by("s", 1).unwrap();
-        store.rpush("l", &["c"]).unwrap();
-        store.lpop("l", 1).unwrap();
-        store.zadd("z", &[(3.0, &b"m"[..])]).unwrap();
-        store.zrem("z", &[&b"n"[..]]).unwrap();
+        store.incr_by(b"s", 1).unwrap();
+        store.rpush(b"l", &["c"]).unwrap();
+        store.lpop(b"l", 1).unwrap();
+        store.zadd(b"z", &[(3.0, &b"m"[..])]).unwrap();
+        store.zrem(b"z", &[&b"n"[..]]).unwrap();
         store
-            .add_stream_entry("x", "2-1", vec![(b"f"[..].into(), b"w"[..].into())])
+            .add_stream_entry(b"x", "2-1", vec![(b"f"[..].into(), b"w"[..].into())])
             .unwrap();
-        store.del(&["gone"]);
-        store.set("new", Arc::from(&b"v"[..]), None);
+        store.del(&[b"gone"]);
+        store.set(b"new", Arc::from(&b"v"[..]), None);
         let taken =
             dump(&rdb::load(&snapshot.into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap());
         assert_eq!(taken, before);
 
         // The store itself has every write.
-        assert_eq!(strings(store.lrange("l", 0, -1).unwrap()), ["b", "c"]);
+        assert_eq!(strings(store.lrange(b"l", 0, -1).unwrap()), ["b", "c"]);
         assert_eq!(
-            store.zrange("z", 0, -1).unwrap(),
+            store.zrange(b"z", 0, -1).unwrap(),
             [(Arc::from(&b"m"[..]), 3.0)]
         );
-        assert!(store.with_string("s", |v| **v.unwrap() == *b"2").unwrap());
+        assert!(store.with_string(b"s", |v| **v.unwrap() == *b"2").unwrap());
         assert_eq!(store.db_size(), 5);
     }
 
     #[test]
     fn a_snapshot_shares_values_instead_of_copying_them() {
         let store = Store::default();
-        insert(&store, "l", big_list(), None);
+        insert(&store, b"l", big_list(), None);
         let snapshot = store.snapshot();
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
-            (&entries["l"].value, &snapshot.dbs[0].1[0].1.value)
+            (&entries[b"l"].value, &snapshot.dbs[0].1[0].1.value)
         else {
             panic!("l is not a list")
         };
@@ -1600,14 +1600,14 @@ pub(super) mod tests {
         let store = Store::default();
         let items: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
         let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-        store.rpush("l", &refs).unwrap();
+        store.rpush(b"l", &refs).unwrap();
         let snapshot = store.snapshot();
-        store.rpush("l", &["back"]).unwrap();
-        store.lpush("l", &["front"]).unwrap();
-        assert_eq!(strings(store.lpop("l", 2).unwrap()), ["front", "0"]);
+        store.rpush(b"l", &["back"]).unwrap();
+        store.lpush(b"l", &["front"]).unwrap();
+        assert_eq!(strings(store.lpop(b"l", 2).unwrap()), ["front", "0"]);
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
-            (&entries["l"].value, &snapshot.dbs[0].1[0].1.value)
+            (&entries[b"l"].value, &snapshot.dbs[0].1[0].1.value)
         else {
             panic!("l is not a list")
         };
@@ -1626,14 +1626,14 @@ pub(super) mod tests {
             .map(f64::from)
             .zip(members.iter().map(String::as_bytes))
             .collect();
-        store.zadd("z", &scored).unwrap();
+        store.zadd(b"z", &scored).unwrap();
         let snapshot = store.snapshot();
         store
-            .zadd("z", &[(-1.0, &b"m5000"[..]), (0.5, &b"new"[..])])
+            .zadd(b"z", &[(-1.0, &b"m5000"[..]), (0.5, &b"new"[..])])
             .unwrap();
-        store.zrem("z", &[&b"m0"[..]]).unwrap();
+        store.zrem(b"z", &[&b"m0"[..]]).unwrap();
         assert_eq!(
-            store.zrange("z", 0, 2).unwrap(),
+            store.zrange(b"z", 0, 2).unwrap(),
             [
                 (Arc::from(&b"m5000"[..]), -1.0),
                 (Arc::from(&b"new"[..]), 0.5),
@@ -1651,18 +1651,18 @@ pub(super) mod tests {
             .entries()
             .map(|(m, _)| m)
             .eq(members.iter().map(String::as_bytes)));
-        assert!(matches!(&entries["z"].value, Value::SortedSet(s) if s.len() == 10_000));
+        assert!(matches!(&entries[b"z"].value, Value::SortedSet(s) if s.len() == 10_000));
     }
 
     #[test]
     fn removing_nothing_does_not_copy_a_shared_set() {
         let store = Store::default();
-        store.zadd("z", &[(1.0, &b"m"[..])]).unwrap();
+        store.zadd(b"z", &[(1.0, &b"m"[..])]).unwrap();
         let snapshot = store.snapshot();
-        assert_eq!(store.zrem("z", &[&b"absent"[..]]).unwrap(), 0);
+        assert_eq!(store.zrem(b"z", &[&b"absent"[..]]).unwrap(), 0);
         let entries = store.entries.borrow();
         let (Value::SortedSet(stored), Value::SortedSet(taken)) =
-            (&entries["z"].value, &snapshot.dbs[0].1[0].1.value)
+            (&entries[b"z"].value, &snapshot.dbs[0].1[0].1.value)
         else {
             panic!("z is not a sorted set")
         };
@@ -1672,7 +1672,7 @@ pub(super) mod tests {
     #[test]
     fn a_cancelled_snapshot_stops() {
         let store = Store::default();
-        store.set("k", Arc::from(&b"v"[..]), None);
+        store.set(b"k", Arc::from(&b"v"[..]), None);
         assert!(store.snapshot().into_rdb(&AtomicBool::new(true)).is_err());
     }
 
@@ -1682,7 +1682,7 @@ pub(super) mod tests {
         assert_send::<Snapshot>();
     }
 
-    pub(in crate::data) fn expiry_of(store: &Store, key: &str) -> Option<NonZeroU64> {
+    pub(in crate::data) fn expiry_of(store: &Store, key: &[u8]) -> Option<NonZeroU64> {
         store.entries.borrow()[key].expiry
     }
 
@@ -1691,35 +1691,35 @@ pub(super) mod tests {
         let store = Store::default();
         // A clock well clear of wrapping, which is checked on its own.
         store.shared.lru_clock.set(100);
-        store.set("k", Arc::from(&b"v"[..]), None);
+        store.set(b"k", Arc::from(&b"v"[..]), None);
         let now = store.lru_clock();
-        store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
-        assert_eq!(store.object_idletime("k"), Some(5));
+        store.entries.borrow()[b"k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
+        assert_eq!(store.object_idletime(b"k"), Some(5));
         // Neither `TYPE` nor `OBJECT` counts as an access, a read does.
-        assert_eq!(store.type_("k"), "string");
-        assert_eq!(store.object_encoding("k"), Some("embstr"));
-        assert_eq!(store.exists(&["k"]), 1);
-        assert_eq!(store.expiry_untouched("k"), Some(None));
-        assert_eq!(store.object_idletime("k"), Some(5));
-        assert!(store.with_string("k", |v| v.is_some()).unwrap());
-        assert_eq!(store.object_idletime("k"), Some(0));
+        assert_eq!(store.type_(b"k"), "string");
+        assert_eq!(store.object_encoding(b"k"), Some("embstr"));
+        assert_eq!(store.exists(&[b"k"]), 1);
+        assert_eq!(store.expiry_untouched(b"k"), Some(None));
+        assert_eq!(store.object_idletime(b"k"), Some(5));
+        assert!(store.with_string(b"k", |v| v.is_some()).unwrap());
+        assert_eq!(store.object_idletime(b"k"), Some(0));
         // `TOUCH`, `EXPIRE` and `PERSIST` look keys up as accesses, the
         // last even with no expiry to remove.
         let accesses: [&dyn Fn(&Store); 3] = [
-            &|store| assert_eq!(store.touch(&["k"]), 1),
-            &|store| assert_eq!(store.expiry("k"), Some(None)),
-            &|store| assert!(!store.persist("k")),
+            &|store| assert_eq!(store.touch(&[b"k"]), 1),
+            &|store| assert_eq!(store.expiry(b"k"), Some(None)),
+            &|store| assert!(!store.persist(b"k")),
         ];
         for access in accesses {
-            store.entries.borrow()["k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
+            store.entries.borrow()[b"k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
             access(&store);
-            assert_eq!(store.object_idletime("k"), Some(0));
+            assert_eq!(store.object_idletime(b"k"), Some(0));
         }
         // A key last seen just before the clock wrapped.
         store.shared.lru_clock.set(3);
-        store.entries.borrow()["k"].touch(Store::LRU_CLOCK_MAX - 1);
-        assert_eq!(store.object_idletime("k"), Some(4));
-        assert_eq!(store.object_idletime("missing"), None);
+        store.entries.borrow()[b"k"].touch(Store::LRU_CLOCK_MAX - 1);
+        assert_eq!(store.object_idletime(b"k"), Some(4));
+        assert_eq!(store.object_idletime(b"missing"), None);
     }
 
     /// Prints how long a full resync holds the command thread, against how
@@ -1731,20 +1731,20 @@ pub(super) mod tests {
         let store = Store::default();
         let value: Arc<[u8]> = Arc::from(&b"a value of moderate size"[..]);
         for i in 0..1_000_000 {
-            store.set(&format!("key:{i}"), Arc::clone(&value), None);
+            store.set(format!("key:{i}").as_bytes(), Arc::clone(&value), None);
         }
         let items: Vec<String> = (0..1_000_000).map(|i| format!("item{i}")).collect();
         let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-        store.rpush("list", &refs).unwrap();
+        store.rpush(b"list", &refs).unwrap();
         let members: Vec<(f64, &[u8])> = (0..)
             .map(f64::from)
             .zip(refs.iter().map(|r| r.as_bytes()))
             .collect();
-        store.zadd("zset", &members).unwrap();
+        store.zadd(b"zset", &members).unwrap();
         for i in 1..=1_000_000 {
             let fields = vec![(b"field"[..].into(), b"value"[..].into())];
             store
-                .add_stream_entry("stream", &format!("{i}-1"), fields)
+                .add_stream_entry(b"stream", &format!("{i}-1"), fields)
                 .unwrap();
         }
 
@@ -1752,14 +1752,14 @@ pub(super) mod tests {
         let snapshot = store.snapshot();
         eprintln!("snapshot, on the command thread: {:?}", start.elapsed());
         let start = Instant::now();
-        store.rpush("list", &["x"]).unwrap();
+        store.rpush(b"list", &["x"]).unwrap();
         eprintln!("first write to a shared list: {:?}", start.elapsed());
         let start = Instant::now();
-        store.zadd("zset", &[(0.5, &b"x"[..])]).unwrap();
+        store.zadd(b"zset", &[(0.5, &b"x"[..])]).unwrap();
         eprintln!("first write to a shared sorted set: {:?}", start.elapsed());
         let start = Instant::now();
         store
-            .add_stream_entry("stream", "*", vec![(b"f"[..].into(), b"v"[..].into())])
+            .add_stream_entry(b"stream", "*", vec![(b"f"[..].into(), b"v"[..].into())])
             .unwrap();
         eprintln!("first write to a shared stream: {:?}", start.elapsed());
         let start = Instant::now();

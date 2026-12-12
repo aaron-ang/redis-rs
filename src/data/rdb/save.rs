@@ -41,7 +41,7 @@ const STREAM_NODE_BYTES: usize = 4096;
 #[cfg(test)]
 pub(in crate::data) fn save(
     w: &mut impl Write,
-    entries: impl IntoIterator<Item = (impl AsRef<str>, impl Borrow<Entry>)>,
+    entries: impl IntoIterator<Item = (impl AsRef<[u8]>, impl Borrow<Entry>)>,
     stream_db: Option<usize>,
 ) -> Result<()> {
     save_dbs(w, [(0, entries)], stream_db, Usage::None)
@@ -88,17 +88,17 @@ where
 
 /// A key and its entry, owned or borrowed, as [`save_dbs`] takes them.
 pub(in crate::data) trait KeyEntry {
-    fn parts(&self) -> (&str, &Entry);
+    fn parts(&self) -> (&[u8], &Entry);
 }
 
-impl<K: AsRef<str>, E: Borrow<Entry>> KeyEntry for (K, E) {
-    fn parts(&self) -> (&str, &Entry) {
+impl<K: AsRef<[u8]>, E: Borrow<Entry>> KeyEntry for (K, E) {
+    fn parts(&self) -> (&[u8], &Entry) {
         (self.0.as_ref(), self.1.borrow())
     }
 }
 
 /// One key, with its expiry and what `usage` saves of its eviction clock.
-fn write_entry(w: &mut impl Write, key: &str, entry: &Entry, usage: Usage) -> Result<()> {
+fn write_entry(w: &mut impl Write, key: &[u8], entry: &Entry, usage: Usage) -> Result<()> {
     if let Some(expiry) = entry.expiry {
         // Redis reads the time as signed: a later one, which only the
         // library can set, is saved as the latest it can hold.
@@ -120,7 +120,7 @@ fn write_entry(w: &mut impl Write, key: &str, entry: &Entry, usage: Usage) -> Re
         w.write_all(&[KEY_NOEVICT])?;
     }
     w.write_all(&[value_type(&entry.value)])?;
-    write_string(w, key.as_bytes())?;
+    write_string(w, key)?;
     write_value(w, &entry.value)
 }
 
@@ -469,6 +469,7 @@ mod tests {
     use super::super::{load, load_dbs, packed};
     use super::*;
     use crate::data::list::ListRecord;
+    use crate::data::Key;
 
     fn fields(kv: &[(&str, &str)]) -> StreamFields {
         kv.iter()
@@ -476,9 +477,9 @@ mod tests {
             .collect()
     }
 
-    fn round_trip(entries: &HashMap<String, Entry>) -> HashMap<String, Entry> {
+    fn round_trip(entries: &HashMap<Key, Entry>) -> HashMap<Key, Entry> {
         let mut rdb = Vec::new();
-        save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e)), None).unwrap();
+        save(&mut rdb, entries.iter(), None).unwrap();
         load(&rdb[..]).unwrap()
     }
 
@@ -488,12 +489,12 @@ mod tests {
     #[test]
     fn an_expiry_past_the_signed_range_saves_as_the_largest() {
         let largest = i64::MAX.unsigned_abs();
-        let entries: HashMap<String, Entry> = [largest - 1, largest, largest + 1, u64::MAX]
+        let entries: HashMap<Key, Entry> = [largest - 1, largest, largest + 1, u64::MAX]
             .into_iter()
             .map(|ms| {
                 let mut entry = Entry::new(Value::String(b"v"[..].into()), None);
                 entry.expiry = std::num::NonZeroU64::new(ms);
-                (ms.to_string(), entry)
+                (Key::from(ms.to_string()), entry)
             })
             .collect();
         let loaded = round_trip(&entries);
@@ -545,17 +546,12 @@ mod tests {
     #[test]
     fn the_stream_database_round_trips() {
         let entries = HashMap::from([(
-            "k".to_owned(),
+            Key::from("k"),
             Entry::new(Value::String(b"v"[..].into()), None),
         )]);
         for stream_db in [None, Some(0), Some(3), Some(1000)] {
             let mut rdb = Vec::new();
-            save(
-                &mut rdb,
-                entries.iter().map(|(k, e)| (k.as_str(), e)),
-                stream_db,
-            )
-            .unwrap();
+            save(&mut rdb, entries.iter(), stream_db).unwrap();
             let (loaded, loaded_db) = load_dbs(&rdb[..], |_, _, _| {}).unwrap();
             assert_eq!(loaded_db, stream_db);
             assert_eq!(loaded[&0].len(), 1);
@@ -604,11 +600,11 @@ mod tests {
         let items: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
         let list: ListRecord = items.iter().cloned().collect();
         let entries = HashMap::from([(
-            "l".to_owned(),
+            Key::from("l"),
             Entry::new(Value::List(Arc::new(list)), None),
         )]);
         let loaded = round_trip(&entries);
-        let Value::List(list) = &loaded["l"].value else {
+        let Value::List(list) = &loaded[&b"l"[..]].value else {
             panic!("l is not a list")
         };
         assert_eq!(list.len(), items.len());
@@ -665,16 +661,16 @@ mod tests {
                 ),
             ),
         ];
-        let entries: HashMap<String, Entry> = lists
+        let entries: HashMap<Key, Entry> = lists
             .iter()
             .map(|(name, list)| {
                 let entry = Entry::new(Value::List(Arc::new(list.clone())), None);
-                ((*name).to_owned(), entry)
+                (Key::from(*name), entry)
             })
             .collect();
         let loaded = round_trip(&entries);
         for (name, list) in &lists {
-            let Value::List(back) = &loaded[*name].value else {
+            let Value::List(back) = &loaded[name.as_bytes()].value else {
                 panic!("{name} is not a list")
             };
             assert_eq!(back.encoding(), list.encoding(), "{name}");
@@ -695,10 +691,10 @@ mod tests {
             let list = pushed(&[text(9000), text(size)], 1);
             assert_eq!(list.encoding(), "quicklist", "{size}");
             let entries = HashMap::from([(
-                "l".to_owned(),
+                Key::from("l"),
                 Entry::new(Value::List(Arc::new(list.clone())), None),
             )]);
-            let Value::List(back) = &round_trip(&entries)["l"].value else {
+            let Value::List(back) = &round_trip(&entries)[&b"l"[..]].value else {
                 panic!("not a list")
             };
             assert_eq!(back.encoding(), "listpack", "{size}");
@@ -715,11 +711,11 @@ mod tests {
                 .unwrap();
         }
         let entries = HashMap::from([(
-            "x".to_owned(),
+            Key::from("x"),
             Entry::new(Value::Stream(Arc::new(stream.clone())), None),
         )]);
         let loaded = round_trip(&entries);
-        let Value::Stream(x) = &loaded["x"].value else {
+        let Value::Stream(x) = &loaded[&b"x"[..]].value else {
             panic!("x is not a stream")
         };
         assert_eq!(x.len(), 1000);
@@ -753,11 +749,11 @@ mod tests {
                 .unwrap();
         }
         let entries = HashMap::from([(
-            "x".to_owned(),
+            Key::from("x"),
             Entry::new(Value::Stream(Arc::new(stream)), None),
         )]);
         let loaded = round_trip(&entries);
-        let Value::Stream(x) = &loaded["x"].value else {
+        let Value::Stream(x) = &loaded[&b"x"[..]].value else {
             panic!("x is not a stream")
         };
         let names: Vec<*const u8> = x.entries().map(|(_, f)| f[0].0.as_ptr()).collect();
@@ -788,48 +784,48 @@ mod tests {
         }
         let entries = HashMap::from([
             (
-                "s".to_owned(),
+                Key::from("s"),
                 Entry::new(Value::String(Arc::from(&b"v"[..])), expiry),
             ),
             (
-                "big".to_owned(),
+                Key::from("big"),
                 Entry::new(Value::String(long.as_bytes().into()), None),
             ),
             (
-                "l".to_owned(),
+                Key::from("l"),
                 Entry::new(
                     Value::List(Arc::new(ListRecord::from(["a".into(), long.clone()]))),
                     None,
                 ),
             ),
             (
-                "z".to_owned(),
+                Key::from("z"),
                 Entry::new(Value::SortedSet(Arc::new(set)), None),
             ),
             (
-                "x".to_owned(),
+                Key::from("x"),
                 Entry::new(Value::Stream(Arc::new(stream.clone())), None),
             ),
         ]);
 
         let loaded = round_trip(&entries);
         assert_eq!(loaded.len(), entries.len());
-        assert_eq!(loaded["s"].expiry, entries["s"].expiry);
-        assert!(loaded["big"].expiry.is_none());
-        let Value::String(big) = &loaded["big"].value else {
+        assert_eq!(loaded[&b"s"[..]].expiry, entries[&b"s"[..]].expiry);
+        assert!(loaded[&b"big"[..]].expiry.is_none());
+        let Value::String(big) = &loaded[&b"big"[..]].value else {
             panic!("big is not a string")
         };
         assert_eq!(&**big, long.as_bytes());
-        let Value::List(list) = &loaded["l"].value else {
+        let Value::List(list) = &loaded[&b"l"[..]].value else {
             panic!("l is not a list")
         };
         assert!(list.iter().eq([&b"a"[..], long.as_bytes()]));
-        let Value::SortedSet(z) = &loaded["z"].value else {
+        let Value::SortedSet(z) = &loaded[&b"z"[..]].value else {
             panic!("z is not a sorted set")
         };
         assert_eq!(z.score(b"a"), Some(1.5));
         assert_eq!(z.score(b"inf"), Some(f64::INFINITY));
-        let Value::Stream(x) = &loaded["x"].value else {
+        let Value::Stream(x) = &loaded[&b"x"[..]].value else {
             panic!("x is not a stream")
         };
         assert_eq!(x.last_entry_id(), stream.last_entry_id());
@@ -848,10 +844,10 @@ mod tests {
             stream.xadd(id, fields(&[("f", "v")])).unwrap();
         }
         let entries = HashMap::from([(
-            "x".to_owned(),
+            Key::from("x"),
             Entry::new(Value::Stream(Arc::new(stream.clone())), None),
         )]);
-        let Value::Stream(x) = &round_trip(&entries)["x"].value else {
+        let Value::Stream(x) = &round_trip(&entries)[&b"x"[..]].value else {
             panic!("x is not a stream")
         };
         let ids = |s: &StreamRecord| s.entries().map(|(id, _)| *id).collect::<Vec<_>>();

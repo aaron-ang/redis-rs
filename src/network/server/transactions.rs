@@ -8,6 +8,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::commands::TransactionsCommand;
+use crate::data::Key;
 use crate::network::args::Args;
 use crate::network::request::Request;
 use crate::types::{Command, RedisError};
@@ -51,8 +52,8 @@ impl Server {
     fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
         // A key already watched is not watched again, as in Redis'
         // `watchForKey`, so `EXEC` checks each once.
-        for key in args.bulks_from(0)? {
-            if self.watched_keys.insert((self.db_index(), key.to_string())) {
+        for key in args.keys_from(0)? {
+            if self.watched_keys.insert((self.db_index(), Key::from(key))) {
                 self.store().add_watcher(key, Rc::clone(&self.dirty));
             }
         }

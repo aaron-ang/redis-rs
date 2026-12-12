@@ -50,10 +50,10 @@ impl Deref for Keyspace {
     }
 }
 
-impl Index<&str> for Keyspace {
+impl Index<&[u8]> for Keyspace {
     type Output = Entry;
 
-    fn index(&self, key: &str) -> &Entry {
+    fn index(&self, key: &[u8]) -> &Entry {
         &self.map[key]
     }
 }
@@ -77,7 +77,7 @@ impl Keyspace {
     }
 
     /// Index `key`, which a write just gave an expiry in place.
-    pub fn note_expiry(&mut self, key: &str) {
+    pub fn note_expiry(&mut self, key: &[u8]) {
         if !self.volatile.contains_key(key) {
             self.volatile.insert(Key::from(key), ());
         }
@@ -85,7 +85,7 @@ impl Keyspace {
 
     /// The entry at `key`, to change. A change that gives it an expiry must
     /// be followed by [`Keyspace::note_expiry`].
-    pub fn get_mut(&mut self, key: &str) -> Option<&mut Entry> {
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
         self.map.get_mut(key)
     }
 
@@ -93,7 +93,7 @@ impl Keyspace {
     /// have no expiry, and whether it was inserted.
     pub fn get_or_insert_with(
         &mut self,
-        key: &str,
+        key: &[u8],
         make: impl FnOnce() -> Entry,
     ) -> (&mut Entry, bool) {
         let (entry, inserted) = self.map.get_or_insert_with(key, make);
@@ -105,7 +105,7 @@ impl Keyspace {
     }
 
     /// Remove the entry at `key`, and the key from the indexes.
-    pub fn remove(&mut self, key: &str) -> Option<Entry> {
+    pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         // Persisted keys may be indexed too, so check the index, not the
         // entry's expiry.
@@ -119,7 +119,7 @@ impl Keyspace {
     /// Set or clear the NO-EVICT flag of the entry at `key`, as Redis'
     /// `blessSetNoEvict`. Returns whether it changed, or `None` if there is
     /// no entry.
-    pub fn set_no_evict(&mut self, key: &str, no_evict: bool) -> Option<bool> {
+    pub fn set_no_evict(&mut self, key: &[u8], no_evict: bool) -> Option<bool> {
         let entry = self.map.get_mut(key)?;
         if entry.no_evict == no_evict {
             return Some(false);
@@ -136,7 +136,7 @@ impl Keyspace {
     /// Take `key` out of the index of blessed keys, after its entry was
     /// replaced in place, through [`Keyspace::get_or_insert_with`], by one
     /// without the flag.
-    pub fn unbless_replaced(&mut self, key: &str) {
+    pub fn unbless_replaced(&mut self, key: &[u8]) {
         debug_assert!(!self.map.get(key).is_some_and(|entry| entry.no_evict));
         self.blessed.remove(key);
     }
@@ -256,11 +256,11 @@ mod tests {
     }
 
     /// Every key the index passes on, walking it from 0 back to 0.
-    fn volatile_keys(keyspace: &mut Keyspace) -> Vec<String> {
+    fn volatile_keys(keyspace: &mut Keyspace) -> Vec<Key> {
         let mut keys = Vec::new();
         let mut cursor = 0;
         loop {
-            cursor = keyspace.scan_volatile(cursor, 10, 1, |key, _| keys.push(key.to_string()));
+            cursor = keyspace.scan_volatile(cursor, 10, 1, |key, _| keys.push(key.clone()));
             if cursor == 0 {
                 break;
             }
@@ -276,10 +276,10 @@ mod tests {
         keyspace.insert("timed".into(), entry(Some(10)));
         keyspace.insert("persisted".into(), entry(Some(10)));
         keyspace.insert("deleted".into(), entry(Some(10)));
-        keyspace.get_mut("plain").unwrap().expiry = NonZeroU64::new(20);
-        keyspace.note_expiry("plain");
-        keyspace.get_mut("persisted").unwrap().expiry = None;
-        keyspace.remove("deleted");
+        keyspace.get_mut(b"plain").unwrap().expiry = NonZeroU64::new(20);
+        keyspace.note_expiry(b"plain");
+        keyspace.get_mut(b"persisted").unwrap().expiry = None;
+        keyspace.remove(b"deleted");
         // A removed key leaves at once; a persisted one once passed.
         assert_eq!(keyspace.volatile_len(), 3);
         assert_eq!(volatile_keys(&mut keyspace), ["plain", "timed"]);
@@ -302,13 +302,13 @@ mod tests {
         let mut keyspace = Keyspace::default();
         keyspace.insert("a".into(), entry(None));
         keyspace.insert("b".into(), entry(None));
-        assert_eq!(keyspace.set_no_evict("a", true), Some(true));
-        assert_eq!(keyspace.set_no_evict("a", true), Some(false));
-        assert_eq!(keyspace.set_no_evict("missing", true), None);
+        assert_eq!(keyspace.set_no_evict(b"a", true), Some(true));
+        assert_eq!(keyspace.set_no_evict(b"a", true), Some(false));
+        assert_eq!(keyspace.set_no_evict(b"missing", true), None);
         assert_eq!(keyspace.blessed_len(), 1);
         // Overwritten, it stays blessed.
         keyspace.insert("a".into(), entry(Some(5)));
-        assert!(keyspace["a"].no_evict);
+        assert!(keyspace[b"a"].no_evict);
         assert_eq!(keyspace.blessed_len(), 1);
         let mut blessed = Vec::new();
         assert_eq!(
@@ -317,12 +317,12 @@ mod tests {
         );
         assert_eq!(blessed, ["a"]);
         // Removed and stored again, it is not.
-        keyspace.remove("a");
+        keyspace.remove(b"a");
         assert_eq!(keyspace.blessed_len(), 0);
         keyspace.insert("a".into(), entry(None));
-        assert!(!keyspace["a"].no_evict);
-        assert_eq!(keyspace.set_no_evict("b", true), Some(true));
-        assert_eq!(keyspace.set_no_evict("b", false), Some(true));
+        assert!(!keyspace[b"a"].no_evict);
+        assert_eq!(keyspace.set_no_evict(b"b", true), Some(true));
+        assert_eq!(keyspace.set_no_evict(b"b", false), Some(true));
         assert_eq!(keyspace.blessed_len(), 0);
     }
 
@@ -333,9 +333,9 @@ mod tests {
     fn a_blessed_key_replaced_in_place_then_removed_leaves_the_index() {
         let mut keyspace = Keyspace::default();
         keyspace.insert("a".into(), entry(None));
-        keyspace.set_no_evict("a", true);
-        *keyspace.get_mut("a").unwrap() = entry(None);
-        keyspace.remove("a");
+        keyspace.set_no_evict(b"a", true);
+        *keyspace.get_mut(b"a").unwrap() = entry(None);
+        keyspace.remove(b"a");
         assert_eq!(keyspace.blessed_len(), 0);
         keyspace.insert("a".into(), entry(None));
         let mut blessed = Vec::new();

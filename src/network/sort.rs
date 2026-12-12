@@ -21,7 +21,7 @@ struct SortOptions<'a> {
     limit: Option<(i64, i64)>,
     by: Option<&'a [u8]>,
     gets: Vec<&'a [u8]>,
-    store: Option<&'a str>,
+    store: Option<&'a [u8]>,
 }
 
 /// Parse the options as Redis does: in any order, the last of each
@@ -42,7 +42,7 @@ fn sort_options(args: &[Bytes], readonly: bool) -> Result<SortOptions<'_>> {
             options.limit = Some((parse_ll(&args[i + 1])?, parse_ll(&args[i + 2])?));
             i += 2;
         } else if !readonly && is_option(word, b"store") && left >= 1 {
-            options.store = Some(args.bulk(i + 1)?);
+            options.store = Some(args.key(i + 1)?);
             i += 1;
         } else if is_option(word, b"by") && left >= 1 {
             options.by = Some(&args[i + 1][..]);
@@ -112,9 +112,7 @@ fn lookup<'a>(store: &Store, pattern: &[u8], element: &'a [u8]) -> Option<Found<
     key.extend_from_slice(&pattern[..star]);
     key.extend_from_slice(element);
     key.extend_from_slice(&pattern[star + 1..postfix_end]);
-    // The store's keys are UTF-8, so no other key exists.
-    let key = std::str::from_utf8(&key).ok()?;
-    let value = store.sort_lookup(key);
+    let value = store.sort_lookup(&key);
     if field.is_some() {
         return None;
     }
@@ -243,7 +241,7 @@ pub(super) struct Sorted {
 //   [ASC | DESC] [ALPHA]
 pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Result<Sorted> {
     args.min_len(1)?;
-    let key = args.bulk(0)?;
+    let key = args.key(0)?;
     let options = sort_options(&args[1..], readonly)?;
     // A `BY` with no `*` names no key, so there is nothing to sort by.
     let dontsort = options.by.is_some_and(|by| !c_str(by).contains(&b'*'));
@@ -327,7 +325,7 @@ mod tests {
         let dbs = crate::data::Databases::default();
         let store = dbs.db(0);
         let value: Arc<[u8]> = Arc::from(&b"a weight of many bytes"[..]);
-        store.set("w_x", Arc::clone(&value), None);
+        store.set(b"w_x", Arc::clone(&value), None);
         let elements: [&[u8]; 2] = [b"x", b"y"];
         let options = SortOptions {
             alpha: true,
@@ -350,14 +348,14 @@ mod tests {
     fn sorting_borrows_the_stored_elements() {
         let dbs = crate::data::Databases::default();
         let store = dbs.db(0);
-        store.rpush("l", &["3", "1", "2"]).unwrap();
+        store.rpush(b"l", &["3", "1", "2"]).unwrap();
         store
-            .zadd("z", &[(3.0, &b"c"[..]), (1.0, b"a"), (2.0, b"b")])
+            .zadd(b"z", &[(3.0, &b"c"[..]), (1.0, b"a"), (2.0, b"b")])
             .unwrap();
         // The greatest element: "3" is first in the list, "c" last in the
         // sorted set.
         for (key, alpha, greatest) in [("l", false, 0), ("z", true, 2)] {
-            let source = store.sort_source(key).unwrap().unwrap();
+            let source = store.sort_source(key.as_bytes()).unwrap().unwrap();
             let elements = source.elements();
             let options = SortOptions {
                 alpha,

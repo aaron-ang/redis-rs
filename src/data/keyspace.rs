@@ -12,7 +12,7 @@ use super::notify::Classes;
 impl Entry {
     /// Whether this entry, at `key`, is a string Redis holds as `raw`: one
     /// that keeps that encoding under any other name.
-    fn is_raw_string(&self, key: &str) -> bool {
+    fn is_raw_string(&self, key: &[u8]) -> bool {
         self.string_encoding(key) == "raw"
     }
 }
@@ -34,7 +34,7 @@ impl Store {
     /// moved. Watchers of the key in both databases count it as modified,
     /// and a client blocked on it in `dst` is signalled, as Redis' `dbAdd`
     /// does.
-    pub fn move_to(&self, key: &str, dst: &Store) -> bool {
+    pub fn move_to(&self, key: &[u8], dst: &Store) -> bool {
         if std::ptr::eq(self, dst) || self.live(key).is_none() || dst.live(key).is_some() {
             return false;
         }
@@ -81,7 +81,7 @@ impl Store {
     /// `KEYS`: the live keys that match `pattern`, with Redis' rules (see
     /// [`string_match`]).
     #[must_use]
-    pub fn keys(&self, pattern: &[u8]) -> Vec<String> {
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Key> {
         // As Redis, `*` skips the matcher, which alone would not match an
         // empty key.
         let all = pattern == b"*";
@@ -96,7 +96,7 @@ impl Store {
                     expired.push(key.clone());
                 }
             } else if all || string_match(pattern, key.as_bytes(), false) {
-                matched.push(key.to_string());
+                matched.push(key.clone());
             }
         }
         for key in &expired {
@@ -121,7 +121,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `NoSuchKey` if `from` is absent or has expired.
-    pub fn rename(&self, from: &str, to: &str, nx: bool) -> Result<bool> {
+    pub fn rename(&self, from: &[u8], to: &[u8], nx: bool) -> Result<bool> {
         if self.live(from).is_none() {
             bail!(RedisError::NoSuchKey);
         }
@@ -155,7 +155,7 @@ impl Store {
     /// only if `replace`. Returns whether it copied. The copy shares the
     /// value until either is written, as every stored container is
     /// copy-on-write.
-    pub fn copy(&self, from: &str, into: &Store, to: &str, replace: bool) -> bool {
+    pub fn copy(&self, from: &[u8], into: &Store, to: &[u8], replace: bool) -> bool {
         // As Redis' `copyCommand`, which reads the source.
         let Some(mut entry) = self.read(from).map(|entry| entry.clone()) else {
             return false;
@@ -181,7 +181,7 @@ impl Store {
     /// tracked under its new name. Watchers of `key` count it modified.
     /// Its clock starts anew, as Redis' `initObjectLRUOrLFU` starts it.
     /// Returns the type of the value it replaced, if any.
-    fn add_moved(&self, key: &str, entry: Entry) -> Option<&'static str> {
+    fn add_moved(&self, key: &[u8], entry: Entry) -> Option<&'static str> {
         self.stamp_new(&entry);
         let (list, stream, idmp) = match &entry.value {
             Value::List(_) => (true, false, false),
@@ -232,7 +232,7 @@ impl Store {
         count: usize,
         pattern: Option<&[u8]>,
         type_: Option<&str>,
-    ) -> (u64, Vec<String>) {
+    ) -> (u64, Vec<Key>) {
         let mut keys = Vec::new();
         let mut expired = Vec::new();
         let drop_expired = self.expiry_mode() == ExpiryMode::Drop;
@@ -254,7 +254,7 @@ impl Store {
                 if type_.is_some_and(|type_| type_ != entry.value.type_name()) {
                     return;
                 }
-                keys.push(key.to_string());
+                keys.push(key.clone());
             });
         for key in &expired {
             self.expire_if_needed(key);
@@ -269,7 +269,7 @@ impl Store {
     /// which keeps expired keys until the leader's `DEL`, returns an
     /// expired key only if no key is live.
     #[must_use]
-    pub fn random_key(&self) -> Option<String> {
+    pub fn random_key(&self) -> Option<Key> {
         let drop_expired = self.expiry_mode() == ExpiryMode::Drop;
         let mut expired = Vec::new();
         let picked = {
@@ -278,7 +278,7 @@ impl Store {
             let mut walk = entries.iter().skip(start).chain(entries.iter().take(start));
             let live = walk.find_map(|(key, entry)| {
                 if !self.expired(entry) {
-                    return Some(key.to_string());
+                    return Some(key.clone());
                 }
                 if drop_expired {
                     expired.push(key.clone());
@@ -287,7 +287,7 @@ impl Store {
             });
             live.or_else(|| {
                 (!drop_expired)
-                    .then(|| entries.keys().nth(start).map(ToString::to_string))
+                    .then(|| entries.keys().nth(start).cloned())
                     .flatten()
             })
         };
@@ -309,19 +309,19 @@ mod tests {
     fn rename_and_copy_keep_the_expiry() {
         let store = Store::default();
         let later = SystemTime::now() + std::time::Duration::from_secs(100);
-        store.set("a", Arc::from(&b"v"[..]), Some(later));
-        let expiry = expiry_of(&store, "a");
+        store.set(b"a", Arc::from(&b"v"[..]), Some(later));
+        let expiry = expiry_of(&store, b"a");
         assert!(expiry.is_some());
-        assert!(store.copy("a", &store, "b", false));
-        assert!(store.rename("a", "c", false).unwrap());
-        assert_eq!(expiry_of(&store, "b"), expiry);
-        assert_eq!(expiry_of(&store, "c"), expiry);
+        assert!(store.copy(b"a", &store, b"b", false));
+        assert!(store.rename(b"a", b"c", false).unwrap());
+        assert_eq!(expiry_of(&store, b"b"), expiry);
+        assert_eq!(expiry_of(&store, b"c"), expiry);
         // The destination's own expiry goes with what it held.
-        store.set("d", Arc::from(&b"v"[..]), None);
-        assert!(store.rename("d", "c", false).unwrap());
-        assert_eq!(expiry_of(&store, "c"), None);
-        assert!(store.copy("b", &store, "c", true));
-        assert_eq!(expiry_of(&store, "c"), expiry);
+        store.set(b"d", Arc::from(&b"v"[..]), None);
+        assert!(store.rename(b"d", b"c", false).unwrap());
+        assert_eq!(expiry_of(&store, b"c"), None);
+        assert!(store.copy(b"b", &store, b"c", true));
+        assert_eq!(expiry_of(&store, b"c"), expiry);
     }
 
     #[test]
@@ -332,20 +332,20 @@ mod tests {
             store.add_watcher(key, Rc::clone(&flag));
             flag
         };
-        store.set("a", Arc::from(&b"v"[..]), None);
-        let (a, b) = (watch("a"), watch("b"));
-        assert!(store.copy("a", &store, "b", false));
+        store.set(b"a", Arc::from(&b"v"[..]), None);
+        let (a, b) = (watch(b"a"), watch(b"b"));
+        assert!(store.copy(b"a", &store, b"b", false));
         assert!(!a.get());
         assert!(b.get());
-        let (a, c) = (watch("a"), watch("c"));
-        assert!(store.rename("a", "c", false).unwrap());
+        let (a, c) = (watch(b"a"), watch(b"c"));
+        assert!(store.rename(b"a", b"c", false).unwrap());
         assert!(a.get());
         assert!(c.get());
         // Neither touches anything when it moves nothing.
-        let (b, c) = (watch("b"), watch("c"));
-        assert!(!store.rename("b", "c", true).unwrap());
-        assert!(!store.copy("b", &store, "c", false));
-        assert!(!store.rename("b", "b", false).unwrap());
+        let (b, c) = (watch(b"b"), watch(b"c"));
+        assert!(!store.rename(b"b", b"c", true).unwrap());
+        assert!(!store.copy(b"b", &store, b"c", false));
+        assert!(!store.rename(b"b", b"b", false).unwrap());
         assert!(!b.get());
         assert!(!c.get());
     }
@@ -364,11 +364,11 @@ mod tests {
                 &*store
             };
             let move_to_dst = |store: &Store| match how {
-                "rename" => assert!(store.rename("src", "dst", false).unwrap()),
-                _ => assert!(source.copy("src", store, "dst", false)),
+                "rename" => assert!(store.rename(b"src", b"dst", false).unwrap()),
+                _ => assert!(source.copy(b"src", store, b"dst", false)),
             };
-            let pop = pending_pop(&store, &["dst"]).await;
-            source.rpush("src", &["a", "b"]).unwrap();
+            let pop = pending_pop(&store, &[b"dst"]).await;
+            source.rpush(b"src", &["a", "b"]).unwrap();
             move_to_dst(&store);
             store.serve_blocked_lists();
             let mut pop = pop;
@@ -376,16 +376,19 @@ mod tests {
                 panic!("the blocked BLPOP was not served ({how})");
             };
             let popped = popped.unwrap().unwrap();
-            assert_eq!((popped.key.as_str(), &*popped.value), ("dst", &b"a"[..]));
+            assert_eq!(
+                (popped.key.as_bytes(), &*popped.value),
+                (&b"dst"[..], &b"a"[..])
+            );
             assert!(popped.served, "{how}");
-            store.del(&["src", "dst"]);
-            source.del(&["src"]);
+            store.del(&[b"src", b"dst"]);
+            source.del(&[b"src"]);
 
             let fields = vec![(b"f"[..].into(), b"v"[..].into())];
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let read = read_after(&store, "dst", "$", || {
-                        source.add_stream_entry("src", "1-1", fields).unwrap();
+                        source.add_stream_entry(b"src", "1-1", fields).unwrap();
                         move_to_dst(&store);
                     })
                     .await;
@@ -400,18 +403,18 @@ mod tests {
         let store = Store::default();
         let value: Arc<[u8]> = Arc::from(&[b'v'; 30][..]);
         let long_key = "k".repeat(20);
-        store.set(&long_key, Arc::clone(&value), None);
-        store.set("e", Arc::clone(&value), None);
-        assert_eq!(store.object_encoding(&long_key), Some("raw"));
-        assert_eq!(store.object_encoding("e"), Some("embstr"));
-        assert!(store.rename(&long_key, "r", false).unwrap());
-        assert_eq!(store.object_encoding("r"), Some("raw"));
+        store.set(long_key.as_bytes(), Arc::clone(&value), None);
+        store.set(b"e", Arc::clone(&value), None);
+        assert_eq!(store.object_encoding(long_key.as_bytes()), Some("raw"));
+        assert_eq!(store.object_encoding(b"e"), Some("embstr"));
+        assert!(store.rename(long_key.as_bytes(), b"r", false).unwrap());
+        assert_eq!(store.object_encoding(b"r"), Some("raw"));
         // An embstr is checked again against its new name.
-        assert!(store.copy("e", &store, &long_key, false));
-        assert_eq!(store.object_encoding(&long_key), Some("raw"));
+        assert!(store.copy(b"e", &store, long_key.as_bytes(), false));
+        assert_eq!(store.object_encoding(long_key.as_bytes()), Some("raw"));
         // A new value is encoded afresh.
-        store.set("r", value, None);
-        assert_eq!(store.object_encoding("r"), Some("embstr"));
+        store.set(b"r", value, None);
+        assert_eq!(store.object_encoding(b"r"), Some("embstr"));
     }
 
     #[test]
@@ -419,26 +422,26 @@ mod tests {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
         for key in ["live", "gone", "other"] {
-            store.set(key, Arc::from(&b"v"[..]), None);
+            store.set(key.as_bytes(), Arc::from(&b"v"[..]), None);
         }
-        store.entries.borrow_mut().get_mut("gone").unwrap().expiry =
+        store.entries.borrow_mut().get_mut(b"gone").unwrap().expiry =
             Entry::new(Value::List(Arc::default()), past).expiry;
-        store.entries.borrow_mut().get_mut("other").unwrap().expiry =
+        store.entries.borrow_mut().get_mut(b"other").unwrap().expiry =
             Entry::new(Value::List(Arc::default()), past).expiry;
 
         // A replica's client sees none of them, and keeps them.
         store.set_expiry_mode(ExpiryMode::Hide);
-        assert_eq!(store.scan(0, 10, None, None), (0, vec!["live".to_owned()]));
+        assert_eq!(store.scan(0, 10, None, None), (0, vec![Key::from("live")]));
         assert_eq!(store.entries.borrow().len(), 3);
 
         // A leader drops only the expired keys the pattern matched.
         store.set_expiry_mode(ExpiryMode::Drop);
         assert_eq!(store.scan(0, 10, Some(b"g*"), None), (0, vec![]));
         assert_eq!(expired_keys(&store), ["gone"]);
-        assert!(store.entries.borrow().contains_key("other"));
+        assert!(store.entries.borrow().contains_key(&b"other"[..]));
         assert_eq!(
             store.scan(0, 10, None, Some("string")),
-            (0, vec!["live".to_owned()])
+            (0, vec![Key::from("live")])
         );
         assert_eq!(store.scan(0, 10, None, Some("list")), (0, vec![]));
     }

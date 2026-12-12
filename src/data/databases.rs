@@ -395,8 +395,8 @@ mod tests {
     #[test]
     fn rdb_round_trip_keeps_every_database() {
         let dbs = Databases::new(4);
-        dbs.db(0).set("a", b"0".as_slice().into(), None);
-        dbs.db(3).set("b", b"3".as_slice().into(), None);
+        dbs.db(0).set(b"a", b"0".as_slice().into(), None);
+        dbs.db(3).set(b"b", b"3".as_slice().into(), None);
         let rdb = dbs
             .snapshot()
             .in_stream_db(3)
@@ -404,7 +404,7 @@ mod tests {
             .unwrap();
 
         let loaded = Databases::new(4);
-        loaded.db(1).set("gone", b"x".as_slice().into(), None);
+        loaded.db(1).set(b"gone", b"x".as_slice().into(), None);
         assert_eq!(loaded.load_rdb(&rdb).unwrap(), Some(3));
         assert_eq!(loaded.db(0).keys(b"*"), ["a"]);
         assert_eq!(loaded.db(1).db_size(), 0);
@@ -423,9 +423,9 @@ mod tests {
         let dbs = Databases::new(4);
         for db in [0, 3] {
             let db = dbs.db(db);
-            db.set("gone", b"x".as_slice().into(), past);
-            db.set("later", b"x".as_slice().into(), later);
-            db.set("kept", b"x".as_slice().into(), None);
+            db.set(b"gone", b"x".as_slice().into(), past);
+            db.set(b"later", b"x".as_slice().into(), later);
+            db.set(b"kept", b"x".as_slice().into(), None);
         }
         let rdb = dbs.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -461,11 +461,11 @@ mod tests {
     #[test]
     fn rdb_with_a_database_past_the_last_is_refused() {
         let dbs = Databases::new(4);
-        dbs.db(3).set("b", b"3".as_slice().into(), None);
+        dbs.db(3).set(b"b", b"3".as_slice().into(), None);
         let rdb = dbs.snapshot().into_rdb(&AtomicBool::new(false)).unwrap();
 
         let fewer = Databases::new(2);
-        fewer.db(0).set("kept", b"x".as_slice().into(), None);
+        fewer.db(0).set(b"kept", b"x".as_slice().into(), None);
         assert!(fewer.load_rdb(&rdb).is_err());
         assert_eq!(fewer.db(0).keys(b"*"), ["kept"]);
     }
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn a_stream_database_past_the_last_is_ignored() {
         let dbs = Databases::new(4);
-        dbs.db(0).set("a", b"0".as_slice().into(), None);
+        dbs.db(0).set(b"a", b"0".as_slice().into(), None);
         let rdb = dbs
             .snapshot()
             .in_stream_db(3)
@@ -488,11 +488,11 @@ mod tests {
     #[test]
     fn swap_and_flush() {
         let dbs = Databases::new(3);
-        dbs.db(0).set("a", b"0".as_slice().into(), None);
+        dbs.db(0).set(b"a", b"0".as_slice().into(), None);
         dbs.swap(0, 2);
         assert_eq!(dbs.db(0).db_size(), 0);
         assert_eq!(dbs.db(2).keys(b"*"), ["a"]);
-        dbs.db(1).set("b", b"1".as_slice().into(), None);
+        dbs.db(1).set(b"b", b"1".as_slice().into(), None);
         dbs.flush(false);
         assert_eq!(dbs.keyspace(), []);
     }
@@ -502,10 +502,10 @@ mod tests {
         let dbs = Databases::new(3);
         dbs.set_expiry_mode(ExpiryMode::Drop);
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-        dbs.db(2).set("x", b"1".as_slice().into(), Some(past));
-        dbs.db(1).set("y", b"1".as_slice().into(), Some(past));
-        assert_eq!(dbs.db(2).exists(&["x"]), 0);
-        assert_eq!(dbs.db(1).exists(&["y"]), 0);
+        dbs.db(2).set(b"x", b"1".as_slice().into(), Some(past));
+        dbs.db(1).set(b"y", b"1".as_slice().into(), Some(past));
+        assert_eq!(dbs.db(2).exists(&[b"x"]), 0);
+        assert_eq!(dbs.db(1).exists(&[b"y"]), 0);
         let taken = dbs.take_list_effects();
         let order: Vec<usize> = taken.iter().map(|(db, _)| *db).collect();
         assert_eq!(order, [2, 1]);

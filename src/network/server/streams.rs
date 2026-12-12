@@ -11,7 +11,7 @@ use crate::data::{
     idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, Databases, IdmpArg, StreamEntryId,
     StreamReady, StreamValue, Trimmed, XAdded, XReadLimits,
 };
-use crate::network::args::{arg_str, is_option, Args};
+use crate::network::args::{arg_key, arg_str, is_option, Args};
 use crate::network::clients::Client;
 use crate::network::resp::encode_into;
 use crate::types::{Command, RedisError, XReadBlockType};
@@ -55,14 +55,14 @@ impl Server {
     // XLEN key
     fn handle_xlen(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        Ok(Value::Integer(self.store().xlen(args.bulk(0)?)?))
+        Ok(Value::Integer(self.store().xlen(args.key(0)?)?))
     }
 
     // XRANGE key start end [COUNT count]
     // XREVRANGE key end start [COUNT count] (`rev`)
     fn handle_xrange(&self, args: &[Bytes], rev: bool) -> Result<Value> {
         args.min_len(3)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let (start, end) = if rev {
             (args.bulk(2)?, args.bulk(1)?)
         } else {
@@ -166,10 +166,10 @@ impl Server {
         let stream_keys = &stream_args[..mid];
         let start_ids = &stream_args[mid..];
 
-        let streams: Vec<(&str, &str)> = stream_keys
+        let streams: Vec<(&[u8], &str)> = stream_keys
             .iter()
             .zip(start_ids)
-            .map(|(key, id)| Ok((arg_str(key)?, arg_str(id)?)))
+            .map(|(key, id)| Ok((arg_key(key)?, arg_str(id)?)))
             .collect::<Result<_>>()?;
 
         let dbs = Rc::clone(&self.config.dbs);
@@ -197,7 +197,7 @@ impl Server {
                 .iter()
                 .map(|(key, stream)| {
                     Value::Array(vec![
-                        Value::Bulk((*key).to_string()),
+                        Value::BufBulk(key.to_vec()),
                         Value::Array(build_stream_entry_list(stream)),
                     ])
                 })
@@ -235,7 +235,7 @@ trait StreamWrites: StoreCommands {
         // ID, then that fields and values pair up, then `0-0`, and only
         // then the key's type.
         args.min_len(4)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         // Fields and values may be any bytes, as in Redis.
         let args_bytes: Vec<&[u8]> = args.iter().map(|arg| &arg[..]).collect();
         let parsed = AddTrimArgs::parse(&args_bytes, true, obey)?;
@@ -304,7 +304,7 @@ trait StreamWrites: StoreCommands {
     //
     // Whether anything changed, which is all that is propagated.
     fn handle_xcfgset(&self, args: &[Bytes]) -> Result<bool> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let params = args.bulks_from(1).and_then(|params| parse_xcfgset(&params));
         self.store().xcfgset(key, params)
     }
@@ -315,7 +315,7 @@ trait StreamWrites: StoreCommands {
     // The reply, and what to propagate: nothing if nothing was removed.
     fn handle_xtrim(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
         args.min_len(3)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let args_bytes: Vec<&[u8]> = args.iter().map(|arg| &arg[..]).collect();
         let parsed = AddTrimArgs::parse(&args_bytes, false, obey)?;
         let Some(trim) = parsed.trim else {

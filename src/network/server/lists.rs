@@ -11,9 +11,9 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::commands::ListCommand;
-use crate::data::{string2ll, Element};
+use crate::data::{string2ll, Element, Key};
 use crate::long_double::{self, TimeoutError};
-use crate::network::args::{arg_str, integer_arg, Args};
+use crate::network::args::{arg_key, arg_str, integer_arg, Args};
 use crate::types::RedisError;
 
 use super::{lpop_frame, unless_closed, Call, Response, Server, StoreCommands, Waiter};
@@ -36,9 +36,11 @@ impl Server {
                     .filter(|_| !served)
                     .map(|(key, _)| Cow::Owned(lpop_frame(key)));
                 match popped {
-                    Some((key, value)) => {
-                        Value::Array(vec![Value::Bulk(key), Value::BufBulk(value.to_vec())]).into()
-                    }
+                    Some((key, value)) => Value::Array(vec![
+                        Value::BufBulk(key.into()),
+                        Value::BufBulk(value.to_vec()),
+                    ])
+                    .into(),
                     None => Value::NullArray.into(),
                 }
             }
@@ -67,7 +69,7 @@ impl Server {
 
     // LLEN key
     fn handle_llen(&self, args: &[Bytes]) -> Result<Value> {
-        Ok(Value::Integer(self.store().llen(args.bulk(0)?)?))
+        Ok(Value::Integer(self.store().llen(args.key(0)?)?))
     }
 
     // LRANGE key start stop
@@ -76,7 +78,7 @@ impl Server {
         // Parsed before the key is looked up, as in Redis.
         let start = integer_arg(&args[1])?;
         let end = integer_arg(&args[2])?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
 
         let values = self.store().lrange(key, start, end)?;
         Ok(Value::Array(
@@ -90,7 +92,7 @@ impl Server {
     // BLPOP key [key ...] timeout
     /// The element popped, if any, and whether it was served while blocked,
     /// its pop then being sent by the client whose write served it.
-    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<(Option<(String, Element)>, bool)> {
+    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<(Option<(Key, Element)>, bool)> {
         // Inside EXEC, as in Redis, it does not wait.
         if self.in_exec {
             return Ok((self.blpop_now(args)?, false));
@@ -152,7 +154,7 @@ trait ListWrites: StoreCommands {
     // RPUSH key element [element ...]
     fn handle_rpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         // An element may be any bytes, as in Redis.
         let count = self.store().rpush(key, &args[1..])?;
         Ok(Value::Integer(count))
@@ -160,7 +162,7 @@ trait ListWrites: StoreCommands {
 
     // LPOP key [count]
     fn handle_lpop(&self, args: &[Bytes]) -> Result<Value> {
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let count = match args.get(1) {
             Some(arg) => Some(
                 std::str::from_utf8(arg)
@@ -194,23 +196,23 @@ trait ListWrites: StoreCommands {
     // LPUSH key element [element ...]
     fn handle_lpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         let count = self.store().lpush(key, &args[1..])?;
         Ok(Value::Integer(count))
     }
 
     // BLPOP key [key ...] timeout
     /// `BLPOP` without waiting: pop from the first non-empty list, if any.
-    fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, Element)>> {
+    fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(Key, Element)>> {
         let (keys, _) = blpop_args(args)?;
         self.pop_first(keys)
     }
 
     /// Pop from the first of `keys` that holds a non-empty list, if any.
-    fn pop_first(&self, keys: Vec<&str>) -> Result<Option<(String, Element)>> {
+    fn pop_first(&self, keys: Vec<&[u8]>) -> Result<Option<(Key, Element)>> {
         for key in keys {
             if let Some(value) = self.store().lpop(key, 1)?.pop() {
-                return Ok(Some((key.to_owned(), value)));
+                return Ok(Some((Key::from(key), value)));
             }
         }
         Ok(None)
@@ -220,7 +222,7 @@ trait ListWrites: StoreCommands {
 impl<T: StoreCommands + ?Sized> ListWrites for T {}
 
 /// The keys and timeout, in seconds, of `BLPOP key [key ...] timeout`.
-fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
+fn blpop_args(args: &[Bytes]) -> Result<(Vec<&[u8]>, f64)> {
     args.min_len(2)?;
     // Read as Redis' `getTimeoutFromObjectOrReply` reads it, in `long
     // double`, its checks in the same order.
@@ -241,7 +243,7 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
     }
     let keys = args[..args.len() - 1]
         .iter()
-        .map(arg_str)
+        .map(arg_key)
         .collect::<Result<_>>()?;
     #[allow(clippy::cast_precision_loss, reason = "a wait, not a count")]
     Ok((keys, ms as f64 / 1000.0))
@@ -268,13 +270,13 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
                 Some(arg) => usize::try_from(arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX),
                 None => 1,
             };
-            store.store().lpop(args.bulk(0)?, count)?;
+            store.store().lpop(args.key(0)?, count)?;
         }
         ListCommand::BLPop => {
             // Older files and leaders sent BLPOP itself. Replaying must
             // not block, and must not reject a timeout they accepted.
             args.min_len(2)?;
-            let keys = args[..args.len() - 1].iter().map(arg_str);
+            let keys = args[..args.len() - 1].iter().map(arg_key);
             store.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
         }
         _ => return Ok(false),

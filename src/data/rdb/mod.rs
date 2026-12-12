@@ -23,13 +23,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64, read_utf8};
+use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64};
 use self::packed::{listpack, ziplist, Element};
 use super::idmp::{self, Idmp};
 use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{StreamEntryId, StreamFields, StreamRecord};
-use super::{Entry, Value};
+use super::{Entry, Key, Value};
 use crate::types::RedisError;
 
 const MAGIC: &[u8] = b"REDIS";
@@ -89,11 +89,11 @@ const STREAM_ITEM_SAMEFIELDS: i64 = 1 << 1;
 const REPL_STREAM_DB: &[u8] = b"repl-stream-db";
 
 /// The keys of each database that holds any, by index.
-pub(super) type Databases = BTreeMap<usize, HashMap<String, Entry>>;
+pub(super) type Databases = BTreeMap<usize, HashMap<Key, Entry>>;
 
 /// Read an RDB snapshot and return the keys of database 0, unstamped.
 #[cfg(test)]
-pub(super) fn load<R: Read>(r: R) -> Result<HashMap<String, Entry>> {
+pub(super) fn load<R: Read>(r: R) -> Result<HashMap<Key, Entry>> {
     Ok(load_dbs(r, |_, _, _| {})?.0.remove(&0).unwrap_or_default())
 }
 
@@ -170,7 +170,7 @@ pub(super) fn load_dbs<R: Read>(
             }
             HASH_TEMPLATE => bail!("RDB holds hashes, which redis-rs does not support"),
             value_type => {
-                let key = read_utf8(&mut r)?;
+                let key = Key::from(read_bytes(&mut r)?);
                 let value = read_value(&mut r, value_type)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = expiry.take();
@@ -563,11 +563,11 @@ mod tests {
         ]
         .concat();
         let entries = load(&rdb[..]).unwrap();
-        let expiry = |key: &str| entries[key].expiry.map(std::num::NonZeroU64::get);
-        assert_eq!(expiry("a"), Some(1));
-        assert_eq!(expiry("b"), None);
-        assert_eq!(expiry("c"), Some(1));
-        assert_eq!(expiry("d"), Some(i64::MAX.unsigned_abs()));
+        let expiry = |key: &[u8]| entries[key].expiry.map(std::num::NonZeroU64::get);
+        assert_eq!(expiry(b"a"), Some(1));
+        assert_eq!(expiry(b"b"), None);
+        assert_eq!(expiry(b"c"), Some(1));
+        assert_eq!(expiry(b"d"), Some(i64::MAX.unsigned_abs()));
         // `a` and `c` count as expired, so reads skip them.
         let store = crate::Store::default();
         store.load_rdb(&rdb).unwrap();
@@ -582,25 +582,25 @@ mod tests {
         "/tests/fixtures/redis-8.12-all-types.rdb"
     ));
 
-    fn list(entries: &HashMap<String, Entry>, key: &str) -> Vec<String> {
+    fn list(entries: &HashMap<Key, Entry>, key: &[u8]) -> Vec<String> {
         let Value::List(list) = &entries[key].value else {
-            panic!("{key} is not a list");
+            panic!("{} is not a list", key.escape_ascii());
         };
         list.iter()
             .map(|element| String::from_utf8(element.to_vec()).unwrap())
             .collect()
     }
 
-    fn sorted_set<'a>(entries: &'a HashMap<String, Entry>, key: &str) -> &'a SortedSetRecord {
+    fn sorted_set<'a>(entries: &'a HashMap<Key, Entry>, key: &[u8]) -> &'a SortedSetRecord {
         let Value::SortedSet(set) = &entries[key].value else {
-            panic!("{key} is not a sorted set");
+            panic!("{} is not a sorted set", key.escape_ascii());
         };
         set
     }
 
-    fn stream<'a>(entries: &'a HashMap<String, Entry>, key: &str) -> &'a StreamRecord {
+    fn stream<'a>(entries: &'a HashMap<Key, Entry>, key: &[u8]) -> &'a StreamRecord {
         let Value::Stream(stream) = &entries[key].value else {
-            panic!("{key} is not a stream");
+            panic!("{} is not a stream", key.escape_ascii());
         };
         stream
     }
@@ -609,43 +609,44 @@ mod tests {
     fn loads_every_supported_type_from_redis() {
         let entries = load(ALL_TYPES).unwrap();
         // Database 1's key is not loaded.
-        let mut keys: Vec<_> = entries.keys().map(String::as_str).collect();
+        let mut keys: Vec<_> = entries.keys().map(Key::as_bytes).collect();
         keys.sort_unstable();
         let expected = [
             "big", "bin", "int", "long", "plain", "s1", "s2", "s3", "small", "str", "ttlkey",
             "zbig", "zsmall",
-        ];
+        ]
+        .map(str::as_bytes);
         assert_eq!(keys, expected);
 
-        let string = |key: &str| match &entries[key].value {
+        let string = |key: &[u8]| match &entries[key].value {
             Value::String(s) => s.clone(),
-            _ => panic!("{key} is not a string"),
+            _ => panic!("{} is not a string", key.escape_ascii()),
         };
-        assert_eq!(&*string("str"), b"hello");
-        assert_eq!(&*string("int"), b"-42");
-        assert_eq!(&*string("big"), "abc".repeat(300).as_bytes()); // LZF
-        assert_eq!(&*string("bin"), "café".as_bytes());
-        assert!(entries["ttlkey"].expiry.is_some());
-        assert!(entries["str"].expiry.is_none());
+        assert_eq!(&*string(b"str"), b"hello");
+        assert_eq!(&*string(b"int"), b"-42");
+        assert_eq!(&*string(b"big"), "abc".repeat(300).as_bytes()); // LZF
+        assert_eq!(&*string(b"bin"), "café".as_bytes());
+        assert!(entries[&b"ttlkey"[..]].expiry.is_some());
+        assert!(entries[&b"str"[..]].expiry.is_none());
 
-        assert_eq!(list(&entries, "small"), ["a", "1", "-5", "b"]);
-        let long = list(&entries, "long"); // Many nodes, some LZF-compressed.
+        assert_eq!(list(&entries, b"small"), ["a", "1", "-5", "b"]);
+        let long = list(&entries, b"long"); // Many nodes, some LZF-compressed.
         assert_eq!(long.len(), 40);
         assert_eq!(long[39], format!("item-40-{}", "x".repeat(40)));
-        let plain = list(&entries, "plain"); // A plain (unpacked) node.
+        let plain = list(&entries, b"plain"); // A plain (unpacked) node.
         assert_eq!(plain, ["short", &"p".repeat(500), "tail"]);
 
-        let zsmall = sorted_set(&entries, "zsmall"); // Listpack.
+        let zsmall = sorted_set(&entries, b"zsmall"); // Listpack.
         assert_eq!(zsmall.range(0, -1), ["c", "a", "b"]);
         assert_eq!(zsmall.score(b"a"), Some(1.5));
-        let zbig = sorted_set(&entries, "zbig"); // Skiplist, binary scores.
+        let zbig = sorted_set(&entries, b"zbig"); // Skiplist, binary scores.
         assert_eq!(zbig.len(), 203);
         assert_eq!(zbig.score(b"top"), Some(f64::INFINITY));
         assert_eq!(zbig.score(b"bottom"), Some(f64::NEG_INFINITY));
         assert_eq!(zbig.score(b"frac"), Some(0.125));
 
         // Several nodes, a deleted entry, and entries with their own fields.
-        let s2 = stream(&entries, "s2");
+        let s2 = stream(&entries, b"s2");
         let all = s2.xrange(StreamEntryId::default(), StreamEntryId::MAX, false);
         let ids: Vec<_> = all.iter().map(|(id, _)| id.to_string()).collect();
         assert_eq!(ids.len(), 10);
@@ -662,7 +663,7 @@ mod tests {
         assert_eq!(*first, owned(&[("name", "n1"), ("count", "1")]));
 
         // Every entry deleted: the last ID still holds, so new IDs grow.
-        let s3 = stream(&entries, "s3");
+        let s3 = stream(&entries, b"s3");
         assert!(s3
             .xrange(StreamEntryId::default(), StreamEntryId::MAX, false)
             .is_empty());
@@ -676,8 +677,8 @@ mod tests {
     ));
 
     /// What the IDMP fixture holds, however it was loaded.
-    fn check_idmp_fixture(entries: &HashMap<String, Entry>) {
-        let s = stream(entries, "s");
+    fn check_idmp_fixture(entries: &HashMap<Key, Entry>) {
+        let s = stream(entries, b"s");
         assert_eq!(s.len(), 6);
         let idmp = s.idmp().expect("s has IDMP state");
         assert_eq!((idmp.duration(), idmp.max_size()), (1, 50));
@@ -695,7 +696,7 @@ mod tests {
         assert_eq!(idmp.find(b"p2", &iid), Some(future(3)));
         assert_eq!(idmp.producers().len(), 3);
 
-        let t = stream(entries, "t");
+        let t = stream(entries, b"t");
         let idmp = t.idmp().expect("t has IDMP config");
         assert_eq!((idmp.duration(), idmp.max_size()), (100, 7));
         assert_eq!(idmp.producers().len(), 0);
@@ -707,7 +708,7 @@ mod tests {
         check_idmp_fixture(&entries);
         // A stream that never used IDMP holds no state.
         let all = load(ALL_TYPES).unwrap();
-        assert!(stream(&all, "s1").idmp().is_none());
+        assert!(stream(&all, b"s1").idmp().is_none());
     }
 
     #[test]
@@ -726,7 +727,7 @@ mod tests {
     fn idempotent_producers_round_trip() {
         let entries = load(IDMP).unwrap();
         let mut rdb = Vec::new();
-        save(&mut rdb, entries.iter().map(|(k, e)| (k.as_str(), e)), None).unwrap();
+        save(&mut rdb, entries.iter(), None).unwrap();
         check_idmp_fixture(&load(&rdb[..]).unwrap());
     }
 
