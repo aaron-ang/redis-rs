@@ -215,6 +215,11 @@ impl Latency {
         }
     }
 
+    /// Drop every command's histogram, as `CONFIG RESETSTAT` does.
+    pub fn reset_histograms(&self) {
+        self.histograms.borrow_mut().clear();
+    }
+
     /// Add a call of the command named `name` to its histogram, if
     /// `latency-tracking` is on.
     pub fn record_call(&self, name: &'static str, duration: Duration) {

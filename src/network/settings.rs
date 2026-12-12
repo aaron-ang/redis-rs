@@ -32,18 +32,35 @@ enum Checked {
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
-//     [parameter value ...] | CONFIG HELP
+//     [parameter value ...] | CONFIG RESETSTAT | CONFIG HELP
 pub(super) fn handle_config(config: &Config, args: &[Bytes], in_exec: bool) -> Result<Value> {
     let subcommand = args.bulk(0)?;
     match subcommand.to_ascii_lowercase().as_str() {
         "get" => Ok(config_get(config, &args[1..])),
         "set" => config_set(config, &args[1..], in_exec),
+        "resetstat" => {
+            reset_stats(config);
+            Ok(Value::String("OK".into()))
+        }
         "help" => Ok(help()),
         _ => bail!(
             "ERR Unsupported CONFIG subcommand: {}",
             quotable(subcommand.as_bytes()).to_ascii_uppercase()
         ),
     }
+}
+
+/// As Redis' `configResetStatCommand`: count the statistics `INFO` shows,
+/// and the commands' latency histograms, from zero again. The latency
+/// monitor and the slow log keep theirs, as do the ACL's.
+fn reset_stats(config: &Config) {
+    config.clients.reset_stats();
+    super::active_expire::reset_stats(config);
+    config.maxmemory.reset_stats();
+    config.replication.reset_rdb_saves();
+    config.aof_rewrites.reset_stats();
+    config.commandstats.reset();
+    config.latency.reset_histograms();
 }
 
 /// As Redis' `configGetCommand`: a name without glob characters is looked

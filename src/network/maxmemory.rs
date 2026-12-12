@@ -160,6 +160,16 @@ impl Maxmemory {
         self.evicted_keys.get()
     }
 
+    /// Count evictions, and the time over the limit, from zero again, as
+    /// `CONFIG RESETSTAT` does: a time over it still goes on from now.
+    pub fn reset_stats(&self) {
+        self.evicted_keys.set(0);
+        self.exceeded_total.set(Duration::ZERO);
+        if self.exceeded_since.get().is_some() {
+            self.exceeded_since.set(Some(Instant::now()));
+        }
+    }
+
     /// `total_eviction_exceeded_time` and `current_eviction_exceeded_time`,
     /// in milliseconds, as `INFO stats` shows them.
     #[must_use]

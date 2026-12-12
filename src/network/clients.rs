@@ -875,6 +875,8 @@ pub struct Clients {
     /// The IDs given to a replica's links to its leader, which are not
     /// connections it accepted.
     link_ids: Cell<u64>,
+    /// The connections counted before the last `CONFIG RESETSTAT`.
+    connections_reset: Cell<u64>,
     /// The commands run, counted as each client's `tot-cmds` is, by every
     /// client, gone or not.
     commands: Rc<Cell<u64>>,
@@ -1210,7 +1212,18 @@ impl Clients {
     /// `total_connections_received`.
     #[must_use]
     pub fn connections(&self) -> u64 {
-        self.last_id.get() - self.link_ids.get()
+        self.last_id.get() - self.link_ids.get() - self.connections_reset.get()
+    }
+
+    /// Count connections, refused connections, commands and evictions
+    /// from zero again, as `CONFIG RESETSTAT` does with Redis'
+    /// `resetServerStats`.
+    pub fn reset_stats(&self) {
+        self.connections_reset
+            .set(self.last_id.get() - self.link_ids.get());
+        self.commands.set(0);
+        self.evicted.set(0);
+        self.rejected.set(0);
     }
 
     /// The commands all clients have run, as Redis'

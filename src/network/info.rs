@@ -30,11 +30,12 @@ pub(super) enum Section {
     Stats,
     Replication,
     Cpu,
+    Commandstats,
     Keyspace,
 }
 
 impl Section {
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 9] = [
         Section::Server,
         Section::Clients,
         Section::Memory,
@@ -42,6 +43,7 @@ impl Section {
         Section::Stats,
         Section::Replication,
         Section::Cpu,
+        Section::Commandstats,
         Section::Keyspace,
     ];
 
@@ -55,6 +57,7 @@ impl Section {
             Section::Stats => "stats",
             Section::Replication => "replication",
             Section::Cpu => "cpu",
+            Section::Commandstats => "commandstats",
             Section::Keyspace => "keyspace",
         }
     }
@@ -69,6 +72,7 @@ impl Section {
             Section::Stats => "Stats",
             Section::Replication => "Replication",
             Section::Cpu => "CPU",
+            Section::Commandstats => "Commandstats",
             Section::Keyspace => "Keyspace",
         }
     }
@@ -85,18 +89,22 @@ pub(super) struct Sections(u16);
 impl Sections {
     /// The sections named in `args`, as Redis' `genInfoSectionDict` reads
     /// them: without regard to case, each once however often named, and
-    /// none for a name it does not know. `all`, `everything` and
-    /// `default`, as no arguments, give every section this server has,
-    /// all of which are among Redis' default ones.
+    /// none for a name it does not know. `all` and `everything` give every
+    /// section this server has; `default`, as no arguments, all but
+    /// `commandstats`, which Redis leaves out of its default ones.
     pub(super) fn parse(args: &[Bytes]) -> Self {
         if args.is_empty() {
-            return Self::every();
+            return Self::default_ones();
         }
         let mut sections = Sections(0);
         for arg in args {
             let is = |name: &str| arg.eq_ignore_ascii_case(name.as_bytes());
-            if is("all") || is("everything") || is("default") {
+            if is("all") || is("everything") {
                 return Self::every();
+            }
+            if is("default") {
+                sections.0 |= Self::default_ones().0;
+                continue;
             }
             if let Some(section) = Section::ALL.into_iter().find(|s| is(s.name())) {
                 sections.0 |= section.bit();
@@ -107,6 +115,10 @@ impl Sections {
 
     fn every() -> Self {
         Sections(Section::ALL.iter().fold(0, |bits, s| bits | s.bit()))
+    }
+
+    fn default_ones() -> Self {
+        Sections(Self::every().0 & !Section::Commandstats.bit())
     }
 
     pub(super) fn contains(self, section: Section) -> bool {
@@ -167,6 +179,7 @@ pub(super) fn write_section(config: &Config, section: Section, info: &mut Info) 
         Section::Stats => stats(config, info),
         Section::Replication => replication(config, info),
         Section::Cpu => cpu(info),
+        Section::Commandstats => config.commandstats.info(info),
         Section::Keyspace => keyspace(config, info),
     }
 }
@@ -292,6 +305,10 @@ fn stats(config: &Config, info: &mut Info) {
     info.field("tracking_total_keys", tracker.total_keys());
     info.field("tracking_total_items", tracker.total_items());
     info.field("tracking_total_prefixes", tracker.total_prefixes());
+    info.field(
+        "unexpected_error_replies",
+        config.commandstats.unexpected_errors(),
+    );
     for (name, count) in config.acl.info_fields() {
         info.field(name, count);
     }
@@ -462,8 +479,14 @@ mod tests {
 
     #[test]
     fn parses_sections_as_redis_does() {
-        assert_eq!(parse(&[]), Section::ALL);
-        for every in ["all", "EVERYTHING", "Default"] {
+        let defaults: Vec<Section> = Section::ALL
+            .into_iter()
+            .filter(|&s| s != Section::Commandstats)
+            .collect();
+        assert_eq!(parse(&[]), defaults);
+        assert_eq!(parse(&["Default"]), defaults);
+        assert_eq!(parse(&["commandstats", "default"]), Section::ALL);
+        for every in ["all", "EVERYTHING"] {
             assert_eq!(parse(&[every]), Section::ALL);
             assert_eq!(parse(&["cpu", every]), Section::ALL);
         }

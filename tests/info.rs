@@ -6,7 +6,7 @@ mod common;
 use common::{bulk, int, ok, Client, Value};
 
 /// The sections this server gives, in the order Redis gives them.
-const ALL: [&str; 8] = [
+const ALL: [&str; 9] = [
     "Server",
     "Clients",
     "Memory",
@@ -14,6 +14,7 @@ const ALL: [&str; 8] = [
     "Stats",
     "Replication",
     "CPU",
+    "Commandstats",
     "Keyspace",
 ];
 
@@ -52,13 +53,18 @@ async fn sections_come_in_redis_order_with_headers() {
     let mut client = Client::connect(port).await;
     for args in [&[][..], &["default"], &["all"], &["everything"], &["ALL"]] {
         let reply = info(&mut client, args).await;
-        assert_eq!(titles(&reply), ALL, "INFO {args:?}");
+        // `commandstats` is not among Redis' default sections.
+        let expected: Vec<&str> = ALL
+            .into_iter()
+            .filter(|&title| title != "Commandstats" || !matches!(args, [] | ["default"]))
+            .collect();
+        assert_eq!(titles(&reply), expected, "INFO {args:?}");
         // As Redis lays it out: each section a header and its fields, a
         // blank line between sections, and a line end after the last.
         assert!(reply.starts_with("# Server\r\nredis_version:8.12.0\r\n"));
         assert!(reply.ends_with("\r\n"), "{reply:?}");
         assert!(!reply.ends_with("\r\n\r\n"), "{reply:?}");
-        for title in &ALL[1..] {
+        for title in &expected[1..] {
             assert!(
                 reply.contains(&format!("\r\n\r\n# {title}\r\n")),
                 "{title} in {reply:?}"
