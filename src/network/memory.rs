@@ -156,7 +156,7 @@ fn usage(store: &Store, args: &[Bytes]) -> Result<Value> {
         samples = usize::try_from(integer_arg(count)?).map_err(|_| RedisError::SyntaxError)?;
     }
     Ok(store
-        .memory_usage(arg_key(&args[0])?, samples)
+        .memory_usage(arg_key(&args[0]), samples)
         .map_or(Value::Null, int))
 }
 

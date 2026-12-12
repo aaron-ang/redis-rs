@@ -1,8 +1,8 @@
 //! Keys may be any bytes, as in Redis, and keep them through RDB files,
-//! the AOF and replication. The keys here come from an RDB file Redis 8.12
-//! saved, as tests/fixtures/make-binary-keys-rdb.sh writes it, and from
-//! `DEBUG POPULATE`. The replies and digests are the bytes Redis 8.12 sent
-//! for the same commands.
+//! the AOF and replication. The keys here come from commands, from an RDB
+//! file Redis 8.12 saved, as tests/fixtures/make-binary-keys-rdb.sh writes
+//! it, and from `DEBUG POPULATE`. The replies and digests are the bytes
+//! Redis 8.12 sent for the same commands.
 
 mod common;
 
@@ -342,4 +342,357 @@ async fn evicted_keys_of_any_bytes_leave_replicas_and_the_aof() {
         ],
     )
     .await;
+}
+
+/// Commands of each type, each run on an empty keyspace, with keys that
+/// are not UTF-8, and what Redis 8.12 replied to each.
+#[allow(clippy::type_complexity)]
+const COMMANDS: &[(&str, &[(&[&[u8]], &[u8])])] = &[
+    (
+        "strings",
+        &[
+            (&[b"SET", b"\xff\x00k", b"v"], b"+OK\r\n"),
+            (&[b"GET", b"\xff\x00k"], b"$1\r\nv\r\n"),
+            (&[b"EXISTS", b"\xff\x00k", b"\xfe\x80"], b":1\r\n"),
+            (&[b"TYPE", b"\xff\x00k"], b"+string\r\n"),
+            (&[b"STRLEN", b"\xff\x00k"], b":1\r\n"),
+            (&[b"APPEND", b"\xff\x00k", b"w"], b":2\r\n"),
+            (&[b"GETRANGE", b"\xff\x00k", b"0", b"-1"], b"$2\r\nvw\r\n"),
+            (&[b"SUBSTR", b"\xff\x00k", b"0", b"0"], b"$1\r\nv\r\n"),
+            (&[b"SETRANGE", b"\xff\x00k", b"1", b"\xff"], b":2\r\n"),
+            (&[b"GET", b"\xff\x00k"], b"$2\r\nv\xff\r\n"),
+            (&[b"GETSET", b"\xff\x00k", b"1"], b"$2\r\nv\xff\r\n"),
+            (&[b"INCR", b"\xff\x00k"], b":2\r\n"),
+            (&[b"INCRBY", b"\xff\x00k", b"2"], b":4\r\n"),
+            (&[b"DECR", b"\xff\x00k"], b":3\r\n"),
+            (&[b"DECRBY", b"\xff\x00k", b"2"], b":1\r\n"),
+            (&[b"INCRBYFLOAT", b"\xff\x00k", b"1.5"], b"$3\r\n2.5\r\n"),
+            (&[b"GETDEL", b"\xff\x00k"], b"$3\r\n2.5\r\n"),
+            (&[b"SETNX", b"\xfe\x80", b"x"], b":1\r\n"),
+            (&[b"SETEX", b"\xff\x00k", b"100", b"y"], b"+OK\r\n"),
+            (&[b"PSETEX", b"\xc3", b"100000", b"z"], b"+OK\r\n"),
+            (&[b"MSET", b"\xff\x00k", b"1", b"\xfe\x80", b"2"], b"+OK\r\n"),
+            (&[b"MGET", b"\xff\x00k", b"\xfe\x80", b"\xc3"], b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\nz\r\n"),
+            (&[b"MSETNX", b"\xff\x00k", b"3", b"\xfd", b"4"], b":0\r\n"),
+            (&[b"MSETEX", b"2", b"\xff\x00k", b"5", b"\xfe\x80", b"6", b"KEEPTTL"], b":1\r\n"),
+            (&[b"GETEX", b"\xff\x00k", b"PERSIST"], b"$1\r\n5\r\n"),
+            (&[b"TTL", b"\xff\x00k"], b":-1\r\n"),
+            (&[b"LCS", b"\xff\x00k", b"\xfe\x80"], b"$0\r\n\r\n"),
+            (&[b"DELEX", b"\xff\x00k"], b":1\r\n"),
+            (&[b"DIGEST", b"\xfe\x80"], b"$16\r\nb564a48862bc4a0d\r\n"),
+            (&[b"INCREX", b"\xfb", b"BYINT", b"1"], b"*2\r\n:1\r\n:1\r\n"),
+            (&[b"INCREX", b"\xfb", b"BYFLOAT", b"1.5"], b"*2\r\n$3\r\n2.5\r\n$3\r\n1.5\r\n"),
+            (&[b"DEL", b"\xff\x00k", b"\xfe\x80", b"\xc3"], b":2\r\n"),
+            (&[b"SET", b"\xff\x00k", b"v", b"GET"], b"$-1\r\n"),
+            (&[b"SET", b"\xff\x00k", b"w", b"NX"], b"$-1\r\n"),
+            (&[b"UNLINK", b"\xff\x00k"], b":1\r\n"),
+            (&[b"TOUCH", b"\xff\x00k", b"\xfe\x80"], b":0\r\n"),
+        ],
+    ),
+    (
+        "expiry",
+        &[
+            (&[b"SET", b"\xff\x00k", b"v"], b"+OK\r\n"),
+            (&[b"EXPIREAT", b"\xff\x00k", b"4102444800"], b":1\r\n"),
+            (&[b"EXPIRETIME", b"\xff\x00k"], b":4102444800\r\n"),
+            (&[b"PERSIST", b"\xff\x00k"], b":1\r\n"),
+            (&[b"TTL", b"\xff\x00k"], b":-1\r\n"),
+            (&[b"PEXPIREAT", b"\xff\x00k", b"4102444800000"], b":1\r\n"),
+            (&[b"PEXPIRETIME", b"\xff\x00k"], b":4102444800000\r\n"),
+            (&[b"PTTL", b"\xfe\x80"], b":-2\r\n"),
+            (&[b"EXPIRE", b"\xff\x00k", b"-1"], b":1\r\n"),
+            (&[b"EXISTS", b"\xff\x00k"], b":0\r\n"),
+        ],
+    ),
+    (
+        "keyspace",
+        &[
+            (&[b"SET", b"\xff\x00k", b"v"], b"+OK\r\n"),
+            (&[b"RENAME", b"\xff\x00k", b"\xfe\x80"], b"+OK\r\n"),
+            (&[b"GET", b"\xfe\x80"], b"$1\r\nv\r\n"),
+            (&[b"RENAMENX", b"\xfe\x80", b"\xff\x00k"], b":1\r\n"),
+            (&[b"COPY", b"\xff\x00k", b"\xfe\x80"], b":1\r\n"),
+            (&[b"COPY", b"\xff\x00k", b"\xc3", b"DB", b"1"], b":1\r\n"),
+            (&[b"MOVE", b"\xff\x00k", b"2"], b":1\r\n"),
+            (&[b"SELECT", b"2"], b"+OK\r\n"),
+            (&[b"KEYS", b"*"], b"*1\r\n$3\r\n\xff\x00k\r\n"),
+            (&[b"RANDOMKEY"], b"$3\r\n\xff\x00k\r\n"),
+            (&[b"SELECT", b"1"], b"+OK\r\n"),
+            (&[b"SCAN", b"0"], b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\n\xc3\r\n"),
+            (&[b"SELECT", b"0"], b"+OK\r\n"),
+            (&[b"DBSIZE"], b":1\r\n"),
+            (&[b"OBJECT", b"ENCODING", b"\xfe\x80"], b"$6\r\nembstr\r\n"),
+            (&[b"OBJECT", b"REFCOUNT", b"\xfe\x80"], b":1\r\n"),
+            (&[b"OBJECT", b"ENCODING", b"\xff\x00k"], b"$-1\r\n"),
+            (&[b"RENAME", b"\xff\x00k", b"\xfe\x80"], b"-ERR no such key\r\n"),
+            (&[b"MEMORY", b"USAGE", b"\xff\x00k"], b"$-1\r\n"),
+        ],
+    ),
+    (
+        "lists",
+        &[
+            (&[b"RPUSH", b"\xff\x00k", b"a", b"b"], b":2\r\n"),
+            (&[b"LPUSH", b"\xff\x00k", b"z"], b":3\r\n"),
+            (&[b"LRANGE", b"\xff\x00k", b"0", b"-1"], b"*3\r\n$1\r\nz\r\n$1\r\na\r\n$1\r\nb\r\n"),
+            (&[b"LLEN", b"\xff\x00k"], b":3\r\n"),
+            (&[b"LPOP", b"\xff\x00k"], b"$1\r\nz\r\n"),
+            (&[b"BLPOP", b"\xfe\x80", b"\xff\x00k", b"0"], b"*2\r\n$3\r\n\xff\x00k\r\n$1\r\na\r\n"),
+            (&[b"SORT", b"\xff\x00k", b"ALPHA", b"STORE", b"\xfe\x80"], b":1\r\n"),
+            (&[b"LRANGE", b"\xfe\x80", b"0", b"-1"], b"*1\r\n$1\r\nb\r\n"),
+            (&[b"SORT_RO", b"\xfe\x80", b"ALPHA"], b"*1\r\n$1\r\nb\r\n"),
+            (&[b"TYPE", b"\xff\x00k"], b"+list\r\n"),
+            (&[b"SET", b"\xfa1", b"9"], b"+OK\r\n"),
+            (&[b"SORT", b"\xfe\x80", b"BY", b"\xfa*", b"GET", b"\xfa*", b"GET", b"#"], b"*2\r\n$-1\r\n$1\r\nb\r\n"),
+        ],
+    ),
+    (
+        "sorted_sets",
+        &[
+            (&[b"ZADD", b"\xff\x00k", b"1", b"m", b"2", b"n"], b":2\r\n"),
+            (&[b"ZCARD", b"\xff\x00k"], b":2\r\n"),
+            (&[b"ZSCORE", b"\xff\x00k", b"m"], b"$1\r\n1\r\n"),
+            (&[b"ZRANK", b"\xff\x00k", b"n"], b":1\r\n"),
+            (&[b"ZRANGE", b"\xff\x00k", b"0", b"-1", b"WITHSCORES"], b"*4\r\n$1\r\nm\r\n$1\r\n1\r\n$1\r\nn\r\n$1\r\n2\r\n"),
+            (&[b"ZREM", b"\xff\x00k", b"m"], b":1\r\n"),
+            (&[b"TYPE", b"\xff\x00k"], b"+zset\r\n"),
+            (&[b"GEOADD", b"\xfe\x80", b"13.361389", b"38.115556", b"p", b"15.087269", b"37.502669", b"q"], b":2\r\n"),
+            (&[b"GEODIST", b"\xfe\x80", b"p", b"q"], b"$11\r\n166274.1516\r\n"),
+            (&[b"GEOSEARCH", b"\xfe\x80", b"FROMMEMBER", b"p", b"BYRADIUS", b"200", b"km", b"ASC"], b"*2\r\n$1\r\np\r\n$1\r\nq\r\n"),
+            (&[b"GEOSEARCHSTORE", b"\xc3", b"\xfe\x80", b"FROMMEMBER", b"p", b"BYRADIUS", b"200", b"km"], b":2\r\n"),
+            (&[b"ZRANGE", b"\xc3", b"0", b"-1"], b"*2\r\n$1\r\np\r\n$1\r\nq\r\n"),
+        ],
+    ),
+    (
+        "streams",
+        &[
+            (&[b"XADD", b"\xff\x00k", b"1-1", b"f", b"v"], b"$3\r\n1-1\r\n"),
+            (&[b"XLEN", b"\xff\x00k"], b":1\r\n"),
+            (&[b"XRANGE", b"\xff\x00k", b"-", b"+"], b"*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n"),
+            (&[b"XREVRANGE", b"\xff\x00k", b"+", b"-"], b"*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n"),
+            (&[b"XREAD", b"STREAMS", b"\xff\x00k", b"\xfe\x80", b"0", b"0"], b"*1\r\n*2\r\n$3\r\n\xff\x00k\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n"),
+            (&[b"XTRIM", b"\xff\x00k", b"MAXLEN", b"1"], b":0\r\n"),
+            (&[b"XCFGSET", b"\xff\x00k", b"IDMP-DURATION", b"100"], b"+OK\r\n"),
+            (&[b"TYPE", b"\xff\x00k"], b"+stream\r\n"),
+            (&[b"XREAD", b"BLOCK", b"10", b"STREAMS", b"\xfe\x80", b"$"], b"*-1\r\n"),
+        ],
+    ),
+    (
+        "dump",
+        &[
+            (&[b"SET", b"\xff\x00k", b"v"], b"+OK\r\n"),
+            (&[b"DUMP", b"\xff\x00k"], b"$13\r\n\x00\x01v\x11\x00\x06\xb2\xd9&\xf53\xc8r\r\n"),
+            (&[b"RESTORE", b"\xfe\x80", b"0", b"\x00\x01v\x11\x00\x06\xb2\xd9&\xf53\xc8r"], b"+OK\r\n"),
+            (&[b"GET", b"\xfe\x80"], b"$1\r\nv\r\n"),
+            (&[b"DEBUG", b"DIGEST-VALUE", b"\xff\x00k", b"\xfe\x80"], b"*2\r\n+d79ee9fe5d5ad902d7f6620efc3b07b75ddd742f\r\n+d79ee9fe5d5ad902d7f6620efc3b07b75ddd742f\r\n"),
+            (&[b"OBJECT", b"FREQ", b"\xff\x00k"], b"-ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n"),
+            (&[b"RESTORE", b"\xfe\x80", b"0", b"\x00\x01v\x11\x00\x06\xb2\xd9&\xf53\xc8r"], b"-BUSYKEY Target key name already exists.\r\n"),
+        ],
+    ),
+];
+
+#[tokio::test]
+async fn commands_take_keys_of_any_bytes() {
+    let mut c = Client::connect(common::start_server_with(None, |config| {
+        config.enable_debug_command = ProtectedAction::Yes;
+    }))
+    .await;
+    for (group, steps) in COMMANDS {
+        eprintln!("{group}");
+        check(&mut c, &[(&[b"FLUSHALL"], b"+OK\r\n")]).await;
+        check(&mut c, steps).await;
+    }
+}
+
+#[tokio::test]
+async fn keys_of_any_bytes_notify_unblock_and_watch() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    let mut events = Client::connect(port).await;
+    check(
+        &mut c,
+        &[(
+            &[b"CONFIG", b"SET", b"notify-keyspace-events", b"KEA"],
+            b"+OK\r\n",
+        )],
+    )
+    .await;
+    check(
+        &mut events,
+        &[(
+            &[
+                b"SUBSCRIBE",
+                b"__keyspace@0__:\xff\x00k",
+                b"__keyevent@0__:expired",
+            ],
+            b"*3\r\n$9\r\nsubscribe\r\n$18\r\n__keyspace@0__:\xff\x00k\r\n:1\r\n*3\r\n$9\r\nsubscribe\r\n$22\r\n__keyevent@0__:expired\r\n:2\r\n",
+        )],
+    )
+    .await;
+    check(
+        &mut c,
+        &[(&[b"SET", b"\xff\x00k", b"v", b"PX", b"20"], b"+OK\r\n")],
+    )
+    .await;
+    events
+        .expect_raw(b"*3\r\n$7\r\nmessage\r\n$18\r\n__keyspace@0__:\xff\x00k\r\n$3\r\nset\r\n*3\r\n$7\r\nmessage\r\n$18\r\n__keyspace@0__:\xff\x00k\r\n$6\r\nexpire\r\n*3\r\n$7\r\nmessage\r\n$18\r\n__keyspace@0__:\xff\x00k\r\n$7\r\nexpired\r\n*3\r\n$7\r\nmessage\r\n$22\r\n__keyevent@0__:expired\r\n$3\r\n\xff\x00k\r\n")
+        .await;
+    // Blocked clients are served the key they waited on.
+    let mut blocked = Client::connect(port).await;
+    let id = blocked.id().await;
+    blocked
+        .raw_write(&request(&[b"BLPOP", b"\xff\x00k", b"0"]))
+        .await;
+    c.wait_until_blocked(id).await;
+    check(&mut c, &[(&[b"RPUSH", b"\xff\x00k", b"q"], b":1\r\n")]).await;
+    blocked
+        .expect_raw(b"*2\r\n$3\r\n\xff\x00k\r\n$1\r\nq\r\n")
+        .await;
+    blocked
+        .raw_write(&request(&[
+            b"XREAD",
+            b"BLOCK",
+            b"0",
+            b"STREAMS",
+            b"\xfe\x80",
+            b"$",
+        ]))
+        .await;
+    c.wait_until_blocked(id).await;
+    check(
+        &mut c,
+        &[(
+            &[b"XADD", b"\xfe\x80", b"1-1", b"f", b"v"],
+            b"$3\r\n1-1\r\n",
+        )],
+    )
+    .await;
+    blocked
+        .expect_raw(
+            b"*1\r\n*2\r\n$2\r\n\xfe\x80\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n",
+        )
+        .await;
+    // A write to a watched key aborts the transaction.
+    check(&mut blocked, &[(&[b"WATCH", b"\xfe\x80"], b"+OK\r\n")]).await;
+    check(&mut c, &[(&[b"DEL", b"\xfe\x80"], b":1\r\n")]).await;
+    check(
+        &mut blocked,
+        &[
+            (&[b"MULTI"], b"+OK\r\n"),
+            (&[b"GET", b"\xfe\x80"], b"+QUEUED\r\n"),
+            (&[b"EXEC"], b"*-1\r\n"),
+        ],
+    )
+    .await;
+    // MONITOR quotes the key's bytes.
+    let mut monitor = Client::connect(port).await;
+    check(&mut monitor, &[(&[b"MONITOR"], b"+OK\r\n")]).await;
+    check(&mut c, &[(&[b"SET", b"\xff\x00k", b"m"], b"+OK\r\n")]).await;
+    let line = monitor.read_until(b"\r\n").await;
+    let quoted = b"] \"SET\" \"\\xff\\x00k\" \"m\"\r\n";
+    assert!(line.ends_with(quoted), "{}", line.escape_ascii());
+}
+
+#[tokio::test]
+async fn acl_dryrun_names_a_key_of_any_bytes() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    check(
+        &mut c,
+        &[
+            (
+                &[b"ACL", b"SETUSER", b"u", b"on", b"nopass", b"+@all", b"~a*"],
+                b"+OK\r\n",
+            ),
+            (
+                &[b"ACL", b"DRYRUN", b"u", b"GET", b"\xff\x00k"],
+                b"$49\r\nUser u has no permissions to access the '\xff\x00k' key\r\n",
+            ),
+            (&[b"ACL", b"DRYRUN", b"u", b"GET", b"a\xff"], b"+OK\r\n"),
+            (
+                &[b"ACL", b"SETUSER", b"u", b"resetkeys", b"~\xff*"],
+                b"+OK\r\n",
+            ),
+            (&[b"ACL", b"DRYRUN", b"u", b"GET", b"\xff\x00k"], b"+OK\r\n"),
+            (
+                &[b"ACL", b"DRYRUN", b"u", b"GET", b"\xfe\x80"],
+                b"$48\r\nUser u has no permissions to access the '\xfe\x80' key\r\n",
+            ),
+            (
+                &[b"ACL", b"SETUSER", b"u", b"resetchannels", b"&a*"],
+                b"+OK\r\n",
+            ),
+            (
+                &[b"ACL", b"DRYRUN", b"u", b"PUBLISH", b"\xff\x00c", b"m"],
+                b"$53\r\nUser u has no permissions to access the '\xff\x00c' channel\r\n",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Write the dataset of the RDB file from Redis with commands, as
+/// tests/fixtures/make-binary-keys-rdb.sh does, leaving database 0
+/// selected.
+async fn write_dataset(c: &mut Client) {
+    let long_key = [0xff; 30];
+    check(
+        c,
+        &[
+            (&[b"SET", b"\xff", b"v"], b"+OK\r\n"),
+            (&[b"RPUSH", b"\xfe\x00l", b"a", b"\xff"], b":2\r\n"),
+            (&[b"ZADD", b"\x80z", b"1", b"m"], b":1\r\n"),
+            (&[b"XADD", b"\xffs", b"1-1", b"f", b"v"], b"$3\r\n1-1\r\n"),
+            (
+                &[b"SET", b"\xfft", b"t", b"PXAT", b"4102444800000"],
+                b"+OK\r\n",
+            ),
+            (&[b"SET", &long_key, b"long"], b"+OK\r\n"),
+            (&[b"SELECT", b"1"], b"+OK\r\n"),
+            (&[b"SET", b"\xfe\xff", b"one"], b"+OK\r\n"),
+            (&[b"SELECT", b"0"], b"+OK\r\n"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn commands_write_keys_of_any_bytes_to_replicas_and_the_aof() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let leader_port = common::start_server_with(None, move |config| {
+        let (aof, _) =
+            AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
+        config.aof.set(Some(Rc::new(aof)));
+        config.dir = path;
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut leader = Client::connect(leader_port).await;
+    let replica_port = common::start_server_with(Some(leader_port), |config| {
+        config.enable_debug_command = ProtectedAction::Yes;
+    });
+    let mut replica = Client::connect(replica_port).await;
+    // The writes after this reach the replica in its stream.
+    leader.call(&["SET", "synced", "1"]).await;
+    for attempt in 0.. {
+        assert!(attempt < 250, "the replica never synced");
+        if replica.call(&["EXISTS", "synced"]).await == common::int(1) {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    leader.call(&["DEL", "synced"]).await;
+    write_dataset(&mut leader).await;
+    // A key that expires on the leader is deleted on the replica, and in
+    // the AOF, by its bytes.
+    check(
+        &mut leader,
+        &[(&[b"SET", b"\xfe\xfe", b"v", b"PX", b"500"], b"+OK\r\n")],
+    )
+    .await;
+    wait_for_keys(&mut replica, "0", 7, "the replica never got the key").await;
+    wait_for_keys(&mut leader, "0", 6, "the key never expired").await;
+    wait_for_keys(&mut replica, "0", 6, "the replica kept the key").await;
+    wait_for_keys(&mut replica, "1", 1, "the replica never synced").await;
+    check_dataset(&mut replica).await;
+    check(&mut leader, &[(&[b"DEBUG", b"LOADAOF"], b"+OK\r\n")]).await;
+    check_dataset(&mut leader).await;
 }

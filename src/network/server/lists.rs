@@ -245,10 +245,7 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&[u8]>, f64)> {
     if ms > i64::MAX - now {
         bail!(RedisError::TimeoutOutOfRange);
     }
-    let keys = args[..args.len() - 1]
-        .iter()
-        .map(arg_key)
-        .collect::<Result<_>>()?;
+    let keys = args[..args.len() - 1].iter().map(arg_key).collect();
     #[allow(clippy::cast_precision_loss, reason = "a wait, not a count")]
     Ok((keys, ms as f64 / 1000.0))
 }
@@ -281,7 +278,7 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
             // not block, and must not reject a timeout they accepted.
             args.min_len(2)?;
             let keys = args[..args.len() - 1].iter().map(arg_key);
-            store.pop_first(keys.collect::<Result<Vec<_>>>()?)?;
+            store.pop_first(keys.collect())?;
         }
         _ => return Ok(false),
     }

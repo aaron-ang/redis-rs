@@ -360,7 +360,7 @@ impl<'a> SetCommand<'a> {
         };
         Ok(SetCommand {
             command,
-            key: arg_key(key)?,
+            key: arg_key(key),
             value,
             options,
         })
@@ -527,8 +527,8 @@ impl<'a> MSetEx<'a> {
         let options = StringOptions::parse(&args[words + 1..], OptionsFor::MSetEx, lenient)?;
         let pairs = args[1..=words]
             .chunks(2)
-            .map(|pair| Ok((arg_key(&pair[0])?, &pair[1][..])))
-            .collect::<Result<_>>()?;
+            .map(|pair| (arg_key(&pair[0]), &pair[1][..]))
+            .collect();
         Ok(MSetEx {
             pairs,
             options,
@@ -605,9 +605,10 @@ fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&[u8], &[u8])>> {
     if args.is_empty() || args.len() % 2 == 1 {
         bail!(RedisError::InvalidArgument);
     }
-    args.chunks(2)
-        .map(|pair| Ok((arg_key(&pair[0])?, &pair[1][..])))
-        .collect()
+    Ok(args
+        .chunks(2)
+        .map(|pair| (arg_key(&pair[0]), &pair[1][..]))
+        .collect())
 }
 
 /// Look up each of `keys` for a write, before any is written, so a key
@@ -1137,7 +1138,7 @@ const LCS_NO_MEMORY: &str = "ERR Insufficient memory, failed allocating transien
 pub(super) fn lcs(store: &Store, args: &[Bytes], max_table: usize) -> Result<Value> {
     args.min_len(2)?;
     let string = |key: &Bytes| -> Result<Arc<[u8]>> {
-        match store.get_string(arg_key(key)?) {
+        match store.get_string(arg_key(key)) {
             Ok(value) => Ok(value.unwrap_or_else(|| Arc::from(&b""[..]))),
             Err(_) => bail!("ERR The specified keys must contain string values"),
         }
@@ -1284,7 +1285,7 @@ fn substring(value: &[u8], start: i64, end: i64) -> &[u8] {
 fn mget(store: &Store, args: &[Bytes]) -> Result<Value> {
     args.iter()
         .map(|key| {
-            let key = arg_key(key)?;
+            let key = arg_key(key);
             Ok(match store.get_string(key) {
                 Ok(Some(value)) => Value::BufBulk(value.to_vec()),
                 _ => Value::Null,
