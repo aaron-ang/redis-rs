@@ -51,6 +51,7 @@ mod streams;
 mod strings;
 mod transactions;
 
+pub(super) use connection_commands::may_replicate;
 use connection_commands::{allowed_when_subscribed, full_name, ReplyMode};
 pub(super) use monitor::feed as feed_monitors;
 use replication_commands::Psync;
