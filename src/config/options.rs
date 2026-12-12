@@ -482,6 +482,46 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: None,
     },
     ConfigOption {
+        names: &["hz"],
+        flag: Some(&Flag {
+            help: Some(
+                "How many times a second background tasks such as the active expire cycle \
+                run, as Redis' `hz`: kept from 1 to 500",
+            ),
+            default: None,
+            parser: || value_parser!(i64).range(0..=i64::from(i32::MAX)),
+            apply: |config, hz| config.active_expire.set_hz(hz),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.active_expire.hz().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, hz| config.active_expire.set_hz(hz),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["active-expire-effort"],
+        flag: Some(&Flag {
+            help: Some(
+                "How hard the active expire cycle works to drop expired keys, as Redis' \
+                `active-expire-effort`: from 1 to 10",
+            ),
+            default: None,
+            parser: || value_parser!(i64).range(1..=10),
+            apply: |config, effort| config.active_expire.set_effort(effort),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.active_expire.effort().to_string(),
+            set: Set::Integer {
+                min: 1,
+                max: 10,
+                apply: |config, effort| config.active_expire.set_effort(effort),
+            },
+        }),
+    },
+    ConfigOption {
         names: &["latency-monitor-threshold"],
         flag: None,
         runtime: Some(Runtime {
@@ -923,6 +963,9 @@ mod tests {
             ("enable-debug-command", "local", "local"),
             ("enable-module-command", "yes", "yes"),
             ("io-threads", "3", ""),
+            // Kept from 1 to 500, as Redis' `updateHZ` keeps it.
+            ("hz", "1000", "500"),
+            ("active-expire-effort", "4", "4"),
         ];
         let flags: Vec<&str> = OPTIONS
             .iter()

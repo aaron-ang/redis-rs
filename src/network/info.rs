@@ -12,6 +12,7 @@ use std::{
 use bytes::Bytes;
 
 use super::{
+    active_expire,
     clients::{flag, Blocked, ClientType, REDIS_VERSION},
     io_threads::clock,
     memory, rewrite,
@@ -257,9 +258,10 @@ fn stats(config: &Config, info: &mut Info) {
     let clients = &config.clients;
     info.field("total_connections_received", clients.connections());
     info.field("total_commands_processed", clients.commands_processed());
+    // Redis' expiry statistics come after the traffic and sync fields this
+    // server does not track, and before `pubsub_channels`.
+    active_expire::info(config, info);
     info.field("pubsub_channels", config.pubsub.channels());
-    // Redis' expiry statistics follow `pubsub_channels` and the other
-    // fields this server does not track.
 }
 
 fn replication(config: &Config, info: &mut Info) {
@@ -333,13 +335,14 @@ fn cpu(info: &mut Info) {
     }
 }
 
-/// A line for each database that holds keys. Field expiries are not
-/// tracked, nor yet average TTLs.
+/// A line for each database that holds keys, with the average TTL the
+/// active expire cycle keeps. Field expiries are not tracked.
 fn keyspace(config: &Config, info: &mut Info) {
     for (db, keys, expires) in config.dbs.keyspace() {
+        let avg_ttl = config.dbs.db(db).avg_ttl();
         info.field(
             &format!("db{db}"),
-            format_args!("keys={keys},expires={expires},avg_ttl=0,subexpiry=0"),
+            format_args!("keys={keys},expires={expires},avg_ttl={avg_ttl},subexpiry=0"),
         );
     }
 }

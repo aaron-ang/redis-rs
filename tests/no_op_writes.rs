@@ -150,7 +150,7 @@ async fn writes_that_change_nothing_are_not_sent_to_replicas() {
 /// not itself.
 #[tokio::test]
 async fn del_of_an_expired_key_sends_only_the_expiry() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 

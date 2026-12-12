@@ -18,12 +18,12 @@ use compact_str::CompactString;
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
 use super::rdb;
-use super::shard_map::ShardMap;
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
 
 mod blocked_lists;
 mod blocked_streams;
+mod volatile;
 
 pub use blocked_lists::{BlockedClient, ListEffect, ListEffects};
 use blocked_lists::{InFlight, ListWaiters};
@@ -133,9 +133,10 @@ pub(super) fn unix_millis(time: SystemTime) -> NonZeroU64 {
 /// compares them without chasing a pointer to a separate heap allocation.
 pub(super) type Key = CompactString;
 
-/// The keys and their entries. Sharded, so `SCAN` can walk it in an order
-/// that its growing and shrinking leave unchanged (see [`ShardMap::scan`]).
-pub(super) type Keyspace = ShardMap<Key, Entry>;
+/// The keys and their entries, sharded so `SCAN` can walk it in an order
+/// that its growing and shrinking leave unchanged (see [`ShardMap::scan`]),
+/// with the index of the keys that have an expiry.
+pub(super) use volatile::Keyspace;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
 
@@ -313,6 +314,9 @@ pub(super) struct Shared {
     /// Changes to the keyspace since the last save, counted as Redis
     /// counts `server.dirty`: see [`Store::dirtied`].
     pub(super) dirty: Cell<u64>,
+    /// Keys dropped because they had expired, by a lookup or the active
+    /// expire cycle, as Redis' `stat_expiredkeys`.
+    pub(super) expired_keys: Cell<u64>,
 }
 
 impl Store {
@@ -629,13 +633,24 @@ impl Store {
     /// from it for a waiter stays popped, even if the drop happens while
     /// serving `BLPOP`s, as Redis has propagated its `DEL`.
     pub(super) fn expired_dropped(&self, key: &str) {
-        self.changes.set(self.changes.get() + 1);
-        self.list_replaced(key);
-        self.touch_watchers(key, true);
+        self.forget_expired(key);
         self.list_pending();
         let mut lists = self.list_effects.borrow_mut();
         let at = lists.effects.len();
         lists.expired.push((at, key.to_owned()));
+    }
+
+    /// What every drop of an expired key does, whether a lookup or the
+    /// active expire cycle found it: its watches see it gone, an element
+    /// popped from it for a waiter stays popped, and it counts in
+    /// `expired_keys`. Redis' `deleteExpiredKeyAndPropagate`, but for
+    /// the `DEL`, which each caller sends its own way.
+    pub(super) fn forget_expired(&self, key: &str) {
+        self.changes.set(self.changes.get() + 1);
+        self.list_replaced(key);
+        self.touch_watchers(key, true);
+        let expired = &self.shared.expired_keys;
+        expired.set(expired.get() + 1);
     }
 
     /// Whether `key` holds an entry that has expired. Only a leader
@@ -719,7 +734,7 @@ impl Store {
         let mut removed = 0;
         for key in keys {
             self.list_changed(key);
-            let entry = self.entries.borrow_mut().remove(*key);
+            let entry = self.entries.borrow_mut().remove(key);
             if let Some(entry) = entry {
                 // An expired key's watches are touched once, by
                 // `expired_dropped`, so a watch taken after it expired sees
@@ -946,12 +961,19 @@ impl Store {
             .ok()
             .and_then(NonZeroU64::new)
             .unwrap_or(NonZeroU64::MIN);
-        let set = match self.entries.borrow_mut().get_mut(key) {
-            Some(entry) => {
-                entry.expiry = Some(when);
-                true
+        let set = {
+            let mut entries = self.entries.borrow_mut();
+            let set = match entries.get_mut(key) {
+                Some(entry) => {
+                    entry.expiry = Some(when);
+                    true
+                }
+                None => false,
+            };
+            if set {
+                entries.note_expiry(key);
             }
-            None => false,
+            set
         };
         if set {
             self.notify_watchers(key);

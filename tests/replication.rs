@@ -96,7 +96,7 @@ fn entry(id: &str, field: &str, value: &str) -> Value {
 /// the leader's snapshot.
 #[tokio::test]
 async fn a_new_replica_loads_the_leaders_data() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let mut leader = Client::connect(leader_port).await;
     for command in [
         &["SET", "s", "v", "PX", "100000"][..],
@@ -389,7 +389,7 @@ async fn fake_replica(leader_port: u16) -> Client {
 
 #[tokio::test]
 async fn a_key_dropped_on_expiry_propagates_a_del_first() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
@@ -633,7 +633,7 @@ async fn transaction(client: &mut Client, commands: &[&[&str]]) -> Value {
 /// goes alone, and a transaction that only reads sends nothing.
 #[tokio::test]
 async fn exec_propagates_its_writes_inside_multi_and_exec() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
@@ -722,7 +722,7 @@ async fn stream_writes_in_exec_propagate_rewritten_inside_the_wrap() {
 /// `DEL` for each, inside `MULTI` and `EXEC`, as Redis does.
 #[tokio::test]
 async fn expired_keys_dropped_in_exec_send_a_del_each_inside_the_wrap() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 

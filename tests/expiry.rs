@@ -141,7 +141,7 @@ async fn expiry_writes_propagate_as_redis_sends_them() {
 /// Reads that find an expired key drop it, and send its `DEL`.
 #[tokio::test]
 async fn reads_of_an_expired_key_send_its_del() {
-    let leader_port = common::start_server(None);
+    let leader_port = common::start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 

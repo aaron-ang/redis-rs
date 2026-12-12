@@ -335,6 +335,13 @@ impl Databases {
         self.db(a).dirtied(1);
     }
 
+    /// How many keys expired and were dropped, lazily or by the active
+    /// expire cycle, as Redis' `stat_expiredkeys`.
+    #[must_use]
+    pub fn expired_keys(&self) -> u64 {
+        self.shared.expired_keys.get()
+    }
+
     /// Changes to the keyspace since the last save, Redis'
     /// `rdb_changes_since_last_save` (see [`Store::dirtied`]).
     #[must_use]
