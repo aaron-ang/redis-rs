@@ -4,12 +4,11 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::binary::{free_port, start_without_aof, Server};
+use common::binary::{free_port, start_without_aof, try_spawn_loading, Server};
 use common::{array, bulk, err, int, ok, simple, Client, Value};
-use tokio::net::TcpStream;
 use tokio::time::sleep;
 
 /// Keys in each dataset loaded, and the microseconds loading each takes.
@@ -24,31 +23,20 @@ fn loading_error() -> Value {
 /// every [`DELAY`], and connect to it as soon as it accepts connections,
 /// while it may still be loading.
 async fn start_loading(dir: &Path, args: &[&str]) -> (Server, Client) {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
-        .args(["--port", &port.to_string(), "--dir"])
-        .arg(dir)
-        .args(["--key-load-delay", DELAY])
-        .args(["--loading-process-events-interval-bytes", "1024"])
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut server = Server(child);
-    let start = Instant::now();
-    loop {
-        if let Ok(conn) = TcpStream::connect(("127.0.0.1", port)).await {
-            let mut c = Client::from(conn);
-            // Served while loading, and only by this test's server.
-            let dir_reply = array(vec![bulk("dir"), bulk(&dir.to_string_lossy())]);
-            assert_eq!(c.call(&["CONFIG", "GET", "dir"]).await, dir_reply);
-            return (server, c);
+    for _ in 0..5 {
+        let port = free_port();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
+        command
+            .args(["--port", &port.to_string(), "--dir"])
+            .arg(dir)
+            .args(["--key-load-delay", DELAY])
+            .args(["--loading-process-events-interval-bytes", "1024"])
+            .args(args);
+        if let Some(started) = try_spawn_loading(port, command, dir).await {
+            return started;
         }
-        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
-        assert!(start.elapsed() < Duration::from_secs(10), "never listened");
-        sleep(Duration::from_millis(5)).await;
     }
+    panic!("every port tried was taken before the server could bind it");
 }
 
 /// The value of `name` in `INFO persistence`.

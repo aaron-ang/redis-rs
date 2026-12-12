@@ -9,14 +9,22 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::time::{sleep, timeout};
 
 use super::{encode, Client};
 
-/// Kills the server when dropped, so a failed test leaves no process behind.
-pub struct Server(pub Child);
+/// Kills the server when dropped, so a failed test leaves no process behind,
+/// then removes the directory of the Unix socket it was probed on, if any.
+pub struct Server(pub Child, Option<TempDir>);
+
+impl From<Child> for Server {
+    fn from(child: Child) -> Self {
+        Self(child, None)
+    }
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -62,9 +70,41 @@ pub async fn start_without_aof(dir: &Path, args: &[&str]) -> (Server, Client) {
 }
 
 /// Run `command`, a server on `port` whose directory is `dir`, and connect
-/// to it, or `None` if another process holds the port.
-pub async fn try_spawn(port: u16, mut command: Command, dir: &Path) -> Option<(Server, Client)> {
+/// to it once it has loaded its dataset, or `None` if another process
+/// holds the port.
+pub async fn try_spawn(port: u16, command: Command, dir: &Path) -> Option<(Server, Client)> {
+    spawn(port, command, dir, true).await
+}
+
+/// As [`try_spawn`], but connect as soon as the server accepts
+/// connections, while it may still be loading.
+pub async fn try_spawn_loading(
+    port: u16,
+    command: Command,
+    dir: &Path,
+) -> Option<(Server, Client)> {
+    spawn(port, command, dir, false).await
+}
+
+/// Run `command`, and connect to it on `port` once it answers, and has
+/// loaded its dataset if `loaded`, or `None` if another process holds the
+/// port.
+///
+/// Another process can bind the port between `free_port` finding it and
+/// the server binding it, and answer on it as a server would. So the
+/// server is probed on a Unix socket of its own, which it binds only once
+/// it holds its TCP port: once it answers there, the port is its own.
+async fn spawn(
+    port: u16,
+    mut command: Command,
+    dir: &Path,
+    loaded: bool,
+) -> Option<(Server, Client)> {
+    let socket_dir = tempfile::tempdir().unwrap();
+    let socket = socket_dir.path().join("probe.sock");
     let mut child = command
+        .arg("--unixsocket")
+        .arg(&socket)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -87,22 +127,18 @@ pub async fn try_spawn(port: u16, mut command: Command, dir: &Path) -> Option<(S
             }
         }
     });
-    let mut server = Server(child);
-    // Only a server with this test's directory is this test's: another
-    // process on the port can answer `PING` too.
+    let mut server = Server(child, Some(socket_dir));
     let dir_reply = encode(&["dir", &dir.to_string_lossy()]);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        if let Ok(mut conn) = TcpStream::connect(("127.0.0.1", port)).await {
-            if probe(&mut conn, b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n", deadline).await
-                && probe(
-                    &mut conn,
-                    &encode(&["CONFIG", "GET", "dir"]),
-                    &dir_reply,
-                    deadline,
-                )
-                .await
+        if let Ok(mut conn) = UnixStream::connect(&socket).await {
+            // `CONFIG GET` is served while loading, `PING` only after.
+            let config = encode(&["CONFIG", "GET", "dir"]);
+            if probe(&mut conn, &config, &dir_reply, deadline).await
+                && (!loaded
+                    || probe(&mut conn, b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n", deadline).await)
             {
+                let conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 return Some((server, conn.into()));
             }
         }
@@ -116,12 +152,12 @@ pub async fn try_spawn(port: u16, mut command: Command, dir: &Path) -> Option<(S
         }
         sleep(Duration::from_millis(20)).await;
     }
-    panic!("server never answered on {port}");
+    panic!("server never answered on {}", socket.display());
 }
 
 /// Whether `conn` answers `request` with exactly `reply` before `deadline`.
 async fn probe(
-    conn: &mut TcpStream,
+    conn: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: &[u8],
     reply: &[u8],
     deadline: std::time::Instant,
