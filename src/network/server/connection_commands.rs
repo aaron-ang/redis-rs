@@ -741,7 +741,7 @@ const MAY_REPLICATE: &[&str] = &["eval", "evalsha", "fcall", "pfcount", "publish
 
 /// Whether Redis flags the command, or its subcommand, as one that writes
 /// or may replicate, which a `CLIENT PAUSE WRITE` holds.
-pub(super) fn may_replicate(command: Command, args: &[Bytes]) -> bool {
+pub(in crate::network) fn may_replicate(command: Command, args: &[Bytes]) -> bool {
     let spec = args
         .first()
         .filter(|_| command.has_subcommands())
