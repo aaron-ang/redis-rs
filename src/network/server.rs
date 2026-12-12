@@ -374,7 +374,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         move |class: Classes, event: &str, key: &str, db: usize| {
             let classes = live.notify_keyspace_events();
             for (channel, message) in keyspace_messages(classes, class, event, key, db) {
-                let _ = pubsub.publish(&channel, message);
+                let _ = pubsub.publish(channel.as_bytes(), message.as_bytes());
             }
         },
     ));

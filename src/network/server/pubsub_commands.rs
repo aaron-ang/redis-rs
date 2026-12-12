@@ -23,23 +23,23 @@ impl Server {
         Ok(match command {
             PubSubCommand::Publish => self.handle_publish(args)?.into(),
             PubSubCommand::Subscribe => self.handle_subscribe(args)?,
-            PubSubCommand::Unsubscribe => self.handle_unsubscribe(args)?,
+            PubSubCommand::Unsubscribe => self.handle_unsubscribe(args),
         })
     }
 
     // PUBLISH channel message
     fn handle_publish(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
-        let subscribed = self.config.pubsub.publish(args.bulk(0)?, args.bulk(1)?);
+        // A channel and a message may be any bytes, as in Redis.
+        let subscribed = self.config.pubsub.publish(&args[0], &args[1]);
         Ok(Value::Integer(
             i64::try_from(subscribed).unwrap_or(i64::MAX),
         ))
     }
 
     // SUBSCRIBE channel [channel ...]
-    fn handle_subscribe(&mut self, args: &[Bytes]) -> Result<Response> {
-        args.min_len(1)?;
-        let channels = args.bulks_from(0)?;
+    fn handle_subscribe(&mut self, channels: &[Bytes]) -> Result<Response> {
+        channels.min_len(1)?;
 
         if !matches!(self.mode, ClientMode::Subscribed { .. }) {
             let subscriber = Subscriber::new(
@@ -73,7 +73,7 @@ impl Server {
 
             let response = Value::Array(vec![
                 Value::Bulk("subscribe".into()),
-                Value::Bulk(channel.into()),
+                Value::BufBulk(channel.to_vec()),
                 Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
             ]);
             replies.push(response);
@@ -83,35 +83,31 @@ impl Server {
     }
 
     // UNSUBSCRIBE [channel [channel ...]]
-    fn handle_unsubscribe(&mut self, args: &[Bytes]) -> Result<Response> {
-        let channels = args.bulks_from(0)?;
+    fn handle_unsubscribe(&mut self, channels: &[Bytes]) -> Response {
         let ClientMode::Subscribed { subscriber } = &mut self.mode else {
             // As Redis: each channel named, or a nil one when none is.
             if !channels.is_empty() {
-                let replies = channels.iter().map(|&channel| {
+                let replies = channels.iter().map(|channel| {
                     Value::Array(vec![
                         Value::Bulk("unsubscribe".into()),
-                        Value::Bulk(channel.into()),
+                        Value::BufBulk(channel.to_vec()),
                         Value::Integer(0),
                     ])
                 });
-                return Ok(Response::Many(replies.collect()));
+                return Response::Many(replies.collect());
             }
-            return Ok(Value::Array(vec![
+            return Value::Array(vec![
                 Value::Bulk("unsubscribe".into()),
                 Value::Null,
                 Value::Integer(0),
             ])
-            .into());
+            .into();
         };
 
-        let target_channels: Vec<String> = if channels.is_empty() {
+        let target_channels: Vec<Vec<u8>> = if channels.is_empty() {
             subscriber.channels().to_vec()
         } else {
-            channels
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect()
+            channels.iter().map(|channel| channel.to_vec()).collect()
         };
 
         let mut replies = Vec::new();
@@ -119,7 +115,7 @@ impl Server {
             subscriber.unsubscribe(&channel);
             let response = Value::Array(vec![
                 Value::Bulk("unsubscribe".into()),
-                Value::Bulk(channel),
+                Value::BufBulk(channel),
                 Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
             ]);
             replies.push(response);
@@ -131,7 +127,7 @@ impl Server {
             eprintln!("Client closed for overcoming of output buffer limits");
             self.conn.abort();
             self.hung_up = true;
-            return Ok(Response::Many(Vec::new()));
+            return Response::Many(Vec::new());
         }
         // Messages published before this ran go out ahead of its reply, as
         // Redis already has them in the output buffer, so none arrives
@@ -143,12 +139,12 @@ impl Server {
         // Inside `EXEC`, after its whole reply, as Redis sends them.
         if self.in_exec {
             self.exec_messages.extend(messages);
-            return Ok(Response::Many(replies));
+            return Response::Many(replies);
         }
         if messages.is_empty() {
-            return Ok(Response::Many(replies));
+            return Response::Many(replies);
         }
         let replies = Box::new(Response::Many(replies));
-        Ok(Response::Messages(messages, replies))
+        Response::Messages(messages, replies)
     }
 }
