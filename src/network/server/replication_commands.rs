@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::data::string2ll;
 use crate::network::aof::AofWriter;
 use crate::network::args::{integer_arg, Args};
+use crate::network::net_stats::NetClass;
 use crate::network::replication::decide::{self, FailoverPsyncRefusal, SyncRefusal};
 use crate::network::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
 use crate::network::resp::Value;
@@ -276,8 +277,15 @@ impl Server {
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
             let (_, mut writer) = self.conn.split();
+            // Counted by none of `INFO stats`' bytes written, as Redis
+            // writes it past the client's output, but what follows it is.
+            let sent = async {
+                writer.count_writes_as(NetClass::Uncounted)?;
+                hub.write_to_replica(&mut writer, reply.as_bytes()).await?;
+                writer.count_writes_as(NetClass::Replication)
+            };
             let sent = tokio::select! {
-                sent = hub.write_to_replica(&mut writer, reply.as_bytes()) => sent,
+                sent = sent => sent,
                 e = feed.dropped() => Err(e),
             };
             if let Err(e) = sent {
@@ -345,6 +353,10 @@ impl Server {
         // A replica that stops reading is dropped, so its snapshot does not
         // stay buffered here.
         let (_, mut writer) = self.conn.split();
+        // The reply and the newlines are counted by none of `INFO stats`'
+        // bytes written, as Redis writes them past the client's output,
+        // but the snapshot and what follows it are.
+        writer.count_writes_as(NetClass::Uncounted)?;
         if let Some(replid) = fullresync {
             let msg = Value::String(format!("FULLRESYNC {replid} {}", snapshot.offset())).encode();
             hub.write_to_replica(&mut writer, &msg).await?;
@@ -382,6 +394,7 @@ impl Server {
             rdb
         };
         let header = format!("${}\r\n", rdb.len());
+        writer.count_writes_as(NetClass::Replication)?;
         hub.write_to_replica(&mut writer, header.as_bytes()).await?;
         hub.write_to_replica(&mut writer, &rdb).await
     }

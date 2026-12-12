@@ -26,6 +26,7 @@ use super::connection::Connection;
 use super::failover;
 use super::io_threads::clock;
 use super::loading;
+use super::net_stats::NetClass;
 use super::persistence::{self, Persistence};
 use super::replication::{decide, silence, ReplicationHub};
 use super::reply::Reply;
@@ -252,6 +253,11 @@ impl Follower {
             }
             None => Connection::new(stream),
         };
+        // The handshake is counted by none of `INFO stats`' bytes, as
+        // Redis reads and writes it past its clients.
+        leader
+            .state()
+            .count_net(self.config.net.counts(), NetClass::Uncounted);
         self.link.state.set(LinkState::Handshake);
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
@@ -301,6 +307,9 @@ impl Follower {
         // created once the sync is done. What it has read past the sync
         // is buffered, so it has read up to the end of that.
         leader.split().0.count_reads(Arc::clone(&self.link.read));
+        // Its writes, the acknowledgements, count as a client's, as the
+        // master client's do in Redis.
+        leader.split().1.count_writes_as(NetClass::Normal);
         let read = self.received() + leader.buffered();
         let client =
             self.link
@@ -1005,6 +1014,11 @@ impl Follower {
             );
         }
         let reply = reply?;
+        if reply.starts_with("+FULLRESYNC") || reply.starts_with("+CONTINUE") {
+            // What follows the reply is replication's input, as Redis
+            // counts it, the snapshot's too.
+            leader.split().0.count_reads_as(NetClass::Replication);
+        }
         match reply.split_ascii_whitespace().collect::<Vec<_>>()[..] {
             ["+FULLRESYNC", replid, offset] => {
                 let offset = offset.parse().context("Invalid PSYNC offset")?;
