@@ -19,9 +19,7 @@ use tokio::{
     time::{timeout, Duration},
 };
 
-use crate::commands::{
-    CommandSpec, Family, KeyspaceCommand, PubSubCommand, ServerCommand, TransactionsCommand,
-};
+use crate::commands::{CommandSpec, Family, KeyspaceCommand, ServerCommand, TransactionsCommand};
 use crate::config::Config;
 use crate::data::{idmp, string2ll, BlockedClient, Databases, ListEffect, Store};
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
@@ -63,6 +61,7 @@ mod streams;
 use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
 
 mod monitor;
+mod pubsub_commands;
 
 pub(super) use monitor::feed as feed_monitors;
 
@@ -1109,7 +1108,7 @@ impl Server {
             Family::Geo(command) => self.geo_command(command, call),
             Family::Keyspace(command) => self.keyspace_command(command, call).await,
             Family::List(command) => self.list_command(command, call).await,
-            Family::PubSub(command) => self.pub_sub_command(command, call),
+            Family::PubSub(command) => self.pubsub_command(command, call),
             Family::Server(command) => self.server_command(command, call).await,
             Family::SortedSet(command) => self.sorted_set_command(command, call),
             Family::Stream(command) => self.stream_command(command, call).await,
@@ -1242,16 +1241,6 @@ impl Server {
             KeyspaceCommand::Type => self.handle_type(args)?.into(),
             KeyspaceCommand::Wait => self.handle_wait(args).await?.into(),
             KeyspaceCommand::WaitAof => self.handle_waitaof(args).await?.into(),
-        })
-    }
-
-    /// Run a command of Redis' `pubsub` group.
-    fn pub_sub_command(&mut self, command: PubSubCommand, call: &mut Call<'_>) -> Result<Response> {
-        let args = call.args;
-        Ok(match command {
-            PubSubCommand::Publish => self.handle_publish(args)?.into(),
-            PubSubCommand::Subscribe => self.handle_subscribe(args)?,
-            PubSubCommand::Unsubscribe => self.handle_unsubscribe(args)?,
         })
     }
 
@@ -1825,15 +1814,6 @@ impl Server {
         ]))
     }
 
-    // PUBLISH channel message
-    fn handle_publish(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(2)?;
-        let subscribed = self.config.pubsub.publish(args.bulk(0)?, args.bulk(1)?);
-        Ok(Value::Integer(
-            i64::try_from(subscribed).unwrap_or(i64::MAX),
-        ))
-    }
-
     /// Whether the commands an `EXEC` would run write, as Redis judges an
     /// `EXEC` by the flags of the commands it queued.
     fn queued_writes(&self) -> bool {
@@ -2193,120 +2173,10 @@ impl Server {
         hub.write_to_replica(&mut writer, &rdb).await
     }
 
-    // SUBSCRIBE channel [channel ...]
-    fn handle_subscribe(&mut self, args: &[Bytes]) -> Result<Response> {
-        args.min_len(1)?;
-        let channels = args.bulks_from(0)?;
-
-        if !matches!(self.mode, ClientMode::Subscribed { .. }) {
-            let subscriber = Subscriber::new(
-                Rc::clone(&self.config.pubsub),
-                Some(self.conn.unwritten_check()),
-                self.monitor.as_deref(),
-            );
-            // The replies this `EXEC` gathered so far, and the messages an
-            // earlier subscription in it let in, still wait to go out, so
-            // they count toward this one's limit. A monitor's output,
-            // shared, counts them already.
-            if self.monitor.is_none() {
-                subscriber.hold(self.exec_reply_bytes + self.exec_messages.len());
-            }
-            self.mode = ClientMode::Subscribed { subscriber };
-        }
-        let ClientMode::Subscribed { subscriber } = &mut self.mode else {
-            unreachable!()
-        };
-
-        let mut replies = Vec::new();
-        for channel in channels {
-            // Already-subscribed channels are confirmed again, as Redis does.
-            subscriber.subscribe(channel);
-
-            let response = Value::Array(vec![
-                Value::Bulk("subscribe".into()),
-                Value::Bulk(channel.into()),
-                Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
-            ]);
-            replies.push(response);
-        }
-
-        Ok(Response::Many(replies))
-    }
-
     // TYPE key
     fn handle_type(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
         Ok(Value::String(self.store().type_(args.bulk(0)?)))
-    }
-
-    // UNSUBSCRIBE [channel [channel ...]]
-    fn handle_unsubscribe(&mut self, args: &[Bytes]) -> Result<Response> {
-        let channels = args.bulks_from(0)?;
-        let ClientMode::Subscribed { subscriber } = &mut self.mode else {
-            // As Redis: each channel named, or a nil one when none is.
-            if !channels.is_empty() {
-                let replies = channels.iter().map(|&channel| {
-                    Value::Array(vec![
-                        Value::Bulk("unsubscribe".into()),
-                        Value::Bulk(channel.into()),
-                        Value::Integer(0),
-                    ])
-                });
-                return Ok(Response::Many(replies.collect()));
-            }
-            return Ok(Value::Array(vec![
-                Value::Bulk("unsubscribe".into()),
-                Value::Null,
-                Value::Integer(0),
-            ])
-            .into());
-        };
-
-        let target_channels: Vec<String> = if channels.is_empty() {
-            subscriber.channels().to_vec()
-        } else {
-            channels
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect()
-        };
-
-        let mut replies = Vec::new();
-        for channel in target_channels {
-            subscriber.unsubscribe(&channel);
-            let response = Value::Array(vec![
-                Value::Bulk("unsubscribe".into()),
-                Value::Bulk(channel),
-                Value::Integer(i64::try_from(subscriber.channels().len()).unwrap_or(i64::MAX)),
-            ]);
-            replies.push(response);
-        }
-
-        if subscriber.is_closed() {
-            // Closed for its output limit while this ran: it must not
-            // live on, least of all as a client that is not subscribed.
-            eprintln!("Client closed for overcoming of output buffer limits");
-            self.conn.abort();
-            self.hung_up = true;
-            return Ok(Response::Many(Vec::new()));
-        }
-        // Messages published before this ran go out ahead of its reply, as
-        // Redis already has them in the output buffer, so none arrives
-        // from a channel after the reply that ends its subscription.
-        let messages = subscriber.take_all();
-        if subscriber.channels().is_empty() {
-            self.mode = ClientMode::Normal;
-        }
-        // Inside `EXEC`, after its whole reply, as Redis sends them.
-        if self.in_exec {
-            self.exec_messages.extend(messages);
-            return Ok(Response::Many(replies));
-        }
-        if messages.is_empty() {
-            return Ok(Response::Many(replies));
-        }
-        let replies = Box::new(Response::Many(replies));
-        Ok(Response::Messages(messages, replies))
     }
 
     /// As in Redis with `replica-read-only yes`: a replica's data comes
