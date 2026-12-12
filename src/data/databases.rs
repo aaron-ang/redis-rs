@@ -277,6 +277,14 @@ impl Databases {
         }
     }
 
+    /// Refuse the `BLPOP`s blocked on lists made ready in any database (see
+    /// [`Store::refuse_blocked_lists`]).
+    pub fn refuse_blocked_lists(&self) {
+        for index in self.pending() {
+            self.db(index).refuse_blocked_lists();
+        }
+    }
+
     /// The list changes and expiry `DEL`s of every database since the last
     /// call, by database, in the order each first had any (see
     /// [`Store::take_list_effects`]).

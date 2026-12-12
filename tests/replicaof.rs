@@ -1109,3 +1109,142 @@ async fn a_writable_replicas_writes_delete_the_expired_keys_they_find() {
     replica.finish().await;
     leader.finish().await;
 }
+
+/// Poll until `INFO clients` on the server `client` is connected to counts
+/// `count` blocked clients.
+async fn wait_for_blocked(client: &mut Client, count: usize) {
+    let expected = format!("blocked_clients:{count}");
+    for _ in 0..250 {
+        let Value::Bulk(info) = client.call(&["INFO", "clients"]).await else {
+            panic!("INFO is not a bulk string");
+        };
+        if info.lines().any(|line| line == expected) {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never {expected}");
+}
+
+/// As Redis serves a replica's blocked clients after each of its leader's
+/// commands, a leader's push wakes a `BLPOP` on a writable replica, alone
+/// or inside a block. The replica pops for its client while the leader
+/// keeps the element, and the pop reaches neither the leader nor the
+/// replica's own replicas.
+#[tokio::test]
+async fn a_leaders_push_wakes_a_blpop_on_a_writable_replica() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server(Some(leader_port));
+    let (mut leader, mut replica) = writable_replica(replica_port, leader_port).await;
+    let mut watcher = Client::connect(replica_port).await;
+    let mut chained = Client::connect(common::start_server(Some(replica_port))).await;
+    wait_for_field(&mut chained, "master_link_status", "up").await;
+
+    let (reply, pushed) = tokio::join!(replica.call(&["BLPOP", "q", "5"]), async {
+        wait_for_blocked(&mut watcher, 1).await;
+        leader.call(&["RPUSH", "q", "a", "b"]).await
+    });
+    assert_eq!(pushed, int(2));
+    assert_eq!(reply, array(vec![bulk("q"), bulk("a")]));
+    assert_eq!(
+        replica.call(&["LRANGE", "q", "0", "-1"]).await,
+        array(vec![bulk("b")])
+    );
+    assert_eq!(
+        leader.call(&["LRANGE", "q", "0", "-1"]).await,
+        array(vec![bulk("a"), bulk("b")])
+    );
+    assert_eq!(leader.call(&["SET", "marker", "1"]).await, ok());
+    wait_for_value(&mut chained, "marker", &bulk("1")).await;
+    assert_eq!(
+        chained.call(&["LRANGE", "q", "0", "-1"]).await,
+        array(vec![bulk("a"), bulk("b")])
+    );
+
+    wait_for_blocked(&mut watcher, 0).await;
+    let (reply, ()) = tokio::join!(replica.call(&["BLPOP", "t", "5"]), async {
+        wait_for_blocked(&mut watcher, 1).await;
+        assert_eq!(leader.call(&["MULTI"]).await, ok());
+        assert_eq!(leader.call(&["RPUSH", "t", "x"]).await, simple("QUEUED"));
+        assert_eq!(leader.call(&["EXEC"]).await, array(vec![int(1)]));
+    });
+    assert_eq!(reply, array(vec![bulk("t"), bulk("x")]));
+    watcher.finish().await;
+    chained.finish().await;
+    replica.finish().await;
+    leader.finish().await;
+}
+
+/// The pop a writable replica makes for its client's `BLPOP`, once its
+/// leader pushed, is logged to its AOF after the push, as Redis logs it,
+/// so the dataset it reloads matches the one it served.
+#[tokio::test]
+async fn a_replicas_pop_for_a_leaders_push_is_logged_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server_in(Some(leader_port), dir.path().to_owned());
+    let (mut leader, mut replica) = writable_replica(replica_port, leader_port).await;
+    assert_eq!(
+        replica.call(&["CONFIG", "SET", "appendonly", "yes"]).await,
+        ok()
+    );
+    wait_for_field(&mut replica, "aof_rewrites", "1").await;
+    wait_for_field(&mut replica, "aof_rewrite_in_progress", "0").await;
+    let mut watcher = Client::connect(replica_port).await;
+
+    let (reply, pushed) = tokio::join!(replica.call(&["BLPOP", "q", "5"]), async {
+        wait_for_blocked(&mut watcher, 1).await;
+        leader.call(&["RPUSH", "q", "a", "b"]).await
+    });
+    assert_eq!(pushed, int(2));
+    assert_eq!(reply, array(vec![bulk("q"), bulk("a")]));
+
+    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    assert_eq!(
+        restored.call(&["LRANGE", "q", "0", "-1"]).await,
+        array(vec![bulk("b")])
+    );
+    restored.finish().await;
+    watcher.finish().await;
+    replica.finish().await;
+    leader.finish().await;
+}
+
+/// A `BLPOP` left waiting when its replica turned read only again fails
+/// with `READONLY` once the leader pushes, as Redis refuses the write when
+/// it runs the woken command again, and the replica keeps the leader's
+/// element.
+#[tokio::test]
+async fn a_read_only_replica_refuses_its_waiting_blpop_on_a_push() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server(Some(leader_port));
+    let (mut leader, mut replica) = writable_replica(replica_port, leader_port).await;
+    let mut watcher = Client::connect(replica_port).await;
+    let (reply, ()) = tokio::join!(replica.call(&["BLPOP", "q", "5"]), async {
+        wait_for_blocked(&mut watcher, 1).await;
+        assert_eq!(
+            watcher
+                .call(&["CONFIG", "SET", "replica-read-only", "yes"])
+                .await,
+            ok()
+        );
+        assert_eq!(leader.call(&["RPUSH", "q", "a"]).await, int(1));
+    });
+    assert_eq!(reply, err(READONLY));
+    assert_eq!(
+        watcher.call(&["LRANGE", "q", "0", "-1"]).await,
+        array(vec![bulk("a")])
+    );
+    wait_for_blocked(&mut watcher, 0).await;
+    // Refused, it waits no more: the next push serves no one.
+    assert_eq!(leader.call(&["RPUSH", "q", "b"]).await, int(2));
+    assert_eq!(leader.call(&["SET", "marker", "1"]).await, ok());
+    wait_for_value(&mut watcher, "marker", &bulk("1")).await;
+    assert_eq!(
+        watcher.call(&["LRANGE", "q", "0", "-1"]).await,
+        array(vec![bulk("a"), bulk("b")])
+    );
+    watcher.finish().await;
+    replica.finish().await;
+    leader.finish().await;
+}

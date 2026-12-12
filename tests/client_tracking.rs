@@ -486,3 +486,44 @@ async fn info_counts_tracking_clients_keys_and_prefixes() {
         "{stats}"
     );
 }
+
+/// Poll until `INFO`'s `section` holds the line `line`.
+async fn wait_for_info(c: &mut Client, section: &str, line: &str) {
+    for _ in 0..250 {
+        if info(c, section).await.lines().any(|l| l == line) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("INFO {section} never had {line}");
+}
+
+/// On a writable replica, the leader's push to a tracked list invalidates
+/// it once, as in Redis: the pop the replica then makes for its client's
+/// `BLPOP` finds the key no longer tracked.
+#[tokio::test]
+async fn a_replicas_pop_for_its_leaders_push_invalidates_once() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server(Some(leader_port));
+    let mut leader = Client::connect(leader_port).await;
+    let mut blocked = Client::connect(replica_port).await;
+    let mut c = resp3(replica_port).await;
+    wait_for_info(&mut c, "replication", "master_link_status:up").await;
+    check(
+        &mut c,
+        &["CONFIG", "SET", "replica-read-only", "no"],
+        "+OK\r\n",
+    )
+    .await;
+    check(&mut c, &["CLIENT", "TRACKING", "on"], "+OK\r\n").await;
+    check(&mut c, &["LRANGE", "q", "0", "-1"], "*0\r\n").await;
+    blocked.send(&["BLPOP", "q", "5"]).await;
+    wait_for_info(&mut c, "clients", "blocked_clients:1").await;
+    check(&mut leader, &["RPUSH", "q", "a", "b"], ":2\r\n").await;
+    blocked.expect_raw("*2\r\n$1\r\nq\r\n$1\r\na\r\n").await;
+    c.expect_raw(push(&["q"])).await;
+    check(&mut c, &["LRANGE", "q", "0", "-1"], "*1\r\n$1\r\nb\r\n").await;
+    blocked.finish().await;
+    c.finish().await;
+    leader.finish().await;
+}
