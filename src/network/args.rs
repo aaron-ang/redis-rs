@@ -104,6 +104,36 @@ pub(crate) fn string2d(s: &[u8]) -> Option<f64> {
     Some(value)
 }
 
+/// A number as Redis' `zslParseRange` reads a score bound, after any `(`:
+/// `strtod` over the bytes before the first NUL, which must read all of
+/// them. Unlike [`string2d`], leading space and overflow to an infinity
+/// pass, and no bytes at all read as 0, as `strtod` leaves the end at a
+/// NUL then; only NaN is rejected.
+pub(crate) fn strtod_bound(s: &[u8]) -> Option<f64> {
+    let s = s.split(|&b| b == 0).next().unwrap_or_default();
+    if s.is_empty() {
+        return Some(0.0);
+    }
+    let s = std::str::from_utf8(s).ok()?;
+    // C's `isspace`, which also counts the vertical tab.
+    let s = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let value = if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        let value = hex_float(hex)?;
+        if s.starts_with('-') {
+            -value
+        } else {
+            value
+        }
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    (!value.is_nan()).then_some(value)
+}
+
 /// A hexadecimal float after its `0x`, as `strtod` reads one: digits, an
 /// optional fraction, and an optional binary exponent after `p`.
 fn hex_float(s: &str) -> Option<f64> {
@@ -369,6 +399,36 @@ mod tests {
     fn bulks_from_propagates_invalid_utf8() {
         let args = [bulk("a"), Bytes::from_static(b"\xff")];
         assert!(args.bulks_from(0).is_err());
+    }
+
+    #[test]
+    fn strtod_bound_reads_as_zsl_parse_range() {
+        assert_eq!(strtod_bound(b"1.5"), Some(1.5));
+        assert_eq!(strtod_bound(b"-inf"), Some(f64::NEG_INFINITY));
+        assert_eq!(strtod_bound(b"0x1p1"), Some(2.0));
+        assert_eq!(strtod_bound(b"-0x10"), Some(-16.0));
+        // Nothing reads as 0, and an overflow as an infinity.
+        assert_eq!(strtod_bound(b""), Some(0.0));
+        assert_eq!(strtod_bound(b"\0junk"), Some(0.0));
+        assert_eq!(strtod_bound(b"1e999"), Some(f64::INFINITY));
+        assert_eq!(strtod_bound(b"-1e999"), Some(f64::NEG_INFINITY));
+        // Leading space, as C's `isspace` counts it, is skipped; a NUL
+        // ends the number.
+        assert_eq!(strtod_bound(b" \t\x0b2"), Some(2.0));
+        assert_eq!(strtod_bound(b"2\0x"), Some(2.0));
+        for bad in [
+            &b"nan"[..],
+            b" ",
+            b"1 ",
+            b"1x",
+            b"0x",
+            b"0x1p",
+            b"+",
+            b".",
+            b"\xff",
+        ] {
+            assert_eq!(strtod_bound(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

@@ -1,13 +1,15 @@
 //! The sorted set commands, as Redis' `t_zset.c` runs them.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
 use crate::commands::SortedSetCommand;
-use crate::data::{ZAddCompare, ZAddOnly, ZAddRules};
+use crate::data::{
+    LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, ZAddCompare, ZAddOnly, ZAddRules,
+};
 use crate::fpconv::d2string;
-use crate::network::args::{arg_str, float_arg, integer_arg, is_option, Args};
+use crate::network::args::{arg_str, float_arg, integer_arg, is_option, strtod_bound, Args};
 use crate::types::RedisError;
 
 use super::{leading_options, Call, Response, Server, StoreCommands};
@@ -50,41 +52,9 @@ impl Server {
 
     // ZRANGE key start stop [BYSCORE | BYLEX] [REV] [LIMIT offset count]
     // [WITHSCORES]
-    //
-    // Only ranges by rank are served: `BYSCORE`, `BYLEX` and `REV` are a
-    // syntax error. `LIMIT` needs one of the first two, so it is refused
-    // as Redis refuses it for a range by rank: unless its last count is
-    // -1, Redis' "no limit", which leaves the range as it was.
     fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
-        // The options first, then the indices, then the key, in Redis'
-        // order.
-        let mut withscores = false;
-        let mut count = -1;
-        let mut i = 3;
-        while i < args.len() {
-            let word = &args[i];
-            if is_option(word, b"withscores") {
-                withscores = true;
-            } else if is_option(word, b"limit") && args.len() - i > 2 {
-                integer_arg(&args[i + 1])?;
-                count = integer_arg(&args[i + 2])?;
-                i += 2;
-            } else {
-                bail!(RedisError::SyntaxError);
-            }
-            i += 1;
-        }
-        if count != -1 {
-            bail!(
-                "ERR syntax error, LIMIT is only supported in combination with \
-                 either BYSCORE or BYLEX"
-            );
-        }
-        let start = integer_arg(&args[1])?;
-        let stop = integer_arg(&args[2])?;
-        let key = args.bulk(0)?;
-
-        let members = self.store().zrange(key, start, stop)?;
+        let (query, withscores) = parse_zrange(args)?;
+        let members = self.store().zrange_by(args.bulk(0)?, &query)?;
         let reply = if withscores {
             members
                 .into_iter()
@@ -189,6 +159,115 @@ trait SortedSetWrites: StoreCommands {
 }
 
 impl<T: StoreCommands + ?Sized> SortedSetWrites for T {}
+
+/// How `ZRANGE` ranges: by rank unless `BYSCORE` or `BYLEX` says
+/// otherwise.
+#[derive(Clone, Copy, PartialEq)]
+enum RangeType {
+    Rank,
+    Score,
+    Lex,
+}
+
+/// `ZRANGE`'s arguments, read in the order of Redis'
+/// `zrangeGenericCommand`: the options, then the range, before the key
+/// is looked up. Returns the query and whether `WITHSCORES` was given.
+fn parse_zrange(args: &[Bytes]) -> Result<(RangeQuery, bool)> {
+    let mut withscores = false;
+    let mut offset = 0;
+    let mut limit = -1;
+    let mut rev = false;
+    let mut by = None;
+    let mut i = 3;
+    while i < args.len() {
+        let word = &args[i];
+        // Each of REV, BYSCORE and BYLEX may be given once, and only one
+        // of the last two; a repeat is an unknown word.
+        if is_option(word, b"withscores") {
+            withscores = true;
+        } else if is_option(word, b"limit") && args.len() - i > 2 {
+            offset = integer_arg(&args[i + 1])?;
+            limit = integer_arg(&args[i + 2])?;
+            i += 2;
+        } else if !rev && is_option(word, b"rev") {
+            rev = true;
+        } else if by.is_none() && is_option(word, b"bylex") {
+            by = Some(RangeType::Lex);
+        } else if by.is_none() && is_option(word, b"byscore") {
+            by = Some(RangeType::Score);
+        } else {
+            bail!(RedisError::SyntaxError);
+        }
+        i += 1;
+    }
+    let by = by.unwrap_or(RangeType::Rank);
+    if limit != -1 && by == RangeType::Rank {
+        bail!(
+            "ERR syntax error, LIMIT is only supported in combination with \
+             either BYSCORE or BYLEX"
+        );
+    }
+    if withscores && by == RangeType::Lex {
+        bail!("ERR syntax error, WITHSCORES not supported in combination with BYLEX");
+    }
+    // A reversed range by score or member names its maximum first.
+    let (min, max) = if rev && by != RangeType::Rank {
+        (&args[2], &args[1])
+    } else {
+        (&args[1], &args[2])
+    };
+    let by = match by {
+        RangeType::Rank => RangeBy::Rank(integer_arg(min)?, integer_arg(max)?),
+        RangeType::Score => RangeBy::Score(
+            score_range(min, max).ok_or_else(|| anyhow!("ERR min or max is not a float"))?,
+        ),
+        RangeType::Lex => RangeBy::Lex(
+            lex_range(min, max)
+                .ok_or_else(|| anyhow!("ERR min or max not valid string range item"))?,
+        ),
+    };
+    Ok((
+        RangeQuery {
+            by,
+            rev,
+            offset,
+            limit,
+        },
+        withscores,
+    ))
+}
+
+/// A score interval, as Redis' `zslParseRange` reads one.
+fn score_range(min: &[u8], max: &[u8]) -> Option<ScoreRange> {
+    let bound = |word: &[u8]| match word.strip_prefix(b"(") {
+        Some(rest) => Some((strtod_bound(rest)?, true)),
+        None => Some((strtod_bound(word)?, false)),
+    };
+    let (min, min_open) = bound(min)?;
+    let (max, max_open) = bound(max)?;
+    Some(ScoreRange {
+        min,
+        min_open,
+        max,
+        max_open,
+    })
+}
+
+/// A lexicographic interval, as Redis' `zslParseLexRange` reads one.
+fn lex_range(min: &[u8], max: &[u8]) -> Option<LexRange> {
+    // As Redis reads `-` and `+` as C strings, a NUL may follow either.
+    let bound = |word: &[u8]| match word.split_first() {
+        Some((b'-', rest)) if rest.first().is_none_or(|&b| b == 0) => Some(LexBound::Min),
+        Some((b'+', rest)) if rest.first().is_none_or(|&b| b == 0) => Some(LexBound::Max),
+        Some((b'[', rest)) => Some(LexBound::Closed(rest.to_vec())),
+        Some((b'(', rest)) => Some(LexBound::Open(rest.to_vec())),
+        _ => None,
+    };
+    Some(LexRange {
+        min: bound(min)?,
+        max: bound(max)?,
+    })
+}
 
 /// The members `ZADD` or `GEOADD` may touch under NX or XX, which the
 /// caller has checked are not both given.

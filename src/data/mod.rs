@@ -22,7 +22,9 @@ pub use db::{BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, Stre
 pub use dump::{check_dump, load_dump};
 pub use list::set_packed_threshold;
 pub use sort::SortSource;
-pub use sorted_set::{ZAddCompare, ZAddOnly, ZAddRules};
+pub use sorted_set::{
+    LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, ZAddCompare, ZAddOnly, ZAddRules,
+};
 pub use stream::{
     parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XAdded,
     XReadLimits,
