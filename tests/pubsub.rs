@@ -299,6 +299,47 @@ async fn a_paused_subscriber_gets_the_messages_published_before() {
 }
 
 #[tokio::test]
+async fn a_paused_subscriber_that_sends_too_much_is_closed_though_it_owes_output() {
+    // As before it was written to while it waits: a full read-ahead
+    // buffer still closes it, though its output waits for it to read.
+    // Only the direct socket path: with I/O threads the connection is
+    // not closed, before this change too.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if std::env::var("REDIS_RS_TEST_IO_THREADS").is_ok_and(|n| n != "1") {
+        return;
+    }
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    stream
+        .write_all(&common::encode(&["SUBSCRIBE", "a"]))
+        .await
+        .unwrap();
+    let confirmation = b"*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n";
+    let mut got = vec![0; confirmation.len()];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, confirmation);
+    let message = "x".repeat(6 * MIB);
+    assert_eq!(admin.call(&["PUBLISH", "a", &message]).await, int(1));
+    assert_eq!(
+        admin.call(&["CLIENT", "PAUSE", "10000", "ALL"]).await,
+        common::ok()
+    );
+    let pings = common::encode(&["PING"]).repeat(MIB);
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if stream.write_all(&pings).await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the server kept the connection open");
+}
+
+#[tokio::test]
 async fn a_command_that_may_block_does_not_free_a_subscriber_from_its_limit() {
     // As Redis 8.12, which closes the client with the replies still
     // unwritten. `BLPOP` once had the replies before it written, waiting

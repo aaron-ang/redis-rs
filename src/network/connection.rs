@@ -345,10 +345,11 @@ impl Connection {
     /// Complete once the peer closes the connection or it fails, keeping
     /// what it sends meanwhile for `read_requests`, or once the buffer is
     /// full. Meanwhile writes the replies the socket did not take before,
-    /// as Redis keeps writing to a client that is blocked or paused.
+    /// as Redis keeps writing to a client that is blocked or paused, but
+    /// not once the buffer is full, which ends the wait as before.
     /// Cancel-safe.
     pub async fn closed(&mut self) {
-        while !self.unsent.is_empty() {
+        while !self.unsent.is_empty() && !self.read_ahead_full() {
             let (mut read, mut write) = self.stream.split();
             let written = write_unsent(&mut write, &mut self.unsent, &self.unsent_len);
             let failed = tokio::select! {
