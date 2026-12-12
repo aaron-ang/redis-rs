@@ -2835,6 +2835,41 @@ async fn a_leader_paused_for_writes_sends_one_getack_once_the_pause_ends() {
     replica.finish().await;
 }
 
+/// As a Redis replica counts the ACKs it sends its leader in its master
+/// client's `tot-net-out`, and nothing of the handshake before the sync,
+/// as that client starts with the sync.
+#[tokio::test]
+async fn a_replicas_acks_count_as_its_master_clients_output() {
+    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let mut conn = Client::from(leader.accept().await.unwrap().0);
+    // The handshake's replies, which the replica reads one at a time.
+    conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n").await;
+    conn.read_until(&encode(&["PSYNC", "?", "-1"])).await;
+    let mut burst = format!("+FULLRESYNC 0123 100\r\n${}\r\n", RDB.len()).into_bytes();
+    burst.extend(RDB);
+    burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
+    conn.raw_write(&burst).await;
+    // Every byte the replica sent since the sync, up to the first ACK
+    // past the `GETACK`, so with its answer: ACKs of offset 100 or 137,
+    // all of one length.
+    let ack = encode(&["REPLCONF", "ACK", "100"]).len();
+    let read = conn.read_until(&common::ack("137")).await.len();
+    assert_eq!(read % ack, 0, "only ACKs since the sync");
+
+    let mut replica = Client::connect(replica_port).await;
+    let line = master_client(&mut replica)
+        .await
+        .expect("the link is listed");
+    let out: usize = client_field(&line, "tot-net-out").parse().unwrap();
+    // Those, and any unprompted ACK sent since.
+    assert!(
+        out >= read && out.is_multiple_of(ack),
+        "tot-net-out={out}, read {read}"
+    );
+    replica.finish().await;
+}
+
 /// The value of `name` in a `CLIENT LIST` line.
 fn client_field<'a>(line: &'a str, name: &str) -> &'a str {
     let prefix = format!("{name}=");
