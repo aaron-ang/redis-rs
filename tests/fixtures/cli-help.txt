@@ -53,6 +53,8 @@ Options:
           Seconds a sealed backup is kept before it is cleaned up, or 0 to keep it until `BACKUP CLEANUP`, as Redis' `backup-sealed-ttl`
       --databases <DATABASES>
           Number of databases, as Redis' `databases`: from 1 to 2147483647 [default: 16]
+      --rdbcompression <RDBCOMPRESSION>
+          Whether snapshots and `DUMP` payloads LZF-compress strings longer than 20 bytes, as Redis' `rdbcompression`
       --maxmemory <MAXMEMORY>
           Most memory the dataset may use before keys are evicted or writes refused, such as `100mb`, or 0 for no limit, as Redis' `maxmemory`
       --maxmemory-clients <MAXMEMORY_CLIENTS>

@@ -59,7 +59,9 @@ impl Store {
         };
         // A `DUMP` payload is the RDB value after its type byte, then a
         // 2-byte version and an 8-byte checksum.
-        let serialized_len = rdb::dump(&entry.value)?.len().saturating_sub(11);
+        let serialized_len = rdb::dump(&entry.value, self.shared.rdb_compression.get())?
+            .len()
+            .saturating_sub(11);
         let quicklist = match &entry.value {
             Value::List(list) => list.quicklist_stats(),
             _ => None,

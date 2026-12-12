@@ -3,8 +3,10 @@
 //! Each value uses the simplest encoding that Redis still loads: plain
 //! strings, a list as quicklist nodes as Redis saves them, a sorted set
 //! as the listpack Redis would hold it in, or else with binary scores, and
-//! a stream as listpack nodes. The checksum is zero, which
-//! Redis reads as "saved without a checksum" and does not verify.
+//! a stream as listpack nodes. With `rdbcompression` on, a string longer
+//! than 20 bytes is LZF-compressed when that saves at least 4 bytes, as
+//! Redis does. The checksum is zero, which Redis reads as "saved without a
+//! checksum" and does not verify.
 
 use std::borrow::Borrow;
 use std::io::Write;
@@ -12,8 +14,9 @@ use std::io::Write;
 use anyhow::{Context, Result};
 
 use super::crc64::crc64;
+use super::lzf;
 use super::{
-    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, FREQ, IDLE, KEY_NOEVICT,
+    AUX, ENC_INT16, ENC_INT32, ENC_INT8, ENC_LZF, EOF, EXPIRETIME_MS, FREQ, IDLE, KEY_NOEVICT,
     QUICKLIST_NODE_PACKED, QUICKLIST_NODE_PLAIN, RDB_VERSION, REPL_STREAM_DB, SELECTDB,
     STREAM_ITEM_SAMEFIELDS, TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4,
     TYPE_STRING, TYPE_ZSET_2, TYPE_ZSET_LISTPACK,
@@ -46,7 +49,7 @@ pub(in crate::data) fn save(
     entries: impl IntoIterator<Item = (impl AsRef<[u8]>, impl Borrow<Entry>)>,
     stream_db: Option<usize>,
 ) -> Result<()> {
-    save_dbs(w, [(0, entries)], stream_db, Usage::None)
+    save_dbs(w, [(0, entries)], stream_db, Usage::None, true)
 }
 
 /// Write the keys of each database in `dbs`, with their expiries, a
@@ -54,17 +57,20 @@ pub(in crate::data) fn save(
 /// soon as they are written. With `stream_db`, record it in the
 /// `repl-stream-db` aux field, as Redis does: the database the replication
 /// stream is in at the snapshot, which a replica loading it starts the
-/// stream in. Each key's eviction clock is saved as `usage` says.
+/// stream in. Each key's eviction clock is saved as `usage` says, and
+/// strings are compressed if `compress`, as Redis' `rdbcompression`.
 pub(in crate::data) fn save_dbs<E>(
     w: &mut impl Write,
     dbs: impl IntoIterator<Item = (usize, E)>,
     stream_db: Option<usize>,
     usage: Usage,
+    compress: bool,
 ) -> Result<()>
 where
     E: IntoIterator,
     E::Item: KeyEntry,
 {
+    let w = &mut Out { w, compress };
     w.write_all(HEADER)?;
     if let Some(db) = stream_db {
         w.write_all(&[AUX])?;
@@ -88,6 +94,27 @@ where
     Ok(())
 }
 
+/// Where a snapshot or payload goes, and whether its strings are
+/// compressed (see [`write_string`]).
+struct Out<W> {
+    w: W,
+    compress: bool,
+}
+
+impl<W: Write> Write for Out<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.w.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.w.write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.flush()
+    }
+}
+
 /// A key and its entry, owned or borrowed, as [`save_dbs`] takes them.
 pub(in crate::data) trait KeyEntry {
     fn parts(&self) -> (&[u8], &Entry);
@@ -100,7 +127,7 @@ impl<K: AsRef<[u8]>, E: Borrow<Entry>> KeyEntry for (K, E) {
 }
 
 /// One key, with its expiry and what `usage` saves of its eviction clock.
-fn write_entry(w: &mut impl Write, key: &[u8], entry: &Entry, usage: Usage) -> Result<()> {
+fn write_entry(w: &mut Out<impl Write>, key: &[u8], entry: &Entry, usage: Usage) -> Result<()> {
     if let Some(expiry) = entry.expiry {
         // Redis reads the time as signed: a later one, which only the
         // library can set, is saved as the latest it can hold.
@@ -129,9 +156,16 @@ fn write_entry(w: &mut impl Write, key: &[u8], entry: &Entry, usage: Usage) -> R
 /// `value` as `DUMP` serializes it, as Redis' `createDumpPayload`: its
 /// type and its encoding as in a snapshot, then the RDB version of the
 /// Redis this follows, and the CRC-64 of all that, both little-endian.
-pub(in crate::data) fn dump(value: &Value) -> Result<Vec<u8>> {
+/// Strings are compressed if `compress`, as Redis' `rdbcompression`.
+pub(in crate::data) fn dump(value: &Value, compress: bool) -> Result<Vec<u8>> {
     let mut payload = vec![value_type(value)];
-    write_value(&mut payload, value)?;
+    write_value(
+        &mut Out {
+            w: &mut payload,
+            compress,
+        },
+        value,
+    )?;
     payload.extend_from_slice(&RDB_VERSION.to_le_bytes());
     let crc = crc64(&payload);
     payload.extend_from_slice(&crc.to_le_bytes());
@@ -151,7 +185,7 @@ fn value_type(value: &Value) -> u8 {
 }
 
 /// `value` in the encoding its [`value_type`] names.
-fn write_value(w: &mut impl Write, value: &Value) -> Result<()> {
+fn write_value(w: &mut Out<impl Write>, value: &Value) -> Result<()> {
     match value {
         Value::String(s) => write_string(w, s),
         Value::List(list) => write_list(w, list),
@@ -183,8 +217,11 @@ fn write_u64(w: &mut impl Write, len: u64) -> Result<()> {
 
 /// A string, as an integer if it is one Redis would store that way, as
 /// `rdbSaveRawString` does: up to 11 bytes, the canonical decimal form of a
-/// number that fits in 32 bits.
-fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
+/// number that fits in 32 bits. Otherwise, when compressing, a string over
+/// 20 bytes that LZF shrinks by at least 4 bytes is stored compressed, as
+/// `rdbSaveLzfStringObject` stores it: the compressed length, the original
+/// length, then the compressed bytes.
+fn write_string(w: &mut Out<impl Write>, bytes: &[u8]) -> Result<()> {
     if bytes.len() <= 11 {
         if let Some(n) = std::str::from_utf8(bytes).ok().and_then(string2ll) {
             if let Ok(n) = i8::try_from(n) {
@@ -204,6 +241,15 @@ fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
             }
         }
     }
+    if w.compress && bytes.len() > 20 {
+        if let Some(compressed) = lzf::compress(bytes, bytes.len() - 4) {
+            w.write_all(&[ENC_LZF])?;
+            write_len(w, compressed.len())?;
+            write_len(w, bytes.len())?;
+            w.write_all(&compressed)?;
+            return Ok(());
+        }
+    }
     write_len(w, bytes.len())?;
     w.write_all(bytes)?;
     Ok(())
@@ -213,7 +259,7 @@ fn write_string(w: &mut impl Write, bytes: &[u8]) -> Result<()> {
 /// `TYPE_LIST_QUICKLIST_2`: node by node, so the nodes, and with them
 /// `OBJECT ENCODING`, load back as they were. A packed node is a listpack
 /// of its elements; a plain node is its one element as is.
-fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
+fn write_list(w: &mut Out<impl Write>, list: &ListRecord) -> Result<()> {
     let nodes = list.node_layout();
     write_len(w, nodes.len())?;
     let mut elements = list.iter();
@@ -247,7 +293,7 @@ fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
 /// So a score of -0, which a set loaded from an older listpack keeps, stays
 /// the text `-0`. Any other set is type `TYPE_ZSET_2`: its length, then
 /// each member and its binary score, from the last member to the first.
-fn write_sorted_set(w: &mut impl Write, set: &SortedSetRecord) -> Result<()> {
+fn write_sorted_set(w: &mut Out<impl Write>, set: &SortedSetRecord) -> Result<()> {
     if set.encoding() == "listpack" {
         let mut lp = Listpack::default();
         for (member, score) in set.entries() {
@@ -282,7 +328,7 @@ fn idmp_state(stream: &StreamRecord) -> Option<&Idmp> {
 /// greatest deleted ID and the count of entries ever added: here the
 /// oldest entry's ID, `0-0` and the length, as Redis assumes when it loads
 /// the older type. Then come every IID the state holds.
-fn write_stream(w: &mut impl Write, stream: &StreamRecord) -> Result<()> {
+fn write_stream(w: &mut Out<impl Write>, stream: &StreamRecord) -> Result<()> {
     let entries: Vec<_> = stream.entries().collect();
     let mut nodes = Vec::new();
     let mut rest = &entries[..];
@@ -325,7 +371,7 @@ fn write_id(w: &mut impl Write, id: StreamEntryId) -> Result<()> {
 /// expire by the leader's entries, still finds one the clock expired, and
 /// a replica synced from its snapshot must find it too. Redis drops them
 /// as it loads.
-fn write_idmp(w: &mut impl Write, idmp: &Idmp) -> Result<()> {
+fn write_idmp(w: &mut Out<impl Write>, idmp: &Idmp) -> Result<()> {
     write_u64(w, idmp.duration())?;
     write_u64(w, idmp.max_size())?;
     let producers = idmp.producers();
@@ -541,7 +587,7 @@ mod tests {
             entry.no_evict = true;
             entry.touch(lru);
             let mut rdb = Vec::new();
-            save_dbs(&mut rdb, [(0, [("k", &entry)])], None, usage).unwrap();
+            save_dbs(&mut rdb, [(0, [("k", &entry)])], None, usage, true).unwrap();
             let mut hints = Vec::new();
             let stamp = |_: &Entry, idle, freq| hints.push((idle, freq));
             load_dbs(&rdb[..], stamp).unwrap();
@@ -588,10 +634,10 @@ mod tests {
     fn dump_writes_redis_payloads_and_restores_them() {
         use super::super::{check_dump, restore};
 
-        let int = dump(&Value::String(b"-129"[..].into())).unwrap();
+        let int = dump(&Value::String(b"-129"[..].into()), true).unwrap();
         assert_eq!(int[..4], [0, ENC_INT16, 0x7f, 0xff]);
         // Not canonical, so kept as text.
-        let text = dump(&Value::String(b"012"[..].into())).unwrap();
+        let text = dump(&Value::String(b"012"[..].into()), true).unwrap();
         assert_eq!(text[..5], [0, 3, b'0', b'1', b'2']);
         for payload in [&int, &text] {
             check_dump(payload).unwrap();
@@ -602,7 +648,7 @@ mod tests {
         assert_eq!(&value[..], b"-129");
 
         let list: ListRecord = ["a", "b"].iter().map(|s| (*s).to_owned()).collect();
-        let payload = dump(&Value::List(Arc::new(list))).unwrap();
+        let payload = dump(&Value::List(Arc::new(list)), true).unwrap();
         let Value::List(list) = restore(&payload).unwrap() else {
             panic!("not a list");
         };

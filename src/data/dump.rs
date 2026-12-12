@@ -27,14 +27,16 @@ pub fn load_dump(payload: &[u8]) -> Result<Value> {
 }
 
 impl Store {
-    /// `DUMP`: the value at `key` serialized as Redis does, or `None` if
-    /// the key is absent or has expired.
+    /// `DUMP`: the value at `key` serialized as Redis does, its strings
+    /// compressed as `rdbcompression` says, or `None` if the key is absent
+    /// or has expired.
     ///
     /// # Errors
     /// Returns an error if a stream ID does not fit the RDB format.
     pub fn dump(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let value = self.read(key).map(|entry| entry.value.clone());
-        value.map(|value| rdb::dump(&value)).transpose()
+        let compress = self.shared.rdb_compression.get();
+        value.map(|value| rdb::dump(&value, compress)).transpose()
     }
 
     /// `RESTORE`: store `value` at `key` with `expiry`, replacing whatever
