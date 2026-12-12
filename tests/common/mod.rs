@@ -168,10 +168,10 @@ pub fn start_server_from_aof(dir: PathBuf) -> u16 {
         if let Some(base) = aof.base_path().unwrap() {
             config.dbs.load_rdb(&std::fs::read(base).unwrap()).unwrap();
         }
-        let failed = AofReplayer::new(Rc::clone(&config.dbs))
+        let replayed = AofReplayer::new(Rc::clone(&config.dbs))
             .replay(&existing)
             .unwrap();
-        config.commandstats.add_unexpected_errors(failed);
+        config.commandstats.loaded(&replayed);
     })
 }
 

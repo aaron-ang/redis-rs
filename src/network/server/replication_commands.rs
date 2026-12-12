@@ -16,7 +16,7 @@ use crate::network::replication::decide::{self, FailoverPsyncRefusal, SyncRefusa
 use crate::network::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
 use crate::network::resp::Value;
 use crate::network::role;
-use crate::types::{RedisError, XReadBlockType};
+use crate::types::{Command, RedisError, XReadBlockType};
 
 use super::connection_commands::no_reply;
 use super::{unless_closed, Response, Server};
@@ -118,6 +118,20 @@ impl Server {
         self.aof_always()
             .and_then(|aof| aof.unwritten_error())
             .map(|e| e.to_string())
+    }
+
+    /// Refuse `command`, a sync already counted as run, with `error`: the
+    /// error counts as replied and the sync as failed, as Redis refuses it
+    /// in `syncCommand`, within `call()`.
+    pub(super) fn refuse_sync(&mut self, command: Option<Command>, error: String) {
+        self.config.commandstats.error_replied(&error);
+        if let Some(spec) = command
+            .map(|command| super::running_spec(command, &[]))
+            .filter(|spec| spec.is_implemented())
+        {
+            self.config.commandstats.failed_uncalled(spec.name);
+        }
+        self.hold(command, Value::Error(error).into());
     }
 
     /// Whether a replica may sync from this server now, with `PSYNC` or

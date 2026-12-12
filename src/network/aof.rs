@@ -24,7 +24,7 @@ use crate::types::{Command, RedisError};
 
 use super::block::{encode_in, Block};
 use super::request::{split_requests, Request};
-use super::server::{extract_command, StoreCommands};
+use super::server::{extract_command, running_spec, StoreCommands};
 
 /// When the AOF is fsynced, as Redis' `appendfsync`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1852,11 +1852,29 @@ fn open_multi(commands: &[Request]) -> Option<usize> {
     open
 }
 
+/// What applying commands from an AOF gave, which Redis counts as the
+/// replies to its AOF loading client.
+#[derive(Debug, Default)]
+pub struct Replayed {
+    /// The error each command that failed replied, in order.
+    pub errors: Vec<String>,
+    /// The full name of each command of a `MULTI` block that failed, which
+    /// Redis runs through `call()`, so counts as failed.
+    pub failed_in_blocks: Vec<&'static str>,
+    /// Whether a command failed after the last one a block ran, so after
+    /// what Redis' `call()` of each counted: the `call()` of a
+    /// `DEBUG LOADAOF` that loads it counts that error against itself.
+    pub failed_last: bool,
+}
+
 /// Applies the commands of an AOF to the databases, each in the one the
 /// file last selected, from database 0 on.
 pub struct AofReplayer {
     dbs: Rc<Databases>,
     db: Cell<usize>,
+    /// Whether the commands applied are inside a `MULTI` block, which may
+    /// span calls to [`replay`](Self::replay).
+    in_block: Cell<bool>,
 }
 
 impl AofReplayer {
@@ -1865,35 +1883,64 @@ impl AofReplayer {
         Self {
             dbs,
             db: Cell::new(0),
+            in_block: Cell::new(false),
         }
     }
 
-    /// Apply `commands`, returning how many failed and were skipped, as
-    /// Redis counts the errors replied to its AOF loading client in
-    /// `unexpected_error_replies`.
+    /// Apply `commands`, returning what failed and was skipped.
     ///
     /// # Errors
     /// Returns an error if any command cannot be dispatched.
-    pub fn replay(&self, commands: &[Request]) -> Result<u64> {
+    pub fn replay(&self, commands: &[Request]) -> Result<Replayed> {
         // Keys do not expire while loading, as in Redis: the file holds a
         // `DEL` for each key that expired live.
         let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
         // Loading drops a transaction cut short, so the ones left are
         // complete and their commands simply run in order.
-        let mut failed = 0;
-        let result = commands
-            .iter()
-            .try_for_each(|cmd| match extract_command(cmd)? {
-                Command::Multi | Command::Exec => Ok(()),
-                command => {
-                    if !self.dispatch_write(command, cmd.args()) {
-                        failed += 1;
-                    }
-                    Ok(())
+        let mut replayed = Replayed::default();
+        let result = commands.iter().try_for_each(|cmd| {
+            match extract_command(cmd)? {
+                // As Redis queues one inside a block, which its `call()`
+                // at `EXEC` fails as nested.
+                Command::Multi if self.in_block.get() => {
+                    replayed.failed_last = false;
+                    replayed.failed_in_blocks.push("multi");
+                    replayed
+                        .errors
+                        .push("ERR MULTI calls can not be nested".to_owned());
                 }
-            });
+                Command::Multi => self.in_block.set(true),
+                // As Redis' `execCommand` refuses one outside a block,
+                // which a file it wrote never holds.
+                Command::Exec if !self.in_block.get() => {
+                    replayed.failed_last = true;
+                    replayed.errors.push("ERR EXEC without MULTI".to_owned());
+                }
+                Command::Exec => self.in_block.set(false),
+                command => {
+                    let error = self.dispatch_write(command, cmd.args());
+                    let in_block = self.in_block.get();
+                    if in_block {
+                        // Counted by its `call()`, as any error before it.
+                        replayed.failed_last = false;
+                    }
+                    if let Some(error) = error {
+                        if in_block {
+                            let spec = running_spec(command, cmd.args());
+                            if spec.is_implemented() {
+                                replayed.failed_in_blocks.push(spec.name);
+                            }
+                        } else {
+                            replayed.failed_last = true;
+                        }
+                        replayed.errors.push(error);
+                    }
+                }
+            }
+            Ok(())
+        });
         self.dbs.set_expiry_mode(mode);
-        result.map(|()| failed)
+        result.map(|()| replayed)
     }
 }
 

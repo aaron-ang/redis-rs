@@ -399,9 +399,10 @@ impl Server {
                     if let Some(base) = base {
                         config.dbs.replace_from_rdb(&base)?;
                     }
-                    let failed =
+                    let replayed =
                         AofReplayer::new(std::rc::Rc::clone(&config.dbs)).replay(&commands)?;
-                    config.commandstats.add_unexpected_errors(failed);
+                    config.commandstats.loaded(&replayed);
+                    self.late_error.set(replayed.failed_last);
                     Ok(())
                 });
         if let Err(e) = loaded {
