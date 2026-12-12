@@ -114,6 +114,62 @@ async fn a_list_dumps_as_redis_dumps_it() {
     assert_eq!(dump(&mut c, "l").await, Some(unhex(REDIS_LIST)));
 }
 
+/// Redis 8.12's `DUMP` of `ZADD s -inf a 0.1 -5 1e300 c -2.5e-10 d
+/// 9007199254740993 e -0 f 123456789012345678901 g`, a listpack.
+const REDIS_ZSET_SCORES: &str = "11405c5c0000000e00816102842d696e6605816402882d322e35652d3130098166020001dffb0283302e3104816502f400000000000020000981670295313233343536373839303132333435363830303030168163028631652b33303007ff110061fcb853dbc55318";
+
+/// A sorted set Redis holds as a listpack dumps as Redis 8.12 dumps it,
+/// byte for byte: that listpack, each member then its score as Redis
+/// prints it, stored as an integer if it reads as one.
+#[tokio::test]
+async fn a_small_sorted_set_dumps_as_redis_dumps_it() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    assert_eq!(c.call(&["ZADD", "z", "1", "a", "2.5", "b"]).await, int(2));
+    assert_eq!(dump(&mut c, "z").await, Some(unhex(REDIS_ZSET)));
+    let scores = [
+        "ZADD",
+        "s",
+        "-inf",
+        "a",
+        "0.1",
+        "-5",
+        "1e300",
+        "c",
+        "-2.5e-10",
+        "d",
+        "9007199254740993",
+        "e",
+        "-0",
+        "f",
+        "123456789012345678901",
+        "g",
+    ];
+    assert_eq!(c.call(&scores).await, int(7));
+    assert_eq!(dump(&mut c, "s").await, Some(unhex(REDIS_ZSET_SCORES)));
+}
+
+/// Redis 8.12's `DUMP` of a sorted set of 200 members, as
+/// tests/fixtures/make-zset-200-dump.sh writes it.
+const REDIS_BIG_ZSET: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/redis-8.12-zset-200.dump"
+));
+
+/// A sorted set too large for a listpack dumps as Redis 8.12 dumps it,
+/// byte for byte: each member and its binary score, from the highest
+/// score down, and members of equal score from the greatest down.
+#[tokio::test]
+async fn a_large_sorted_set_dumps_as_redis_dumps_it() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let mut zadd = vec!["ZADD".to_owned(), "big".to_owned()];
+    for i in 0..200 {
+        zadd.extend([(i % 50).to_string(), format!("m{i}")]);
+    }
+    let parts: Vec<&str> = zadd.iter().map(String::as_str).collect();
+    assert_eq!(c.call(&parts).await, int(200));
+    assert_eq!(dump(&mut c, "big").await, Some(REDIS_BIG_ZSET.to_vec()));
+}
+
 #[tokio::test]
 async fn restore_reads_payloads_from_redis() {
     let mut c = Client::connect(common::start_server(None)).await;
