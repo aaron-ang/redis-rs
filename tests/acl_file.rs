@@ -296,3 +296,38 @@ async fn bad_users_at_startup_stop_the_server() {
         "{stderr}"
     );
 }
+
+/// Key patterns from the file match keys by their bytes, and the replies
+/// are the same under RESP3.
+#[tokio::test]
+async fn acl_file_patterns_match_key_bytes_and_replies_hold_under_resp3() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = start_with_acl_file(dir.path(), "user carol on nopass ~é* +@all\n");
+    let mut c = Client::connect(port).await;
+    c.send(&["HELLO", "3", "AUTH", "carol", "x"]).await;
+    c.read_until(b"modules\r\n*0\r\n").await;
+    c.send(&["SET", "é1", "v"]).await;
+    c.expect_raw("+OK\r\n").await;
+    // `e` is not the bytes of `é`.
+    c.send(&["SET", "e1", "v"]).await;
+    c.expect_raw("-NOPERM No permissions to access a key\r\n")
+        .await;
+    c.send(&["ACL", "SAVE"]).await;
+    c.expect_raw("+OK\r\n").await;
+    assert_eq!(
+        fs::read_to_string(dir.path().join("users.acl")).unwrap(),
+        "user carol on nopass sanitize-payload ~é* resetchannels +@all\n\
+         user default on nopass sanitize-payload ~* &* +@all\n"
+    );
+    c.send(&["ACL", "LOAD"]).await;
+    c.expect_raw("+OK\r\n").await;
+    c.send(&["GET", "é1"]).await;
+    c.expect_raw("$1\r\nv\r\n").await;
+    fs::write(dir.path().join("users.acl"), "foo\n").unwrap();
+    c.send(&["ACL", "LOAD"]).await;
+    c.expect_raw(
+        "-ERR users.acl:1 should start with user keyword followed by the username. WARNING: \
+         ACL errors detected, no change to the previously active ACL rules was performed\r\n",
+    )
+    .await;
+}
