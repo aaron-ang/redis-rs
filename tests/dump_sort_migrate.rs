@@ -802,10 +802,12 @@ async fn migrate_moves_keys_between_databases() {
 async fn migrate_reports_an_unreachable_target() {
     let mut c = Client::connect(common::start_server(None)).await;
     assert_eq!(c.call(&["SET", "b", "2"]).await, ok());
-    // A refused connection fails at its first write, as in Redis.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port().to_string();
-    drop(free);
+    // A refused connection fails at its first write, as in Redis. The
+    // port is bound but never listened on, so connections to it are
+    // refused, and no other socket can take it meanwhile.
+    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = refusing.local_addr().unwrap().port().to_string();
     assert_eq!(
         c.call(&["MIGRATE", "127.0.0.1", &port, "b", "0", "100"])
             .await,
