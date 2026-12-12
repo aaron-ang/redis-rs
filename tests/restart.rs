@@ -159,7 +159,7 @@ fn invalid_save_rules_are_refused() {
             .spawn()
             .unwrap();
         // A server that accepted the rules would run on, so give up on it.
-        let mut server = Server(child);
+        let mut server = Server::from(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = server.0.try_wait().unwrap() {
@@ -203,7 +203,7 @@ fn refused_shutdown_flags_keep_the_server_from_starting() {
             .spawn()
             .unwrap();
         // A server that accepted the flags would run on, so give up on it.
-        let mut server = Server(child);
+        let mut server = Server::from(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = server.0.try_wait().unwrap() {
@@ -816,7 +816,7 @@ fn an_out_of_range_repl_timeout_is_refused() {
             .spawn()
             .unwrap();
         // A server that accepted the value would run on, so give up on it.
-        let mut server = Server(child);
+        let mut server = Server::from(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = server.0.try_wait().unwrap() {
