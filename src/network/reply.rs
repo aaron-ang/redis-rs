@@ -8,10 +8,9 @@ use std::io::IoSlice;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use resp::Value;
 use smallvec::SmallVec;
 
-use super::resp::{encode_bulk_bytes, encode_header, encode_into};
+use super::resp::{encode_bulk_bytes, encode_header, encode_into, Proto, Value};
 
 /// Values at least this long are sent by reference rather than copied.
 /// Below it, a copy is cheaper than an extra `iovec` entry.
@@ -59,8 +58,8 @@ impl Reply {
         self.buf.extend_from_slice(bytes);
     }
 
-    pub fn push_value(&mut self, value: &Value) {
-        encode_into(value, &mut self.buf);
+    pub fn push_value(&mut self, value: &Value, proto: Proto) {
+        encode_into(value, proto, &mut self.buf);
     }
 
     pub fn push_array_header(&mut self, len: usize) {

@@ -9,7 +9,6 @@ use std::sync::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 use tikv_jemalloc_ctl::{epoch, raw, stats, stats_print};
 
 use super::{
@@ -18,6 +17,7 @@ use super::{
     info::{fixed2, Info},
     maxmemory,
 };
+use crate::network::resp::Value;
 use crate::{
     config::Config,
     data::Store,
@@ -120,15 +120,15 @@ pub(super) fn memory(config: &Config, store: &Store, args: &[Bytes]) -> Result<V
     if is_option(subcommand, b"usage") {
         usage(store, &args[1..])
     } else if is_option(subcommand, b"stats") {
-        Ok(Value::Array(stats(&Overhead::read(config))))
+        Ok(Value::Map(stats(&Overhead::read(config))))
     } else if is_option(subcommand, b"doctor") {
-        Ok(Value::BufBulk(doctor(config).into_bytes()))
+        Ok(Value::Verbatim(doctor(config).into_bytes()))
     } else if is_option(subcommand, b"malloc-stats") {
         let mut report = Vec::new();
         if stats_print::stats_print(&mut report, stats_print::Options::default()).is_err() {
             report = b"Stats not supported for the current allocator".to_vec();
         }
-        Ok(Value::BufBulk(report))
+        Ok(Value::Verbatim(report))
     } else if is_option(subcommand, b"purge") {
         purge()?;
         Ok(Value::String("OK".to_owned()))
@@ -268,13 +268,12 @@ fn difference(a: usize, b: usize) -> i64 {
         .saturating_sub(i64::try_from(b).unwrap_or(i64::MAX))
 }
 
-/// A double as Redis' `addReplyDouble` sends it over RESP2.
+/// A double as Redis' `addReplyDouble` sends it.
 fn double(value: f32) -> Value {
-    Value::Bulk(d2string(f64::from(value)))
+    Value::Double(d2string(f64::from(value)))
 }
 
-/// `MEMORY STATS`, a map sent as RESP2 sends one: names and values in
-/// turn, in Redis' order. What this server has no counterpart for, such as
+/// `MEMORY STATS`' map, its names and values in turn, in Redis' order. What this server has no counterpart for, such as
 /// scripts, cluster links or a separate table of expiries, is 0.
 fn stats(o: &Overhead) -> Vec<Value> {
     let a = &o.allocator;
@@ -304,7 +303,7 @@ fn stats(o: &Overhead) -> Vec<Value> {
         .map(|&(index, _)| format!("db.{index}"))
         .collect();
     for (name, &(_, table)) in names.iter().zip(&o.dbs) {
-        let db = Value::Array(vec![
+        let db = Value::Map(vec![
             Value::Bulk("overhead.hashtable.main".to_owned()),
             int(table),
             Value::Bulk("overhead.hashtable.expires".to_owned()),

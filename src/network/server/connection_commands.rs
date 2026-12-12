@@ -5,7 +5,6 @@ use std::{rc::Rc, time::SystemTime};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 use tokio::time::{Duration, Instant};
 
 use super::{
@@ -21,6 +20,7 @@ use crate::network::clients::{
 use crate::network::pubsub::{Event, Output};
 use crate::network::replication::ReplicaType;
 use crate::network::request::Request;
+use crate::network::resp::{Proto, Value};
 use crate::types::{quotable, Command, RedisError};
 
 const OK: Response = Response::Static(b"+OK\r\n");
@@ -60,8 +60,8 @@ impl Server {
         Ok(match sub.as_slice() {
             b"help" => clients::help().into(),
             b"id" => Value::Integer(id_reply(client.id)).into(),
-            b"info" => Value::Bulk(client.info_line() + "\n").into(),
-            b"list" => Value::Bulk(self.client_list(&args[1..])?).into(),
+            b"info" => Value::Verbatim((client.info_line() + "\n").into_bytes()).into(),
+            b"list" => Value::Verbatim(self.client_list(&args[1..])?.into_bytes()).into(),
             b"reply" => {
                 let mode = &args[1];
                 if is_option(mode, b"on") {
@@ -375,16 +375,19 @@ impl Server {
     }
 
     // HELLO [protover [AUTH username password] [SETNAME clientname]]
-    /// As Redis' `helloCommand`, for RESP2 only: until RESP3 is spoken
-    /// here, version 3 is refused as Redis refuses a version it lacks.
+    /// As Redis' `helloCommand`: the client speaks the protocol it asks
+    /// for from this reply on, which is in that protocol.
     fn handle_hello(&mut self, typed: &[u8], args: &[Bytes]) -> Result<Value> {
         let mut options = args;
+        let mut proto = None;
         if let Some((version, rest)) = args.split_first() {
             let version = parse_ll(version)
                 .ok_or_else(|| anyhow!("ERR Protocol version is not an integer or out of range"))?;
-            if version != 2 {
-                bail!("NOPROTO unsupported protocol version")
-            }
+            proto = Some(match version {
+                2 => Proto::Resp2,
+                3 => Proto::Resp3,
+                _ => bail!("NOPROTO unsupported protocol version"),
+            });
             options = rest;
         }
         let mut auth = None;
@@ -417,19 +420,21 @@ impl Server {
         if let Some(name) = name {
             self.client.set_name(name);
         }
+        if let Some(proto) = proto {
+            self.set_proto(proto);
+        }
         let role = match self.config.role.kind() {
             ReplicaType::Leader => "master",
             ReplicaType::Follower => "replica",
         };
         let field = |s: &str| Value::Bulk(s.to_owned());
-        // A map, which RESP2 sends as an array of keys and values.
-        Ok(Value::Array(vec![
+        Ok(Value::Map(vec![
             field("server"),
             field("redis"),
             field("version"),
             field(REDIS_VERSION),
             field("proto"),
-            Value::Integer(2),
+            Value::Integer(self.client.proto().version()),
             field("id"),
             Value::Integer(id_reply(self.client.id)),
             field("mode"),
@@ -449,11 +454,13 @@ impl Server {
         let client = Rc::clone(&self.client);
         *client.tracking_mut() = Tracking::default();
         self.select(0);
-        let messages = queued_output(&self.mode, self.monitor.as_ref())
+        let messages = queued_output(self.subscriber.as_ref(), self.monitor.as_ref())
             .map_or_else(Vec::new, Output::take_all);
         // Dropping a subscriber unsubscribes it, without a reply.
+        self.subscriber = None;
         self.mode = ClientMode::Normal;
         self.stop_monitoring();
+        self.set_proto(Proto::Resp2);
         self.conn.set_queued(0);
         self.clear_watches();
         self.authenticated = !self.config.acl.auth_required();
@@ -467,6 +474,14 @@ impl Server {
             reply
         } else {
             Response::Messages(messages, Box::new(reply))
+        }
+    }
+
+    /// Encode the client's replies and messages in `proto` from now on.
+    fn set_proto(&mut self, proto: Proto) {
+        self.client.set_proto(proto);
+        if let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) {
+            output.set_proto(proto);
         }
     }
 
@@ -492,7 +507,7 @@ impl Server {
             } => queued_commands.iter().any(|queued| {
                 extract_command(queued).is_ok_and(|c| may_replicate(c, queued.args()))
             }),
-            _ => false,
+            ClientMode::Normal => false,
         };
         let may_replicate =
             may_replicate(command, args) || (command == Command::Exec && queued_may_replicate());
@@ -505,8 +520,7 @@ impl Server {
                 && self.config.acl.auth_required()
                 && !command.spec().has_flag("no_auth"))
             || self.acl_denies(command, request)
-            || (matches!(self.mode, ClientMode::Subscribed { .. })
-                && !allowed_when_subscribed(command));
+            || self.refused_when_subscribed(command);
         if refused {
             return None;
         }
@@ -518,10 +532,9 @@ impl Server {
 
     /// The channels the client is subscribed to.
     pub(super) fn subscriptions(&self) -> &[Vec<u8>] {
-        match &self.mode {
-            ClientMode::Subscribed { subscriber } => subscriber.channels(),
-            _ => &[],
-        }
+        self.subscriber
+            .as_ref()
+            .map_or(&[], |subscriber| subscriber.channels())
     }
 
     /// Bring what the registry shows of this client up to date after a
@@ -536,7 +549,7 @@ impl Server {
                 queued_bytes,
                 ..
             } => Some((queued_commands.len(), *queued_bytes)),
-            _ => None,
+            ClientMode::Normal => None,
         };
         client.set_multi(multi);
         client.set_watched(self.watched_keys.len());
@@ -572,10 +585,10 @@ impl Server {
         };
         // Not the replies of an `EXEC`, counted as it made them.
         let exec_replies = command == Some(Command::Exec) && response.is_array();
-        if !exec_replies && !matches!(self.mode, ClientMode::Subscribed { .. }) {
-            self.unheld_reply_bytes += response.encoded_len();
+        if !exec_replies && self.subscriber.is_none() {
+            self.unheld_reply_bytes += response.encoded_len(self.client.proto());
         }
-        self.held.push((response, mark));
+        self.held.push((response, mark, self.client.proto()));
     }
 
     /// Wait while `CLIENT PAUSE` holds the command, as Redis postpones the
@@ -585,7 +598,7 @@ impl Server {
     pub(super) async fn wait_for_pause(&mut self, may_replicate: bool) -> bool {
         let clients = Rc::clone(&self.config.clients);
         self.client.set_blocked(Some(Blocked::Paused));
-        let output = queued_output(&self.mode, self.monitor.as_ref());
+        let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
         let released = async {
             let limited = async {
                 match output {
@@ -662,7 +675,8 @@ impl Server {
             bail!(RedisError::InvalidArgument)
         }
         let message = args.first().map(|msg| Value::BufBulk(msg.to_vec()));
-        if matches!(self.mode, ClientMode::Subscribed { .. }) {
+        // As Redis, only to a RESP2 client, which can get no push.
+        if self.subscriber.is_some() && self.client.proto() == Proto::Resp2 {
             let pong = Value::Bulk("pong".into());
             Ok(Value::Array(vec![
                 pong,
@@ -674,8 +688,19 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Whether the client may not run `command` while subscribed: as
+    /// Redis, a RESP2 client, which cannot tell messages from replies, may
+    /// run only a few.
+    pub(super) fn refused_when_subscribed(&self, command: Command) -> bool {
+        self.subscriber.is_some()
+            && self.client.proto() == Proto::Resp2
+            && !allowed_when_subscribed(command)
+    }
+}
+
 /// Whether a subscribed RESP2 client may run `command`, as Redis allows.
-pub(super) fn allowed_when_subscribed(command: Command) -> bool {
+fn allowed_when_subscribed(command: Command) -> bool {
     matches!(
         command,
         Command::Subscribe | Command::Unsubscribe | Command::Ping | Command::Quit | Command::Reset
@@ -804,7 +829,7 @@ fn client_caching(tracking: &mut Tracking, arg: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// `CLIENT TRACKINGINFO`'s map, as an array of keys and values in RESP2.
+/// `CLIENT TRACKINGINFO`'s map.
 fn tracking_info(tracking: &Tracking) -> Value {
     let bulk = |s: &str| Value::Bulk(s.to_owned());
     let mut flags = vec![bulk(if tracking.on { "on" } else { "off" })];
@@ -832,9 +857,9 @@ fn tracking_info(tracking: &Tracking) -> Value {
         .iter()
         .map(|p| Value::BufBulk(p.clone()))
         .collect();
-    Value::Array(vec![
+    Value::Map(vec![
         bulk("flags"),
-        Value::Array(flags),
+        Value::Set(flags),
         bulk("redirect"),
         Value::Integer(redirect),
         bulk("prefixes"),
@@ -1013,10 +1038,10 @@ mod tests {
             redirect: 7,
             ..Tracking::default()
         };
-        let Value::Array(fields) = tracking_info(&tracking) else {
+        let Value::Map(fields) = tracking_info(&tracking) else {
             panic!()
         };
-        let flags = Value::Array(
+        let flags = Value::Set(
             ["on", "optin", "caching-yes", "noloop"]
                 .map(|f| Value::Bulk(f.into()))
                 .to_vec(),

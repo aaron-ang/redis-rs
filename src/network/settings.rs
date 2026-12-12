@@ -3,11 +3,11 @@
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::config::options::{lookup, settings, Set, Setting};
 use crate::config::{parse_save_rules, Config, SaveRule};
 use crate::data::{string2ll, Classes, INVALID_CLASSES};
+use crate::network::resp::Value;
 use crate::network::{parse_output_limits, ClientClass, OutputLimit, ShutdownFlags};
 use crate::pattern::string_match;
 use crate::types::quotable;
@@ -75,7 +75,7 @@ fn config_get(config: &Config, patterns: &[Bytes]) -> Value {
             }
         }
     }
-    Value::Array(
+    Value::Map(
         matches
             .into_iter()
             .flat_map(|(name, setting)| {
@@ -379,7 +379,7 @@ mod tests {
     }
 
     fn pair(name: &str, value: &str) -> Value {
-        Value::Array(vec![
+        Value::Map(vec![
             Value::BufBulk(name.as_bytes().to_vec()),
             Value::Bulk(value.to_owned()),
         ])

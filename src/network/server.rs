@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use resp::Value;
 use tokio::{
     net::{TcpListener, UnixStream},
     time::{Duration, Instant},
@@ -38,7 +37,7 @@ use super::output_limit::ClientClass;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encoded_len, header_len, ParseError};
+use super::resp::{encoded_len, header_len, ParseError, Proto, Value};
 use super::rewrite;
 use super::role;
 use super::slowlog::Logged;
@@ -60,7 +59,7 @@ mod streams;
 mod strings;
 mod transactions;
 
-use connection_commands::{allowed_when_subscribed, ReplyMode};
+use connection_commands::ReplyMode;
 pub(super) use connection_commands::{full_name, may_replicate};
 pub(super) use monitor::feed as feed_monitors;
 use replication_commands::Psync;
@@ -74,9 +73,6 @@ enum ClientMode {
         queued_bytes: usize,
         /// A command was rejected while queuing, so `EXEC` must abort.
         aborted: bool,
-    },
-    Subscribed {
-        subscriber: Subscriber,
     },
 }
 
@@ -108,6 +104,9 @@ enum Response {
     Then(Box<Response>, Vec<u8>),
     /// No reply: the connection becomes a replication stream (PSYNC).
     Replicate(Psync),
+    /// A reply in `EXEC` encoded in the protocol of the client as it ran,
+    /// which a `HELLO` in the same `EXEC` changed.
+    In(Proto, Box<Response>),
 }
 
 /// A command as it runs: what its family's handler gets.
@@ -139,64 +138,70 @@ impl Response {
         }
     }
 
-    /// The length of the reply encoded, which counts toward a
+    /// The length of the reply encoded in `proto`, which counts toward a
     /// subscriber's output limit.
-    fn encoded_len(&self) -> usize {
+    fn encoded_len(&self, proto: Proto) -> usize {
         match self {
-            Response::Value(value) => encoded_len(value),
+            Response::Value(value) => encoded_len(value, proto),
             Response::Bulk(value) => header_len(value.len()) + value.len() + 2,
             Response::Static(bytes) => bytes.len(),
-            Response::Many(values) => values.iter().map(encoded_len).sum(),
+            Response::Many(values) => values.iter().map(|v| encoded_len(v, proto)).sum(),
             Response::Messages(messages, reply) | Response::Then(reply, messages) => {
-                messages.len() + reply.encoded_len()
+                messages.len() + reply.encoded_len(proto)
             }
             Response::Array(replies) => {
-                header_len(replies.len()) + replies.iter().map(Response::encoded_len).sum::<usize>()
+                header_len(replies.len())
+                    + replies
+                        .iter()
+                        .map(|reply| reply.encoded_len(proto))
+                        .sum::<usize>()
             }
-            Response::Unframed(replies) => replies.iter().map(Response::encoded_len).sum(),
-            Response::Logged(reply) | Response::Pushed(reply) => reply.encoded_len(),
+            Response::Unframed(replies) => replies.iter().map(|r| r.encoded_len(proto)).sum(),
+            Response::Logged(reply) | Response::Pushed(reply) => reply.encoded_len(proto),
             Response::Replicate(_) => 0,
+            Response::In(proto, reply) => reply.encoded_len(*proto),
         }
     }
 
-    /// Encode the reply. With `aof_error`, the AOF bytes of the commands
-    /// in EXEC that appended to it could not be made durable, so their
-    /// replies, marked [`Response::Logged`], get the error.
-    fn encode(self, out: &mut Reply, aof_error: Option<&Value>) {
+    /// Encode the reply in `proto`. With `aof_error`, the AOF bytes of the
+    /// commands in EXEC that appended to it could not be made durable, so
+    /// their replies, marked [`Response::Logged`], get the error.
+    fn encode(self, out: &mut Reply, proto: Proto, aof_error: Option<&Value>) {
         match self {
             Response::Logged(reply) => match aof_error {
-                Some(error) => out.push_value(error),
-                None => reply.encode(out, None),
+                Some(error) => out.push_value(error, proto),
+                None => reply.encode(out, proto, None),
             },
-            Response::Value(value) => out.push_value(&value),
+            Response::Value(value) => out.push_value(&value, proto),
             Response::Bulk(value) => out.push_bulk_shared(value),
             Response::Static(bytes) => out.extend_from_slice(bytes),
             Response::Many(values) => {
                 for value in &values {
-                    out.push_value(value);
+                    out.push_value(value, proto);
                 }
             }
             Response::Messages(messages, reply) => {
                 out.extend_from_slice(&messages);
-                reply.encode(out, aof_error);
+                reply.encode(out, proto, aof_error);
             }
             Response::Array(replies) => {
                 out.push_array_header(replies.len());
                 for reply in replies {
-                    reply.encode(out, aof_error);
+                    reply.encode(out, proto, aof_error);
                 }
             }
             Response::Unframed(replies) => {
                 for reply in replies {
-                    reply.encode(out, aof_error);
+                    reply.encode(out, proto, aof_error);
                 }
             }
-            Response::Pushed(reply) => reply.encode(out, aof_error),
+            Response::Pushed(reply) => reply.encode(out, proto, aof_error),
             Response::Then(reply, messages) => {
-                reply.encode(out, aof_error);
+                reply.encode(out, proto, aof_error);
                 out.extend_from_slice(&messages);
             }
             Response::Replicate(_) => unreachable!("PSYNC is handled before encoding"),
+            Response::In(proto, reply) => reply.encode(out, proto, aof_error),
         }
     }
 }
@@ -206,6 +211,9 @@ pub struct Server {
     config: Config,
     conn: ClientConn,
     mode: ClientMode,
+    /// Its subscriptions, if it has any. Apart from `mode`, as a RESP3
+    /// subscriber may open a transaction and stay subscribed.
+    subscriber: Option<Subscriber>,
     authenticated: bool,
     /// The keys this client watches, each with its database, once each.
     watched_keys: HashSet<(usize, Key)>,
@@ -214,7 +222,7 @@ pub struct Server {
     /// Replies held until the AOF is flushed, each with the AOF mark its
     /// command must see written, if it appended. They are encoded once the
     /// bytes are written.
-    held: Vec<(Response, Option<u64>)>,
+    held: Vec<(Response, Option<u64>, Proto)>,
     /// What this client has sent to replicas and the AOF.
     log: Log,
     /// `EXEC` is running the queued commands, so none may block.
@@ -265,10 +273,13 @@ pub struct Server {
 
 /// The output waiting for a client, as a subscriber or as a monitor: one
 /// that is both has one, which both share.
-fn queued_output<'a>(mode: &'a ClientMode, monitor: Option<&'a Monitor>) -> Option<&'a Output> {
-    match mode {
-        ClientMode::Subscribed { subscriber } => Some(subscriber),
-        _ => monitor.map(|monitor| &**monitor),
+fn queued_output<'a>(
+    subscriber: Option<&'a Subscriber>,
+    monitor: Option<&'a Monitor>,
+) -> Option<&'a Output> {
+    match subscriber {
+        Some(subscriber) => Some(subscriber),
+        None => monitor.map(|monitor| &**monitor),
     }
 }
 
@@ -496,6 +507,7 @@ impl Server {
             config,
             conn,
             mode: ClientMode::Normal,
+            subscriber: None,
             authenticated,
             watched_keys: HashSet::new(),
             dirty: Rc::clone(&client.dirty),
@@ -525,8 +537,9 @@ impl Server {
         eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let reply = Value::Error(format!("ERR {parse_error}"));
-            self.client.replied(encoded_len(&reply));
-            if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+            self.client
+                .replied(encoded_len(&reply, self.client.proto()));
+            if let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) {
                 // Its limit still closes a subscriber that does not read.
                 tokio::select! {
                     _ = self.conn.write_value(&reply) => {}
@@ -542,7 +555,7 @@ impl Server {
     /// the I/O-thread path, where `flush` returns at once, dropping the
     /// connection does.
     async fn flush_before_close(&mut self) {
-        if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+        if let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) {
             // On the direct path, its limit still closes a subscriber that
             // does not read.
             tokio::select! {
@@ -677,7 +690,8 @@ impl Server {
     async fn serve_requests(&mut self) -> Result<()> {
         let mut requests = Vec::new();
         loop {
-            let read = if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+            let output = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+            let read = if let Some(output) = output {
                 // Also forward messages from subscribed channels, and
                 // the commands a monitor sees.
                 tokio::select! {
@@ -718,7 +732,7 @@ impl Server {
             }
             // A client that subscribes in this batch had its earlier
             // replies added before it was a subscriber.
-            let subscribed_before = matches!(self.mode, ClientMode::Subscribed { .. });
+            let subscribed_before = self.subscriber.is_some();
             let mut out = std::mem::take(&mut self.response_buf);
             let mut unrun: usize = requests.iter().map(|r| r.raw().len()).sum();
             for request in &requests {
@@ -752,8 +766,7 @@ impl Server {
                         self.conn.write_reply_waiting(&mut out).await?;
                         // Handed over, so not charged to a subscription
                         // after a refused sync.
-                        self.exec_reply_bytes = 0;
-                        self.unheld_reply_bytes = 0;
+                        self.reply_bytes_handed_over();
                         // A client that hung up may not have sent the
                         // elements it put back yet (see `propagate_returns`):
                         // they go out before this replica's feed starts, or
@@ -784,7 +797,7 @@ impl Server {
                 }
                 // `hold` has moved a `CLIENT REPLY SKIP` on.
                 self.mute_monitor();
-                self.hold_monitored();
+                self.hold_queued_output();
             }
             self.client.end_batch();
             self.release_replies(&mut out);
@@ -832,7 +845,9 @@ impl Server {
     /// `EXEC` can be, or by these replies: freed, as Redis frees it,
     /// without them.
     fn ready_to_hand_over(&mut self, replies: usize) -> Result<bool> {
-        if queued_output(&self.mode, self.monitor.as_ref()).is_some_and(Output::is_closed) {
+        if queued_output(self.subscriber.as_ref(), self.monitor.as_ref())
+            .is_some_and(Output::is_closed)
+        {
             self.forward_messages(&Event::Closed)?;
             return Ok(false);
         }
@@ -850,13 +865,18 @@ impl Server {
         Ok(true)
     }
 
+    /// The replies counted so far have been handed to the connection.
+    fn reply_bytes_handed_over(&mut self) {
+        self.exec_reply_bytes = 0;
+        self.unheld_reply_bytes = 0;
+    }
+
     /// The batch's replies, and the messages taken into them, have been
     /// handed to the connection: check the output limit. Return whether
     /// the connection stays open.
     fn replies_handed_over(&mut self, subscribed_before: bool) -> Result<bool> {
-        self.exec_reply_bytes = 0;
-        self.unheld_reply_bytes = 0;
-        let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) else {
+        self.reply_bytes_handed_over();
+        let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) else {
             return Ok(true);
         };
         output.replies_written();
@@ -879,7 +899,7 @@ impl Server {
     /// closes it, as passing its output limit does. Return whether the
     /// connection stays open.
     fn forward_messages(&mut self, event: &Event) -> Result<bool> {
-        let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) else {
+        let Some(output) = queued_output(self.subscriber.as_ref(), self.monitor.as_ref()) else {
             return Ok(true);
         };
         forward(&mut self.conn, Some(&self.client), output, event)
@@ -899,16 +919,16 @@ impl Server {
         let aof = aof.as_deref();
         let aof_error = aof.and_then(|aof| aof.flush_to(owed).err());
         let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
-        for (response, mark) in self.held.drain(..) {
+        for (response, mark, proto) in self.held.drain(..) {
             let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {
                 // An `EXEC`, the only command that replies `Array` or
                 // `Unframed`: only the replies in it that appended.
                 Some(error) if unwritten && response.is_array() => {
-                    response.encode(out, Some(error));
+                    response.encode(out, proto, Some(error));
                 }
-                Some(error) if unwritten => out.push_value(error),
-                _ => response.encode(out, None),
+                Some(error) if unwritten => out.push_value(error, proto),
+                _ => response.encode(out, proto, None),
             }
         }
     }
@@ -930,8 +950,13 @@ impl Server {
         let measure = self.begin_hotkeys(known, request);
         // Replies that what is propagated after them must not hold.
         let is_exec = matches!(command, Ok(Command::Exec));
-        let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
-            || matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
+        // A RESP3 subscriber may run any command, so its writes append.
+        // `RESET` appends nothing, and its reply carries the messages.
+        let pubsub = (self.subscriber.is_some() && self.client.proto() == Proto::Resp2)
+            || matches!(
+                command,
+                Ok(Command::Subscribe | Command::Unsubscribe | Command::Reset)
+            );
         let response = match command {
             Ok(command) => match check_arity(command, args)
                 .and_then(|()| self.check_protected(command, args))
@@ -1119,10 +1144,7 @@ impl Server {
 
         // As Redis checks only what a client sends: a command `EXEC` runs
         // after a `SUBSCRIBE` in it still runs.
-        if !self.in_exec
-            && matches!(self.mode, ClientMode::Subscribed { .. })
-            && !allowed_when_subscribed(command)
-        {
+        if !self.in_exec && self.refused_when_subscribed(command) {
             let name = full_name(Some(command), args).unwrap_or(command.spec().name);
             let error = RedisError::CommandWithoutSubscribe(name).into();
             return Err(self.refuse(command, request, error));
@@ -1296,7 +1318,7 @@ impl Server {
             } => queued_commands
                 .iter()
                 .any(|cmd| extract_command(cmd).is_ok_and(|command| command.writes(cmd.args()))),
-            _ => false,
+            ClientMode::Normal => false,
         }
     }
 

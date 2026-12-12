@@ -2,7 +2,6 @@
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::SortedSetCommand;
 use crate::data::{
@@ -10,6 +9,7 @@ use crate::data::{
 };
 use crate::fpconv::d2string;
 use crate::network::args::{float_arg, integer_arg, is_option, strtod_bound, Args};
+use crate::network::resp::{Proto, Value};
 use crate::types::RedisError;
 
 use super::{leading_options, Call, Response, Server, StoreCommands};
@@ -55,13 +55,24 @@ impl Server {
     fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
         let (query, withscores) = parse_zrange(args)?;
         let members = self.store().zrange_by(args.key(0)?, &query)?;
-        let reply = if withscores {
+        let reply = if withscores && self.client.proto() == Proto::Resp3 {
+            // As Redis: each member with its score, in an array of two.
+            members
+                .into_iter()
+                .map(|(member, score)| {
+                    Value::Array(vec![
+                        Value::BufBulk(member.to_vec()),
+                        Value::Double(d2string(score)),
+                    ])
+                })
+                .collect()
+        } else if withscores {
             members
                 .into_iter()
                 .flat_map(|(member, score)| {
                     [
                         Value::BufBulk(member.to_vec()),
-                        Value::Bulk(d2string(score)),
+                        Value::Double(d2string(score)),
                     ]
                 })
                 .collect()
@@ -87,7 +98,7 @@ impl Server {
     fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
         match self.store().zscore(args.key(0)?, &args[1])? {
-            Some(score) => Ok(Value::Bulk(d2string(score))),
+            Some(score) => Ok(Value::Double(d2string(score))),
             None => Ok(Value::Null),
         }
     }
@@ -137,7 +148,7 @@ trait SortedSetWrites: StoreCommands {
         let reply = if incr {
             // Null when the options skipped the member.
             done.score
-                .map_or(Value::Null, |score| Value::Bulk(d2string(score)))
+                .map_or(Value::Null, |score| Value::Double(d2string(score)))
         } else if ch {
             Value::Integer(done.added + done.updated)
         } else {

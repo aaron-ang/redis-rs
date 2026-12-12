@@ -16,9 +16,9 @@ use std::{
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::data::string2ll;
+use crate::network::resp::Value;
 
 /// The last slot, as Redis reports the slots of a server outside cluster
 /// mode.
@@ -327,8 +327,8 @@ impl HotKeys {
         Ok(())
     }
 
-    /// `HOTKEYS GET`, as Redis replies to a RESP2 client: one flattened
-    /// map in an array, or a null if no session was started.
+    /// `HOTKEYS GET`, as Redis replies: one map in an array, or a null if
+    /// no session was started.
     #[must_use]
     pub fn get(&self) -> Value {
         let now = now_ms();
@@ -391,7 +391,7 @@ impl HotKeys {
         if let Some(net) = &session.net {
             map.extend([field("by-net-bytes"), ranking(net)]);
         }
-        Value::Array(vec![Value::Array(map)])
+        Value::Array(vec![Value::Map(map)])
     }
 
     /// A pseudo-random number for sampling, from a xorshift generator

@@ -4,7 +4,6 @@ use std::borrow::Cow;
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
-use resp::Value;
 
 use crate::commands::GeoCommand;
 use crate::data::{bytes_until_nul, GeoPoint, SortedSetRecord, ZAddRules};
@@ -13,7 +12,7 @@ use crate::geo::{
     compare_asc, decode_score, encode, is_valid_coordinate, sort_first, Extent, Shape,
 };
 use crate::network::args::{float_arg, integer_arg, string2d, Args};
-use crate::network::resp::{encode_bulk_bytes, encode_header};
+use crate::network::resp::{encode_bulk_bytes, encode_header, Value};
 use crate::types::RedisError;
 
 use super::sorted_sets::zadd_only;
@@ -72,9 +71,10 @@ impl Server {
         let result = positions
             .into_iter()
             .map(|pos| match pos {
-                Some((lat, lon)) => {
-                    Value::Array(vec![Value::Bulk(d2string(lon)), Value::Bulk(d2string(lat))])
-                }
+                Some((lat, lon)) => Value::Array(vec![
+                    Value::Double(d2string(lon)),
+                    Value::Double(d2string(lat)),
+                ]),
                 None => Value::NullArray,
             })
             .collect();
