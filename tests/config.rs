@@ -333,8 +333,8 @@ async fn memory_settings_parse_as_redis_does() {
     c.finish().await;
 }
 
-/// `appendfsync` takes its three policies in any case and shows them in
-/// lower case; `repl-timeout` and `auto-aof-rewrite-percentage` take
+/// `appendfsync` and `repl-diskless-load` take their values in any case
+/// and show them in lower case; `repl-timeout` and `auto-aof-rewrite-percentage` take
 /// Redis' ranges.
 #[tokio::test]
 async fn policy_and_integer_settings_take_redis_values() {
@@ -343,6 +343,9 @@ async fn policy_and_integer_settings_take_redis_values() {
         ("appendfsync", "ALWAYS", "always"),
         ("appendfsync", "no", "no"),
         ("appendfsync", "EverySec", "everysec"),
+        ("repl-diskless-load", "FLUSHDB", "flushdb"),
+        ("repl-diskless-load", "on-empty-db", "on-empty-db"),
+        ("repl-diskless-load", "disabled", "disabled"),
         ("repl-timeout", "1", "1"),
         ("repl-timeout", "2147483647", "2147483647"),
         ("repl-timeout", "60", "60"),
@@ -366,6 +369,12 @@ async fn policy_and_integer_settings_take_redis_values() {
             "appendfsync",
             "x",
             "argument(s) must be one of the following: everysec, always, no",
+        ),
+        // Valkey's name for Redis' `flushdb`.
+        (
+            "repl-diskless-load",
+            "flush-before-load",
+            "argument(s) must be one of the following: disabled, on-empty-db, swapdb, flushdb",
         ),
         (
             "repl-timeout",

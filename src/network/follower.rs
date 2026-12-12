@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::fs;
 use std::future::Future;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
@@ -10,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use tokio::{net::TcpStream, time};
 
-use crate::config::Config;
+use crate::config::{Config, DisklessLoad};
 use crate::data::{Databases, ExpiryMode, Snapshot};
 use crate::network::resp::Value;
 use crate::types::Command;
@@ -22,7 +23,7 @@ use super::clients::{Blocked, Client, Peer};
 use super::connection::Connection;
 use super::failover;
 use super::io_threads::clock;
-use super::persistence::Persistence;
+use super::persistence::{self, Persistence};
 use super::replication::{decide, silence, ReplicationHub};
 use super::request::Request;
 use super::rewrite;
@@ -883,24 +884,7 @@ impl Follower {
                 // stream, so a failure must lead to another full resync.
                 self.role.set_psync_replid(None);
                 self.link.syncing();
-                let link = &self.link;
-                let rdb = leader
-                    .read_rdb(|size, read| link.transferred(size, read))
-                    .await?;
-                // As Redis stops the AOF before it loads the snapshot,
-                // which breaks the incr file a backup follows.
-                if self.aof().is_some() {
-                    self.config
-                        .backup
-                        .fail(&self.config, "appendonly is stopped");
-                }
-                // As Redis' `readSyncBulkPayload`: a save under way would
-                // replace the file with the dataset about to go.
-                self.persistence.kill_bgsave();
-                // This server's own replicas could not continue onto the
-                // new dataset, so they must resync too.
-                self.hub.attach_to_new_leader();
-                let stream_db = self.dbs.load_rdb(&rdb)?;
+                let stream_db = self.load_snapshot(leader).await?;
                 // Until the AOF restarts from the snapshot, it holds the
                 // dataset the snapshot replaced, as Redis'
                 // `AOF_WAIT_REWRITE`, which only a successful load starts.
@@ -932,6 +916,97 @@ impl Follower {
             _ => bail!("Unexpected reply to PSYNC: {reply}"),
         }
         Ok(None)
+    }
+
+    /// Receive and load the snapshot of a full sync, as Redis'
+    /// `readSyncBulkPayload` does for each `repl-diskless-load`, and return
+    /// the database its stream starts in, if it names one.
+    ///
+    /// Without a diskless load, the snapshot is written to a temporary
+    /// file, renamed over the RDB file and loaded from it, and the dataset
+    /// stays as it was until all of it has arrived. That file is removed
+    /// once loaded, or once its load fails, with `rdb-del-sync-files` on
+    /// and no `save` rules, as
+    /// Redis' `allPersistenceDisabled` holds then: the AOF is stopped
+    /// while the snapshot loads. A diskless load first flushes the
+    /// dataset, so a sync that fails leaves it empty, unless it swaps the
+    /// snapshot in once loaded, which keeps the dataset as it was until
+    /// then. Clients are served meanwhile, rather than refused with
+    /// `-LOADING` or kept waiting as Redis does.
+    async fn load_snapshot(&mut self, leader: &mut Connection) -> Result<Option<usize>> {
+        let mode = self.config.live.repl_diskless_load();
+        let diskless = match mode {
+            DisklessLoad::Disabled => false,
+            DisklessLoad::OnEmptyDb => self.dbs.keyspace().is_empty(),
+            DisklessLoad::Swapdb | DisklessLoad::Flushdb => true,
+        };
+        let len = leader.read_rdb_len().await?;
+        if !diskless {
+            let link = &self.link;
+            let received = persistence::receive_rdb(&self.config.dir, leader, len, |size, read| {
+                link.transferred(size, read);
+            })
+            .await?;
+            self.prepare_to_load(true);
+            let path = self.config.dir.join(&self.config.dbfilename);
+            received.install(&path)?;
+            let loaded = fs::read(&path)
+                .with_context(|| format!("Reading {}", path.display()))
+                .and_then(|rdb| self.dbs.load_rdb(&rdb))
+                .context("Failed trying to load the MASTER synchronization DB from disk");
+            if self.config.live.rdb_del_sync_files() && !self.config.live.saves() {
+                println!(
+                    "Removing the RDB file obtained from the master. \
+                    This replica has persistence disabled"
+                );
+                persistence::bg_unlink(&path);
+            }
+            return loaded;
+        }
+        let swap = mode == DisklessLoad::Swapdb;
+        self.prepare_to_load(!swap);
+        if !swap {
+            println!("MASTER <-> REPLICA sync: Flushing old data");
+            self.dbs.flush(false);
+            // The AOF holds the dataset just flushed, as it does once a
+            // snapshot loads over it.
+            self.role.set_aof_stale(self.aof().is_some());
+            if let Some(aof) = self.aof() {
+                aof.dataset_replaced();
+            }
+        }
+        let link = &self.link;
+        let rdb = leader
+            .read_rdb(len, |size, read| link.transferred(size, read))
+            .await?;
+        let stream_db = self.dbs.load_rdb(&rdb)?;
+        if swap {
+            self.hub.attach_to_new_leader();
+        }
+        // As Redis counts a change, the snapshot having replaced the
+        // dataset without a save.
+        self.dbs.dirtied(1);
+        Ok(stream_db)
+    }
+
+    /// What Redis does before it loads the snapshot of a full sync, and,
+    /// if `attach`, before it swaps it in.
+    fn prepare_to_load(&self, attach: bool) {
+        // As Redis stops the AOF before it loads the snapshot, which
+        // breaks the incr file a backup follows.
+        if self.aof().is_some() {
+            self.config
+                .backup
+                .fail(&self.config, "appendonly is stopped");
+        }
+        // As Redis' `readSyncBulkPayload`: a save under way would replace
+        // the file with the dataset about to go.
+        self.persistence.kill_bgsave();
+        // This server's own replicas could not continue onto the new
+        // dataset, so they must resync too.
+        if attach {
+            self.hub.attach_to_new_leader();
+        }
     }
 
     /// Where the commands from the leader are logged: the AOF of now,

@@ -366,6 +366,12 @@ impl Databases {
         self.shared.dirty.get()
     }
 
+    /// Count `n` changes made outside a command, as a replica's diskless
+    /// load does, which nothing saved.
+    pub fn dirtied(&self, n: usize) {
+        self.db(0).dirtied(n);
+    }
+
     /// A save of the dataset as it was after `saved` changes ended: only
     /// changes made since count, as Redis subtracts `dirty_before_bgsave`.
     pub fn saved(&self, saved: u64) {

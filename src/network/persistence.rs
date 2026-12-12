@@ -1,5 +1,6 @@
 //! Saving the dataset to the RDB file, with `SAVE` and `BGSAVE`, and the
-//! state `INFO` reports of it; and `SHUTDOWN`, which may save on its way.
+//! state `INFO` reports of it; the RDB file a replica receives from its
+//! leader; and `SHUTDOWN`, which may save on its way.
 
 use std::{
     cell::{Cell, RefCell},
@@ -20,6 +21,7 @@ use tokio::{sync::Notify, time::Instant};
 use crate::config::Config;
 use crate::data::Databases;
 
+use super::connection::Connection;
 use super::info::Info;
 use super::server;
 
@@ -106,6 +108,94 @@ fn write_rdb(path: &Path, temp: &Path, rdb: &[u8], cancelled: &AtomicBool) -> Re
         let _ = fs::remove_file(temp);
     }
     written
+}
+
+/// How many times a replica tries to create the file for its leader's
+/// snapshot, a second apart, as Redis' `syncWithMaster` does.
+const RECEIVE_TRIES: usize = 5;
+
+/// The snapshot of a full sync, as a replica writes it to a temporary file
+/// in its directory, which is removed unless it is installed.
+pub(super) struct ReceivedRdb {
+    temp: PathBuf,
+    installed: bool,
+}
+
+/// Write the `len` bytes of the snapshot `leader` sends next to a new
+/// temporary file in `dir`, `temp-<unix time>.<pid>.rdb` as Redis names it,
+/// and fsync it, as Redis' `readSyncBulkPayload` does with
+/// `repl-diskless-load` disabled, telling `progress` as
+/// [`Connection::read_rdb`] does. The file is removed if this fails.
+pub(super) async fn receive_rdb(
+    dir: &Path,
+    leader: &mut Connection,
+    len: usize,
+    progress: impl FnMut(u64, u64),
+) -> Result<ReceivedRdb> {
+    let mut tries = 0;
+    let (temp, mut file) = loop {
+        let temp = dir.join(format!("temp-{}.{}.rdb", unix_secs(), std::process::id()));
+        match File::options().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) => {
+                tries += 1;
+                if tries == RECEIVE_TRIES {
+                    return Err(e).context(
+                        "Opening the temp file needed for MASTER <-> REPLICA synchronization",
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    let received = ReceivedRdb {
+        temp,
+        installed: false,
+    };
+    leader.copy_rdb(len, &mut file, progress).await?;
+    file.sync_all()
+        .context("Failed trying to sync the temp DB to disk")?;
+    Ok(received)
+}
+
+impl ReceivedRdb {
+    /// Rename the snapshot over `path`, the RDB file, and fsync its
+    /// directory, so it replaces the file whole.
+    pub(super) fn install(mut self, path: &Path) -> Result<()> {
+        let renaming = RENAME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs::rename(&self.temp, path).with_context(|| {
+            format!(
+                "Failed trying to rename the temp DB into {}",
+                path.display()
+            )
+        })?;
+        drop(renaming);
+        self.installed = true;
+        File::open(parent(path))
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("Failed trying to sync DB directory {}", path.display()))
+    }
+}
+
+impl Drop for ReceivedRdb {
+    fn drop(&mut self) {
+        if !self.installed {
+            bg_unlink(&self.temp);
+        }
+    }
+}
+
+/// Remove the file at `path`, leaving the freeing of its blocks to a
+/// thread of its own, as Redis' `bg_unlink`: the name goes at once, but a
+/// file of gigabytes can take long to free.
+pub(super) fn bg_unlink(path: &Path) {
+    let file = File::open(path);
+    let _ = fs::remove_file(path);
+    if let Ok(file) = file {
+        std::thread::spawn(move || drop(file));
+    }
 }
 
 /// A `BGSAVE` under way.
