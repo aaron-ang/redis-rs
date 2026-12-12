@@ -232,14 +232,14 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
         TYPE_STRING => Value::String(read_string(r)?),
         TYPE_LIST => Value::List(Arc::new(
             (0..read_len(r)?)
-                .map(|_| read_utf8(r))
+                .map(|_| Ok(Arc::<[u8]>::from(read_bytes(r)?)))
                 .collect::<Result<_>>()?,
         )),
-        TYPE_LIST_ZIPLIST => Value::List(Arc::new(utf8_all(ziplist(&read_bytes(r)?)?)?)),
+        TYPE_LIST_ZIPLIST => Value::List(Arc::new(bytes_all(ziplist(&read_bytes(r)?)?))),
         TYPE_LIST_QUICKLIST => {
             let mut list = ListRecord::default();
             for _ in 0..read_len(r)? {
-                list.push_loaded_node(utf8_all(ziplist(&read_bytes(r)?)?)?, false);
+                list.push_loaded_node(bytes_all(ziplist(&read_bytes(r)?)?), false);
             }
             list.finish_load();
             Value::List(Arc::new(list))
@@ -248,9 +248,11 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
             let mut list = ListRecord::default();
             for _ in 0..read_len(r)? {
                 match read_len(r)? {
-                    QUICKLIST_NODE_PLAIN => list.push_loaded_node(vec![read_utf8(r)?], true),
+                    QUICKLIST_NODE_PLAIN => {
+                        list.push_loaded_node(vec![read_bytes(r)?.into()], true);
+                    }
                     QUICKLIST_NODE_PACKED => {
-                        list.push_loaded_node(utf8_all(listpack(&read_bytes(r)?)?)?, false);
+                        list.push_loaded_node(bytes_all(listpack(&read_bytes(r)?)?), false);
                     }
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
@@ -289,8 +291,12 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
     })
 }
 
-fn utf8_all<C: FromIterator<String>>(elements: Vec<Element>) -> Result<C> {
-    elements.into_iter().map(Element::into_utf8).collect()
+/// The elements of a packed list, which may be any bytes, as in Redis.
+fn bytes_all<C: FromIterator<Arc<[u8]>>>(elements: Vec<Element>) -> C {
+    elements
+        .into_iter()
+        .map(|element| element.into_bytes().into())
+        .collect()
 }
 
 /// A packed sorted set: member and score, alternating.
@@ -565,7 +571,9 @@ mod tests {
         let Value::List(list) = &entries[key].value else {
             panic!("{key} is not a list");
         };
-        list.iter().cloned().collect()
+        list.iter()
+            .map(|element| String::from_utf8(element.to_vec()).unwrap())
+            .collect()
     }
 
     fn sorted_set<'a>(entries: &'a HashMap<String, Entry>, key: &str) -> &'a SortedSetRecord {

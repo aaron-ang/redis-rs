@@ -1375,10 +1375,10 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             // Replicas hold the same list: the elements replaced come off
             // its head and go back with those put back among them. `LPUSH`
             // puts its last argument first, so they go in reverse.
-            let push = ["LPUSH", key]
+            let push = [&b"LPUSH"[..], key.as_bytes()]
                 .into_iter()
-                .chain(head.iter().rev().map(String::as_str))
-                .map(|part| Value::Bulk(part.to_owned()))
+                .chain(head.iter().rev().map(|element| &element[..]))
+                .map(|part| Value::BufBulk(part.to_vec()))
                 .collect();
             let push = Value::Array(push).encode();
             if *replaced == 0 && expiry.is_none() {
@@ -1918,7 +1918,10 @@ mod tests {
         ListEffect::Returned {
             key: "k".into(),
             replaced: 0,
-            head: head.iter().map(|&e| e.to_owned()).collect::<VecDeque<_>>(),
+            head: head
+                .iter()
+                .map(|&e| e.as_bytes().into())
+                .collect::<VecDeque<_>>(),
             expiry: None,
         }
     }
@@ -1964,6 +1967,21 @@ mod tests {
         );
     }
 
+    /// Elements put back are sent with their bytes, which may be any.
+    #[test]
+    fn elements_put_back_are_sent_as_bytes() {
+        let effect = ListEffect::Returned {
+            key: "k".into(),
+            replaced: 0,
+            head: [&b"\xff"[..], b"\x80a"].map(Into::into).into(),
+            expiry: None,
+        };
+        assert_eq!(
+            list_effect_frame(&effect),
+            b"*4\r\n$5\r\nLPUSH\r\n$1\r\nk\r\n$2\r\n\x80a\r\n$1\r\n\xff\r\n"
+        );
+    }
+
     /// A list created again by an element put back gets its expiry back
     /// in the same transaction as the push.
     #[test]
@@ -1971,7 +1989,7 @@ mod tests {
         let effect = ListEffect::Returned {
             key: "k".into(),
             replaced: 0,
-            head: ["b", "a"].map(String::from).into(),
+            head: [&b"b"[..], b"a"].map(Into::into).into(),
             expiry: std::num::NonZeroU64::new(1234),
         };
         let expected = [

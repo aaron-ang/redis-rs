@@ -203,7 +203,7 @@ fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
         if plain {
             write_len(w, QUICKLIST_NODE_PLAIN)?;
             let element = elements.next().context("A list node past its elements")?;
-            write_string(w, element.as_bytes())?;
+            write_string(w, element)?;
             continue;
         }
         write_len(w, QUICKLIST_NODE_PACKED)?;
@@ -211,9 +211,9 @@ fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
         for element in elements.by_ref().take(count) {
             // As Redis' `lpAppend`, a string that reads as an integer is
             // stored as one.
-            match as_integer(element.as_bytes()) {
+            match as_integer(element) {
                 Some(n) => lp.int(n),
-                None => lp.string(element.as_bytes()),
+                None => lp.string(element),
             }
         }
         write_string(w, &lp.finish()?)?;
@@ -532,7 +532,7 @@ mod tests {
         let Value::List(list) = restore(&payload).unwrap() else {
             panic!("not a list");
         };
-        assert!(list.iter().eq(["a", "b"].iter()));
+        assert!(list.iter().eq([&b"a"[..], b"b"]));
 
         let mut bad = payload.clone();
         bad[0] ^= 1;
@@ -558,16 +558,20 @@ mod tests {
             panic!("l is not a list")
         };
         assert_eq!(list.len(), items.len());
-        assert!(list.iter().eq(items.iter()));
-        assert_eq!(list.range(120, 260), items[120..=260]);
+        assert!(list.iter().eq(items.iter().map(String::as_bytes)));
+        assert!(list
+            .range(120, 260)
+            .iter()
+            .map(|element| &element[..])
+            .eq(items[120..=260].iter().map(String::as_bytes)));
     }
 
     /// A list built as Redis builds it from pushes and pops.
     fn pushed(elements: &[String], pops: usize) -> ListRecord {
         let mut list = ListRecord::default();
         for element in elements {
-            list.before_push([element.as_str()]);
-            list.push_back(element.clone());
+            list.before_push([element.as_bytes()]);
+            list.push_back(element.as_bytes().into());
         }
         for _ in 0..pops {
             list.pop_front();
@@ -765,7 +769,7 @@ mod tests {
         let Value::List(list) = &loaded["l"].value else {
             panic!("l is not a list")
         };
-        assert!(list.iter().eq(["a".to_owned(), long.clone()].iter()));
+        assert!(list.iter().eq([&b"a"[..], long.as_bytes()]));
         let Value::SortedSet(z) = &loaded["z"].value else {
             panic!("z is not a sorted set")
         };

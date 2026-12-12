@@ -337,7 +337,7 @@ mod tests {
                 panic!("the blocked BLPOP was not served ({how})");
             };
             let popped = popped.unwrap().unwrap();
-            assert_eq!((popped.key.as_str(), popped.value.as_str()), ("dst", "a"));
+            assert_eq!((popped.key.as_str(), &*popped.value), ("dst", &b"a"[..]));
             assert!(popped.served, "{how}");
             store.del(&["src", "dst"]);
             source.del(&["src"]);

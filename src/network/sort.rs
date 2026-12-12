@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
-use crate::data::{SortSource, Store};
+use crate::data::{Element, SortSource, Store};
 use crate::types::RedisError;
 
 use super::args::{is_option, string2d, Args};
@@ -75,6 +75,15 @@ impl Found<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
             Found::Element(element) => element,
+            Found::Stored(value) => value,
+        }
+    }
+
+    /// The bytes found, as a list element: a string found is shared, not
+    /// copied.
+    fn into_element(self) -> Element {
+        match self {
+            Found::Element(element) => Element::from(element),
             Found::Stored(value) => value,
         }
     }
@@ -272,28 +281,19 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
         });
     };
 
-    let stored = if options.gets.is_empty() {
+    let stored: Vec<Element> = if options.gets.is_empty() {
         elements
             .iter()
-            .map(|&element| match std::str::from_utf8(element) {
-                Ok(element) => Ok(element.to_owned()),
-                // Lists hold UTF-8 strings only.
-                Err(_) => bail!("ERR SORT STORE value is not valid UTF-8"),
-            })
-            .collect::<Result<_>>()?
+            .map(|&element| Element::from(element))
+            .collect()
     } else {
         let mut stored = Vec::with_capacity(elements.len() * options.gets.len());
         for element in &elements {
             for get in &options.gets {
-                let value = match lookup(store, get, element) {
-                    Some(found) => match std::str::from_utf8(found.bytes()) {
-                        Ok(value) => value.to_owned(),
-                        // Lists hold UTF-8 strings only.
-                        Err(_) => bail!("ERR SORT STORE value is not valid UTF-8"),
-                    },
-                    None => String::new(),
-                };
-                stored.push(value);
+                stored.push(match lookup(store, get, element) {
+                    Some(found) => found.into_element(),
+                    None => Element::from(&b""[..]),
+                });
             }
         }
         stored
@@ -373,7 +373,7 @@ mod tests {
             assert!(std::ptr::eq(sorted[0], stored), "{key}");
             if let SortSource::List(list) = &source {
                 let stored = list.iter().next().unwrap();
-                assert!(std::ptr::eq(sorted[0], stored.as_bytes()));
+                assert!(std::ptr::eq(sorted[0], stored));
             }
         }
     }
