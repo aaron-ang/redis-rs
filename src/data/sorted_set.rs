@@ -244,8 +244,9 @@ pub struct SortedSetRecord {
     by_score: RankTree<Entry>,
     by_member: ShardMap<Arc<[u8]>, OrderedFloat<f64>>,
     /// Whether Redis would have converted this set from a listpack to its
-    /// B+ tree encoding by now, for `OBJECT ENCODING`. As in Redis, a set
-    /// never converts back.
+    /// B+ tree encoding by now, for `OBJECT ENCODING` and for a score of
+    /// -0, which only a B+ tree keeps. As in Redis, a set never converts
+    /// back, unless it is loaded again (see [`Self::loading`]).
     btree: bool,
 }
 
@@ -301,6 +302,59 @@ impl SortedSetRecord {
         }
     }
 
+    /// An empty set to load a file's or a `RESTORE` payload's set into,
+    /// which keeps every score as given. Call
+    /// [`finish_load`](Self::finish_load) once every member of a B+ tree
+    /// is added, or [`finish_packed_load`](Self::finish_packed_load) for a
+    /// listpack or ziplist.
+    pub(crate) fn loading() -> Self {
+        Self {
+            btree: true,
+            ..Self::default()
+        }
+    }
+
+    /// As Redis' `zsetConvertAfterBulkInsert`: a loaded set that fits a
+    /// listpack becomes one, which stores a score of -0 as 0.
+    pub(crate) fn finish_load(&mut self) {
+        let fits = self.by_score.len() <= LISTPACK_MAX_ENTRIES
+            && self
+                .by_score
+                .iter_from(0)
+                .all(|entry| entry.member.len() <= LISTPACK_MAX_VALUE);
+        if !fits {
+            return;
+        }
+        self.btree = false;
+        let zeros: Vec<Arc<[u8]>> = self
+            .by_score
+            .iter_from(0)
+            .filter(|entry| entry.score.0 == 0.0 && entry.score.0.is_sign_negative())
+            .map(|entry| Arc::clone(&entry.member))
+            .collect();
+        // Replaced, not added: -0 equals 0, so `add` would keep it.
+        for member in zeros {
+            let zero = OrderedFloat(0.0);
+            self.by_score.remove(&Entry {
+                score: zero,
+                member: Arc::clone(&member),
+            });
+            self.by_member.insert(Arc::clone(&member), zero);
+            self.by_score.insert(Entry {
+                score: zero,
+                member,
+            });
+        }
+    }
+
+    /// As Redis loads a listpack or ziplist payload: as it is, scores
+    /// included, so a `-0` that Redis 7.0 or earlier wrote as text stays
+    /// -0, and converted to a B+ tree only for more members than a
+    /// listpack holds, whatever their length.
+    pub(crate) fn finish_packed_load(&mut self) {
+        self.btree = self.by_score.len() > LISTPACK_MAX_ENTRIES;
+    }
+
     pub fn len(&self) -> i64 {
         i64::try_from(self.by_score.len()).unwrap_or(i64::MAX)
     }
@@ -319,6 +373,13 @@ impl SortedSetRecord {
                 }
                 (Arc::from(member), None)
             }
+        };
+        // A listpack stores a whole-number score as an integer, as Redis'
+        // `zzlInsertAt` does, so -0 becomes 0.
+        let score = if self.btree || score.0 != 0.0 {
+            score
+        } else {
+            OrderedFloat(0.0)
         };
         if let Some(old) = old {
             self.by_score.remove(&Entry {
