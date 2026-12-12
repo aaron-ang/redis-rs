@@ -260,11 +260,12 @@ struct Input {
     state: Arc<ClientState>,
     /// A read went past `query_buffer`, so no more requests are returned.
     over_limit: bool,
-    /// Batches an I/O thread has handed to the command thread that have
-    /// not finished running. While any are out, the bytes queued may be
-    /// about to drop (for `EXEC`), so only the buffer is checked; the
-    /// command thread checks the queue itself as it grows.
-    batches_out: usize,
+    /// The bytes of each batch an I/O thread has handed to the command
+    /// thread that has not finished running, oldest first. While any are
+    /// out and the client is not waiting, the bytes queued may be about to
+    /// drop (for `EXEC`), so only the buffer is checked; the command
+    /// thread checks the queue itself as it grows.
+    batches_out: VecDeque<usize>,
     /// While the client has not authenticated: the bytes left of the
     /// input Redis would have read in one go with the request being
     /// answered. Redis writes replies only between reads, so the replies
@@ -283,8 +284,13 @@ struct Input {
     read_replies: usize,
     /// Replies wait for the socket to take them. Set by the writer.
     output_pending: bool,
-    /// The client is blocked or paused: see `Input::read_ahead_limit`.
-    waiting: bool,
+    /// While the client is blocked or paused, the bytes of the requests
+    /// after the waiting one in its batch, which have not run: see
+    /// `Input::read_ahead_limit` and `Input::update_limit`.
+    waiting: Option<usize>,
+    /// On the direct path, those bytes for the request about to run, as
+    /// noted by the command thread, taken if it waits.
+    unrun: usize,
 }
 
 /// Whether `request` may authenticate the client, so that the requests
@@ -354,12 +360,13 @@ impl Connection {
                 query_buffer: limits.query_buffer,
                 state,
                 over_limit: false,
-                batches_out: 0,
+                batches_out: VecDeque::new(),
                 read_left: 0,
                 later_reads: VecDeque::new(),
                 read_replies: 0,
                 output_pending: false,
-                waiting: false,
+                waiting: None,
+                unrun: 0,
             },
             unsent: Unsent::default(),
         }
@@ -412,15 +419,24 @@ impl Connection {
     }
 
     /// Note whether the client is blocked or paused, which lifts the
-    /// read-ahead limit: see `Input::read_ahead_limit`.
+    /// read-ahead limit and counts the requests of its batch that have
+    /// not run against the query buffer limit: see
+    /// `Input::read_ahead_limit`.
     pub fn set_waiting(&mut self, waiting: bool) {
-        self.input.waiting = waiting;
+        let unrun = self.input.unrun;
+        self.input.set_waiting(waiting.then_some(unrun));
+    }
+
+    /// Note the bytes of the requests after the one about to run in its
+    /// batch, for [`set_waiting`](Self::set_waiting) to count.
+    pub fn set_unrun(&mut self, unrun: usize) {
+        self.input.unrun = unrun;
     }
 
     /// Complete once the peer closes the connection or it fails, keeping
     /// what it sends meanwhile for `read_requests`, or once the buffer is
-    /// full, which on this path it never is while the client is waiting
-    /// (see `Input::read_ahead_limit`). Meanwhile
+    /// full, which it never is while the client is waiting (see
+    /// `Input::read_ahead_limit`). Meanwhile
     /// writes the replies the socket did not take before, as Redis keeps
     /// writing to a client that is blocked or paused. Cancel-safe.
     pub async fn closed(&mut self) {
@@ -631,7 +647,9 @@ impl Input {
     fn update_limit(&mut self) {
         // Both may change while a batch runs: the queue may empty, and the
         // client may authenticate, so neither is held against it then.
-        let (queued, limit) = if self.batches_out == 0 {
+        // Not while it waits: the batch out is held, as Redis holds the
+        // client with what it has queued and before it authenticates.
+        let (queued, limit) = if self.batches_out.is_empty() || self.waiting.is_some() {
             let limit = if self.state.authenticated() {
                 self.query_buffer
             } else {
@@ -641,7 +659,32 @@ impl Input {
         } else {
             (0, self.query_buffer)
         };
-        self.over_limit |= self.buffer.len().saturating_add(queued) > limit;
+        let held = self
+            .buffer
+            .len()
+            .saturating_add(queued)
+            .saturating_add(self.unrun_held());
+        self.over_limit |= held > limit;
+    }
+
+    /// While the client waits, the bytes of the requests split from the
+    /// buffer that have not run, which Redis would still hold in its query
+    /// buffer: those after the waiting one in its batch, and the batches
+    /// parsed ahead of it on the I/O-thread path.
+    fn unrun_held(&self) -> usize {
+        self.waiting.map_or(0, |unrun| {
+            self.batches_out
+                .iter()
+                .skip(1)
+                .fold(unrun, |held, &batch| held.saturating_add(batch))
+        })
+    }
+
+    /// See [`Connection::set_waiting`]. Checks the limit at once, with the
+    /// requests that have not run.
+    fn set_waiting(&mut self, waiting: Option<usize>) {
+        self.waiting = waiting;
+        self.update_limit();
     }
 
     fn check_limit(&self) -> Result<()> {
@@ -670,22 +713,14 @@ impl Input {
     /// authenticates, `UNAUTHENTICATED_READ_AHEAD`. A client that is
     /// blocked or paused is read on, as Redis reads such a client into
     /// its query buffer and closes it only past `client-query-buffer-limit`,
-    /// so a close behind what it sends is still seen. One that has not
-    /// authenticated is read on only while no batch is out: while one is,
-    /// `update_limit` holds it to the general limit, since the batch may
-    /// authenticate it. On the I/O-thread path, where the held batch is
-    /// out, such a client waits on the socket instead: Redis' close at
-    /// 1 MiB is not reproduced, and a close behind it is seen only once
-    /// the pause ends.
-    ///
-    /// Requests already split from the buffer, such as those behind a
-    /// blocked one, do not count against the query buffer limit, so a
-    /// waiting client may hold up to about twice it.
+    /// so a close behind what it sends is still seen. Meanwhile
+    /// `update_limit` holds it to the limit it has as it waits, the
+    /// tighter one if it has not authenticated, counting the requests
+    /// split from the buffer that have not run.
     fn read_ahead_limit(&self) -> Option<usize> {
-        let authenticated = self.state.authenticated();
-        if self.waiting && (authenticated || self.batches_out == 0) {
+        if self.waiting.is_some() {
             None
-        } else if authenticated {
+        } else if self.state.authenticated() {
             Some(MAX_READ_AHEAD)
         } else {
             Some(UNAUTHENTICATED_READ_AHEAD)
@@ -824,9 +859,10 @@ impl Reader<'_> {
         self.input.read_ahead(&mut self.stream).await
     }
 
-    /// See [`Connection::set_waiting`].
-    pub fn set_waiting(&mut self, waiting: bool) {
-        self.input.waiting = waiting;
+    /// See [`Connection::set_waiting`]: `waiting` holds the bytes of the
+    /// requests after the waiting one in the oldest batch out.
+    pub fn set_waiting(&mut self, waiting: Option<usize>) {
+        self.input.set_waiting(waiting);
     }
 
     /// Whether the next batch may be parsed now. For a client that has not
@@ -834,13 +870,13 @@ impl Reader<'_> {
     /// parses one request at a time for it, so a pipelined `AUTH` lifts
     /// the limits before the requests after it are parsed.
     pub fn may_parse(&self) -> bool {
-        self.input.batches_out == 0 || self.input.state.authenticated()
+        self.input.batches_out.is_empty() || self.input.state.authenticated()
     }
 
-    /// Note that a batch went to the command thread, which may change the
-    /// bytes queued in `MULTI` while it runs.
-    pub fn batch_sent(&mut self) {
-        self.input.batches_out += 1;
+    /// Note that a batch of `consumed` bytes went to the command thread,
+    /// which may change the bytes queued in `MULTI` while it runs.
+    pub fn batch_sent(&mut self, consumed: usize) {
+        self.input.batches_out.push_back(consumed);
     }
 
     /// Note that the command thread finished a batch, so the bytes queued
@@ -851,7 +887,7 @@ impl Reader<'_> {
     /// # Errors
     /// Returns [`QueryBufferLimit`] once the limit is passed.
     pub fn batch_finished(&mut self) -> Result<()> {
-        self.input.batches_out = self.input.batches_out.saturating_sub(1);
+        self.input.batches_out.pop_front();
         self.input.update_limit();
         self.input.check_limit()
     }
@@ -1057,7 +1093,7 @@ mod tests {
     async fn queued_bytes_count_only_once_the_batches_finish() {
         let (mut conn, mut peer, state) = limited().await;
         state.set_queued(LIMIT - 1000);
-        conn.split().0.batch_sent();
+        conn.split().0.batch_sent(0);
         // The batch out may run EXEC, so the stale queue does not count.
         let partial = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$400000\r\n";
         peer.write_all(partial).await.unwrap();
@@ -1073,7 +1109,7 @@ mod tests {
     #[tokio::test]
     async fn a_finished_batch_checks_the_queue_with_the_buffer() {
         let (mut conn, mut peer, state) = limited().await;
-        conn.split().0.batch_sent();
+        conn.split().0.batch_sent(0);
         peer.write_all(&[b'*'; 2000]).await.unwrap();
         buffer(&mut conn, 2000).await.unwrap();
         // The batch queued commands that, with the buffer, pass the limit.
@@ -1081,6 +1117,61 @@ mod tests {
         assert!(conn.split().0.batch_finished().is_err());
         let mut out = Vec::new();
         assert!(conn.read_requests(&mut out).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_client_counts_the_requests_that_have_not_run() {
+        for waiting in [false, true] {
+            let (mut conn, mut peer, _state) = limited().await;
+            let (mut reader, _) = conn.split();
+            // The batch out holds the waiting request and those after it,
+            // and the next was parsed ahead of it.
+            reader.batch_sent(LIMIT / 2);
+            reader.batch_sent(LIMIT / 2 - 2000);
+            if waiting {
+                reader.set_waiting(Some(LIMIT / 2 - 1000));
+            }
+            peer.write_all(&[b'*'; 4000]).await.unwrap();
+            // As Redis, which has them in the query buffer still.
+            assert_eq!(buffer(&mut conn, 4000).await.is_err(), waiting);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_client_counts_its_queue_though_a_batch_is_out() {
+        for waiting in [false, true] {
+            let (mut conn, mut peer, state) = limited().await;
+            state.set_queued(LIMIT - 1000);
+            let (mut reader, _) = conn.split();
+            reader.batch_sent(100);
+            // Held, the batch cannot run `EXEC`, so the queue stays.
+            if waiting {
+                reader.set_waiting(Some(0));
+            }
+            peer.write_all(&[b'*'; 2000]).await.unwrap();
+            assert_eq!(buffer(&mut conn, 2000).await.is_err(), waiting);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_unauthenticated_client_is_held_to_one_mib() {
+        // With its held batch out, as on the I/O-thread path: that batch
+        // cannot authenticate it while it waits.
+        let (mut conn, mut peer, _state) = limited_to(4 * LIMIT, false).await;
+        let (mut reader, _) = conn.split();
+        reader.batch_sent(100);
+        reader.set_waiting(Some(0));
+        let writer = tokio::spawn(async move {
+            let _ = peer
+                .write_all(&vec![b'x'; UNAUTHENTICATED_QUERY_BUFFER + 1])
+                .await;
+            peer
+        });
+        let err = buffer(&mut conn, UNAUTHENTICATED_QUERY_BUFFER + 1)
+            .await
+            .unwrap_err();
+        assert!(err.is::<super::QueryBufferLimit>(), "{err}");
+        drop(writer.await.unwrap());
     }
 
     #[tokio::test]
@@ -1100,7 +1191,7 @@ mod tests {
                 .unwrap();
             state.set_authenticated(authenticated);
             let (mut reader, _) = conn.split();
-            reader.batch_sent();
+            reader.batch_sent(0);
             assert_eq!(reader.batch_finished().is_err(), over);
             drop(writer.await.unwrap());
         }
@@ -1111,14 +1202,14 @@ mod tests {
         let (mut conn, _peer, state) = limited_to(LIMIT, false).await;
         let (mut reader, _) = conn.split();
         assert!(reader.may_parse());
-        reader.batch_sent();
+        reader.batch_sent(0);
         // The batch out may be an `AUTH` that lifts the limits.
         assert!(!reader.may_parse());
         reader.batch_finished().unwrap();
         assert!(reader.may_parse());
         // Once authenticated, the next batch is parsed while one runs.
         state.set_authenticated(true);
-        reader.batch_sent();
+        reader.batch_sent(0);
         assert!(reader.may_parse());
     }
 

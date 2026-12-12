@@ -714,7 +714,6 @@ async fn a_paused_client_past_its_query_buffer_limit_is_closed() {
     let port = common::start_server_with_input_limits(limits(8 * MIB, 4 * MIB));
     let mut admin = Client::connect(port).await;
     let mut client = Client::connect(port).await;
-    let id = client.id().await;
     hold_a_write(&mut admin, &mut client).await;
     // Raw bytes, as the server may close the connection before it has
     // read them all.
@@ -722,15 +721,25 @@ async fn a_paused_client_past_its_query_buffer_limit_is_closed() {
         .try_raw_write(&common::encode(&["SET", "big", &value(6 * MIB)]))
         .await;
     // As in Redis, while it is still paused, and without a reply, even to
-    // the write it held.
+    // the write it held. The socket closes only once the command thread
+    // has dropped the client, so unpausing now cannot run that write.
     expect_silent_close(&mut client).await;
-    // An I/O thread closes the socket before the command thread hears of
-    // it, so unpause only once the client is gone from the list.
-    while admin.call(&["CLIENT", "LIST", "ID", &id.to_string()]).await != bulk("") {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
     assert_eq!(admin.call(&["CLIENT", "UNPAUSE"]).await, ok());
     admin.finish().await;
     expect_unset(port, "small").await;
     expect_unset(port, "big").await;
+}
+
+#[tokio::test]
+async fn an_unauthenticated_client_held_by_a_pause_is_closed_past_one_mib() {
+    // As Redis, which holds its `AUTH` and closes it once its query buffer
+    // passes 1 MiB, while it is still paused.
+    let (port, mut admin) = start_with_password().await;
+    assert_eq!(admin.call(&["CLIENT", "PAUSE", "20000", "ALL"]).await, ok());
+    let mut client = Client::connect(port).await;
+    let mut bytes = common::encode(&["AUTH", "default", "pw"]);
+    bytes.extend(common::encode(&["PING"]).repeat(8 * MIB / 14));
+    let _ = client.try_raw_write(&bytes).await;
+    expect_silent_close(&mut client).await;
+    // The admin is held too, so it is dropped without its last reply.
 }

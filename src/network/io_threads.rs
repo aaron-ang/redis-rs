@@ -102,8 +102,8 @@ enum ToSocket {
     Bytes(Vec<u8>),
     /// Set this to [`clock`] whenever bytes arrive.
     TrackReads(Arc<AtomicU64>),
-    /// See [`Connection::set_waiting`].
-    Waiting(bool),
+    /// See [`Reader::set_waiting`](connection::Reader::set_waiting).
+    Waiting(Option<usize>),
 }
 
 /// From an I/O thread to the command thread.
@@ -458,6 +458,8 @@ pub struct ThreadedConn {
     state: Arc<ClientState>,
     /// The I/O thread's number, counting the command thread as 0.
     thread: usize,
+    /// See [`ClientConn::set_unrun`].
+    unrun: usize,
 }
 
 impl ClientConn {
@@ -575,15 +577,23 @@ impl ClientConn {
     }
 
     /// See [`Connection::set_waiting`]. Call it around [`closed`](Self::closed)
-    /// while the client blocks, so the peer is read on meanwhile, as far as
-    /// `Input::read_ahead_limit` allows.
+    /// while the client blocks, so the peer is read on meanwhile, up to its
+    /// query buffer limit.
     pub fn set_waiting(&mut self, waiting: bool) {
         match self {
             ClientConn::Direct(conn) => conn.set_waiting(waiting),
             // A connection already closed has nothing to read.
             ClientConn::Threaded(conn) => {
-                let _ = conn.send(ToSocket::Waiting(waiting));
+                let _ = conn.send(ToSocket::Waiting(waiting.then_some(conn.unrun)));
             }
+        }
+    }
+
+    /// See [`Connection::set_unrun`].
+    pub fn set_unrun(&mut self, unrun: usize) {
+        match self {
+            ClientConn::Direct(conn) => conn.set_unrun(unrun),
+            ClientConn::Threaded(conn) => conn.unrun = unrun,
         }
     }
 
@@ -913,6 +923,7 @@ impl IoThreads {
             unwritten,
             state,
             thread: i + 1,
+            unrun: 0,
         }))
     }
 }
@@ -1081,8 +1092,8 @@ async fn run_socket(
                     }
                 }, if parse || !hung_up => match read {
                     Read::Batch(Err(e)) | Read::Ahead(Err(e)) if e.is::<QueryBufferLimit>() => {
-                        // As Redis frees such a client, close the socket
-                        // now, without writing what is queued.
+                        // As Redis frees such a client, stop now, without
+                        // writing what is queued: see `hold_until_dropped`.
                         outbox.push(ToCmd::Batch(id, Err(e)));
                         return false;
                     }
@@ -1091,8 +1102,8 @@ async fn run_socket(
                         // After a read error, only replies (such as the error) remain.
                         reading = msg.is_ok();
                         credit = false;
-                        if reading {
-                            reader.batch_sent();
+                        if let Ok((_, consumed)) = &msg {
+                            reader.batch_sent(*consumed);
                         }
                         outbox.push(ToCmd::Batch(id, msg));
                     }
@@ -1112,8 +1123,9 @@ async fn run_socket(
                     Some(ToSocket::Waiting(waiting)) => reader.set_waiting(waiting),
                     Some(ToSocket::Reply(reply, requests)) => {
                         if let Err(e) = reader.count_reply(&reply) {
-                            // As Redis frees such a client, close the socket
-                            // now, without writing this reply or those queued.
+                            // As Redis frees such a client, stop now, without
+                            // writing this reply or those queued: see
+                            // `hold_until_dropped`.
                             outbox.push(ToCmd::Batch(id, Err(e)));
                             return false;
                         }
@@ -1151,12 +1163,29 @@ async fn run_socket(
         unwritten,
     );
     tokio::pin!(write);
-    tokio::select! {
+    // Whether to write what is queued, once reading stops first.
+    match tokio::select! {
         // Reads first, so a reply queued in this pass is written in it too.
         biased;
-        drain = read => if drain { write.await },
-        () = &mut write => {}
+        drain = read => Some(drain),
+        () = &mut write => None,
+    } {
+        Some(true) => write.await,
+        Some(false) => hold_until_dropped(inbox, unwritten).await,
+        None => {}
     }
+}
+
+/// For a socket freed for a limit: write nothing more, but keep the socket
+/// open until the command thread drops its end, so it has heard why
+/// before the peer sees the close, as Redis frees the client on the thread
+/// that runs its commands. A held command is not run then. Marks
+/// `unwritten` closed at once, so a sender waiting for room gives up and
+/// the command thread can drop its end.
+async fn hold_until_dropped(inbox: &Queue<ToSocket>, unwritten: &Unwritten) {
+    unwritten.closed.store(true, Ordering::Release);
+    unwritten.drained.notify_one();
+    while inbox.recv().await.is_some() {}
 }
 
 /// Write what the socket task queues until the queue closes or a write
