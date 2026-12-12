@@ -29,21 +29,8 @@ use super::rdb;
 use super::shard_map::ShardMap;
 use super::sorted_set::SortedSetRecord;
 use super::stream::{
-    until_nul, StreamEntryId, StreamFields, StreamRecord, StreamValue, Trim, Trimmed, XAddId,
-    XReadBudget, XReadLimits,
+    until_nul, StreamEntryId, StreamRecord, StreamValue, XReadBudget, XReadLimits,
 };
-
-/// What an `XADD` did.
-#[derive(Debug)]
-pub enum XAdded {
-    /// Appended the entry with this ID, and then trimmed this much.
-    New {
-        id: StreamEntryId,
-        trimmed: Option<Trimmed>,
-    },
-    /// Found the IID already added, by this entry, so appended nothing.
-    Duplicate(StreamEntryId),
-}
 
 /// A stored value. Every variant is behind an `Arc`, so a snapshot (see
 /// [`Store::snapshot`]) copies a pointer per key instead of the data. The
@@ -748,27 +735,6 @@ impl Store {
                     _ => None,
                 }),
         );
-    }
-
-    /// Drops the IDMP IIDs that have expired at `now_ms` from every stream
-    /// that holds any, as Redis' `handleExpiredIdmpEntries` does every
-    /// second, so a stream no one writes frees them too. A replica does it
-    /// by its own clock, as in Redis: a duplicate its leader still finds
-    /// arrives with `*`, which applies as a duplicate whether or not the
-    /// IID is still tracked here (see [`Store::xadd_with`]). As in Redis,
-    /// this is not a change for `WATCH`.
-    pub fn expire_idmp(&self, now_ms: u64) {
-        // Nothing expires while the leader's writes or the AOF apply.
-        if self.expiry_mode() == ExpiryMode::Ignore {
-            return;
-        }
-        let mut entries = self.entries.borrow_mut();
-        self.idmp_keys.borrow_mut().retain(|key| {
-            match entries.get_mut(key).map(|entry| &mut entry.value) {
-                Some(Value::Stream(stream)) => stream.idmp_expire(now_ms),
-                _ => false,
-            }
-        });
     }
 
     /// Replace this database's keys with `entries`, loaded from a snapshot,
@@ -2263,160 +2229,6 @@ impl Store {
         picked
     }
 
-    /// `XADD` with its options: unless the stream exists, `None` if
-    /// `no_mkstream`; otherwise what it did. `idmp` is the producer and IID
-    /// of `IDMP` or `IDMPAUTO`: for an ID of `*`, an IID the producer
-    /// already added returns that entry instead of appending. An explicit
-    /// ID, which only the leader or the AOF sends with them, always appends.
-    /// From the leader or the AOF, `*` with them never appends: it returns
-    /// the entry if the IID is still tracked here, and `None` otherwise.
-    ///
-    /// # Errors
-    /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
-    pub fn xadd_with(
-        &self,
-        key: &str,
-        entry_id: XAddId,
-        values: StreamFields,
-        no_mkstream: bool,
-        trim: Option<&Trim>,
-        idmp: Option<(&[u8], &[u8])>,
-    ) -> Result<Option<XAdded>> {
-        // Applying the leader's writes or the AOF, IIDs expire by the time
-        // of the entries appended, which is the leader's clock when it
-        // appended them, so they expire about as they did there. An entry
-        // the leader dated ahead of its clock does not count past the clock
-        // here, which is about the leader's when it is applied live.
-        let replaying = self.expiry_mode() == ExpiryMode::Ignore;
-        // A leader, Redis or this one, gives a new entry its ID before it
-        // propagates it, so `*` with `IDMP` or `IDMPAUTO` from the leader
-        // or the AOF is a duplicate the leader found. The IID may have
-        // expired here first: by the entries applied since, while the
-        // leader's cron had not yet expired it, or by this replica's own
-        // clock. It is still a duplicate: it appends and creates nothing.
-        let leader_duplicate = replaying && idmp.is_some() && entry_id == XAddId::Auto;
-        // As in Redis, where `*` reads `commandTimeSnapshot` and IIDs expire
-        // by `server.mstime`, which a command sets to the same time.
-        let now = self.now_ms();
-        // As in Redis, a duplicate counts as a change, though nothing is
-        // appended.
-        let duplicate = Cell::new(false);
-        let add = |stream: &mut StreamRecord| {
-            let clock = (!replaying).then_some(now);
-            if let Some((pid, iid)) = idmp.filter(|_| entry_id == XAddId::Auto) {
-                if let Some(id) = stream.idmp_duplicate(pid, iid, clock) {
-                    // As in Redis, a duplicate does not count as a change
-                    // for `WATCH`.
-                    duplicate.set(true);
-                    return Ok((Some(XAdded::Duplicate(id)), false));
-                }
-                if leader_duplicate {
-                    stream.idmp_count_duplicate();
-                    duplicate.set(true);
-                    return Ok((None, false));
-                }
-            }
-            let id = stream.add(entry_id, values, now)?;
-            if let Some((pid, iid)) = idmp {
-                let clock = clock.unwrap_or_else(|| id.parts().0.min(now));
-                stream.idmp_record(pid, iid, id, clock);
-            }
-            let trimmed = trim.map(|trim| stream.trim(trim));
-            Ok((Some(XAdded::New { id, trimmed }), true))
-        };
-        let added = if no_mkstream || leader_duplicate {
-            self.with_value_get_mut(key, add)?
-        } else {
-            self.with_value_mut(key, add)?
-        };
-        if duplicate.get() || matches!(added, Some(XAdded::New { .. })) {
-            // Entries trimmed by the same `XADD` do not count, as in Redis.
-            self.dirtied(1);
-        }
-        if let Some(XAdded::New { .. }) = &added {
-            if idmp.is_some() {
-                self.idmp_keys.borrow_mut().insert(Key::from(key));
-            }
-            // A replica may append the leader's entry to a stream that
-            // expired here but whose `DEL` has not arrived, or the stream
-            // may expire before a woken reader runs. As in Redis, which
-            // looks the key up as the leader's client once the leader's
-            // command ends, the stream still counts and the read runs
-            // again: it finds the stream missing, and keeps waiting unless
-            // another key fails it. A client's entry is checked only when
-            // the reader runs, so a stream that expires before then does
-            // not serve it.
-            self.notify_stream_waiters(key);
-        }
-        Ok(added)
-    }
-
-    /// `XCFGSET`: applies `params`, the `IDMP-DURATION` and `IDMP-MAXSIZE`
-    /// given or the error parsing them, to the stream at `key`. The key is
-    /// looked up first, as in Redis, so a missing key or one of another
-    /// type takes precedence over a bad parameter. Returns whether anything
-    /// changed. As in Redis, a change does not count for `WATCH`.
-    ///
-    /// # Errors
-    /// Returns `NoSuchKey`, `WrongType`, or the error in `params`.
-    pub fn xcfgset(&self, key: &str, params: Result<(Option<u64>, Option<u64>)>) -> Result<bool> {
-        let changed = self.with_value_get_mut(key, |stream: &mut StreamRecord| {
-            let (duration, max_size) = params?;
-            Ok((Some(stream.idmp_configure(duration, max_size)), false))
-        })?;
-        if changed == Some(true) {
-            self.dirtied(1);
-        }
-        changed.ok_or_else(|| RedisError::NoSuchKey.into())
-    }
-
-    /// `XTRIM`: trims the stream at `key`, if there is one.
-    ///
-    /// # Errors
-    /// Returns `WrongType` if the key holds a non-stream value.
-    pub fn xtrim(&self, key: &str, trim: &Trim) -> Result<Trimmed> {
-        self.with_value_get_mut(key, |stream: &mut StreamRecord| {
-            let trimmed = stream.trim(trim);
-            let changed = trimmed.deleted > 0;
-            Ok((trimmed, changed))
-        })
-        .inspect(|trimmed| self.dirtied(trimmed.deleted))
-    }
-
-    /// A plain `XADD`, with the ID as `XADD` spells it.
-    ///
-    /// # Errors
-    /// Returns `InvalidStreamId`, or an error from `xadd_with`.
-    #[cfg(test)]
-    pub fn add_stream_entry(
-        &self,
-        key: &str,
-        entry_id: &str,
-        values: StreamFields,
-    ) -> Result<StreamEntryId> {
-        match self.xadd_with(key, entry_id.parse()?, values, false, None, None)? {
-            Some(XAdded::New { id, .. }) => Ok(id),
-            _ => bail!("XADD creates a missing stream"),
-        }
-    }
-
-    /// `XRANGE` from bounds as it takes them.
-    ///
-    /// # Errors
-    /// Returns an error from `StreamEntryId::parse_range` or `stream_range`.
-    #[cfg(test)]
-    pub fn get_range_stream_entries(
-        &self,
-        key: &str,
-        start: &str,
-        end: &str,
-        rev: bool,
-    ) -> Result<StreamValue> {
-        let (start, end) = StreamEntryId::parse_range(start, end)?;
-        let entries = self.stream_range(key, start, end, rev, None)?;
-        Ok(entries.unwrap_or_default())
-    }
-
     /// Wake every `XREAD` on `key`, which just got an entry or was loaded
     /// from a snapshot. As Redis
     /// signals the key whatever the entry's ID, a reader whose start is
@@ -2626,44 +2438,6 @@ impl Store {
         })
     }
 
-    /// `XLEN`: the number of entries in the stream at `key`, or 0 if the
-    /// key is absent or has expired.
-    ///
-    /// # Errors
-    /// Returns `WrongType` if the key holds a non-stream value.
-    pub fn xlen(&self, key: &str) -> Result<i64> {
-        let Some(entry) = self.live(key) else {
-            return Ok(0);
-        };
-        let Value::Stream(stream) = &entry.value else {
-            bail!(RedisError::WrongType);
-        };
-        Ok(i64::try_from(stream.len()).unwrap_or(i64::MAX))
-    }
-
-    /// The entries of the stream at `key` from `start` to `end`, inclusive,
-    /// newest first if `rev`, as `XREVRANGE` returns them, and at most
-    /// `count` of them; `None` if the key is missing.
-    ///
-    /// # Errors
-    /// Returns `WrongType` if the key holds a non-stream value.
-    pub fn stream_range(
-        &self,
-        key: &str,
-        start: StreamEntryId,
-        end: StreamEntryId,
-        rev: bool,
-        count: Option<usize>,
-    ) -> Result<Option<StreamValue>> {
-        let Some(entry) = self.live(key) else {
-            return Ok(None);
-        };
-        let Value::Stream(stream) = &entry.value else {
-            bail!(RedisError::WrongType);
-        };
-        Ok(Some(stream.range_count(start, end, rev, count)))
-    }
-
     /// The entries of each `(key, start)` in `streams` after its start, in
     /// argument order, leaving out streams with no entry after their start.
     /// A key named twice answers once per start, as in Redis. The reply
@@ -2817,7 +2591,6 @@ mod tests {
     use std::{future::Future, pin::Pin};
 
     use super::*;
-    use crate::data::idmp;
 
     /// A change putting `head` back at the head of `k` in place of its
     /// first `replaced` elements.
@@ -2835,141 +2608,6 @@ mod tests {
     fn expired_keys(store: &Store) -> Vec<String> {
         let expired = store.take_list_effects().expired;
         expired.into_iter().map(|(_, key)| key).collect()
-    }
-
-    #[test]
-    fn xadd_rejects_other_types() {
-        let store = Store::default();
-        store.set("s", Arc::from(&b"v"[..]), None);
-        let err = store.add_stream_entry("s", "1-1", vec![("f".into(), "v".into())]);
-        assert!(err.unwrap_err().to_string().starts_with("WRONGTYPE"));
-        assert_eq!(store.type_("s"), "string");
-    }
-
-    /// How many IIDs the stream at `key` tracks, and how many duplicates
-    /// it counted, if it ever used IDMP.
-    fn idmp_counts(store: &Store, key: &str) -> Option<(usize, u64)> {
-        let entries = store.entries.borrow();
-        let Value::Stream(stream) = &entries.get(key)?.value else {
-            return None;
-        };
-        stream
-            .idmp()
-            .map(|idmp| (idmp.iid_count(), idmp.duplicates()))
-    }
-
-    /// `XADD key IDMP p iid id f v`.
-    fn idmp_xadd(store: &Store, key: &str, id: XAddId, iid: &str) -> Option<XAdded> {
-        let fields = vec![("f".into(), "v".to_owned())];
-        let idmp = Some((&b"p"[..], iid.as_bytes()));
-        store.xadd_with(key, id, fields, false, None, idmp).unwrap()
-    }
-
-    /// A leader sends a duplicate it found with `*`. Applied after an entry
-    /// that expired the IID here, as when the leader's cron has not yet
-    /// expired it there, it still appends nothing, and on a missing key it
-    /// creates nothing.
-    #[test]
-    fn a_replayed_duplicate_appends_nothing_even_if_its_iid_expired() {
-        let store = Store::default();
-        store.set_expiry_mode(ExpiryMode::Ignore);
-        let at = |ms| XAddId::Exact(StreamEntryId::new(ms, 0));
-        idmp_xadd(&store, "s", at(1_000), "i");
-        // `IDMP-DURATION` after `1000-0`, so `i` expires.
-        idmp_xadd(&store, "s", at(101_000), "j");
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
-        assert!(idmp_xadd(&store, "s", XAddId::Auto, "i").is_none());
-        assert_eq!(store.xlen("s").unwrap(), 2);
-        // Counted, as the leader counted it.
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 1)));
-        assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "j"),
-            Some(XAdded::Duplicate(id)) if id == StreamEntryId::new(101_000, 0)
-        ));
-        assert!(idmp_xadd(&store, "t", XAddId::Auto, "i").is_none());
-        assert_eq!(store.type_("t"), "none");
-    }
-
-    /// The cron pass frees expired IIDs of a stream no one writes, and
-    /// stops visiting a stream once it has none, or once it is gone.
-    #[test]
-    fn the_idmp_cron_frees_expired_iids_of_an_idle_stream() {
-        let store = Store::default();
-        let now = idmp::now_ms();
-        idmp_xadd(&store, "s", XAddId::Auto, "i");
-        idmp_xadd(&store, "gone", XAddId::Auto, "i");
-        store.del(&["gone"]);
-        let later = now + idmp::DEFAULT_DURATION * 1000 + 1000;
-        // Nothing expires while the leader's writes or the AOF apply.
-        store.set_expiry_mode(ExpiryMode::Ignore);
-        store.expire_idmp(later);
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
-        store.set_expiry_mode(ExpiryMode::Hide);
-        store.expire_idmp(now);
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
-        assert_eq!(store.idmp_keys.borrow().len(), 1);
-        // A snapshot keeps the IIDs it shares.
-        let shared = store.entries.borrow()["s"].value.clone();
-        store.expire_idmp(later);
-        assert_eq!(idmp_counts(&store, "s"), Some((0, 0)));
-        assert!(store.idmp_keys.borrow().is_empty());
-        let Value::Stream(shared) = shared else {
-            unreachable!()
-        };
-        assert_eq!(shared.idmp().map(idmp::Idmp::iid_count), Some(1));
-    }
-
-    /// As in Redis, where `streamNextID` reads `commandTimeSnapshot` and
-    /// IIDs expire by `server.mstime`, which a command sets to the same
-    /// time, `XADD *` dates its entry, and expires IIDs, at the command
-    /// time.
-    #[test]
-    fn xadd_runs_at_the_command_time() {
-        let store = Store::default();
-        let time = |ms| Some(NonZeroU64::new(ms).unwrap());
-        store.set_command_time(time(5_000));
-        assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "i"),
-            Some(XAdded::New { id, .. }) if id == StreamEntryId::new(5_000, 0)
-        ));
-        // A millisecond before its duration ends, `i` has not expired.
-        store.set_command_time(time(5_000 + idmp::DEFAULT_DURATION * 1000 - 1));
-        assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "i"),
-            Some(XAdded::Duplicate(id)) if id == StreamEntryId::new(5_000, 0)
-        ));
-        store.set_command_time(time(5_000 + idmp::DEFAULT_DURATION * 1000));
-        assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "i"),
-            Some(XAdded::New { id, .. })
-                if id == StreamEntryId::new(5_000 + idmp::DEFAULT_DURATION * 1000, 0)
-        ));
-        store.set_command_time(None);
-    }
-
-    /// Streams loaded with IIDs are visited too, so they expire unwritten.
-    #[test]
-    fn the_idmp_cron_visits_loaded_streams() {
-        const IDMP_RDB: &[u8] = include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/redis-8.12-idmp.rdb"
-        ));
-        let store = Store::default();
-        store.load_rdb(IDMP_RDB).unwrap();
-        assert_eq!(idmp_counts(&store, "s").map(|(iids, _)| iids), Some(4));
-        // The fixture's IIDs last a second: the one stamped with the clock
-        // when it was made has expired, and those after its far-future
-        // entry have not.
-        store.expire_idmp(idmp::now_ms());
-        assert_eq!(idmp_counts(&store, "s").map(|(iids, _)| iids), Some(3));
-    }
-
-    #[test]
-    fn failed_xadd_does_not_create_the_key() {
-        let store = Store::default();
-        let err = store.add_stream_entry("s", "0-0", vec![("f".into(), "v".into())]);
-        assert!(err.is_err());
-        assert_eq!(store.type_("s"), "none");
     }
 
     #[test]
@@ -5142,25 +4780,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_moved_or_copied_is_visited_by_the_idmp_cron() {
-        let store = Store::default();
-        idmp_xadd(&store, "s", XAddId::Auto, "i");
-        store.idmp_keys.borrow_mut().clear();
-        assert!(store.rename("s", "t", false).unwrap());
-        assert!(store.copy("t", &store, "u", false));
-        let tracked: HashSet<String> = store
-            .idmp_keys
-            .borrow()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(tracked, HashSet::from(["t".to_owned(), "u".to_owned()]));
-        store.expire_idmp(idmp::now_ms() + idmp::DEFAULT_DURATION * 1000 + 1000);
-        assert_eq!(idmp_counts(&store, "t"), Some((0, 0)));
-        assert_eq!(idmp_counts(&store, "u"), Some((0, 0)));
-    }
-
-    #[test]
     fn idletime_counts_from_the_last_lookup_and_allows_for_the_clock_wrapping() {
         let store = Store::default();
         // A clock well clear of wrapping, which is checked on its own.
@@ -5327,48 +4946,5 @@ mod tests {
             start.elapsed(),
             rdb.len()
         );
-    }
-
-    /// Prints what stream commands cost with no snapshot holding the
-    /// stream. Run it with
-    /// `cargo test --release --lib -- --ignored --nocapture stream_cost`.
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn stream_cost() {
-        const N: u32 = 1_000_000;
-        fn time(what: &str, ops: u32, f: impl FnOnce()) {
-            let start = Instant::now();
-            f();
-            eprintln!("{what}: {:?} per call", start.elapsed() / ops);
-        }
-        let store = Store::default();
-        let ids: Vec<String> = (1..=N).map(|i| format!("{i}-1")).collect();
-        time("XADD of one entry", N, || {
-            for id in &ids {
-                let fields = vec![("field".into(), "value".to_owned())];
-                store.add_stream_entry("s", id, fields).unwrap();
-            }
-        });
-        time("XRANGE of 100 entries", N / 10, || {
-            for _ in 0..N / 10 {
-                store
-                    .get_range_stream_entries("s", "-", "100-1", false)
-                    .unwrap();
-            }
-        });
-        time("XRANGE of 100 entries from the middle", N / 10, || {
-            for _ in 0..N / 10 {
-                store
-                    .get_range_stream_entries("s", "500000", "500099-1", false)
-                    .unwrap();
-            }
-        });
-        time("XRANGE of the last entry", N, || {
-            for _ in 0..N {
-                store
-                    .get_range_stream_entries("s", "1000000", "+", false)
-                    .unwrap();
-            }
-        });
     }
 }
