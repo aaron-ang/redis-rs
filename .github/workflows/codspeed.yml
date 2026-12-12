@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: codspeed-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -25,6 +25,10 @@ jobs:
 
       - name: Set up the Rust toolchain, cache and cargo-codspeed
         uses: moonrepo/setup-rust@v1
+        env:
+          # cargo-binstall fetches cargo-codspeed and cargo-cache through the
+          # GitHub API, which rate-limits anonymous requests from runners.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           channel: stable
           cache-target: release
