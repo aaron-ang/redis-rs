@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, encode, int, ok, simple, Client, Value};
+use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
@@ -76,6 +76,23 @@ async fn start_with_defaults(dir: &Path) -> (Server, Client) {
             .args(["--port", &port.to_string()])
             .current_dir(&dir);
         if let Some(started) = try_spawn(port, command, &dir).await {
+            return started;
+        }
+    }
+    panic!("every port tried was taken before the server could bind it");
+}
+
+/// Start the binary with `--dir dir`, the AOF off and `args`, and connect
+/// to it, on another port if one is taken.
+async fn start_without_aof(dir: &Path, args: &[&str]) -> (Server, Client) {
+    for _ in 0..5 {
+        let port = free_port();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
+        command
+            .args(["--port", &port.to_string(), "--dir"])
+            .arg(dir)
+            .args(args);
+        if let Some(started) = try_spawn(port, command, dir).await {
             return started;
         }
     }
@@ -220,6 +237,30 @@ async fn the_rdb_file_is_not_read_with_the_aof_on() {
     )
     .await;
     assert_eq!(conn.call(&["DBSIZE"]).await, int(0));
+}
+
+/// With the AOF off, the RDB file that `--dir` and `--dbfilename` name is
+/// loaded at startup, into as many databases as `--databases` asks.
+#[tokio::test]
+async fn the_named_rdb_file_is_read_with_the_aof_off() {
+    let dir = tempfile::tempdir().unwrap();
+    // Header, `SELECTDB 1`, the string `k` = `v`, EOF and an unverified
+    // checksum.
+    let mut rdb = b"REDIS0012\xfe\x01\x00\x01k\x01v\xff".to_vec();
+    rdb.extend([0; 8]);
+    std::fs::write(dir.path().join("named.rdb"), rdb).unwrap();
+
+    let (_server, mut conn) = start_without_aof(
+        dir.path(),
+        &["--dbfilename", "named.rdb", "--databases", "2"],
+    )
+    .await;
+    assert_eq!(conn.call(&["SELECT", "1"]).await, ok());
+    assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
+    assert_eq!(
+        conn.call(&["SELECT", "2"]).await,
+        err("ERR DB index is out of range")
+    );
 }
 
 /// A write that finds a key expired must give the same result after a
