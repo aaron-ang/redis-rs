@@ -964,3 +964,158 @@ async fn a_lowered_normal_limit_closes_an_idle_client() {
     until_clients(&mut c, 1).await;
     c.finish().await;
 }
+
+const MMC: &str = "maxmemory-clients";
+
+/// `maxmemory-clients` reads as Redis 8.12's `numericParseString` reads a
+/// memory setting that takes a percentage: an amount of memory, which
+/// wraps past `i64::MAX`, or else digits and a `%`, at most 100 of it,
+/// and shows a percentage with its `%`.
+#[tokio::test]
+async fn maxmemory_clients_parses_as_redis_does() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    assert_eq!(c.call(&["CONFIG", "GET", MMC]).await, pairs(&[MMC, "0"]));
+    let not_memory = "argument must be a memory or percent value";
+    let over = "percentage argument must be less or equal to 100";
+    for (value, shown) in [
+        ("10%", Ok("10%")),
+        ("100%", Ok("100%")),
+        ("101%", Err(over)),
+        ("0%", Ok("0")),
+        ("-1", Err(not_memory)),
+        ("-5%", Err(not_memory)),
+        ("1k", Ok("1000")),
+        ("128kb", Ok("131072")),
+        ("x", Err(not_memory)),
+        ("%", Err(not_memory)),
+        ("5%%", Err(not_memory)),
+        (" 5%", Err(not_memory)),
+        ("+5%", Err(not_memory)),
+        ("9223372036854775807", Ok("9223372036854775807")),
+        ("9223372036854775808", Err(over)),
+        ("18446744073709551615", Ok("1%")),
+        ("18446744073709551616", Ok("1%")),
+        ("1gb", Ok("1073741824")),
+        ("0", Ok("0")),
+    ] {
+        let before = c.call(&["CONFIG", "GET", MMC]).await;
+        let reply = c.call(&["CONFIG", "SET", MMC, value]).await;
+        match shown {
+            Ok(shown) => {
+                assert_eq!(reply, ok(), "{value}");
+                assert_eq!(
+                    c.call(&["CONFIG", "GET", MMC]).await,
+                    pairs(&[MMC, shown]),
+                    "{value}"
+                );
+            }
+            Err(reason) => {
+                assert_eq!(reply, set_failed(MMC, reason), "{value}");
+                assert_eq!(c.call(&["CONFIG", "GET", MMC]).await, before, "{value}");
+            }
+        }
+    }
+    c.finish().await;
+}
+
+/// Whether `client` stays open: it reads to the end of what was sent
+/// it, and is open if it then goes quiet, not closed.
+async fn stays_open(client: &mut Client) -> bool {
+    loop {
+        let read = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.read_some(Duration::from_secs(60)),
+        );
+        match read.await {
+            Err(_) => return true,
+            Ok(Ok(0) | Err(_)) => return false,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// A client whose output is more than `copies` of a 1 MB reply, copied
+/// into its buffer as `GETRANGE` copies it, unread, with `CLIENT
+/// NO-EVICT` on if `no_evict`, and a client that checks on it, which
+/// `CLIENT NO-EVICT` keeps from being evicted itself.
+async fn big_output(port: u16, copies: usize, no_evict: bool) -> (Client, Client) {
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["CLIENT", "NO-EVICT", "on"]).await, ok());
+    assert_eq!(c.call(&["SET", "big", &"x".repeat(1_000_000)]).await, ok());
+    let mut big = slow_reader(port).await;
+    if no_evict {
+        assert_eq!(big.call(&["CLIENT", "NO-EVICT", "on"]).await, ok());
+    }
+    big.send_many(&vec![&["GETRANGE", "big", "0", "-1"][..]; copies])
+        .await;
+    (c, big)
+}
+
+/// Wait for `INFO` to count `n` clients evicted, or, for none, give the
+/// cron time to evict any first.
+async fn until_evicted(c: &mut Client, n: usize) {
+    if n == 0 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let start = tokio::time::Instant::now();
+    while info_field(c, "stats", "evicted_clients").await != n.to_string() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "never {n} evicted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A client past `maxmemory-clients` is evicted, as Redis' `evictClients`
+/// evicts the largest first, and only until the clients are under it:
+/// an idle client stays, and `INFO` counts one evicted.
+#[tokio::test]
+async fn a_client_past_maxmemory_clients_is_evicted() {
+    let port = common::start_server(None);
+    let mut idle = Client::connect(port).await;
+    let (mut c, mut big) = big_output(port, 10, false).await;
+    assert_eq!(info_field(&mut c, "stats", "evicted_clients").await, "0");
+    assert_eq!(c.call(&["CONFIG", "SET", MMC, "3mb"]).await, ok());
+    until_evicted(&mut c, 1).await;
+    let _ = big.read_to_close().await;
+    assert_eq!(idle.call(&["PING"]).await, simple("PONG"));
+    assert_eq!(info_field(&mut c, "stats", "evicted_clients").await, "1");
+    c.finish().await;
+}
+
+/// A client with `CLIENT NO-EVICT` on is not evicted, but its memory
+/// still counts, so the others are evicted for it, as Redis evicts them.
+#[tokio::test]
+async fn a_client_with_no_evict_on_is_not_evicted() {
+    let port = common::start_server(None);
+    let mut idle = Client::connect(port).await;
+    let (mut c, mut big) = big_output(port, 10, true).await;
+    assert_eq!(c.call(&["CONFIG", "SET", MMC, "3mb"]).await, ok());
+    until_evicted(&mut c, 1).await;
+    let _ = idle.read_to_close().await;
+    let replies = big.replies(10).await;
+    assert!(replies
+        .iter()
+        .all(|reply| *reply == bulk(&"x".repeat(1_000_000))));
+    c.finish().await;
+}
+
+/// A percentage is of `maxmemory`, and with no `maxmemory` is no limit.
+#[tokio::test]
+async fn maxmemory_clients_may_be_a_percentage_of_maxmemory() {
+    let port = common::start_server(None);
+    let (mut c, mut big) = big_output(port, 10, false).await;
+    assert_eq!(c.call(&["CONFIG", "SET", MMC, "1%"]).await, ok());
+    until_evicted(&mut c, 0).await;
+    assert!(stays_open(&mut big).await);
+    assert_eq!(c.call(&["CONFIG", "SET", MMC, "5%"]).await, ok());
+    assert_eq!(c.call(&["CONFIG", "SET", "maxmemory", "100mb"]).await, ok());
+    let (_, mut big) = big_output(port, 3, false).await;
+    until_evicted(&mut c, 0).await;
+    assert!(stays_open(&mut big).await);
+    let (_, mut big) = big_output(port, 10, false).await;
+    until_evicted(&mut c, 1).await;
+    let _ = big.read_to_close().await;
+    c.finish().await;
+}

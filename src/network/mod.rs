@@ -30,7 +30,7 @@ mod rewrite;
 mod role;
 mod server;
 mod settings;
-pub(crate) use settings::memtoull;
+pub(crate) use settings::{memory_or_percent, memory_or_percent_text, memtoull};
 mod slowlog;
 mod socket;
 mod sort;

@@ -777,6 +777,40 @@ pub struct Clients {
     held_expiry: RefCell<Option<Rc<Databases>>>,
     /// The task that ends the pause at its end, if it has one.
     timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    /// `maxmemory-clients`, as Redis stores it: bytes, or a percentage of
+    /// `maxmemory` as its negative, or 0 for no limit.
+    eviction_setting: Cell<i64>,
+    /// The clients evicted for `maxmemory-clients`: `evicted_clients`.
+    evicted: Cell<u64>,
+}
+
+/// The least `maxmemory-clients` is taken as, as Redis keeps a limit too
+/// small to talk to the server at all from cutting every client off.
+const MIN_CLIENT_EVICTION_LIMIT: u64 = 128 * 1024;
+
+/// The bytes the clients may use before they are evicted, for the
+/// `maxmemory-clients` `setting` and the `maxmemory` limit, as Redis'
+/// `getClientEvictionLimit`, or 0 for no limit, as a percentage of no
+/// `maxmemory` is.
+fn client_eviction_limit(setting: i64, maxmemory: u64) -> u64 {
+    let limit = match setting {
+        0 => return 0,
+        percent if percent < 0 => {
+            if maxmemory == 0 {
+                return 0;
+            }
+            // As Redis computes it, in a `double`.
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            let bytes = (maxmemory as f64 * -(percent as f64) / 100.0) as u64;
+            bytes
+        }
+        bytes => bytes.unsigned_abs(),
+    };
+    limit.max(MIN_CLIENT_EVICTION_LIMIT)
 }
 
 impl Clients {
@@ -864,6 +898,73 @@ impl Clients {
             unblock_notify: Notify::new(),
             ready_check: RefCell::new(None),
         })
+    }
+
+    /// `maxmemory-clients`, as Redis stores it: see
+    /// [`client_eviction_limit`].
+    #[must_use]
+    pub fn maxmemory_clients(&self) -> i64 {
+        self.eviction_setting.get()
+    }
+
+    pub fn set_maxmemory_clients(&self, setting: i64) {
+        self.eviction_setting.set(setting);
+    }
+
+    /// The clients evicted for `maxmemory-clients` since the server
+    /// started: `evicted_clients`.
+    #[must_use]
+    pub fn evicted(&self) -> u64 {
+        self.evicted.get()
+    }
+
+    /// Evict clients, largest first, while the normal and pubsub clients
+    /// together use `maxmemory-clients` or more, with a `maxmemory` of
+    /// `maxmemory`, as Redis' `evictClients`. A client with `CLIENT
+    /// NO-EVICT` on counts toward the total but is not evicted, nor is a
+    /// replica or a leader's link. An evicted client is killed, as `CLIENT
+    /// KILL` kills it.
+    pub fn evict(&self, maxmemory: u64) {
+        let limit = client_eviction_limit(self.eviction_setting.get(), maxmemory);
+        if limit == 0 {
+            return;
+        }
+        let counted = |client: &Client| {
+            !client.is_killed()
+                && matches!(
+                    client.client_type(),
+                    ClientType::Normal | ClientType::PubSub
+                )
+        };
+        let by_id = self.by_id.borrow();
+        let mut total: u64 = by_id
+            .values()
+            .filter(|client| counted(client))
+            .map(|client| client.memory().total as u64)
+            .sum();
+        if total < limit {
+            return;
+        }
+        let mut evictable: Vec<_> = by_id
+            .values()
+            .filter(|client| counted(client) && !client.has(flag::NO_EVICT))
+            .map(|client| (client.memory().total as u64, Rc::clone(client)))
+            .collect();
+        // Not held while they are killed.
+        drop(by_id);
+        // Largest first, and of those the oldest, as Redis walks its
+        // buckets of clients of about the same size.
+        evictable.sort_by_key(|(memory, client)| (std::cmp::Reverse(*memory), client.id));
+        for (memory, client) in evictable {
+            eprintln!("Evicting client: {}", client.info_line());
+            client.kill();
+            self.evicted.set(self.evicted.get() + 1);
+            total -= memory;
+            if total < limit {
+                return;
+            }
+        }
+        eprintln!("Over client maxmemory after evicting all evictable clients");
     }
 
     /// Check every normal client against `limit`, as Redis' `clientsCron`
