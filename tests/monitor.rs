@@ -552,6 +552,97 @@ async fn reset_ends_both_monitoring_and_subscriptions() {
     monitor.finish().await;
 }
 
+/// A monitor that runs a command that blocks, `WAIT` or `WAITAOF`, the
+/// only ones that may block for a monitor, is shown that command once it
+/// blocks, then what other clients run meanwhile, and only then gets the
+/// reply, as Redis 8.12's `call` feeds monitors once the command has
+/// blocked. One that does not block replies first, then shows the line.
+#[tokio::test]
+async fn a_monitor_that_blocks_is_shown_its_command_before_the_reply() {
+    let port = common::start_server(None);
+    let mut monitor = monitor(port).await;
+    let from = addr(&mut monitor).await;
+    next_line(&mut monitor).await;
+    let Value::Integer(id) = monitor.call(&["CLIENT", "ID"]).await else {
+        panic!("CLIENT ID did not reply with an integer");
+    };
+    next_line(&mut monitor).await;
+    let mut other = Client::connect(port).await;
+    let other_from = addr(&mut other).await;
+    next_line(&mut monitor).await;
+
+    let ok_waitaof = array(vec![int(0), int(0)]);
+    for (command, reply) in [
+        (&["WAIT", "1", "0"][..], int(0)),
+        (&["WAITAOF", "0", "1", "0"], ok_waitaof),
+    ] {
+        monitor.send_many(&[&["PING"], command]).await;
+        assert_eq!(monitor.reply().await, simple("PONG"));
+        assert_eq!(
+            next_line(&mut monitor).await,
+            format!("[0 {from}] \"PING\"")
+        );
+        let quoted: Vec<String> = command.iter().map(|arg| format!("\"{arg}\"")).collect();
+        let shown = format!("[0 {from}] {}", quoted.join(" "));
+        assert_eq!(next_line(&mut monitor).await, shown);
+        other.wait_until_blocked(id).await;
+        assert_eq!(other.call(&["SET", "k", "v"]).await, ok());
+        assert_eq!(
+            next_line(&mut monitor).await,
+            format!("[0 {other_from}] \"SET\" \"k\" \"v\"")
+        );
+        let id = id.to_string();
+        assert_eq!(other.call(&["CLIENT", "UNBLOCK", &id]).await, int(1));
+        assert_eq!(monitor.reply().await, reply);
+    }
+
+    // Satisfied at once, so it never blocks.
+    assert_eq!(monitor.call(&["WAIT", "0", "0"]).await, int(0));
+    assert_eq!(
+        next_line(&mut monitor).await,
+        format!("[0 {from}] \"WAIT\" \"0\" \"0\"")
+    );
+    monitor.finish().await;
+}
+
+/// A monitor that passes its output limit while it blocks is closed at
+/// once, as Redis closes a client once its output passes the limit, not
+/// once its command ends.
+#[tokio::test]
+async fn a_monitor_that_blocks_is_closed_once_it_passes_its_limit() {
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    assert_eq!(
+        admin
+            .call(&[
+                "CONFIG",
+                "SET",
+                "client-output-buffer-limit",
+                "normal 1mb 0 0"
+            ])
+            .await,
+        ok()
+    );
+    let mut monitor = monitor(port).await;
+    let from = addr(&mut monitor).await;
+    next_line(&mut monitor).await;
+    let Value::Integer(id) = monitor.call(&["CLIENT", "ID"]).await else {
+        panic!("CLIENT ID did not reply with an integer");
+    };
+    next_line(&mut monitor).await;
+    // Never satisfied, so it would block forever.
+    monitor.send(&["WAIT", "1", "0"]).await;
+    assert_eq!(
+        next_line(&mut monitor).await,
+        format!("[0 {from}] \"WAIT\" \"1\" \"0\"")
+    );
+    admin.wait_until_blocked(id).await;
+    let value = "x".repeat(2 << 20);
+    assert_eq!(admin.call(&["SET", "k", &value]).await, ok());
+    let (rest, _) = monitor.read_to_close().await;
+    assert!(rest.len() < value.len(), "{} bytes", rest.len());
+}
+
 #[tokio::test]
 async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
     // Past the pubsub hard limit of 32 MiB that `SUBSCRIBE` applies.
@@ -586,16 +677,17 @@ async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
         .read_exact_within("+1796974345.801727".len() + line.len(), limit)
         .await;
     assert!(got.ends_with(line.as_bytes()));
-    wait_for_omem_zero(&mut admin, &id).await;
-    assert_eq!(admin.call(&["CLIENT", "UNBLOCK", &id]).await, int(1));
-    assert_eq!(monitor.reply().await, int(0));
-    // Its time is when it began to block, which on a loaded machine may be
+    // The line for the `WAIT` comes once it blocks, before its reply. Its
+    // time is when it began to block, which on a loaded machine may be
     // too long ago for `next_line`.
     let Value::String(wait) = monitor.reply().await else {
         panic!("a monitor line is a simple string");
     };
     let shown = format!(" [0 {from}] \"WAIT\" \"1\" \"0\"");
     assert!(wait.ends_with(&shown), "{wait}");
+    wait_for_omem_zero(&mut admin, &id).await;
+    assert_eq!(admin.call(&["CLIENT", "UNBLOCK", &id]).await, int(1));
+    assert_eq!(monitor.reply().await, int(0));
     assert_eq!(
         monitor.reply().await,
         array(vec![bulk("subscribe"), bulk("ch"), int(1)])

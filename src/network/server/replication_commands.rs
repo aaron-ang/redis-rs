@@ -20,7 +20,7 @@ use crate::network::role;
 use crate::types::{RedisError, XReadBlockType};
 
 use super::connection_commands::no_reply;
-use super::{unless_closed, Response, Server};
+use super::{queued_output, unless_closed, Response, Server};
 
 impl Server {
     pub(super) fn handle_psync(&self, args: &[Bytes]) -> Result<Response> {
@@ -430,9 +430,17 @@ impl Server {
         let acked = Rc::clone(hub);
         client.set_ready_check(Box::new(move || acked.num_acked(target) >= num_replicas));
         // Unblocked, it replies as when its timeout passes.
-        unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), waited)
-            .await?
-            .done()?;
+        // A monitor's line for it goes out before its reply once it blocks.
+        let output = queued_output(&self.mode, self.monitor.as_ref());
+        unless_closed(
+            &mut self.conn,
+            &mut self.hung_up,
+            Some(&client),
+            output,
+            waited,
+        )
+        .await?
+        .done()?;
         Ok(Value::Integer(count(hub)))
     }
 
@@ -516,9 +524,17 @@ impl Server {
         let ready = fsynced.clone();
         client.set_ready_check(Box::new(move || enough(&ready)));
         // Unblocked, it replies as when its timeout passes.
-        unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), waited)
-            .await?
-            .done()?;
+        // A monitor's line for it goes out before its reply once it blocks.
+        let output = queued_output(&self.mode, self.monitor.as_ref());
+        unless_closed(
+            &mut self.conn,
+            &mut self.hung_up,
+            Some(&client),
+            output,
+            waited,
+        )
+        .await?
+        .done()?;
         Ok(fsynced.reply())
     }
 }
