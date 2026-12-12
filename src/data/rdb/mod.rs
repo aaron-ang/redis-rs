@@ -259,7 +259,9 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
             Value::List(Arc::new(list))
         }
         TYPE_ZSET | TYPE_ZSET_2 => {
-            let mut set = SortedSetRecord::new();
+            // As Redis, which decides on a listpack only once every member
+            // is in, so a long member late in the file still keeps -0.
+            let mut set = SortedSetRecord::loading();
             for _ in 0..read_len(r)? {
                 let member = read_bytes(r)?;
                 let score = if value_type == TYPE_ZSET {
@@ -271,6 +273,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
                 ensure!(!score.is_nan(), "Zset with NAN score detected");
                 ensure!(set.add(&member, score), "Duplicate zset fields detected");
             }
+            set.finish_load();
             Value::SortedSet(Arc::new(set))
         }
         TYPE_ZSET_ZIPLIST => Value::SortedSet(Arc::new(sorted_set(ziplist(&read_bytes(r)?)?)?)),
@@ -296,7 +299,7 @@ fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
         elements.len().is_multiple_of(2),
         "Sorted set has a member without a score"
     );
-    let mut set = SortedSetRecord::new();
+    let mut set = SortedSetRecord::loading();
     let mut elements = elements.into_iter();
     while let (Some(member), Some(score)) = (elements.next(), elements.next()) {
         let score = score.to_f64()?;
@@ -306,6 +309,7 @@ fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
             "Duplicate zset fields detected"
         );
     }
+    set.finish_packed_load();
     Ok(set)
 }
 
