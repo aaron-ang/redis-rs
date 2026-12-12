@@ -90,7 +90,7 @@ impl Server {
 }
 
 /// The geo writes `Server`, `Follower` and the AOF load share.
-pub(super) trait GeoWrites: StoreCommands {
+trait GeoWrites: StoreCommands {
     // GEOADD key [NX | XX] [CH] longitude latitude member [longitude latitude member ...]
     //
     // The reply, and what to propagate: as Redis, the `ZADD` that GEOADD

@@ -34,7 +34,7 @@ const IN_PROGRESS: &str = "ERR Background save already in progress";
 
 impl Server {
     // SAVE
-    pub(super) fn handle_save(&self) -> Result<Response> {
+    fn handle_save(&self) -> Result<Response> {
         let persistence = &self.config.persistence;
         if persistence.bgsave_in_progress() {
             bail!(IN_PROGRESS);
@@ -50,7 +50,7 @@ impl Server {
     }
 
     // BGSAVE [SCHEDULE]
-    pub(super) fn handle_bgsave(&self, args: &[Bytes]) -> Result<Value> {
+    fn handle_bgsave(&self, args: &[Bytes]) -> Result<Value> {
         let schedule = match args {
             [] => false,
             [option] if option.eq_ignore_ascii_case(b"schedule") => true,
@@ -77,12 +77,12 @@ impl Server {
     }
 
     // LASTSAVE
-    pub(super) fn handle_lastsave(&self) -> Value {
+    fn handle_lastsave(&self) -> Value {
         Value::Integer(self.config.persistence.lastsave())
     }
 
     // SHUTDOWN [NOSAVE | SAVE] [NOW] [FORCE] [ABORT]
-    pub(super) async fn handle_shutdown(&mut self, args: &[Bytes]) -> Result<Response> {
+    async fn handle_shutdown(&mut self, args: &[Bytes]) -> Result<Response> {
         let mut flags = ShutdownFlags::default();
         let mut abort = false;
         for arg in args {
@@ -130,7 +130,7 @@ impl Server {
 
     // TIME
     #[allow(clippy::unused_self)]
-    pub(super) fn handle_time(&self) -> Value {
+    fn handle_time(&self) -> Value {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -141,7 +141,7 @@ impl Server {
     }
 
     // ROLE
-    pub(super) fn handle_role(&self) -> Value {
+    fn handle_role(&self) -> Value {
         let hub = &self.config.replication;
         let offset = |offset: usize| Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX));
         let role = &self.config.role;
@@ -376,7 +376,7 @@ impl Server {
 }
 
 /// The server writes `Server`, `Follower` and the AOF load share.
-pub(super) trait ServerWrites: StoreCommands {
+trait ServerWrites: StoreCommands {
     // SWAPDB index1 index2
     fn handle_swapdb(&self, args: &[Bytes]) -> Result<()> {
         args.exact_len(2)?;

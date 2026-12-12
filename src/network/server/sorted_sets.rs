@@ -84,7 +84,7 @@ impl Server {
 }
 
 /// The sorted set writes `Server`, `Follower` and the AOF load share.
-pub(super) trait SortedSetWrites: StoreCommands {
+trait SortedSetWrites: StoreCommands {
     // ZADD key [NX | XX] [GT | LT] [CH] [INCR] score member [score member ...]
     //
     // The reply, and whether a member was added or its score changed.

@@ -1060,8 +1060,9 @@ impl Server {
     }
 
     /// Run the command in its family's module, as Redis groups it. A
-    /// new command is added there, and to the generated table; only a new
-    /// Redis group adds an arm here.
+    /// new command is added there, and to the generated table. A new Redis
+    /// group adds its module, an arm here and in `apply_write`, and its enum
+    /// to the `commands` exports and their family test.
     async fn dispatch(&mut self, call: &mut Call<'_>) -> Result<Response> {
         match call.command.family() {
             Family::Connection(command) => self.connection_command(command, call),
@@ -1475,7 +1476,10 @@ pub(crate) trait StoreCommands {
             Family::SortedSet(command) => sorted_sets::replay(self, command, args)?,
             Family::Stream(command) => streams::replay(self, command, args)?,
             Family::String(_) => match strings::replay_string_write(self.store(), command, args) {
-                Some(result) => result.map(|()| true)?,
+                Some(result) => {
+                    result?;
+                    true
+                }
                 None => false,
             },
         };

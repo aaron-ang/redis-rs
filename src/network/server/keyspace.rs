@@ -266,7 +266,7 @@ impl Server {
 }
 
 /// The keyspace writes `Server`, `Follower` and the AOF load share.
-pub(super) trait KeyspaceWrites: StoreCommands {
+trait KeyspaceWrites: StoreCommands {
     // DEL key [key ...]
     fn handle_del(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(1)?;

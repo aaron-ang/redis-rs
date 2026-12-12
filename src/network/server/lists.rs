@@ -131,7 +131,7 @@ impl Server {
 }
 
 /// The list writes `Server`, `Follower` and the AOF load share.
-pub(super) trait ListWrites: StoreCommands {
+trait ListWrites: StoreCommands {
     // RPUSH key element [element ...]
     fn handle_rpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;

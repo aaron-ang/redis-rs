@@ -55,7 +55,7 @@ impl Server {
     // CLIENT subcommand [argument ...]
     /// As Redis' `clientCommand`. The arity of each subcommand is checked
     /// before, against Redis' table.
-    pub(super) fn handle_client(&mut self, args: &[Bytes]) -> Result<Response> {
+    fn handle_client(&mut self, args: &[Bytes]) -> Result<Response> {
         let client = Rc::clone(&self.client);
         let sub = args[0].to_ascii_lowercase();
         Ok(match sub.as_slice() {
@@ -379,7 +379,7 @@ impl Server {
     // HELLO [protover [AUTH username password] [SETNAME clientname]]
     /// As Redis' `helloCommand`, for RESP2 only: until RESP3 is spoken
     /// here, version 3 is refused as Redis refuses a version it lacks.
-    pub(super) fn handle_hello(&mut self, args: &[Bytes]) -> Result<Value> {
+    fn handle_hello(&mut self, args: &[Bytes]) -> Result<Value> {
         let mut options = args;
         if let Some((version, rest)) = args.split_first() {
             let version = parse_ll(version)
@@ -446,7 +446,7 @@ impl Server {
     /// As Redis' `clearClientConnectionState`: the client is as when it
     /// connected, but for its `CLIENT SETINFO` values. Messages already
     /// queued for a subscriber or monitor go before the reply.
-    pub(super) fn handle_reset(&mut self) -> Response {
+    fn handle_reset(&mut self) -> Response {
         let client = Rc::clone(&self.client);
         *client.tracking_mut() = Tracking::default();
         self.select(0);
@@ -481,7 +481,7 @@ impl Server {
     }
 
     /// Close the connection once the replies so far are sent.
-    pub(super) fn close_after_reply(&self) {
+    fn close_after_reply(&self) {
         self.client.set_flag(flag::CLOSE_AFTER_REPLY, true);
     }
 

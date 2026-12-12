@@ -1267,7 +1267,7 @@ impl Server {
     }
 
     /// Run a string command.
-    pub(super) fn handle_string_command(
+    fn handle_string_command(
         &self,
         command: Command,
         request: &Request,
@@ -1445,7 +1445,7 @@ impl Server {
     }
 
     // GET key
-    pub(super) fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
+    fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
         let key = args.bulk(0)?;
         self.store().with_string(key, |rec| match rec {
             // Shares the stored value: the guard is held only for a refcount increment.

@@ -143,7 +143,8 @@ pub enum Command {
 
 /// A command as its Redis group, which picks the module that runs it,
 /// holding it as that group's own enum, so each module matches only its
-/// own commands, and the compiler checks it runs them all.
+/// own commands, and the compiler checks it runs them all. Replay of
+/// writes is not checked so: a write needs its own `replay` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Connection(ConnectionCommand),

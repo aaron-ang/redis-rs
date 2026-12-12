@@ -14,7 +14,7 @@ The commands are those of the `Command` enum the file already has. To add
 one, name its variant after the socket, with its Redis name if that is
 not the variant in lowercase:
 
-    python3 scripts/gen_command_table.py /tmp/redis.sock HSet Cmd=command
+    python3 scripts/gen_command_table.py /tmp/redis.sock HSet GeoRadiusRo=georadius_ro
 
 It waits for the socket, and replaces src/commands/table.rs only once the
 whole table is generated. The output is formatted here, as rustfmt gives
@@ -179,7 +179,8 @@ def command_enums(variants, groups):
         "",
         "/// A command as its Redis group, which picks the module that runs it,",
         "/// holding it as that group's own enum, so each module matches only its",
-        "/// own commands, and the compiler checks it runs them all.",
+        "/// own commands, and the compiler checks it runs them all. Replay of",
+        "/// writes is not checked so: a write needs its own `replay` arm.",
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
         "pub enum Family {",
     ]

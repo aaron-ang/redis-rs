@@ -207,7 +207,7 @@ impl Server {
 }
 
 /// The stream writes `Server`, `Follower` and the AOF load share.
-pub(super) trait StreamWrites: StoreCommands {
+trait StreamWrites: StoreCommands {
     // XADD or XTRIM: the reply, and what to propagate.
     fn handle_stream_write(
         &self,
