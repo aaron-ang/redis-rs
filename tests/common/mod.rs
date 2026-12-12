@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::{
+    cell::RefCell,
     io::BufReader,
     net::TcpListener as StdTcpListener,
     path::PathBuf,
@@ -16,7 +17,7 @@ pub use resp::Value;
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Notify, Semaphore},
+    sync::{oneshot, Notify, Semaphore},
     task::LocalSet,
     time::{timeout_at, Instant},
 };
@@ -28,7 +29,9 @@ use redis_rs::{
 
 /// Start a server on its own thread and return its port: a replica of the
 /// server on `leader_port` if given, otherwise a leader. Like the real
-/// binary, it runs every connection on one single-threaded runtime.
+/// binary, it runs every connection on one single-threaded runtime. Like
+/// every server started here, it stops once the test that started it ends
+/// (see [`SERVERS`]).
 pub fn start_server(leader_port: Option<u16>) -> u16 {
     start(leader_port, |_| {})
 }
@@ -184,7 +187,8 @@ pub fn start_server_with(
 }
 
 /// Start a leader whose thread keeps running its tasks after `serve`
-/// returns, as a caller embedding the server might.
+/// returns, as a caller embedding the server might, until the test that
+/// started it ends.
 pub fn start_server_kept_running() -> u16 {
     start_thread(None, |_| {}, true)
 }
@@ -192,6 +196,19 @@ pub fn start_server_kept_running() -> u16 {
 /// Start a server, letting `setup` change its config on the server's thread.
 fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
     start_thread(leader_port, setup, false)
+}
+
+thread_local! {
+    /// A sender for each server this thread started, whose server stops
+    /// once it is dropped: when the thread exits, as each test's thread
+    /// does once the test ends, pass or fail. Otherwise a replica would
+    /// outlive its test, and once the test's fake leader or proxy closed,
+    /// reconnect every second to its port, which a later test may bind
+    /// again, in this process or in another test process running at the
+    /// same time. It would then sync from that
+    /// test's server, which would count it in `WAIT` and in its snapshots,
+    /// or take the connection that test's fake leader or proxy waits for.
+    static SERVERS: RefCell<Vec<oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// [`start`], which keeps running the server's tasks after `serve`
@@ -204,6 +221,8 @@ fn start_thread(
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
+    let (stop_tx, stop) = oneshot::channel();
+    SERVERS.with_borrow_mut(|servers| servers.push(stop_tx));
 
     std::thread::spawn(move || {
         let runtime = redis_rs::command_runtime().unwrap();
@@ -220,9 +239,17 @@ fn start_thread(
             );
             setup(&mut config);
             start_following(&config).unwrap();
-            let _ = serve(listener, config, io_threads()).await;
-            if kept {
-                std::future::pending::<()>().await;
+            let run = async {
+                let _ = serve(listener, config, io_threads()).await;
+                if kept {
+                    std::future::pending::<()>().await;
+                }
+            };
+            // Once this returns, the `LocalSet` drops its tasks, which
+            // closes every socket and stops a replica's reconnects.
+            tokio::select! {
+                () = run => {}
+                _ = stop => {}
             }
         });
     });
