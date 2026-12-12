@@ -5,10 +5,11 @@ on:
   push:
     branches: [master]
 
+# A PR's newer push supersedes its older run. Every other run gets a group
+# of its own, so a later master push neither cancels a master run nor
+# replaces one waiting to start.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Every master commit gets a full run; a PR's newer push supersedes its
-  # older one.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
