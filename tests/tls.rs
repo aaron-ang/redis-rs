@@ -87,6 +87,9 @@ async fn start_tls_with(
     );
     let (tx, rx) = std::sync::mpsc::channel();
     let port = start_server_with_config(move |config| {
+        // TODO(#129): `free_port` picks a port and lets it go before the server binds it, the
+        // pick-then-bind race the binary harness had, so another process can take the TLS port
+        // first. Fix: bind the TLS listener on port 0, or retry with another port.
         // The TCP port is bound by now, so this is another.
         let tls_port = free_port();
         tx.send(tls_port).unwrap();

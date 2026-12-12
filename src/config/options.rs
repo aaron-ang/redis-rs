@@ -228,9 +228,11 @@ impl CliFlag for SaveFlag {
 /// option given as one: each ends at a space, tab, CR or LF, and white
 /// space before one, a vertical tab or form feed too, is skipped. Unlike
 /// `sdssplitargs`, quotes and escapes are kept as they are, so a quoted
-/// word, which Redis would unquote, is refused: no `save` number or
-/// shutdown flag needs quotes.
+/// word, which Redis would unquote, is refused.
 fn split_args(value: &[u8]) -> Vec<&[u8]> {
+    // TODO(#12): quotes are kept, so a quoted value Redis accepts (for example `--save '"3600 1"'`)
+    // is refused here. Redis splits with `sdssplitargs`, which unquotes; the inline parser's
+    // `split_args` in `src/network/request.rs` already does that and could be shared.
     value
         .split(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
         .map(|word| {

@@ -640,6 +640,10 @@ impl Client {
     /// The memory fields of [`Client::info_line`].
     #[must_use]
     pub fn memory(&self) -> ClientMemory {
+        // TODO(#12): `qbuf` is set only while a command runs, so a partly read request counts 0:
+        // for a half-sent 400K bulk Redis shows `qbuf=200000` and this shows `qbuf=0`. So
+        // `maxmemory-clients` cannot evict a client for a large partial query buffer. Fix: report
+        // the bytes the connection has buffered for the unfinished request.
         let qbuf = self.qbuf.get();
         // As Redis' query buffer, which starts at `PROTO_IOBUF_LEN` and
         // grows greedily, so a small request leaves this much free.
@@ -666,6 +670,11 @@ impl Client {
             multi_mem,
             omem,
             replica_queued,
+            // TODO(#12): `tot-mem` differs from Redis: an idle client counts a fixed 16K
+            // `REPLY_BUFFER_SIZE`, about 17.4K `tot-mem` in all, where Redis shrinks its reply
+            // buffer and shows about 2.3K, and a shared-object reply (a GET of a big string) counts
+            // in full in `omem` where Redis leaves it out. `maxmemory-clients` eviction uses this
+            // figure.
             total: qbuf
                 + qbuf_free
                 + argv_mem

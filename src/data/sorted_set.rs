@@ -920,6 +920,9 @@ impl Store {
     /// Returns whether the store changed.
     pub fn geo_store(&self, key: &[u8], members: &[(&[u8], f64)]) -> bool {
         if members.is_empty() {
+            // TODO(#12): as for `SORT ... STORE`, an expired but still stored destination is
+            // dropped here as an expiry (a `DEL` is propagated and `GEOSEARCHSTORE` is not), where
+            // Redis counts the delete as a change and propagates the command.
             return self.del(&[key]) > 0;
         }
         // As Redis' `zsetTypeCreate`, sized for the results.

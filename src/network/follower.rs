@@ -668,6 +668,10 @@ impl Follower {
         if self.refusal(command, request).is_some() {
             return Ok(());
         }
+        // TODO(#12): `Command::is_write` reads only the container's flags, so `BLESS SET` or `BLESS
+        // CLEAR` from the leader (alone or queued in `MULTI`) skips this check and is applied even
+        // when the replica cannot write to disk and `replica-ignore-disk-write-errors` is `no`. Use
+        // `command.writes(args)` for the command and each queued one.
         let writes = command.is_write()
             || (command == Command::Exec
                 && self.transaction.as_ref().is_some_and(|transaction| {
@@ -784,6 +788,10 @@ impl Follower {
             }
         }
         .await;
+        // TODO(#12): a link lost or killed here, while a client pause holds it, continues with a
+        // partial resync on reconnect, where Redis does a full resync: its `freeClient` does not
+        // cache a master client that is `CLIENT_BLOCKED`. Fix: when `waited` is an error and the
+        // link was shown blocked, drop what lets the next connect continue partially.
         leader.set_waiting(false);
         if blocked.is_some() {
             client.set_blocked(None);
@@ -817,6 +825,11 @@ impl Follower {
             .unwritten_from
             .get()
             .unwrap_or_else(|| self.hub.offset());
+        // TODO(#12): with `appendfsync always` an idle replica reports FACK at its last AOF write
+        // (for example ACK 137 FACK 100). Redis' `flushAppendOnlyFile` sets
+        // `fsynced_reploff_pending` to `master_repl_offset` when everything is already fsynced, so
+        // it reports FACK 137. Likely harmless for WAITAOF, since a client's offset is never past
+        // its last write.
         // With an AOF, how far it is fsynced, for the leader's `WAITAOF`.
         let fsynced = self.aof().map(|aof| aof.fsynced_offset());
         (offset, fsynced)
@@ -941,6 +954,9 @@ impl Follower {
         started: Instant,
         error: Option<&str>,
     ) {
+        // TODO(#12): commands applied from the leader never reach the slow log. Redis runs them
+        // through `call()`, which pushes them with `slowlogPushCurrentCommand` like any other
+        // command; push them here too.
         let spec = server::running_spec(command, request.args());
         let stats = &self.config.commandstats;
         if spec.is_implemented() {
@@ -1191,6 +1207,8 @@ impl Follower {
         self.prepare_to_load(!swap);
         if !swap {
             println!("MASTER <-> REPLICA sync: Flushing old data");
+            // TODO(#10): emptying a large dataset here sends the leader no keepalive newline. Redis
+            // sends one every 65536 entries from `replicationEmptyDbCallback` while it empties.
             self.dbs.flush(false);
             // The AOF holds the dataset just flushed, as it does once a
             // snapshot loads over it.

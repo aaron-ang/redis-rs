@@ -252,6 +252,9 @@ pub(crate) async fn read_rdb<R: Read>(
     let mut load = config.dbs.rdb_load(r)?;
     loop {
         let before = offset + load.read_bytes();
+        // TODO(#10): progress is noted, and a replica's keepalive newline sent (`between`), only
+        // between keys, so none goes out while one large key is parsed. Redis'
+        // `rdbLoadProgressCallback` also runs inside a key's load.
         let step = load.step()?;
         if step == Step::Done {
             break;

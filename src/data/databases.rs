@@ -231,6 +231,10 @@ impl Databases {
     /// As [`Databases::load_rdb`].
     pub(crate) fn install_rdb(&self, loaded: Loaded) -> Result<Option<usize>> {
         let stream_db = self.replace_loaded(loaded)?;
+        // TODO(#12): a `BLPOP` that blocked on a writable replica is served here by a later full
+        // sync even if `replica-read-only` was set back to yes, where Redis re-runs the woken
+        // command through `processCommand` and replies READONLY. This load path also skips
+        // `propagate_pending`, so the replica's pop is not written to its AOF. Not yet reproduced.
         self.signal_replaced();
         self.serve_blocked_lists();
         Ok(stream_db)

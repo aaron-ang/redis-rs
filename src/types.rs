@@ -103,6 +103,10 @@ impl fmt::Display for QuotedArgs {
 /// bytes, as Redis' `%.128s`, with line breaks turned into spaces.
 #[must_use]
 pub fn quotable(text: &[u8]) -> String {
+    // TODO(#12): non-UTF-8 bytes become U+FFFD here, so unknown-command and unknown-subcommand
+    // errors echo `\xef\xbf\xbd` where Redis echoes the raw bytes. ACL SETUSER errors decode
+    // lossily the same way in `src/acl.rs`, where Redis echoes the raw bytes cut at a NUL. Fix:
+    // quote raw bytes, which needs error replies to carry bytes rather than `String`.
     let text = String::from_utf8_lossy(text);
     truncate(&text, QUOTED_MAX).replace(['\r', '\n'], " ")
 }

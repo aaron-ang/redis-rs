@@ -507,6 +507,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     loop {
         let (stream, peer): (Stream, Peer) = tokio::select! {
             accepted = listener.accept() => {
+                // TODO(#12): a failed TCP accept stops the server, since `?` returns the error from
+                // `serve`. Redis logs the failure and keeps accepting, as the TLS branch below
+                // already does.
                 let (stream, addr) = accepted?;
                 let peer = Peer {
                     addr: addr.to_string(),
@@ -551,6 +554,10 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 if !maxclients::admit(&config, None) {
                     continue;
                 }
+                // TODO(#12): a client still in its handshake is counted only for `maxclients`, so
+                // it is missing from `CLIENT LIST` and `INFO clients` `connected_clients`. Redis
+                // 8.12 creates the client at accept, so it shows up and counts before the handshake
+                // completes.
                 let pending = config.clients.handshake();
                 // In its own task, so a slow client holds up no other, and
                 // within a deadline, so one that stalls holds no socket: see
@@ -1024,6 +1031,10 @@ impl Server {
                         // buffer.
                         self.client.replied(out.len());
                         self.conn.write_reply_waiting(&mut out).await?;
+                        // TODO(#12): this calls `reply_bytes_handed_over` but not
+                        // `output.replies_written()`, so a shared output's held count stays
+                        // inflated until the next batch ends. Call `replies_written` here too, as
+                        // `replies_handed_over` does.
                         // Handed over, so not charged to a subscription
                         // after a refused sync.
                         self.reply_bytes_handed_over();
@@ -1844,6 +1855,10 @@ impl Server {
                 aof.check()?;
             }
         }
+        // TODO(#12): this lacks the `!self.in_exec` guard the disk checks above have, so a writable
+        // replica refuses a `SET` queued in `MULTI` with READONLY when `CONFIG SET
+        // replica-read-only yes` ran inside the same transaction. Redis checks read-only only for
+        // the `EXEC` itself and runs the queued write.
         if writes && !self.config.role.is_leader() && self.config.live.replica_read_only() {
             bail!(RedisError::ReadOnlyReplica)
         }

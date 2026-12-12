@@ -12,6 +12,11 @@ use redis_rs::{load_at_startup, serve, shut_down_on_signals, start_following, Co
 /// Once `SHUTDOWN` succeeds, exit at once, as Redis does, rather than
 /// wait for work left on other threads, such as a killed `BGSAVE`.
 fn main() -> Result<()> {
+    // TODO(#12): possibly, with stdout a pipe whose reader has gone, a log `println!` panics on
+    // EPIPE (Rust ignores SIGPIPE, so the write fails and `println!` panics). A replica in its
+    // reconnect loop in that state ignored SIGTERM and needed SIGKILL; the signal task may be
+    // panicking on its log line. Redis never stops on a failed log write. Not yet root-caused; a
+    // fix would log through a writer that ignores write errors.
     // Bound, so it is not dropped, which waits for those threads, before
     // the exit.
     let runtime = redis_rs::command_runtime()?;

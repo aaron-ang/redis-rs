@@ -30,6 +30,11 @@ impl Server {
     // PUBLISH channel message
     fn handle_publish(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
+        // TODO(#12): PUBLISH is not propagated: it is not a write, so it gets no replication frame,
+        // and `Follower::apply` skips commands that do not write, so a leader's PUBLISH never
+        // reaches subscribers on its replicas. Redis propagates PUBLISH to replicas (found by
+        // reading Redis' code, not yet checked against a Redis replica), but not while loading, as
+        // its `shouldPropagate` returns 0 then.
         // A channel and a message may be any bytes, as in Redis.
         let subscribed = self.config.pubsub.publish(&args[0], &args[1]);
         Ok(Value::Integer(
@@ -131,6 +136,11 @@ impl Server {
             self.hung_up = true;
             return Response::Many(Vec::new());
         }
+        // TODO(#12): for a RESP2 client that is not a monitor, pipelining `SUBSCRIBE a`,
+        // `UNSUBSCRIBE a`, `SUBSCRIBE b` outside `EXEC` under-counts the output limit. The messages
+        // taken here, and the replies made while subscribed (not counted by `hold` in
+        // connection_commands.rs), are charged only to the dropped subscriber's outbox, so the
+        // second subscription is not charged for them, where Redis charges them.
         // Messages published before this ran go out ahead of its reply, as
         // Redis already has them in the output buffer, so none arrives
         // from a channel after the reply that ends its subscription.

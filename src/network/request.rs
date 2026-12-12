@@ -415,6 +415,9 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
         if let Some(len) = blank {
             return Ok(Some(Frame::skipped(len)));
         }
+        // TODO(#12): on the leader link a non-empty inline line fails here as `expected '*'`, where
+        // Redis logs `Master using the inline protocol. Desync?`. Both drop the connection; only
+        // the logged text differs.
         let Some((count, pos)) = parse_header(buf, 0, b'*', MAX_ARGS, rules.client)? else {
             return Ok(None);
         };
@@ -647,6 +650,8 @@ fn parse_header(
     match rest.first() {
         None => return Ok(None),
         Some(&b) if b == prefix => {}
+        // TODO(#12): Redis 8.12 appends the byte it found, as in `Protocol error: expected '$', got
+        // 'x'`; this reply lacks the `, got '<c>'` suffix.
         Some(_) => {
             return Err(ParseError(if prefix == b'*' {
                 "expected '*'"
@@ -661,6 +666,9 @@ fn parse_header(
         } else {
             MAX_HEADER_LEN
         };
+        // TODO(#12): a header with no CRLF is refused after about 23 bytes. Redis waits for up to
+        // `PROTO_INLINE_MAX_SIZE` bytes and then replies `Protocol error: too big mbulk count
+        // string` (or `too big bulk count string` for a `$` header).
         if rest.len() >= max_len {
             return Err(ParseError("too big header"));
         }

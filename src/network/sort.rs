@@ -302,6 +302,10 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
     drop(source);
     let len = i64::try_from(stored.len()).unwrap_or(i64::MAX);
     let dirty = if stored.is_empty() {
+        // TODO(#12): when the destination has expired but is still stored, `del` counts it as an
+        // expiry and propagates a `DEL`, and this `STORE` is not propagated. Redis counts the
+        // delete as a change and propagates the command. Replicas end the same; the stats and the
+        // change count differ.
         store.del(&[destination]) > 0
     } else {
         store.sort_store(destination, stored);

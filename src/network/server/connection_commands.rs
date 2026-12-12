@@ -447,6 +447,8 @@ impl Server {
             field("standalone"),
             field("role"),
             field(role),
+            // TODO(#10): `modules` is always empty; Redis 8 lists `vectorset`, which ships with it.
+            // List it once vector sets exist.
             field("modules"),
             Value::Array(Vec::new()),
         ]))
@@ -630,6 +632,9 @@ impl Server {
         };
         // Not the replies of an `EXEC`, counted as it made them.
         let exec_replies = command == Some(Command::Exec) && response.is_array();
+        // TODO(#12): replies made while subscribed are left to the subscriber's outbox here, so if
+        // a later `UNSUBSCRIBE` drops it, a new subscription in the same batch is not charged for
+        // them (see the TODO in `handle_unsubscribe`).
         if !exec_replies && self.subscriber.is_none() {
             self.unheld_reply_bytes += response.encoded_len(self.client.proto());
         }

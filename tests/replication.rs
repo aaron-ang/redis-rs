@@ -80,6 +80,9 @@ async fn leader_and_replica() -> (Client, Client) {
     let replica_port = common::start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
+    // TODO(#129): this gives the handshake only about 2 s (100 tries 20 ms apart), which a loaded
+    // full run can exceed: `a_long_pipeline_of_writes_keeps_the_replica` flaked here with "replica
+    // never finished its handshake". Fix: a longer deadline.
     // Wait until the replica has synced: a write reaches it either in the
     // snapshot or in the stream that follows.
     for attempt in 0.. {

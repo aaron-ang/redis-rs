@@ -409,6 +409,8 @@ pub(super) fn info(config: &Config, info: &mut Info) {
         i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX)
     });
     let status = |failed: bool| if failed { "err" } else { "ok" };
+    // TODO(#12): during the startup AOF load this shows 0, because `loading::load_aof` sets the
+    // writer only once the load ends. Redis shows 1, since its `aof_state` is ON before it loads.
     info.field("aof_enabled", u8::from(aof.is_some()));
     info.field("aof_rewrite_in_progress", u8::from(in_progress(config)));
     info.field("aof_rewrite_scheduled", u8::from(rewrites.scheduled.get()));

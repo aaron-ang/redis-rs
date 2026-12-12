@@ -179,6 +179,9 @@ fn value_type(value: &Value) -> u8 {
         Value::List(_) => TYPE_LIST_QUICKLIST_2,
         Value::SortedSet(set) if set.encoding() == "listpack" => TYPE_ZSET_LISTPACK,
         Value::SortedSet(_) => TYPE_ZSET_2,
+        // TODO(#12): every stream is written as type 15, or type 26 with IDMP state, where Redis
+        // 8.12 always writes type 27 (`TYPE_STREAM_LISTPACKS_5`), so a stream's `DUMP` bytes differ
+        // from Redis even though its listpacks match.
         Value::Stream(stream) if idmp_state(stream).is_some() => TYPE_STREAM_LISTPACKS_4,
         Value::Stream(_) => TYPE_STREAM_LISTPACKS,
     }
