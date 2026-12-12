@@ -473,6 +473,9 @@ pub struct ReplicationHub {
     /// with a timeout pauses writes, so they do not move the offset the
     /// replicas must reach.
     pings_held: Cell<bool>,
+    /// Whether a `GETACK` waits for a pause to end (see
+    /// [`defer_acks`](Self::defer_acks)).
+    acks_deferred: Cell<bool>,
     /// Wakes `WAIT` callers when a replica acknowledges.
     acked: Notify,
     /// The snapshot that replicas asking for a full resync now share.
@@ -521,6 +524,7 @@ impl ReplicationHub {
             no_replicas_since: Cell::default(),
             follows_leader: Cell::default(),
             pings_held: Cell::default(),
+            acks_deferred: Cell::default(),
             acked: Notify::default(),
             pending: RefCell::default(),
             encoding: RefCell::default(),
@@ -1115,6 +1119,25 @@ impl ReplicationHub {
     /// Ask every replica to acknowledge its offset now, as `WAIT` does.
     pub fn request_acks(&self) {
         self.publish(GETACK);
+    }
+
+    /// Note that a `GETACK` waits for a pause to end, as Redis' flag
+    /// `get_ack_from_slaves` waits, so those asked for meanwhile go as
+    /// one. Return whether none waited before.
+    pub fn defer_acks(&self) -> bool {
+        !self.acks_deferred.replace(true)
+    }
+
+    /// Whether a `GETACK` waits for a pause to end, or for the task that
+    /// sends it once the pause has.
+    #[must_use]
+    pub fn acks_deferred(&self) -> bool {
+        self.acks_deferred.get()
+    }
+
+    /// The pause a deferred `GETACK` waited for ended.
+    pub fn end_deferred_acks(&self) {
+        self.acks_deferred.set(false);
     }
 
     /// Replicas connected, whether or not their snapshot has been sent:

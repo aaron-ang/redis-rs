@@ -2542,3 +2542,94 @@ async fn a_replica_that_stops_reading_shows_its_queued_stream_in_omem() {
         "clients.slaves={slaves}"
     );
 }
+
+/// `master_repl_offset` from `INFO replication`.
+async fn offset(client: &mut Client) -> u64 {
+    let line = repl_offset(client).await;
+    line.trim_start_matches("master_repl_offset:")
+        .trim()
+        .parse()
+        .expect("an offset")
+}
+
+/// As Redis postpones its master client like any other: a replica paused
+/// for writes applies, passes on and acknowledges none of its leader's
+/// stream until the pause ends, while its clients still read.
+#[tokio::test]
+async fn a_replica_paused_for_writes_holds_its_leaders_stream() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    // So the stream's `SELECT`, which a pause of writes does not hold,
+    // goes before the pause.
+    assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    let before = offset(&mut replica).await;
+    assert_eq!(
+        replica.call(&["CLIENT", "PAUSE", "20000", "WRITE"]).await,
+        ok()
+    );
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "300"]).await, int(0));
+    assert_eq!(replica.call(&["GET", "k"]).await, Value::Null);
+    assert_eq!(offset(&mut replica).await, before);
+
+    assert_eq!(replica.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(replica.call(&["GET", "k"]).await, bulk("v"));
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// A replica paused for every command holds its leader's stream too, and
+/// catches up once the pause times out. Timed out, as `CLIENT UNPAUSE`
+/// waits for the pause too.
+#[tokio::test]
+async fn a_replica_paused_for_all_commands_catches_up_once_the_pause_ends() {
+    let (mut leader, mut replica) = leader_and_replica().await;
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(
+        replica.call(&["CLIENT", "PAUSE", "3000", "ALL"]).await,
+        ok()
+    );
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "300"]).await, int(0));
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(replica.call(&["GET", "k"]).await, bulk("v"));
+    leader.finish().await;
+    replica.finish().await;
+}
+
+/// As Redis' `beforeSleep`, a leader paused for writes holds the `GETACK`
+/// of `WAIT` and `WAITAOF`, which would move its offset, and sends one for
+/// them all once the pause ends.
+#[tokio::test]
+async fn a_leader_paused_for_writes_sends_one_getack_once_the_pause_ends() {
+    // `REPLCONF GETACK *`.
+    const GETACK: u64 = 37;
+    let (mut leader, replica) = leader_and_replica().await;
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    let before = offset(&mut leader).await;
+    assert_eq!(
+        leader.call(&["CLIENT", "PAUSE", "20000", "WRITE"]).await,
+        ok()
+    );
+    // More replicas than there are, so each asks for acknowledgements.
+    assert_eq!(leader.call(&["WAIT", "2", "100"]).await, int(1));
+    let waitaof = leader.call(&["WAITAOF", "0", "2", "100"]).await;
+    assert!(!waitaof.is_error(), "{waitaof:?}");
+    assert_eq!(leader.call(&["WAIT", "2", "100"]).await, int(1));
+    assert_eq!(offset(&mut leader).await, before);
+
+    assert_eq!(leader.call(&["CLIENT", "UNPAUSE"]).await, ok());
+    for attempt in 0.. {
+        assert!(attempt < 100, "the GETACK never went out");
+        if offset(&mut leader).await == before + GETACK {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    // One, not one for each.
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(offset(&mut leader).await, before + GETACK);
+    leader.finish().await;
+    replica.finish().await;
+}

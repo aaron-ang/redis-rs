@@ -271,6 +271,16 @@ impl Follower {
                     let start = self.received();
                     let mut result = Ok(());
                     for request in &requests {
+                        // As Redis postpones its master client like any
+                        // other: what the leader sent after waits too, and
+                        // nothing of it is applied, passed on or
+                        // acknowledged until the pause ends.
+                        if let Some(may_replicate) = self.held(request) {
+                            result = self.wait_for_pause(leader, restart, &mut ack, may_replicate).await;
+                            if result.is_err() {
+                                break;
+                            }
+                        }
                         let at = start + request.offset();
                         self.pass_on_skipped(at);
                         // The offset moves past each request once it is
@@ -323,21 +333,10 @@ impl Follower {
         // Logged by name only, as Redis does: the arguments may hold data.
         let name = String::from_utf8_lossy(request.name());
         let command = server::extract_command(request);
-        // Checked before it runs or is queued, as Redis' `processCommand`
-        // checks every command, its master client's too: one with the wrong
-        // number of arguments is neither applied nor logged. Inside a block,
-        // `PSYNC` is refused too, as Redis refuses its `no-multi` commands.
-        // Redis queues a master's `SUBSCRIBE`. The reason is a fixed one,
-        // since the check's error may quote an argument.
-        let rejected = match &command {
-            Ok(command) if check_arity(*command, request.args()).is_err() => {
-                Some("wrong number of arguments or unknown subcommand")
-            }
-            Ok(Command::PSync) if self.transaction.is_some() => {
-                Some("not allowed inside a transaction")
-            }
-            _ => None,
-        };
+        let rejected = command
+            .as_ref()
+            .ok()
+            .and_then(|command| self.refusal(*command, request));
         if let Some(reason) = rejected {
             eprintln!("Refused {name} from the leader: {reason}");
             // As Redis' `execCommandAbort` shows it.
@@ -425,6 +424,90 @@ impl Follower {
         self.relay(request.raw());
         self.serve_woken_readers(woke).await;
         Ok(())
+    }
+
+    /// Why `command` is refused, if it is. Checked before it runs, is
+    /// queued or waits for a pause, as Redis' `processCommand` checks every
+    /// command, its master client's too: one with the wrong number of
+    /// arguments is neither applied nor logged. Inside a block, `PSYNC` is
+    /// refused too, as Redis refuses its `no-multi` commands. Redis queues
+    /// a master's `SUBSCRIBE`. The reason is a fixed one, since the check's
+    /// error may quote an argument.
+    fn refusal(&self, command: Command, request: &Request) -> Option<&'static str> {
+        if check_arity(command, request.args()).is_err() {
+            Some("wrong number of arguments or unknown subcommand")
+        } else if command == Command::PSync && self.transaction.is_some() {
+            Some("not allowed inside a transaction")
+        } else {
+            None
+        }
+    }
+
+    /// Whether a pause holds `request`, and if so whether it may write: a
+    /// `CLIENT PAUSE ALL` holds any, and one of writes, or the pause of a
+    /// `FAILOVER` or `SHUTDOWN`, one that may write, or an `EXEC` whose
+    /// block may. As in Redis' `processCommand`, which pauses its master
+    /// client as any client but a replica, only once no check refuses it.
+    fn held(&self, request: &Request) -> Option<bool> {
+        let command = server::extract_command(request).ok()?;
+        if self.refusal(command, request).is_some() {
+            return None;
+        }
+        let queued_may_replicate = || {
+            self.transaction.as_ref().is_some_and(|transaction| {
+                transaction.queued.iter().any(|queued| {
+                    server::extract_command(queued)
+                        .is_ok_and(|command| server::may_replicate(command, queued.args()))
+                })
+            })
+        };
+        let may_replicate = server::may_replicate(command, request.args())
+            || (command == Command::Exec && queued_may_replicate());
+        self.config
+            .clients
+            .holds(may_replicate)
+            .then_some(may_replicate)
+    }
+
+    /// Wait until the pause no longer holds a request that may write, or
+    /// any if not `may_replicate`. Meanwhile the leader is still read, as
+    /// Redis reads a postponed master client into its query buffer, so its
+    /// pings keep the link from timing out, and the applied offset is still
+    /// acknowledged each second, as a Redis replica's cron does. The AOF
+    /// restart may finish meanwhile too.
+    async fn wait_for_pause(
+        &mut self,
+        leader: &mut Connection,
+        restart: &mut Option<(String, PendingRestart)>,
+        ack: &mut time::Interval,
+        may_replicate: bool,
+    ) -> Result<()> {
+        let clients = Rc::clone(&self.config.clients);
+        let hub = Rc::clone(&self.hub);
+        // Read on past the read-ahead limit, as the link has no query
+        // buffer limit, as Redis exempts its master client.
+        leader.set_waiting(true);
+        let waited = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = clients.until_released(may_replicate) => return Ok(()),
+                    _ = ack.tick() => self.ack(leader).await?,
+                    written = restarted(restart) => {
+                        if let Some((replid, _)) = restart.take() {
+                            self.finish_aof_restart(replid, written)?;
+                        }
+                    }
+                    read = leader.read_ahead() => read?,
+                    limit = silence(&self.link.heard, || hub.timeout()) => {
+                        bail!("Leader timed out: nothing received for {limit:?}");
+                    }
+                }
+            }
+        }
+        .await;
+        leader.set_waiting(false);
+        waited
     }
 
     /// Acknowledge the offset applied so far, giving up once the leader has

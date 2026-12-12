@@ -9,6 +9,7 @@ use bytes::Bytes;
 use resp::Value;
 use tokio::time::{timeout, Duration};
 
+use crate::config::Config;
 use crate::data::string2ll;
 use crate::network::aof::AofWriter;
 use crate::network::args::{integer_arg, Args};
@@ -413,7 +414,7 @@ impl Server {
             return Ok(Value::Integer(count(hub)));
         }
 
-        hub.request_acks();
+        request_acks(&self.config);
         let enough = async {
             while hub.num_acked(target) < num_replicas {
                 hub.ack_received().await;
@@ -479,9 +480,7 @@ impl Server {
             return Ok(fsynced.reply());
         }
 
-        fsynced
-            .hub
-            .publish(b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
+        request_acks(&self.config);
         let satisfied = async {
             loop {
                 // Enabled before the check, as the fsync thread may fsync
@@ -598,3 +597,28 @@ const NOMASTERLINK: &str = "NOMASTERLINK Can't SYNC while not connected with my 
 
 /// Redis' reply to PSYNC while a `FAILOVER` runs.
 const FAILING_OVER: &str = "NOMASTERLINK Can't SYNC while failing over";
+
+/// Ask every replica to acknowledge its offset, as `WAIT` and `WAITAOF`
+/// do, but not while a pause holds writes: the `GETACK` would move the
+/// offset the replicas must reach. As in Redis' `beforeSleep`, it goes
+/// once the pause ends, if this server is still a leader, and those asked
+/// for meanwhile go as one.
+fn request_acks(config: &Config) {
+    let hub = &config.replication;
+    // Not alongside one deferred, which goes for both.
+    if !config.clients.holds(true) && !hub.acks_deferred() {
+        hub.request_acks();
+        return;
+    }
+    if !hub.defer_acks() {
+        return;
+    }
+    let config = config.clone();
+    tokio::task::spawn_local(async move {
+        config.clients.until_released(true).await;
+        config.replication.end_deferred_acks();
+        if config.role.is_leader() {
+            config.replication.request_acks();
+        }
+    });
+}
