@@ -130,12 +130,31 @@ pub fn start_replica_with_aof_sink(
     fsync: AppendFsync,
     sink: impl Fn() -> Box<dyn AofSink> + Send + 'static,
 ) -> u16 {
-    start(Some(leader_port), move |config| {
-        let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
-        config
-            .aof
-            .set(Some(Rc::new(aof.with_restart_sink(move |_| sink()))));
-    })
+    start_replica_with_aof_sink_watched(leader_port, dir, fsync, sink).0
+}
+
+/// [`start_replica_with_aof_sink`], with what `serve` returns once the
+/// server stops on its own: its error, if any, as text.
+pub fn start_replica_with_aof_sink_watched(
+    leader_port: u16,
+    dir: PathBuf,
+    fsync: AppendFsync,
+    sink: impl Fn() -> Box<dyn AofSink> + Send + 'static,
+) -> (u16, oneshot::Receiver<Result<(), String>>) {
+    let (served, result) = oneshot::channel();
+    let port = start_thread(
+        Some(leader_port),
+        move |config| {
+            let (aof, _) =
+                AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
+            config
+                .aof
+                .set(Some(Rc::new(aof.with_restart_sink(move |_| sink()))));
+        },
+        false,
+        Some(served),
+    );
+    (port, result)
 }
 
 /// Start a leader with the dataset of the AOF in `dir`/`appendonlydir`, as
@@ -203,12 +222,12 @@ pub fn start_server_with(
 /// returns, as a caller embedding the server might, until the test that
 /// started it ends.
 pub fn start_server_kept_running() -> u16 {
-    start_thread(None, |_| {}, true)
+    start_thread(None, |_| {}, true, None)
 }
 
 /// Start a server, letting `setup` change its config on the server's thread.
 fn start(leader_port: Option<u16>, setup: impl FnOnce(&mut Config) + Send + 'static) -> u16 {
-    start_thread(leader_port, setup, false)
+    start_thread(leader_port, setup, false, None)
 }
 
 thread_local! {
@@ -225,11 +244,12 @@ thread_local! {
 }
 
 /// [`start`], which keeps running the server's tasks after `serve`
-/// returns if `kept`.
+/// returns if `kept`, and sends what it returned to `served`, if given.
 fn start_thread(
     leader_port: Option<u16>,
     setup: impl FnOnce(&mut Config) + Send + 'static,
     kept: bool,
+    served: Option<oneshot::Sender<Result<(), String>>>,
 ) -> u16 {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -257,7 +277,10 @@ fn start_thread(
             setup(&mut config);
             start_following(&config).unwrap();
             let run = async {
-                let _ = serve(listener, config, io_threads()).await;
+                let result = serve(listener, config, io_threads()).await;
+                if let Some(served) = served {
+                    let _ = served.send(result.map_err(|e| e.to_string()));
+                }
                 if kept {
                     std::future::pending::<()>().await;
                 }

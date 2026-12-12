@@ -16,7 +16,7 @@ use std::{
 
 use common::{array, bulk, err, int, ok, simple, Client, Value};
 
-use redis_rs::{AofSink, AofWriter, AppendFsync};
+use redis_rs::{AofSink, AofWriter, AppendFsync, ReplicationHub};
 
 const MISCONF: &str = "MISCONF Errors writing to the AOF file: No space left on device";
 
@@ -1188,6 +1188,121 @@ async fn an_everysec_replica_acks_and_serves_while_its_aof_fails() {
 
     sink.allow(0);
     assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert_eq!(reader.call(&["GET", "b"]).await, bulk("2"));
+    leader.finish().await;
+    reader.finish().await;
+}
+
+/// Wait until `reader`, a replica, shows `value` for `key`.
+async fn wait_for(reader: &mut Client, key: &str, value: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader.call(&["GET", key]).await != bulk(value) {
+        assert!(Instant::now() < deadline, "the replica never applied {key}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// As Redis panics: a replica given a write while its AOF cannot be
+/// written exits rather than apply it, unless
+/// `replica-ignore-disk-write-errors` is set.
+#[tokio::test]
+async fn a_replica_exits_on_a_write_it_cannot_write_to_disk() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let watched = sink.clone();
+    let (replica, served) = common::start_replica_with_aof_sink_watched(
+        leader_port,
+        dir.path().to_owned(),
+        AppendFsync::EverySec,
+        move || Box::new(watched.clone()),
+    );
+    let mut reader = Client::connect(replica).await;
+    assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
+    wait_for(&mut reader, "a", "1").await;
+    assert_eq!(
+        reader
+            .call(&["CONFIG", "GET", "replica-ignore-disk-write-errors"])
+            .await,
+        array(vec![bulk("replica-ignore-disk-write-errors"), bulk("no")])
+    );
+
+    // The write that fails to reach the disk is applied: only the next
+    // one finds the AOF failing.
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    wait_for(&mut reader, "b", "2").await;
+    assert_eq!(leader.call(&["SET", "c", "3"]).await, ok());
+    let (_, end) = reader.read_to_close().await;
+    assert!(end.is_ok(), "{end:?}");
+    assert_eq!(
+        served.await.unwrap(),
+        Err("Replica was unable to write command to disk.".to_owned())
+    );
+    leader.finish().await;
+}
+
+#[tokio::test]
+async fn a_replica_ignoring_disk_write_errors_applies_writes() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server(None);
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::EverySec,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+    assert_eq!(
+        reader
+            .call(&["CONFIG", "SET", "replica-ignore-disk-write-errors", "yes"])
+            .await,
+        ok()
+    );
+    assert_eq!(
+        reader
+            .call(&["CONFIG", "GET", "replica-ignore-disk-write-errors"])
+            .await,
+        array(vec![bulk("replica-ignore-disk-write-errors"), bulk("yes")])
+    );
+
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    wait_for(&mut reader, "b", "2").await;
+    assert_eq!(leader.call(&["SET", "c", "3"]).await, ok());
+    wait_for(&mut reader, "c", "3").await;
+    leader.finish().await;
+    reader.finish().await;
+}
+
+/// The leader's `PING`s do not end a replica whose AOF fails, as in Redis.
+#[tokio::test]
+async fn a_replica_takes_pings_it_cannot_write_to_disk() {
+    let sink = FlakySink::new();
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server_with_hub(None, || {
+        ReplicationHub::default().with_ping_period(Duration::from_millis(100))
+    });
+    let mut leader = Client::connect(leader_port).await;
+    let mut reader = replica_on(
+        &sink,
+        AppendFsync::EverySec,
+        dir.path(),
+        &mut leader,
+        leader_port,
+    )
+    .await;
+
+    sink.allow(0);
+    assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
+    wait_for(&mut reader, "b", "2").await;
+    // Pings, each once the AOF is failing, all acked.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
     assert_eq!(reader.call(&["GET", "b"]).await, bulk("2"));
     leader.finish().await;
