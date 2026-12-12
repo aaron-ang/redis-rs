@@ -305,17 +305,15 @@ impl Client {
         self.created.elapsed().as_secs()
     }
 
-    /// Whole seconds since the client last sent or was sent something, as
-    /// Redis counts them for `timeout`: between the second of `now` and
-    /// that of the last interaction, as Redis keeps both in whole seconds.
+    /// Whether the client has been idle past `timeout` seconds at `now`:
+    /// see [`idle_past`].
     #[must_use]
-    pub fn idle_whole_secs(&self, now: SystemTime) -> u64 {
-        let then = now.checked_sub(self.idle()).unwrap_or(UNIX_EPOCH);
-        let secs = |time: SystemTime| {
-            time.duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs())
-        };
-        secs(now).saturating_sub(secs(then))
+    pub fn idle_past(&self, now: SystemTime, timeout: u32) -> bool {
+        idle_past(
+            now.checked_sub(self.idle()).unwrap_or(UNIX_EPOCH),
+            now,
+            timeout,
+        )
     }
 
     /// How long since the client last sent or was sent something, as
@@ -892,6 +890,19 @@ pub struct Clients {
     handshaking: Cell<usize>,
 }
 
+/// Whether something last active at `then` has been idle past `timeout`
+/// seconds at `now`, as Redis' `clientsCronHandleTimeout` tells: more
+/// whole seconds between the second of `then` and that of `now`, as Redis
+/// keeps both in whole seconds.
+#[must_use]
+pub fn idle_past(then: SystemTime, now: SystemTime, timeout: u32) -> bool {
+    let secs = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    };
+    secs(now).saturating_sub(secs(then)) > u64::from(timeout)
+}
+
 /// A TLS connection accepted whose handshake is not done yet, counted
 /// against `maxclients` until this drops, as Redis makes its client before
 /// the handshake. Dropped as the client is registered, or as the
@@ -1085,7 +1096,7 @@ impl Clients {
             ) || client.has(flag::MONITOR)
                 || client.blocked().is_some()
                 || client.has(flag::PUBSUB);
-            if !exempt && !client.is_killed() && client.idle_whole_secs(now) > u64::from(timeout) {
+            if !exempt && !client.is_killed() && client.idle_past(now, timeout) {
                 println!("Closing idle client");
                 client.kill();
             }

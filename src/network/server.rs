@@ -7,6 +7,7 @@ use std::{
     str::FromStr,
     sync::Arc,
     task::Poll,
+    time::SystemTime,
 };
 
 use anyhow::{bail, Context, Result};
@@ -29,7 +30,7 @@ use super::active_expire::{self, Cycle};
 use super::aof::{AofWriter, AppendFsync};
 use super::args::{check_arity, is_option, name_arity_error, Args};
 use super::block::Block;
-use super::clients::{flag, Blocked, Client, Peer, Unblock};
+use super::clients::{self, flag, Blocked, Client, Peer, Unblock};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
 use super::latency::Latency;
@@ -477,19 +478,20 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 }
                 let pending = config.clients.handshake();
                 // In its own task, so a slow client holds up no other, and
-                // within a deadline, so one that stalls holds no socket. A
-                // shutdown ends it, so no client is served once the server
-                // has stopped.
+                // within a deadline, so one that stalls holds no socket: see
+                // [`handshake_expired`]. A shutdown ends it, so no client is
+                // served once the server has stopped.
                 let (config, threads) = (config.clone(), Rc::clone(&threads));
-                let deadline = tls.handshake_timeout();
+                let cap = tls.handshake_timeout();
+                let accepted = SystemTime::now();
                 tokio::task::spawn_local(async move {
-                    let handshake = tokio::time::timeout(deadline, acceptor.accept(stream.into()));
                     let shutdown = Rc::clone(&config.shutdown);
                     let handshake = tokio::select! {
                         // A shutdown first, should both be ready at once.
                         biased;
                         () = shutdown.exited() => return,
-                        handshake = handshake => handshake,
+                        expired = handshake_expired(&config.live, accepted, cap) => Err(expired),
+                        handshake = acceptor.accept(stream.into()) => Ok(handshake),
                     };
                     let failure = match handshake {
                         Ok(Ok(stream)) => {
@@ -500,7 +502,11 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                             return;
                         }
                         Ok(Err(e)) => e.to_string(),
-                        Err(_) => "the handshake timed out".to_owned(),
+                        Err(Expired::Idle) => {
+                            println!("Closing idle client");
+                            return;
+                        }
+                        Err(Expired::Cap) => "the handshake timed out".to_owned(),
                     };
                     eprintln!(
                         "Error accepting a client connection: {failure} (addr={} laddr={})",
@@ -579,6 +585,45 @@ fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, pe
             eprintln!("Error handling connection: {e:?}");
         }
     });
+}
+
+/// Why a TLS handshake was cut off: see [`handshake_expired`].
+enum Expired {
+    /// Past `timeout`, as Redis closes an idle client.
+    Idle,
+    /// Past the handshake deadline, with no `timeout` set.
+    Cap,
+}
+
+/// How often [`handshake_expired`] checks `timeout`, as the cron checks
+/// the clients'.
+const HANDSHAKE_CHECK: Duration = Duration::from_millis(100);
+
+/// Complete once a TLS handshake that started at `accepted` has run too
+/// long. Redis makes the client before the handshake, so `timeout` closes
+/// one that stalls on the same rule as any idle client, measured from the
+/// accept, as nothing it reads during the handshake counts as activity.
+/// With no `timeout`, Redis never closes it; this server closes it after
+/// `cap` instead, so a peer cannot hold a socket for ever. `timeout` is
+/// read at each check, as a `CONFIG SET` may change it meanwhile.
+async fn handshake_expired(live: &Live, accepted: SystemTime, cap: Duration) -> Expired {
+    let started = Instant::now();
+    loop {
+        let timeout = live.timeout();
+        let wait = if timeout > 0 {
+            if clients::idle_past(accepted, SystemTime::now(), timeout) {
+                return Expired::Idle;
+            }
+            HANDSHAKE_CHECK
+        } else {
+            let left = cap.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Expired::Cap;
+            }
+            HANDSHAKE_CHECK.min(left)
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// The next client on the Unix socket, if there is one; otherwise never.

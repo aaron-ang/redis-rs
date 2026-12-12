@@ -13,7 +13,7 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ProtocolVersion, RootCertStore, SupportedProtocolVersion};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, Instant};
 use tokio_rustls::TlsConnector;
@@ -996,33 +996,59 @@ async fn a_tls_connection_counts_against_maxclients_from_accept() {
     }
 }
 
-/// `timeout` closes a TLS client idle past it, as any other. One whose
-/// handshake is not done is not yet a client, so `timeout` does not reach
-/// it: the handshake deadline closes it instead.
+/// `timeout` closes a TLS client idle past it, as any other, and a
+/// handshake that stalls past it, as Redis 8.12 closes its client made at
+/// accept: measured from the accept, so bytes sent during the handshake do
+/// not hold it open, and well before the handshake deadline.
 #[tokio::test]
-async fn timeout_closes_an_idle_tls_client_and_the_deadline_a_stalled_handshake() {
+async fn timeout_closes_an_idle_tls_client_and_a_stalled_handshake() {
     let certs = Certs::new();
-    let (mut tcp, tls_port) = start_tls(&certs, redis_rs::AuthClients::Yes).await;
+    let (mut tcp, tls_port) = start_tls_with(&certs, redis_rs::AuthClients::Yes, |config| {
+        config.tls.set_handshake_timeout(Duration::from_secs(60));
+    })
+    .await;
     let mut idle = tls(&certs, tls_port, &WITH_CERT).await;
     assert_eq!(idle.call(&["PING"]).await, Value::String("PONG".to_owned()));
     let idle_since = Instant::now();
-    let mut stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
-    let stalled_since = Instant::now();
     assert_eq!(tcp.call(&["CONFIG", "SET", "timeout", "1"]).await, ok());
+    let mut stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let mut trickled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let since = Instant::now();
 
     let (read, end) = idle.read_to_close().await;
     assert_eq!(read, b"");
     assert!(end.is_ok(), "{end:?}");
     assert!(idle_since.elapsed() > Duration::from_millis(900));
 
+    // The start of a ClientHello, a byte at a time, never finished.
+    let trickle = tokio::spawn(async move {
+        let hello = [
+            0x16, 3, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut buf = [0; 16];
+        for byte in hello {
+            if trickled.write_all(&[byte]).await.is_err() {
+                return;
+            }
+            if let Ok(read) =
+                tokio::time::timeout(Duration::from_millis(250), trickled.read(&mut buf)).await
+            {
+                assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+                return;
+            }
+        }
+        panic!("the trickled handshake was kept open");
+    });
     let mut buf = [0; 16];
-    let read = tokio::time::timeout(HANDSHAKE_TIMEOUT * 5, stalled.read(&mut buf))
+    let read = tokio::time::timeout(Duration::from_secs(10), stalled.read(&mut buf))
         .await
         .expect("the stalled handshake was kept open");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let closed = since.elapsed();
     assert!(
-        stalled_since.elapsed() + Duration::from_millis(100) >= HANDSHAKE_TIMEOUT,
-        "closed for timeout after {:?}",
-        stalled_since.elapsed()
+        closed > Duration::from_millis(900) && closed < Duration::from_millis(2600),
+        "closed after {closed:?}"
     );
+    trickle.await.unwrap();
+    assert!(since.elapsed() < Duration::from_millis(4000));
 }
