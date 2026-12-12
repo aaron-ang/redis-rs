@@ -233,6 +233,24 @@ pub struct Writer<'a> {
     stream: tcp::WriteHalf<'a>,
 }
 
+/// Write `unsent` as the socket takes it, keeping `unsent_len` up to
+/// date. Cancel-safe: what was written is gone from `unsent`.
+async fn write_unsent(
+    write: &mut (impl AsyncWrite + Unpin),
+    unsent: &mut BytesMut,
+    unsent_len: &AtomicUsize,
+) -> Result<()> {
+    while !unsent.is_empty() {
+        let n = write.write(unsent).await?;
+        if n == 0 {
+            bail!("Connection closed while writing");
+        }
+        unsent.advance(n);
+        unsent_len.store(unsent.len(), Ordering::Release);
+    }
+    Ok(())
+}
+
 impl Connection {
     /// A connection without input limits, such as a replica's link to its leader.
     pub fn new(stream: TcpStream) -> Self {
@@ -326,8 +344,23 @@ impl Connection {
 
     /// Complete once the peer closes the connection or it fails, keeping
     /// what it sends meanwhile for `read_requests`, or once the buffer is
-    /// full. Cancel-safe.
+    /// full. Meanwhile writes the replies the socket did not take before,
+    /// as Redis keeps writing to a client that is blocked or paused, but
+    /// not once the buffer is full, which ends the wait as before.
+    /// Cancel-safe.
     pub async fn closed(&mut self) {
+        while !self.unsent.is_empty() && !self.read_ahead_full() {
+            let (mut read, mut write) = self.stream.split();
+            let written = write_unsent(&mut write, &mut self.unsent, &self.unsent_len);
+            let failed = tokio::select! {
+                biased;
+                written = written => written.is_err(),
+                read = self.input.read_ahead(&mut read) => read.is_err(),
+            };
+            if failed {
+                return;
+            }
+        }
         while !self.read_ahead_full() && self.read_ahead().await.is_ok() {}
     }
 
@@ -344,19 +377,7 @@ impl Connection {
         while !self.unsent.is_empty() {
             self.input.output_pending = true;
             let (mut read, mut write) = self.stream.split();
-            let unsent = &mut self.unsent;
-            let unsent_len = &self.unsent_len;
-            let written = async {
-                while !unsent.is_empty() {
-                    let n = write.write(unsent).await?;
-                    if n == 0 {
-                        bail!("Connection closed while writing");
-                    }
-                    unsent.advance(n);
-                    unsent_len.store(unsent.len(), Ordering::Release);
-                }
-                Ok(())
-            };
+            let written = write_unsent(&mut write, &mut self.unsent, &self.unsent_len);
             tokio::select! {
                 // Writes first, so replies the socket can take now are not
                 // counted as waiting, as Redis writes before it reads again.
@@ -374,9 +395,8 @@ impl Connection {
     /// subscribed mode, this waits as long as the client does not read,
     /// as Redis sets no limit for a normal client.
     async fn flush_unsent(&mut self) -> Result<()> {
-        self.stream.write_all_buf(&mut self.unsent).await?;
-        self.unsent_len.store(0, Ordering::Release);
-        Ok(())
+        // Counted down as the socket takes it, for `CLIENT LIST`.
+        write_unsent(&mut self.stream, &mut self.unsent, &self.unsent_len).await
     }
 
     /// Write `parts` without waiting, keeping what the socket does not
