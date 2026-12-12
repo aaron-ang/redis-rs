@@ -60,6 +60,10 @@ pub struct Entry {
     /// Whether a string is stored as Redis' `raw` encoding whatever its
     /// length, as a string Redis made `raw` stays so when renamed.
     pub(super) raw: bool,
+    /// Whether `BLESS SET key NO-EVICT` protects the key from eviction, as
+    /// Redis keeps the bit in each key's `kvBits`. Change it only through
+    /// [`Keyspace`], which indexes the keys that have it.
+    pub(super) no_evict: bool,
 }
 
 impl Clone for Entry {
@@ -69,6 +73,7 @@ impl Clone for Entry {
             expiry: self.expiry,
             lru: AtomicU32::new(self.lru()),
             raw: self.raw,
+            no_evict: self.no_evict,
         }
     }
 }
@@ -84,6 +89,7 @@ impl Entry {
             expiry,
             lru: AtomicU32::new(0),
             raw: false,
+            no_evict: false,
         }
     }
 
@@ -446,9 +452,12 @@ impl Store {
                 self.touch_watchers(&key, false);
                 self.stamp_new(&entry);
                 keys.push(key.clone());
-                if let Some(old) = entries.insert(Key::from(key), entry) {
+                // Removed first, so the loaded key has its own NO-EVICT
+                // flag.
+                if let Some(old) = entries.remove(&key) {
                     replaced.push(old.value);
                 }
+                entries.insert(Key::from(key), entry);
             }
             drop(entries);
             for value in replaced {

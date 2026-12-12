@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 
 use super::crc64::crc64;
 use super::{
-    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, QUICKLIST_NODE_PACKED,
+    AUX, ENC_INT16, ENC_INT32, ENC_INT8, EOF, EXPIRETIME_MS, KEY_NOEVICT, QUICKLIST_NODE_PACKED,
     QUICKLIST_NODE_PLAIN, RDB_VERSION, REPL_STREAM_DB, SELECTDB, STREAM_ITEM_SAMEFIELDS,
     TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4, TYPE_STRING,
     TYPE_ZSET_2,
@@ -103,6 +103,11 @@ fn write_entry(w: &mut impl Write, key: &str, entry: &Entry) -> Result<()> {
         let ms = i64::try_from(expiry.get()).unwrap_or(i64::MAX);
         w.write_all(&[EXPIRETIME_MS])?;
         w.write_all(&ms.to_le_bytes())?;
+    }
+    // As Redis' `rdbSaveKeyValuePair`, a blessed key is flagged by the
+    // opcode alone, after its expiry.
+    if entry.no_evict {
+        w.write_all(&[KEY_NOEVICT])?;
     }
     w.write_all(&[value_type(&entry.value)])?;
     write_string(w, key.as_bytes())?;

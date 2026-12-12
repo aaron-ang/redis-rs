@@ -20,6 +20,7 @@ pub enum Command {
     Backup,
     BgRewriteAof,
     BgSave,
+    Bless,
     BLPop,
     Client,
     #[strum(serialize = "COMMAND")]
@@ -211,6 +212,7 @@ impl From<GeoCommand> for Command {
 /// The commands in Redis' `generic` group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyspaceCommand {
+    Bless,
     Copy,
     Del,
     Dump,
@@ -245,6 +247,7 @@ pub enum KeyspaceCommand {
 impl From<KeyspaceCommand> for Command {
     fn from(command: KeyspaceCommand) -> Self {
         match command {
+            KeyspaceCommand::Bless => Command::Bless,
             KeyspaceCommand::Copy => Command::Copy,
             KeyspaceCommand::Del => Command::Del,
             KeyspaceCommand::Dump => Command::Dump,
@@ -539,6 +542,7 @@ impl Command {
             Command::Backup => Family::Server(ServerCommand::Backup),
             Command::BgRewriteAof => Family::Server(ServerCommand::BgRewriteAof),
             Command::BgSave => Family::Server(ServerCommand::BgSave),
+            Command::Bless => Family::Keyspace(KeyspaceCommand::Bless),
             Command::BLPop => Family::List(ListCommand::BLPop),
             Command::Client => Family::Connection(ConnectionCommand::Client),
             Command::Cmd => Family::Server(ServerCommand::Cmd),
@@ -675,7 +679,7 @@ impl Command {
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 124] = [
+pub(super) static COMMANDS: [CommandSpec; 125] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -1413,6 +1417,207 @@ pub(super) static COMMANDS: [CommandSpec; 124] = [
                     ..Arg::NONE
                 },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "bless",
+        arity: -2,
+        flags: &[],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["slow"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: Some(&[
+            CommandSpec {
+                name: "bless|clear",
+                arity: 4,
+                flags: &["write", "fast"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["write", "fast", "dangerous"],
+                tips: &[],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RW"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Removes protection flags from a key."),
+                    since: Some("8.12.0"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "no-evict",
+                            kind: "pure-token",
+                            display_text: Some("no-evict"),
+                            token: Some("NO-EVICT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "bless|get",
+                arity: 3,
+                flags: &["fast"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["keyspace", "fast"],
+                tips: &[],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RO"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns the active protection flags of a key."),
+                    since: Some("8.12.0"),
+                    group: "generic",
+                    complexity: Some("O(1)."),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "bless|scan",
+                arity: -4,
+                flags: &[],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["keyspace", "slow"],
+                tips: &[
+                    "nondeterministic_output",
+                    "request_policy:special",
+                    "response_policy:special",
+                ],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Incrementally iterates the blessed keys of the current database that carry the given flag."),
+                    since: Some("8.12.0"),
+                    group: "generic",
+                    complexity: Some("O(1) for every call. O(N) for a complete iteration, where N is the number of blessed keys."),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "cursor",
+                            kind: "integer",
+                            display_text: Some("cursor"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "no-evict",
+                            kind: "pure-token",
+                            display_text: Some("no-evict"),
+                            token: Some("NO-EVICT"),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "count",
+                            kind: "integer",
+                            display_text: Some("count"),
+                            token: Some("COUNT"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "bless|set",
+                arity: 4,
+                flags: &["write", "denyoom", "fast"],
+                first_key: 2,
+                last_key: 2,
+                key_step: 1,
+                acl_categories: &["write", "fast", "dangerous"],
+                tips: &[],
+                key_specs: &[
+                    KeySpec {
+                        notes: None,
+                        flags: &["RW"],
+                        begin_search: BeginSearch::Index(2),
+                        find_keys: FindKeys::Range { lastkey: 0, keystep: 1, limit: 0 },
+                    },
+                ],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Adds protection flags to a key against memory pressure."),
+                    since: Some("8.12.0"),
+                    group: "generic",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "key",
+                            kind: "key",
+                            display_text: Some("key"),
+                            key_spec_index: Some(0),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "no-evict",
+                            kind: "pure-token",
+                            display_text: Some("no-evict"),
+                            token: Some("NO-EVICT"),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+        ]),
+        docs: Docs {
+            summary: Some("A container for key-blessing commands."),
+            since: Some("8.12.0"),
+            group: "generic",
+            complexity: Some("Depends on subcommand."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {

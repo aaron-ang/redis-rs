@@ -361,52 +361,92 @@ impl Store {
 
     /// Visit up to `samples` keys that `policy` may evict from a random
     /// place, as Redis' `evictionPoolPopulate` samples them, adding each to
-    /// `pool` if it beats one there. The walk stops after `cap` keys if
-    /// given, as Redis' `dictGetSomeKeys` gives up on a sparse table, as
-    /// the index of keys with an expiry may be with keys that lost it.
-    /// Returns how many it took.
+    /// `pool` if it beats one there. Blessed keys are passed over and do
+    /// not count toward `samples`, as in Redis 8.12, so a run of them does
+    /// not keep the walk from the keys after it. The walk stops after `cap`
+    /// keys, as Redis' `dictGetSomeKeys` gives up on a sparse table.
     fn sample_into(
         &self,
         policy: Policy,
         samples: usize,
-        cap: Option<usize>,
+        cap: usize,
         pool: &mut EvictionPool,
-    ) -> usize {
-        let mut taken = 0;
-        let mut visited = 0;
+    ) -> Sampled {
+        let mut seen = Sampled::default();
         self.walk_candidates(policy, |key, entry| {
-            visited += 1;
+            seen.visited += 1;
             if let Some(entry) = entry {
-                taken += 1;
-                pool.insert(self.eviction_score(policy, entry), key, self.index());
+                seen.keys += 1;
+                if !entry.no_evict {
+                    seen.candidates += 1;
+                    pool.insert(self.eviction_score(policy, entry), key, self.index());
+                }
             }
-            taken < samples && cap.is_none_or(|cap| visited < cap)
+            seen.candidates < samples && seen.visited < cap
         });
-        taken
+        seen
     }
 
-    /// A key at random that `policy` may evict, walking at most `cap` keys
-    /// if given.
-    fn random_victim(&self, policy: Policy, cap: Option<usize>) -> Option<Key> {
+    /// A key at random that `policy` may evict, passing over blessed keys,
+    /// as Redis 8.12 tries a few random keys to skip them, and walking at
+    /// most `cap` keys.
+    fn random_victim(&self, policy: Policy, cap: usize) -> (Sampled, Option<Key>) {
+        let mut seen = Sampled::default();
         let mut found = None;
-        let mut visited = 0;
         self.walk_candidates(policy, |key, entry| {
-            visited += 1;
-            if entry.is_some() {
-                found = Some(key.clone());
+            seen.visited += 1;
+            if let Some(entry) = entry {
+                seen.keys += 1;
+                if !entry.no_evict {
+                    seen.candidates += 1;
+                    found = Some(key.clone());
+                }
             }
-            found.is_none() && cap.is_none_or(|cap| visited < cap)
+            found.is_none() && seen.visited < cap
         });
-        found
+        (seen, found)
     }
 
-    /// Whether `key` is still one `policy` may evict.
+    /// Whether `key` is still one `policy` may evict. A key pooled before
+    /// it was blessed is not, as in Redis 8.12.
     fn evictable(&self, policy: Policy, key: &str) -> bool {
         self.entries
             .borrow()
             .get(key)
-            .is_some_and(|entry| policy.allkeys() || entry.expiry.is_some())
+            .is_some_and(|entry| (policy.allkeys() || entry.expiry.is_some()) && !entry.no_evict)
     }
+}
+
+/// What a sampling walk saw.
+#[derive(Clone, Copy, Default)]
+struct Sampled {
+    /// Places walked, including keys the index of keys with an expiry
+    /// still held after they lost it.
+    visited: usize,
+    /// Keys `policy` may evict but for their NO-EVICT flag.
+    keys: usize,
+    /// Those of them without the flag.
+    candidates: usize,
+}
+
+impl std::ops::AddAssign for Sampled {
+    fn add_assign(&mut self, other: Sampled) {
+        self.visited += other.visited;
+        self.keys += other.keys;
+        self.candidates += other.candidates;
+    }
+}
+
+/// The key eviction picks (see [`Databases::pick_victim`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Victim {
+    /// The key, and its database.
+    Key(usize, Key),
+    /// No key to evict: the policy evicts none, or found none it may.
+    None,
+    /// Every key the policy may evict that sampling found was blessed,
+    /// round after round, as Redis' `blessed_blocked`.
+    Blessed,
 }
 
 /// What evicting a key freed.
@@ -431,10 +471,14 @@ fn is_shared(value: &Value) -> bool {
     }
 }
 
-/// How many keys a walk for keys with an expiry visits for each key it
-/// is to sample before it gives up on a database, as Redis'
-/// `dictGetSomeKeys` takes ten steps for each key asked for.
+/// How many keys a sampling walk visits for each key it is to sample
+/// before it gives up on a database, as Redis' `dictGetSomeKeys` takes ten
+/// steps for each key asked for.
 const WALK_PER_SAMPLE: usize = 10;
+
+/// Rounds of sampling that found only blessed keys before eviction gives
+/// up, as Redis' `EVICTION_MAX_BLESSED_ONLY_ROUNDS`.
+const EVICTION_MAX_BLESSED_ONLY_ROUNDS: usize = 8;
 
 /// A key the pool holds, with its score.
 struct Candidate {
@@ -527,57 +571,81 @@ impl Databases {
 
     /// The next key to evict under the current policy, sampling
     /// `samples` keys from each database, and its database, as Redis'
-    /// `performEvictions` picks it; `None` if the policy evicts nothing or
-    /// no key qualifies.
-    pub fn pick_victim(&self, pool: &mut EvictionPool, samples: usize) -> Option<(usize, Key)> {
+    /// `performEvictions` picks it. Blessed keys are never picked: after
+    /// [`EVICTION_MAX_BLESSED_ONLY_ROUNDS`] rounds that found only blessed
+    /// keys, it gives up with [`Victim::Blessed`].
+    pub fn pick_victim(&self, pool: &mut EvictionPool, samples: usize) -> Victim {
         let policy = self.policy();
         if policy == Policy::NoEviction {
-            return None;
+            return Victim::None;
         }
         let cap = samples.saturating_mul(WALK_PER_SAMPLE);
-        if policy.is_random() {
-            return self
-                .random_victim(policy, pool, Some(cap))
-                .or_else(|| self.random_victim(policy, pool, None));
-        }
+        let mut blessed_only_rounds = 0;
         loop {
-            // A first pass gives up on each database after a few keys, a
-            // second, if that found none, walks until it finds some.
-            let mut found = 0;
-            for cap in [Some(cap), None] {
-                for db in self.iter() {
-                    if !db.without_candidates(policy) {
-                        found += db.sample_into(policy, samples, cap, pool);
-                    }
-                }
-                if found > 0 || policy.allkeys() {
-                    break;
-                }
+            let (seen, picked) = if policy.is_random() {
+                self.random_victim(policy, pool, cap)
+            } else {
+                self.pooled_victim(policy, pool, samples, cap)
+            };
+            if let Some((db, key)) = picked {
+                return Victim::Key(db, key);
             }
-            if found == 0 {
-                return None;
+            if seen.visited == 0 {
+                return Victim::None;
             }
-            // From the best candidate to the worst, the first still there.
-            for k in (0..POOL_SIZE).rev() {
-                let Some(candidate) = pool.slots[k].take() else {
-                    continue;
-                };
-                if self.db(candidate.db).evictable(policy, &candidate.key) {
-                    return Some((candidate.db, candidate.key));
+            // Only keys that lost their expiry, which the walk dropped from
+            // the index: walk again, as there are fewer of them now.
+            if seen.keys == 0 {
+                continue;
+            }
+            if seen.candidates == 0 {
+                blessed_only_rounds += 1;
+                if blessed_only_rounds >= EVICTION_MAX_BLESSED_ONLY_ROUNDS {
+                    return Victim::Blessed;
                 }
+            } else {
+                blessed_only_rounds = 0;
             }
         }
     }
 
-    /// A random key for a random policy, trying each database in turn from
-    /// the one after the last tried, as Redis' `next_db` does, walking at
-    /// most `cap` keys of each if given.
+    /// One round of a pooled policy: sample each database into `pool`,
+    /// then take the best candidate still there.
+    fn pooled_victim(
+        &self,
+        policy: Policy,
+        pool: &mut EvictionPool,
+        samples: usize,
+        cap: usize,
+    ) -> (Sampled, Option<(usize, Key)>) {
+        let mut seen = Sampled::default();
+        for db in self.iter() {
+            if !db.without_candidates(policy) {
+                seen += db.sample_into(policy, samples, cap, pool);
+            }
+        }
+        // From the best candidate to the worst, the first still there.
+        for k in (0..POOL_SIZE).rev() {
+            let Some(candidate) = pool.slots[k].take() else {
+                continue;
+            };
+            if self.db(candidate.db).evictable(policy, &candidate.key) {
+                return (seen, Some((candidate.db, candidate.key)));
+            }
+        }
+        (seen, None)
+    }
+
+    /// One round of a random policy: a random key, trying each database in
+    /// turn from the one after the last tried, as Redis' `next_db` does,
+    /// walking at most `cap` keys of each.
     fn random_victim(
         &self,
         policy: Policy,
         pool: &mut EvictionPool,
-        cap: Option<usize>,
-    ) -> Option<(usize, Key)> {
+        cap: usize,
+    ) -> (Sampled, Option<(usize, Key)>) {
+        let mut seen = Sampled::default();
         for _ in 0..self.len() {
             pool.next_db = (pool.next_db + 1) % self.len();
             let index = pool.next_db;
@@ -585,11 +653,13 @@ impl Databases {
             if db.without_candidates(policy) {
                 continue;
             }
-            if let Some(key) = db.random_victim(policy, cap) {
-                return Some((index, key));
+            let (db_seen, found) = db.random_victim(policy, cap);
+            seen += db_seen;
+            if let Some(key) = found {
+                return (seen, Some((index, key)));
             }
         }
-        None
+        (seen, None)
     }
 }
 
@@ -600,6 +670,13 @@ mod tests {
 
     use super::*;
 
+    fn key_of(victim: Victim) -> Key {
+        match victim {
+            Victim::Key(_, key) => key,
+            other => panic!("no key picked: {other:?}"),
+        }
+    }
+
     fn set(dbs: &Databases, db: usize, key: &str, ttl: Option<u64>) {
         let expiry = ttl.map(|secs| SystemTime::now() + Duration::from_secs(secs));
         dbs.db(db).set(key, Arc::from(&b"v"[..]), expiry);
@@ -609,7 +686,7 @@ mod tests {
     fn evict_all(dbs: &Databases, samples: usize) -> Vec<String> {
         let mut pool = EvictionPool::default();
         let mut order = Vec::new();
-        while let Some((db, key)) = dbs.pick_victim(&mut pool, samples) {
+        while let Victim::Key(db, key) = dbs.pick_victim(&mut pool, samples) {
             dbs.db(db).evict(&key, false).unwrap();
             order.push(key.to_string());
         }
@@ -631,7 +708,10 @@ mod tests {
     fn noeviction_picks_nothing() {
         let dbs = Databases::new(1);
         set(&dbs, 0, "a", None);
-        assert!(dbs.pick_victim(&mut EvictionPool::default(), 5).is_none());
+        assert_eq!(
+            dbs.pick_victim(&mut EvictionPool::default(), 5),
+            Victim::None
+        );
     }
 
     /// A volatile policy evicts only keys with an expiry, in any database,
@@ -710,11 +790,11 @@ mod tests {
             store.entries.borrow()[format!("k{n}").as_str()].touch(lru);
         }
         let mut pool = EvictionPool::default();
-        assert_eq!(dbs.pick_victim(&mut pool, 64).unwrap().1, "k9");
+        assert_eq!(key_of(dbs.pick_victim(&mut pool, 64)), "k9");
 
         dbs.set_policy(Policy::VolatileTtl);
         pool.clear();
-        assert_eq!(dbs.pick_victim(&mut pool, 64).unwrap().1, "k0");
+        assert_eq!(key_of(dbs.pick_victim(&mut pool, 64)), "k0");
 
         dbs.set_policy(Policy::AllkeysLfu);
         pool.clear();
@@ -722,7 +802,7 @@ mod tests {
         for n in 0..10u32 {
             store.entries.borrow()[format!("k{n}").as_str()].touch(minutes << 8 | (50 - n));
         }
-        assert_eq!(dbs.pick_victim(&mut pool, 64).unwrap().1, "k9");
+        assert_eq!(key_of(dbs.pick_victim(&mut pool, 64)), "k9");
     }
 
     /// Under an LFU policy a new key starts at 5, reads count it up, and
@@ -779,15 +859,60 @@ mod tests {
             dbs.set_policy(policy);
             set(&dbs, 0, "a", None);
             let mut pool = EvictionPool::default();
-            assert!(dbs.pick_victim(&mut pool, 5).is_none());
+            assert_eq!(dbs.pick_victim(&mut pool, 5), Victim::None);
             set(&dbs, 0, "b", Some(100));
-            assert_eq!(dbs.pick_victim(&mut pool, 5).unwrap().1, "b");
+            assert_eq!(key_of(dbs.pick_victim(&mut pool, 5)), "b");
             assert!(dbs.db(0).persist("b"));
             assert_eq!(dbs.db(0).entries.borrow().volatile_len(), 1);
-            assert!(dbs.pick_victim(&mut pool, 5).is_none(), "{policy:?}");
+            assert_eq!(dbs.pick_victim(&mut pool, 5), Victim::None, "{policy:?}");
             // The walk dropped it, so the next finds the index empty.
             assert_eq!(dbs.db(0).entries.borrow().volatile_len(), 0);
         }
+    }
+
+    /// Blessed keys are never picked, and a keyspace of them alone gives
+    /// up with `Blessed`, under every policy that evicts.
+    #[test]
+    fn blessed_keys_are_never_picked() {
+        for policy in Policy::ALL.into_iter().filter(|&p| p != Policy::NoEviction) {
+            let dbs = Databases::new(2);
+            dbs.set_policy(policy);
+            for n in 0..50 {
+                set(&dbs, n % 2, &format!("b{n}"), Some(100));
+                assert_eq!(dbs.db(n % 2).bless(&format!("b{n}"), true), Some(true));
+            }
+            set(&dbs, 1, "plain", Some(100));
+            assert_eq!(evict_all(&dbs, 5), ["plain"], "{policy:?}");
+            assert_eq!(
+                dbs.pick_victim(&mut EvictionPool::default(), 5),
+                Victim::Blessed,
+                "{policy:?}"
+            );
+            assert_eq!(dbs.blessed_keys(), 50);
+        }
+    }
+
+    /// A key pooled before it was blessed is passed over when picked.
+    #[test]
+    fn a_key_blessed_after_it_was_pooled_is_not_picked() {
+        let dbs = Databases::new(1);
+        dbs.set_policy(Policy::AllkeysLru);
+        let store = dbs.db(0);
+        for n in 0..40 {
+            set(&dbs, 0, &format!("k{n}"), None);
+        }
+        let mut pool = EvictionPool::default();
+        let first = key_of(dbs.pick_victim(&mut pool, 3));
+        assert!(pool.slots.iter().flatten().count() > 0);
+        let pooled: Vec<Key> = pool.slots.iter().flatten().map(|c| c.key.clone()).collect();
+        for key in &pooled {
+            store.bless(key, true);
+        }
+        // Picked, not evicted, so blessed too to keep it from a second pick.
+        store.bless(&first, true);
+        let next = key_of(dbs.pick_victim(&mut pool, 3));
+        assert!(!pooled.contains(&next), "{next} was blessed");
+        assert_ne!(next, first);
     }
 
     /// The pool keeps the best candidates in order, dropping the worst

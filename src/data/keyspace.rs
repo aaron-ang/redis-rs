@@ -53,7 +53,13 @@ impl Store {
         }
         // As Redis' `dbAddInternal`, the moved key starts its clock anew.
         dst.stamp_new(&entry);
-        let old = dst.entries.borrow_mut().insert(Key::from(key), entry);
+        // Removed first, so the moved key keeps its own NO-EVICT flag.
+        let old = {
+            let mut entries = dst.entries.borrow_mut();
+            let old = entries.remove(key);
+            entries.insert(Key::from(key), entry);
+            old
+        };
         if let Some(old) = old {
             // An expired key a replica or the AOF still held.
             dst.free_value(old.value);
@@ -186,7 +192,15 @@ impl Store {
             ),
             _ => (false, false, false),
         };
-        let old = self.entries.borrow_mut().insert(Key::from(key), entry);
+        // Removed first, as Redis deletes the old key before it adds the
+        // new one, so the key keeps the NO-EVICT flag of the one it came
+        // from.
+        let old = {
+            let mut entries = self.entries.borrow_mut();
+            let old = entries.remove(key);
+            entries.insert(Key::from(key), entry);
+            old
+        };
         let replaced = old.map(|old| {
             let replaced = old.value.type_name();
             self.free_value(old.value);
