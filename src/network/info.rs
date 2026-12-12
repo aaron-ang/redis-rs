@@ -197,12 +197,14 @@ fn server(config: &Config, info: &mut Info) {
     info.field("config_file", "");
     info.field("io_threads_active", u8::from(config.io_threads > 1));
     // As Redis' listeners, by their index in its connection types: TCP,
-    // bound to the loopback address here, then TLS, which this server
-    // does not have, then Unix.
+    // bound to the loopback address here, then TLS, then Unix.
     info.field(
         "listener0",
         format!("name=tcp,bind=127.0.0.1,port={}", config.port),
     );
+    if let Some(tls) = config.tls.listener_info() {
+        info.field("listener1", tls);
+    }
     if !config.unixsocket.is_empty() {
         info.field("listener2", format!("name=unix,bind={}", config.unixsocket));
     }

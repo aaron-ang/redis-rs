@@ -35,6 +35,7 @@ pub(crate) use settings::{memory_or_percent, memory_or_percent_text, memtoull};
 mod slowlog;
 mod socket;
 mod sort;
+mod tls;
 
 pub use active_expire::ActiveExpire;
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
@@ -58,3 +59,4 @@ pub use rewrite::Rewrites;
 pub use role::{start_following, Role};
 pub use server::{serve, Server};
 pub use slowlog::SlowLog;
+pub use tls::{AuthClients, Tls, TlsField, TlsValue};

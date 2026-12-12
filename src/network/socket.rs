@@ -1,4 +1,5 @@
-//! A client's socket, TCP or Unix, as Redis accepts clients on both.
+//! A client's socket, TCP, Unix or TLS over TCP, as Redis accepts clients
+//! on each.
 
 use std::fs::{self, Permissions};
 use std::io::{self, IoSlice};
@@ -6,36 +7,138 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::{Context as _, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{tcp, unix, TcpStream, UnixListener, UnixStream};
+use tokio_rustls::TlsStream;
 
 use crate::config::Config;
 
-/// A connected socket, of either kind.
+/// A connected socket, of any kind.
 pub enum Stream {
     Tcp(TcpStream),
     Unix(UnixStream),
+    /// Boxed, as its state is much larger than a socket's.
+    Tls(Box<TlsStream<TlsIo>>),
 }
 
 /// A [`Stream`] moved off its runtime, to be moved to another thread's.
 pub enum StdStream {
     Tcp(std::net::TcpStream),
     Unix(std::os::unix::net::UnixStream),
+    /// With its TCP socket off the runtime: see [`TlsIo::Std`].
+    Tls(Box<TlsStream<TlsIo>>),
 }
 
 /// The reading end of a split [`Stream`].
 pub enum ReadHalf<'a> {
     Tcp(tcp::ReadHalf<'a>),
     Unix(unix::ReadHalf<'a>),
+    Tls(tokio::io::ReadHalf<&'a mut TlsStream<TlsIo>>),
 }
 
 /// The writing end of a split [`Stream`].
 pub enum WriteHalf<'a> {
     Tcp(tcp::WriteHalf<'a>),
     Unix(unix::WriteHalf<'a>),
+    Tls(tokio::io::WriteHalf<&'a mut TlsStream<TlsIo>>),
+}
+
+/// The TCP socket under a TLS stream, which moves between runtimes with
+/// the TLS state around it, as `tokio-rustls` cannot take the two apart
+/// and put them back together.
+pub enum TlsIo {
+    /// On the current runtime.
+    Tokio(TcpStream),
+    /// Off any runtime, being moved to another thread's: it neither reads
+    /// nor writes.
+    Std(std::net::TcpStream),
+    /// Neither, only while it is moved from one to the other.
+    Moving,
+}
+
+impl From<TcpStream> for TlsIo {
+    fn from(stream: TcpStream) -> Self {
+        TlsIo::Tokio(stream)
+    }
+}
+
+impl From<TlsStream<TlsIo>> for Stream {
+    fn from(stream: TlsStream<TlsIo>) -> Self {
+        Stream::Tls(Box::new(stream))
+    }
+}
+
+/// The error of a TLS stream's socket used while it is off its runtime.
+fn off_runtime() -> io::Error {
+    io::Error::other("TLS socket used off its runtime")
+}
+
+impl AsyncRead for TlsIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TlsIo::Tokio(s) => Pin::new(s).poll_read(cx, buf),
+            TlsIo::Std(_) | TlsIo::Moving => Poll::Ready(Err(off_runtime())),
+        }
+    }
+}
+
+impl AsyncWrite for TlsIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TlsIo::Tokio(s) => Pin::new(s).poll_write(cx, buf),
+            TlsIo::Std(_) | TlsIo::Moving => Poll::Ready(Err(off_runtime())),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TlsIo::Tokio(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            TlsIo::Std(_) | TlsIo::Moving => Poll::Ready(Err(off_runtime())),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TlsIo::Tokio(s) => Pin::new(s).poll_flush(cx),
+            TlsIo::Std(_) | TlsIo::Moving => Poll::Ready(Err(off_runtime())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TlsIo::Tokio(s) => Pin::new(s).poll_shutdown(cx),
+            TlsIo::Std(_) | TlsIo::Moving => Poll::Ready(Err(off_runtime())),
+        }
+    }
+}
+
+impl AsRawFd for TlsIo {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            TlsIo::Tokio(s) => s.as_raw_fd(),
+            TlsIo::Std(s) => s.as_raw_fd(),
+            TlsIo::Moving => -1,
+        }
+    }
 }
 
 impl From<TcpStream> for Stream {
@@ -56,6 +159,7 @@ macro_rules! either {
         match $value {
             Self::Tcp($s) => $body,
             Self::Unix($s) => $body,
+            Self::Tls($s) => $body,
         }
     };
 }
@@ -72,15 +176,54 @@ impl Stream {
                 let (read, write) = s.split();
                 (ReadHalf::Unix(read), WriteHalf::Unix(write))
             }
+            Stream::Tls(s) => {
+                let (read, write) = tokio::io::split(&mut **s);
+                (ReadHalf::Tls(read), WriteHalf::Tls(write))
+            }
         }
     }
 
-    /// Write what the socket takes now, without waiting.
+    /// Write what the socket takes now, without waiting. A TLS stream
+    /// takes what it can encrypt, and may hold some of that until the
+    /// socket takes it: see [`tls_pending`](Self::tls_pending).
     ///
     /// # Errors
     /// `WouldBlock` if it takes nothing now, or the socket's error.
-    pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        either!(self, s => s.try_write_vectored(bufs))
+    pub fn try_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => s.try_write_vectored(bufs),
+            Stream::Unix(s) => s.try_write_vectored(bufs),
+            Stream::Tls(s) => {
+                let mut cx = Context::from_waker(Waker::noop());
+                match Pin::new(&mut **s).poll_write_vectored(&mut cx, bufs) {
+                    Poll::Ready(written) => written,
+                    Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+                }
+            }
+        }
+    }
+
+    /// Send a TLS stream's `close_notify`, if the socket takes it now, as
+    /// Redis' `SSL_shutdown` on its nonblocking socket tries once and does
+    /// not wait for a peer that does not read.
+    pub fn close_notify(&mut self) {
+        if let Stream::Tls(s) = self {
+            if matches!(s.get_ref().0, TlsIo::Tokio(_)) {
+                let mut cx = Context::from_waker(Waker::noop());
+                // Best effort: the socket closes either way.
+                let _ = Pin::new(&mut **s).poll_shutdown(&mut cx);
+            }
+        }
+    }
+
+    /// Whether a TLS stream holds encrypted bytes the socket has not
+    /// taken yet, which a flush writes.
+    #[must_use]
+    pub fn tls_pending(&self) -> bool {
+        match self {
+            Stream::Tls(s) => s.get_ref().1.wants_write(),
+            Stream::Tcp(_) | Stream::Unix(_) => false,
+        }
     }
 
     /// The socket, off this runtime.
@@ -91,6 +234,13 @@ impl Stream {
         Ok(match self {
             Stream::Tcp(s) => StdStream::Tcp(s.into_std()?),
             Stream::Unix(s) => StdStream::Unix(s.into_std()?),
+            Stream::Tls(mut s) => {
+                let io = s.get_mut().0;
+                if let TlsIo::Tokio(tcp) = std::mem::replace(io, TlsIo::Moving) {
+                    *io = TlsIo::Std(tcp.into_std()?);
+                }
+                StdStream::Tls(s)
+            }
         })
     }
 
@@ -102,13 +252,24 @@ impl Stream {
         Ok(match stream {
             StdStream::Tcp(s) => Stream::Tcp(TcpStream::from_std(s)?),
             StdStream::Unix(s) => Stream::Unix(UnixStream::from_std(s)?),
+            StdStream::Tls(mut s) => {
+                let io = s.get_mut().0;
+                if let TlsIo::Std(tcp) = std::mem::replace(io, TlsIo::Moving) {
+                    *io = TlsIo::Tokio(TcpStream::from_std(tcp)?);
+                }
+                Stream::Tls(s)
+            }
         })
     }
 }
 
 impl AsRawFd for Stream {
     fn as_raw_fd(&self) -> RawFd {
-        either!(self, s => s.as_raw_fd())
+        match self {
+            Stream::Tcp(s) => s.as_raw_fd(),
+            Stream::Unix(s) => s.as_raw_fd(),
+            Stream::Tls(s) => s.get_ref().0.as_raw_fd(),
+        }
     }
 }
 
