@@ -1,7 +1,7 @@
 //! The bytes the server reads from and writes to its sockets, for `INFO
 //! stats`: `total_net_input_bytes`, `total_net_output_bytes`, their
 //! replication shares, and the rates Redis' `trackInstantaneousMetric`
-//! samples from them.
+//! samples from them, and from the commands run.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -147,16 +147,18 @@ impl Metric {
     }
 
     /// As Redis' `getInstantaneousMetric`: the mean of the samples, in
-    /// whole bytes.
+    /// whole units a second.
     fn rate(&self) -> u64 {
         self.samples.iter().sum::<u64>() / SAMPLES as u64
     }
 }
 
-/// The rates `INFO stats` gives: of all input and output, and of
-/// replication's.
+/// The rates `INFO stats` gives: of the commands run, of all input and
+/// output, and of replication's.
 #[derive(Clone, Copy, Default)]
 struct Rates {
+    /// Redis' `STATS_METRIC_COMMAND`.
+    commands: Metric,
     input: Metric,
     output: Metric,
     repl_input: Metric,
@@ -211,15 +213,22 @@ impl NetStats {
     }
 
     /// Take a sample of each rate, as Redis' `serverCron` does every
-    /// 100 milliseconds.
-    pub fn sample(&self) {
+    /// 100 milliseconds, with `commands` the commands run so far.
+    pub fn sample(&self, commands: u64) {
         let at = u64::try_from(self.began.elapsed().as_micros()).unwrap_or(u64::MAX);
         let totals = self.totals();
         let mut rates = self.rates.borrow_mut();
+        rates.commands.track(commands, at);
         rates.input.track(totals.input, at);
         rates.output.track(totals.output, at);
         rates.repl_input.track(totals.repl_input, at);
         rates.repl_output.track(totals.repl_output, at);
+    }
+
+    /// The commands run per second, Redis' `instantaneous_ops_per_sec`.
+    #[must_use]
+    pub fn ops_per_sec(&self) -> u64 {
+        self.rates.borrow().commands.rate()
     }
 
     /// The rates in bytes per second: input, output, and replication's

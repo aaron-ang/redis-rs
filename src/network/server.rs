@@ -452,7 +452,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     continue;
                 }
                 cron.dbs.db(0).update_lru_clock();
-                cron.net.sample();
+                cron.net.sample(cron.clients.commands_processed());
                 maxmemory::cron(&cron);
                 cron.clients
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
