@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
@@ -686,6 +686,17 @@ impl ClientConn {
                 Box::new(move || unwritten.bytes.load(Ordering::Acquire))
             }
         }
+    }
+
+    /// A check of how long since bytes last came from or went to the
+    /// socket, on whichever thread reads and writes it: see
+    /// [`ClientState::since_io`].
+    pub fn since_io_check(&self) -> Box<dyn Fn() -> Duration> {
+        let state = match self {
+            ClientConn::Direct(conn) => conn.shared_state(),
+            ClientConn::Threaded(conn) => Arc::clone(&conn.state),
+        };
+        Box::new(move || state.since_io())
     }
 
     /// Drop what is still queued for the socket on its I/O thread, such as

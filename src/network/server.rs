@@ -7,6 +7,7 @@ use std::{
     str::FromStr,
     sync::Arc,
     task::Poll,
+    time::SystemTime,
 };
 
 use anyhow::{bail, Context, Result};
@@ -29,10 +30,11 @@ use super::active_expire::{self, Cycle};
 use super::aof::{AofWriter, AppendFsync};
 use super::args::{check_arity, is_option, name_arity_error, Args};
 use super::block::Block;
-use super::clients::{flag, Blocked, Client, Peer, Unblock};
+use super::clients::{self, flag, Blocked, Client, Peer, Unblock};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
 use super::latency::Latency;
+use super::maxclients;
 use super::maxmemory::{self, Evicted};
 use super::memory;
 use super::output_limit::ClientClass;
@@ -379,6 +381,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 maxmemory::cron(&cron);
                 cron.clients
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
+                cron.clients.close_idle(cron.live.timeout());
                 cron.clients.evict(cron.maxmemory.limit());
                 // What keys expired or were evicted reach `BCAST` clients.
                 cron.tracker.before_sleep();
@@ -416,6 +419,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     let _ping_replicas = AbortOnDrop(
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
     );
+    // As Redis' `initServer`, before it listens: the open files limit is
+    // raised for `maxclients`, which is lowered to what it allows.
+    maxclients::at_startup(&config)?;
     // Bound before the first client is accepted, as Redis listens on
     // every socket before it serves any, TLS before the Unix socket, so a
     // TLS that does not start leaves no socket file behind.
@@ -465,29 +471,44 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 let Some(acceptor) = tls.acceptor() else {
                     continue;
                 };
+                // Before the handshake, as Redis admits a TLS client, and
+                // counted from now on against `maxclients`.
+                if !maxclients::admit(&config, None) {
+                    continue;
+                }
+                let pending = config.clients.handshake();
                 // In its own task, so a slow client holds up no other, and
-                // within a deadline, so one that stalls holds no socket. A
-                // shutdown ends it, so no client is served once the server
-                // has stopped.
+                // within a deadline, so one that stalls holds no socket: see
+                // [`handshake_expired`]. A shutdown ends it, so no client is
+                // served once the server has stopped.
                 let (config, threads) = (config.clone(), Rc::clone(&threads));
-                let deadline = tls.handshake_timeout();
+                let cap = tls.handshake_timeout();
+                let accepted = SystemTime::now();
+                let accepted_at = Instant::now();
                 tokio::task::spawn_local(async move {
-                    let handshake = tokio::time::timeout(deadline, acceptor.accept(stream.into()));
                     let shutdown = Rc::clone(&config.shutdown);
                     let handshake = tokio::select! {
                         // A shutdown first, should both be ready at once.
                         biased;
                         () = shutdown.exited() => return,
-                        handshake = handshake => handshake,
+                        expired = handshake_expired(&config.live, accepted, cap) => Err(expired),
+                        handshake = acceptor.accept(stream.into()) => Ok(handshake),
                     };
                     let failure = match handshake {
                         Ok(Ok(stream)) => {
                             let stream = TlsStream::from(stream).into();
-                            serve_client(&config, threads.as_ref().as_ref(), stream, peer);
+                            // Counted as a client from here on.
+                            drop(pending);
+                            let threads = threads.as_ref().as_ref();
+                            serve_client(&config, threads, stream, peer, accepted_at);
                             return;
                         }
                         Ok(Err(e)) => e.to_string(),
-                        Err(_) => "the handshake timed out".to_owned(),
+                        Err(Expired::Idle) => {
+                            println!("Closing idle client");
+                            return;
+                        }
+                        Err(Expired::Cap) => "the handshake timed out".to_owned(),
                     };
                     eprintln!(
                         "Error accepting a client connection: {failure} (addr={} laddr={})",
@@ -527,13 +548,30 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 return Ok(());
             }
         };
-        serve_client(&config, threads.as_ref().as_ref(), stream, peer);
+        // Before anything else is done with it, as Redis admits it.
+        if !maxclients::admit(&config, Some(&stream)) {
+            continue;
+        }
+        serve_client(
+            &config,
+            threads.as_ref().as_ref(),
+            stream,
+            peer,
+            Instant::now(),
+        );
     }
 }
 
-/// Serve a client just accepted, on an I/O thread if there are some, in
-/// a task of its own.
-fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, peer: Peer) {
+/// Serve a client accepted at `accepted`, on an I/O thread if there are
+/// some, in a task of its own. Its age and idle time count from then, as
+/// Redis makes a TLS client before its handshake.
+fn serve_client(
+    config: &Config,
+    threads: Option<&IoThreads>,
+    stream: Stream,
+    peer: Peer,
+    accepted: Instant,
+) {
     let addr = &peer.addr;
     println!("Accepted new connection from {addr}");
     // As Redis' `clientSetDefaultAuth`: a client starts authenticated
@@ -541,6 +579,7 @@ fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, pe
     // socket is read, which an I/O thread may start at once.
     let authenticated = !config.acl.auth_required();
     let state = Arc::new(ClientState::new(authenticated));
+    state.idle_for(accepted.elapsed());
     let conn = match threads {
         Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
             Ok(conn) => conn,
@@ -555,12 +594,53 @@ fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, pe
             state,
         ))),
     };
-    let config = config.clone();
+    // Registered now, so the next connection accepted counts it.
+    let mut server = Server::new(config.clone(), conn, peer);
+    server.client.accepted_at(accepted);
     tokio::task::spawn_local(async move {
-        if let Err(e) = Server::new(config, conn, peer).handle_conn().await {
+        if let Err(e) = server.handle_conn().await {
             eprintln!("Error handling connection: {e:?}");
         }
     });
+}
+
+/// Why a TLS handshake was cut off: see [`handshake_expired`].
+enum Expired {
+    /// Past `timeout`, as Redis closes an idle client.
+    Idle,
+    /// Past the handshake deadline, with no `timeout` set.
+    Cap,
+}
+
+/// How often [`handshake_expired`] checks `timeout`, as the cron checks
+/// the clients'.
+const HANDSHAKE_CHECK: Duration = Duration::from_millis(100);
+
+/// Complete once a TLS handshake that started at `accepted` has run too
+/// long. Redis makes the client before the handshake, so `timeout` closes
+/// one that stalls on the same rule as any idle client, measured from the
+/// accept, as nothing it reads during the handshake counts as activity.
+/// With no `timeout`, Redis never closes it; this server closes it after
+/// `cap` instead, so a peer cannot hold a socket for ever. `timeout` is
+/// read at each check, as a `CONFIG SET` may change it meanwhile.
+async fn handshake_expired(live: &Live, accepted: SystemTime, cap: Duration) -> Expired {
+    let started = Instant::now();
+    loop {
+        let timeout = live.timeout();
+        let wait = if timeout > 0 {
+            if clients::idle_past(accepted, SystemTime::now(), timeout) {
+                return Expired::Idle;
+            }
+            HANDSHAKE_CHECK
+        } else {
+            let left = cap.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Expired::Cap;
+            }
+            HANDSHAKE_CHECK.min(left)
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// The next client on the Unix socket, if there is one; otherwise never.
@@ -581,6 +661,7 @@ impl Server {
             .clients
             .register(peer, conn.io_thread(), conn.unwritten_check());
         client.set_abort_output(conn.abort_handle());
+        client.set_since_io(conn.since_io_check());
         client.set_user(Some(config.acl.default_user()));
         Server {
             config,

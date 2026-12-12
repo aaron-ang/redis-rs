@@ -253,6 +253,7 @@ fn clients(config: &Config, info: &mut Info) {
         }
     }
     info.field("connected_clients", connected);
+    info.field("maxclients", config.live.maxclients());
     info.field("blocked_clients", blocked);
     info.field("tracking_clients", config.tracker.clients());
     info.field("pubsub_clients", pubsub);
@@ -272,6 +273,8 @@ fn stats(config: &Config, info: &mut Info) {
     let clients = &config.clients;
     info.field("total_connections_received", clients.connections());
     info.field("total_commands_processed", clients.commands_processed());
+    // Redis' traffic fields between, which this server does not track.
+    info.field("rejected_connections", clients.rejected());
     // Redis' expiry statistics come after the traffic and sync fields this
     // server does not track, and before `pubsub_channels`.
     active_expire::info(config, info);
