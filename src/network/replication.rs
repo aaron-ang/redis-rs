@@ -106,6 +106,17 @@ struct FeedState {
 }
 
 impl FeedState {
+    /// Note that the connection has taken `len` more of the queued bytes.
+    /// Once what is left is under the soft limit, its time starts over, as
+    /// Redis' `clientsCron` resets it on seeing the buffer below the limit.
+    fn taken(&self, len: usize) {
+        let queued = self.queued.get() - len;
+        self.queued.set(queued);
+        if queued < REPLICA_LIMIT.soft {
+            self.soft_since.set(None);
+        }
+    }
+
     /// Interrupt the replica's task, which then fails with `reason`.
     fn drop_replica(&self, reason: &'static str) {
         self.reason.set(reason);
@@ -1220,10 +1231,8 @@ impl ReplicationHub {
                 }
                 // Each piece is counted until the connection has it, for
                 // the limits and `omem`, which then counts it as unwritten.
-                self.write_in_pieces(&mut writer, &msg, |len| {
-                    state.queued.set(state.queued.get() - len);
-                })
-                .await?;
+                self.write_in_pieces(&mut writer, &msg, |len| state.taken(len))
+                    .await?;
             }
             Ok(())
         };
@@ -1695,6 +1704,25 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         hub.publish(b"y");
         assert_eq!(hub.num_replicas(), 0);
+        drop(feed);
+    }
+
+    /// A replica whose queue drains below the soft limit has its time
+    /// past it start over, so one that keeps catching up is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_that_drains_below_the_soft_limit_starts_its_time_over() {
+        let hub = ReplicationHub::default();
+        let (_, feed) = hub.register([], 0);
+        let write = vec![b'x'; 1024 * 1024];
+        for _ in 0..64 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        feed.state.taken(write.len());
+        hub.publish(&write);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 1);
         drop(feed);
     }
 
