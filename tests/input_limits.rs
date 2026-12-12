@@ -737,3 +737,135 @@ async fn an_unauthenticated_client_held_by_a_pause_is_closed_past_one_mib() {
     expect_silent_close(&mut client).await;
     // The admin is held too, so it is dropped without its last reply.
 }
+
+/// Starting at `before`, send `CONFIG SET proto-max-bulk-len <after>`,
+/// `pings` PINGs, `SET k` of 1.5 MiB, `STRLEN k` and `QUIT`, all in one
+/// write, and return everything the server sends until it closes.
+async fn set_after_config_set(before: usize, after: &str, pings: usize) -> String {
+    let port = common::start_server_with_input_limits(limits(before, 4 * MIB));
+    let mut bytes = common::encode(&["CONFIG", "SET", "proto-max-bulk-len", after]);
+    bytes.extend(common::encode(&["PING"]).repeat(pings));
+    bytes.extend(common::encode(&["SET", "k", &value(3 * MIB / 2)]));
+    bytes.extend(common::encode(&["STRLEN", "k"]));
+    bytes.extend(common::encode(&["QUIT"]));
+    let mut client = send_lossy(port, &bytes).await;
+    let (replies, _) = client.read_to_close().await;
+    String::from_utf8(replies).unwrap()
+}
+
+/// Redis 8.12's replies to `set_after_config_set`: the limit that
+/// applies to the `SET` either takes it or closes the connection.
+fn replies_after_config_set(pings: usize, set_taken: bool) -> String {
+    let mut replies = "+OK\r\n".to_owned() + &"+PONG\r\n".repeat(pings);
+    if set_taken {
+        replies += "+OK\r\n:1572864\r\n+OK\r\n";
+    } else {
+        replies += "-ERR Protocol error: invalid bulk length\r\n";
+    }
+    replies
+}
+
+#[tokio::test]
+async fn a_bulk_whose_header_was_read_keeps_the_limit_it_was_read_with() {
+    // As Redis keeps the length it read for the argument still arriving,
+    // a limit lowered meanwhile does not apply to it.
+    assert_eq!(
+        set_after_config_set(2 * MIB, "1mb", 0).await,
+        replies_after_config_set(0, true)
+    );
+}
+
+#[tokio::test]
+async fn requests_parsed_ahead_with_config_set_keep_the_old_limit() {
+    // Redis parses 16 requests ahead of the one it runs, so a `SET` among
+    // them is held to the limit from before the `CONFIG SET`.
+    assert_eq!(
+        set_after_config_set(2 * MIB, "1mb", 14).await,
+        replies_after_config_set(14, true)
+    );
+    assert_eq!(
+        set_after_config_set(MIB, "2mb", 0).await,
+        replies_after_config_set(0, false)
+    );
+    assert_eq!(
+        set_after_config_set(MIB, "2mb", 14).await,
+        replies_after_config_set(14, false)
+    );
+}
+
+#[tokio::test]
+async fn requests_past_the_lookahead_of_config_set_take_the_new_limit() {
+    assert_eq!(
+        set_after_config_set(2 * MIB, "1mb", 15).await,
+        replies_after_config_set(15, false)
+    );
+    assert_eq!(
+        set_after_config_set(MIB, "2mb", 15).await,
+        replies_after_config_set(15, true)
+    );
+}
+
+#[tokio::test]
+async fn a_config_set_queued_in_multi_applies_past_the_lookahead_of_exec() {
+    let port = common::start_server_with_input_limits(limits(2 * MIB, 4 * MIB));
+    for (pings, set_taken) in [(12, true), (13, false)] {
+        let mut bytes = common::encode(&["MULTI"]);
+        bytes.extend(common::encode(&[
+            "CONFIG",
+            "SET",
+            "proto-max-bulk-len",
+            "1mb",
+        ]));
+        bytes.extend(common::encode(&["EXEC"]));
+        bytes.extend(common::encode(&["PING"]).repeat(pings));
+        bytes.extend(common::encode(&["SET", "k", &value(3 * MIB / 2)]));
+        bytes.extend(common::encode(&["STRLEN", "k"]));
+        bytes.extend(common::encode(&["QUIT"]));
+        let mut client = send_lossy(port, &bytes).await;
+        let (replies, _) = client.read_to_close().await;
+        let mut expected =
+            "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n".to_owned() + &"+PONG\r\n".repeat(pings);
+        expected += if set_taken {
+            "+OK\r\n:1572864\r\n+OK\r\n"
+        } else {
+            "-ERR Protocol error: invalid bulk length\r\n"
+        };
+        assert_eq!(String::from_utf8(replies).unwrap(), expected);
+        let mut admin = Client::connect(port).await;
+        assert_eq!(
+            admin
+                .call(&["CONFIG", "SET", "proto-max-bulk-len", "2mb"])
+                .await,
+            ok()
+        );
+        admin.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn requests_past_the_lookahead_of_reset_get_the_unauthenticated_limits() {
+    // `RESET` takes the client back to needing `AUTH`. Redis parsed the
+    // requests within its lookahead before it ran, so they get `NOAUTH`;
+    // it parses the next one after, held to the 16 KiB limit.
+    let (port, admin) = start_with_password().await;
+    for (pings, echo_parsed) in [(14, true), (15, false)] {
+        let mut client = Client::connect(port).await;
+        assert_eq!(client.call(&["AUTH", "default", "pw"]).await, ok());
+        let mut bytes = common::encode(&["RESET"]);
+        bytes.extend(common::encode(&["PING"]).repeat(pings));
+        bytes.extend(common::encode(&["ECHO", &value(20 * 1024)]));
+        bytes.extend(common::encode(&["QUIT"]));
+        let _ = client.try_raw_write(&bytes).await;
+        let (replies, _) = client.read_to_close().await;
+        let noauth = "-NOAUTH Authentication required.\r\n";
+        let mut expected = "+RESET\r\n".to_owned() + &noauth.repeat(pings);
+        if echo_parsed {
+            expected += noauth;
+            expected += "+OK\r\n";
+        } else {
+            expected += "-ERR Protocol error: unauthenticated bulk length\r\n";
+        }
+        assert_eq!(String::from_utf8(replies).unwrap(), expected);
+    }
+    admin.finish().await;
+}
