@@ -583,7 +583,7 @@ impl Server {
             // over without waiting for the socket, and held to its limit,
             // which Redis checks with them still unwritten. Waiting for a
             // client that does not read would hold it to no limit.
-            if !self.ready_to_hand_over()? {
+            if !self.ready_to_hand_over(true)? {
                 return Ok(false);
             }
             self.client.replied(out.len());
@@ -708,7 +708,7 @@ impl Server {
             // limits for a client that has authenticated, or not, and its
             // output waits for the socket if it is subscribed.
             self.conn.state().set_authenticated(self.authenticated);
-            if !self.ready_to_hand_over()? {
+            if !self.ready_to_hand_over(false)? {
                 return Ok(());
             }
             self.client.replied(out.len());
@@ -730,10 +730,14 @@ impl Server {
     /// then not waited for. Return whether the connection stays open, as
     /// it does not once closed for its output limit while the batch ran,
     /// as a subscriber in `EXEC` can be: freed, as Redis frees it, without
-    /// the replies.
-    fn ready_to_hand_over(&mut self) -> Result<bool> {
+    /// the replies. `mid_batch` keeps the connection not waiting for a
+    /// client that left subscribed mode in this batch until it ends, so
+    /// what it owes is still written while it waits.
+    fn ready_to_hand_over(&mut self, mid_batch: bool) -> Result<bool> {
         let subscribed = matches!(self.mode, ClientMode::Subscribed { .. });
-        self.conn.state().set_subscribed(subscribed);
+        if subscribed || !mid_batch {
+            self.conn.state().set_subscribed(subscribed);
+        }
         if queued_output(&self.mode, self.monitor.as_ref()).is_some_and(Output::is_closed) {
             self.forward_messages(&Event::Closed)?;
             return Ok(false);

@@ -10,13 +10,14 @@ use tokio::time::{Duration, Instant};
 
 use super::{
     extract_command, queued_output, unless_closed, ClientMode, Response, Server, StoreCommands,
+    Waited,
 };
 use crate::data::string2ll;
 use crate::network::args::{check_arity, is_option};
 use crate::network::clients::{
     self, flag, valid_attr, Blocked, Client, ClientType, Tracking, Unblock, REDIS_VERSION,
 };
-use crate::network::pubsub::Output;
+use crate::network::pubsub::{Event, Output};
 use crate::network::replication::ReplicaType;
 use crate::network::request::Request;
 use crate::types::{quotable, Command, RedisError};
@@ -579,19 +580,36 @@ impl Server {
 
     /// Wait while `CLIENT PAUSE` holds the command, as Redis postpones the
     /// client: the requests it sent after wait too. Return whether the
-    /// client is still connected.
+    /// client is still connected. A subscriber is still held to its output
+    /// limit meanwhile, as Redis checks it while clients are paused.
     pub(super) async fn wait_for_pause(&mut self, may_replicate: bool) -> bool {
         let clients = Rc::clone(&self.config.clients);
         self.client.set_blocked(Some(Blocked::Paused));
-        let waited = unless_closed(
-            &mut self.conn,
-            &mut self.hung_up,
-            None,
-            clients.until_released(may_replicate),
-        )
-        .await;
+        let output = queued_output(&self.mode, self.monitor.as_ref());
+        let released = async {
+            let limited = async {
+                match output {
+                    Some(output) => output.closed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = clients.until_released(may_replicate) => true,
+                () = limited => false,
+            }
+        };
+        let waited = unless_closed(&mut self.conn, &mut self.hung_up, None, released).await;
         self.client.set_blocked(None);
-        waited.is_ok()
+        match waited {
+            // Without a client to unblock, only the pause ends the wait.
+            Ok(Waited::Done(true) | Waited::Unblocked(_)) => true,
+            Ok(Waited::Done(false)) => {
+                // As Redis frees the client, without what it owes.
+                let _ = self.forward_messages(&Event::Closed);
+                false
+            }
+            Err(_) => false,
+        }
     }
 }
 

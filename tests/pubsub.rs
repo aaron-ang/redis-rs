@@ -299,6 +299,71 @@ async fn a_paused_subscriber_gets_the_messages_published_before() {
 }
 
 #[tokio::test]
+async fn a_paused_subscriber_is_still_held_to_its_limit() {
+    // As Redis, which checks the limit while clients are paused. The
+    // pause starts inside the batch, after the replies before `PING`,
+    // which then waits for it with them still unwritten.
+    let port = common::start_server(None);
+    let mut setter = Client::connect(port).await;
+    let value = "x".repeat(20 * MIB);
+    assert_eq!(setter.call(&["SET", "p", &value]).await, common::ok());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut client = Client::from(stream);
+    let start = Instant::now();
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["GET", "p"],
+            &["GET", "p"],
+            &["CLIENT", "PAUSE", "10000", "ALL"],
+            &["SUBSCRIBE", "a"],
+            &["EXEC"],
+            &["PING"],
+        ])
+        .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 40 * MIB, "{}", received.len());
+    assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+#[tokio::test]
+async fn a_client_that_unsubscribes_blocks_though_it_owes_output() {
+    // As Redis, which runs the command and writes what is owed while it
+    // blocks. Leaving subscribed mode in the batch once made the replies
+    // before `BLPOP` wait for the socket, and it did not block until the
+    // client read.
+    let port = common::start_server(None);
+    let mut admin = Client::connect(port).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut client = Client::from(stream);
+    let id = client.id().await;
+    let mut client = subscribe(client, "a").await;
+    let message = "x".repeat(6 * MIB);
+    assert_eq!(admin.call(&["PUBLISH", "a", &message]).await, int(1));
+    client
+        .send_many(&[&["UNSUBSCRIBE", "a"], &["BLPOP", "k", "0"]])
+        .await;
+    admin.wait_until_blocked(id).await;
+    assert_eq!(admin.call(&["LPUSH", "k", "v"]).await, int(1));
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("message"), bulk("a"), bulk(&message)])
+    );
+    assert_eq!(
+        client.reply().await,
+        array(vec![bulk("unsubscribe"), bulk("a"), int(0)])
+    );
+    assert_eq!(client.reply().await, array(vec![bulk("k"), bulk("v")]));
+    admin.finish().await;
+    client.finish().await;
+}
+
+#[tokio::test]
 async fn a_paused_subscriber_that_sends_too_much_is_closed_though_it_owes_output() {
     // As before it was written to while it waits: a full read-ahead
     // buffer still closes it, though its output waits for it to read.
