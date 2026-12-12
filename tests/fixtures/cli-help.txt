@@ -21,6 +21,10 @@ Options:
           How much the AOF must grow since the last rewrite, in percent, for another to start, or 0 never to: from 0 to `INT_MAX`, as Redis allows
       --auto-aof-rewrite-min-size <AUTO_AOF_REWRITE_MIN_SIZE>
           The size the AOF must pass for that, such as `64mb`
+      --backupdirname <BACKUPDIRNAME>
+          The directory in `dir` that `BACKUP` pins its files in: a directory name, not a path, as Redis' `backupdirname`
+      --backup-sealed-ttl <BACKUP_SEALED_TTL>
+          Seconds a sealed backup is kept before it is cleaned up, or 0 to keep it until `BACKUP CLEANUP`, as Redis' `backup-sealed-ttl`
       --databases <DATABASES>
           Number of databases, as Redis' `databases`: from 1 to 2147483647 [default: 16]
       --proto-max-bulk-len <PROTO_MAX_BULK_LEN>

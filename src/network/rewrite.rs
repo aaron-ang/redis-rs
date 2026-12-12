@@ -157,6 +157,12 @@ impl Rewrites {
     }
 }
 
+/// Whether a rewrite started here runs, which a pending `BACKUP` may take
+/// as its own with the AOF on, as Redis' takes an AOF child.
+pub(super) fn running(config: &Config) -> bool {
+    config.aof_rewrites.running()
+}
+
 /// Whether a rewrite runs: one started here, or a replica's restart of
 /// its AOF after a full resync, which is one in Redis. Either stands for
 /// Redis' AOF child, which a `BGSAVE` waits for.
@@ -168,7 +174,7 @@ pub(super) fn in_progress(config: &Config) -> bool {
 /// or a `BGSAVE` runs, as Redis waits for its RDB child, or while the AOF
 /// holds a dataset a full resync replaced, which only a restart from the
 /// new one replaces.
-fn must_wait(config: &Config) -> bool {
+pub(super) fn must_wait(config: &Config) -> bool {
     config.replication.saving()
         || config.persistence.bgsave_in_progress()
         || config.role.aof_stale()
@@ -181,6 +187,13 @@ fn must_wait(config: &Config) -> bool {
 /// Returns the error to reply with if a rewrite is in progress, or one
 /// cannot start.
 pub(super) fn bgrewriteaof(config: &Config, in_exec: bool) -> Result<&'static str> {
+    // As Redis: a `BACKUP` in progress puts it off until it ends, even
+    // while a rewrite runs.
+    if config.backup.in_progress() {
+        config.aof_rewrites.scheduled.set(true);
+        config.aof_rewrites.failures.set(0);
+        return Ok("Background append only file rewriting scheduled");
+    }
     if in_progress(config) {
         bail!("ERR Background append only file rewriting already in progress");
     }
@@ -204,8 +217,14 @@ pub(super) fn bgrewriteaof(config: &Config, in_exec: bool) -> Result<&'static st
 /// own once the base is written off the command thread.
 ///
 /// # Errors
-/// Returns an error if the rewrite cannot begin; it counts as failed.
-fn start(config: &Config) -> Result<()> {
+/// Returns an error if the rewrite cannot begin; it counts as failed,
+/// unless a `BACKUP` holds rewrites back.
+pub(super) fn start(config: &Config) -> Result<()> {
+    // It would replace the base a backup waits for, or the incr file it
+    // pins, as Redis' `rewriteAppendOnlyFileBackground` refuses.
+    if config.backup.holds_rewrites() {
+        bail!("a BACKUP in progress holds AOF rewrites back");
+    }
     let rewrites = Rc::clone(&config.aof_rewrites);
     // Changes not yet propagated, as an element a cancelled `BLPOP` put
     // back, are in the snapshot, so they must not follow it in the new
@@ -218,10 +237,21 @@ fn start(config: &Config) -> Result<()> {
         })?;
         rewrites.begin();
         let aof = Rc::clone(aof);
+        let config = config.clone();
         tokio::task::spawn_local(async move {
             let written = run_blocking(move || rewrite.run()).await;
             aof.finish_restart(&written);
             rewrites.finish(&written);
+            // As Redis' rewrite child: one cancelled was killed by
+            // `SIGUSR1`, and any other failure exits with an error.
+            let failed = written.as_ref().err().map(|e| {
+                if e.is::<RewriteCancelled>() {
+                    "child terminated by signal 10"
+                } else {
+                    "child exited with code 1"
+                }
+            });
+            config.backup.snapshot_done(&config, failed);
         });
     } else {
         let dir = config.dir.clone();
@@ -269,7 +299,12 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 /// `auto-aof-rewrite-min-size`.
 pub(super) fn cron(config: &Config) {
     // Nor once a `SHUTDOWN` succeeded: the AOF has had its final flush.
-    if config.shutdown.exiting() || in_progress(config) || must_wait(config) {
+    if config.shutdown.exiting() {
+        return;
+    }
+    config.backup.cron(config);
+    // Nor while a `BACKUP` is open, which puts every other rewrite off.
+    if in_progress(config) || must_wait(config) || config.backup.in_progress() {
         return;
     }
     let rewrites = &config.aof_rewrites;
@@ -313,7 +348,7 @@ pub(super) fn info(config: &Config) -> String {
          aof_last_rewrite_time_sec:{}\r\naof_current_rewrite_time_sec:{current}\r\n\
          aof_last_bgrewrite_status:{}\r\naof_rewrites:{}\r\n\
          aof_rewrites_consecutive_failures:{}\r\naof_last_write_status:{}\r\n\
-         aof_last_cow_size:0",
+         aof_last_cow_size:0\r\nbackup_in_progress:{}",
         u8::from(aof.is_some()),
         u8::from(in_progress(config)),
         u8::from(rewrites.scheduled.get()),
@@ -322,6 +357,7 @@ pub(super) fn info(config: &Config) -> String {
         rewrites.count.get(),
         rewrites.failures.get(),
         status(aof.is_some_and(super::aof::AofWriter::write_failing)),
+        u8::from(config.backup.in_progress()),
     );
     if let Some(aof) = aof {
         let (size, base) = aof.sizes();
