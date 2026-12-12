@@ -766,6 +766,120 @@ async fn shutdown_closes_the_server_and_saves_only_if_told() {
     assert_eq!(saved_string(dir.path(), "k").as_deref(), Some("v"));
 }
 
+/// With a `save` rule set, SHUTDOWN saves unless told not to, as Redis'
+/// `prepareForShutdown` does.
+#[tokio::test]
+async fn shutdown_saves_when_a_save_rule_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::start_server_in(None, dir.path().to_owned());
+    let mut client = Client::connect(port).await;
+    assert_eq!(
+        client.call(&["CONFIG", "SET", "save", "3600 1"]).await,
+        ok()
+    );
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    shut_down(port, &["NOSAVE", "NOW"]).await;
+    assert!(!dir.path().join("dump.rdb").exists());
+
+    let port = common::start_server_in(None, dir.path().to_owned());
+    let mut client = Client::connect(port).await;
+    assert_eq!(
+        client.call(&["CONFIG", "SET", "save", "3600 1"]).await,
+        ok()
+    );
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    shut_down(port, &[]).await;
+    assert_eq!(saved_string(dir.path(), "k").as_deref(), Some("v"));
+}
+
+/// A `save` rule starts a `BGSAVE` once it has as many changes as it asks
+/// for and more than its seconds have passed since the last save, as
+/// Redis' `serverCron` does.
+#[tokio::test]
+async fn a_save_rule_starts_a_bgsave_once_it_is_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::start_server_in(None, dir.path().to_owned());
+    let mut client = Client::connect(port).await;
+    let Value::Integer(started) = client.call(&["LASTSAVE"]).await else {
+        panic!("LASTSAVE is not an integer");
+    };
+    assert_eq!(client.call(&["CONFIG", "SET", "save", "1 2"]).await, ok());
+    assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
+    // The seconds pass, but one change is not enough.
+    sleep(Duration::from_millis(2100)).await;
+    assert_eq!(changes(&mut client).await, 1);
+    assert!(!dir.path().join("dump.rdb").exists());
+
+    assert_eq!(client.call(&["SET", "b", "2"]).await, ok());
+    wait_for_info(&mut client, "rdb_changes_since_last_save", "0").await;
+    wait_for_info(&mut client, "rdb_bgsave_in_progress", "0").await;
+    assert_eq!(saved_string(dir.path(), "b").as_deref(), Some("2"));
+    assert_eq!(info_field(&mut client, "rdb_saves").await, "1");
+    let Value::Integer(lastsave) = client.call(&["LASTSAVE"]).await else {
+        panic!("LASTSAVE is not an integer");
+    };
+    assert!(lastsave > started, "{lastsave} {started}");
+
+    // Without rules, no save starts.
+    assert_eq!(client.call(&["CONFIG", "SET", "save", ""]).await, ok());
+    assert_eq!(client.call(&["SET", "c", "3"]).await, ok());
+    assert_eq!(client.call(&["SET", "d", "4"]).await, ok());
+    sleep(Duration::from_millis(2100)).await;
+    assert_eq!(changes(&mut client).await, 2);
+    assert_eq!(info_field(&mut client, "rdb_saves").await, "1");
+    client.finish().await;
+}
+
+/// With a `save` rule set, FLUSHALL saves the empty dataset, as Redis'
+/// `flushAllDataAndResetRDB` does; without one it saves nothing.
+#[tokio::test]
+async fn flushall_saves_when_a_save_rule_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::start_server_in(None, dir.path().to_owned());
+    let mut client = Client::connect(port).await;
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(client.call(&["FLUSHALL"]).await, ok());
+    assert!(!dir.path().join("dump.rdb").exists());
+    assert_eq!(changes(&mut client).await, 2);
+
+    assert_eq!(
+        client.call(&["CONFIG", "SET", "save", "3600 1"]).await,
+        ok()
+    );
+    assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(client.call(&["SAVE"]).await, ok());
+    assert_eq!(saved_string(dir.path(), "k").as_deref(), Some("v"));
+    assert_eq!(client.call(&["SET", "k2", "v"]).await, ok());
+    assert_eq!(client.call(&["FLUSHALL", "ASYNC"]).await, ok());
+    assert_eq!(saved_string(dir.path(), "k"), None);
+    assert_eq!(changes(&mut client).await, 0);
+    client.finish().await;
+}
+
+/// A replica with a `save` rule saves when it applies its leader's
+/// FLUSHALL, as Redis' replicas do.
+#[tokio::test]
+async fn a_replica_saves_on_its_leaders_flushall() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader = common::start_server(None);
+    let replica = common::start_server_in(Some(leader), dir.path().to_owned());
+    let mut replica = Client::connect(replica).await;
+    assert_eq!(
+        replica.call(&["CONFIG", "SET", "save", "3600 1"]).await,
+        ok()
+    );
+    let mut leader = Client::connect(leader).await;
+    assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert!(!dir.path().join("dump.rdb").exists());
+    assert_eq!(leader.call(&["FLUSHALL"]).await, ok());
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
+    assert!(dir.path().join("dump.rdb").exists());
+    assert_eq!(saved_string(dir.path(), "k"), None);
+    leader.finish().await;
+    replica.finish().await;
+}
+
 /// A failed save stops SHUTDOWN, unless FORCE.
 #[tokio::test]
 async fn shutdown_stays_up_if_its_save_fails() {
