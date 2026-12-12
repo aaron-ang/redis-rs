@@ -471,6 +471,11 @@ impl Databases {
         self.shared.expired_keys.get()
     }
 
+    /// Count expired keys from zero again, as `CONFIG RESETSTAT` does.
+    pub fn reset_expired_keys(&self) {
+        self.shared.expired_keys.set(0);
+    }
+
     /// Changes to the keyspace since the last save, Redis'
     /// `rdb_changes_since_last_save` (see [`Store::dirtied`]).
     #[must_use]

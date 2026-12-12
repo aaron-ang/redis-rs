@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use tokio::{net::TcpStream, time};
 use crate::config::{Config, DisklessLoad};
 use crate::data::{BadHeader, Corrupt, Databases, ExpiryMode, Snapshot};
 use crate::network::resp::{Proto, Value};
-use crate::types::Command;
+use crate::types::{Command, RedisError};
 
 use super::aof::{AofWriter, AppendFsync};
 use super::args::check_arity;
@@ -439,23 +440,7 @@ impl Follower {
             .and_then(|command| self.refusal(*command, request));
         if let Some(reason) = rejected {
             eprintln!("Refused {name} from the leader: {reason}");
-            // As Redis' `execCommandAbort` shows it.
-            if matches!(command, Ok(Command::Exec)) {
-                self.feed_monitors(Command::Exec, request);
-            }
-            // Not counted as run, as Redis' `call` does not run it.
-            match (&command, &mut self.transaction) {
-                // As Redis' `execCommandAbort`: the block ends, unapplied.
-                (Ok(Command::Exec), Some(_)) => {
-                    let mut transaction = self.transaction.take().expect("matched Some");
-                    transaction.bytes.extend_from_slice(request.raw());
-                    self.hub.publish(&transaction.bytes);
-                    return Ok(());
-                }
-                (_, Some(transaction)) => transaction.aborted = true,
-                (_, None) => {}
-            }
-            self.relay(request.raw());
+            self.refused(command.as_ref().ok().copied(), request);
             return Ok(());
         }
         let mut woke = false;
@@ -469,15 +454,19 @@ impl Follower {
             // answered at `EXEC` (see `exec`).
             (Ok(Command::ReplConf), None) => {
                 self.ack(leader).await?;
+                // Not timing the send: Redis' only queues the ACK.
+                let started = Instant::now();
                 self.count_commands(1);
+                self.count_call(Command::ReplConf, request, started, false);
             }
             (Ok(Command::Multi), None) => {
                 self.transaction = Some(Transaction::default());
-                runs = Some(Command::Multi);
+                runs = Some((Command::Multi, Instant::now(), false));
             }
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
                 transaction.bytes.extend_from_slice(request.raw());
+                let started = Instant::now();
                 let mut getacks = 0;
                 let woke = command == Command::Exec && {
                     getacks = self.exec(&transaction, &name);
@@ -491,6 +480,9 @@ impl Follower {
                 // after `EXEC`.
                 let open = self.hub.offset();
                 self.ran(command, request);
+                // A block a command failed to queue in gets `EXECABORT`.
+                let failed = command == Command::Exec && transaction.aborted;
+                self.count_call(command, request, started, failed);
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
                 self.serve_woken_readers(woke).await;
@@ -509,11 +501,11 @@ impl Follower {
             // Errors that Redis replies to without marking the block.
             (Ok(command @ (Command::Multi | Command::Watch)), Some(_)) => {
                 eprintln!("{name} from the leader inside MULTI: ignored");
-                runs = Some(command);
+                runs = Some((command, Instant::now(), true));
             }
             (Ok(command @ (Command::Exec | Command::Discard)), None) => {
                 eprintln!("{command} from the leader without MULTI: ignored");
-                runs = Some(command);
+                runs = Some((command, Instant::now(), true));
             }
             (Ok(_), Some(transaction)) => {
                 if !transaction.aborted {
@@ -522,22 +514,26 @@ impl Follower {
                 }
             }
             (Ok(command), None) => {
-                if let Err(e) = self.apply(command, request) {
+                let started = Instant::now();
+                let result = self.apply(command, request);
+                if let Err(e) = &result {
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
                 self.serve_blocked_lists();
                 woke = self.dbs.end_leader_command();
-                runs = Some(command);
+                runs = Some((command, started, result.is_err()));
             }
             (Err(_), transaction) => {
                 eprintln!("Unknown command {name} from the leader");
+                self.config.commandstats.unexpected_error();
                 if let Some(transaction) = transaction {
                     transaction.aborted = true;
                 }
             }
         }
-        if let Some(command) = runs {
+        if let Some((command, started, failed)) = runs {
             self.ran(command, request);
+            self.count_call(command, request, started, failed);
         }
         // Without yielding since the command was applied, so a snapshot
         // taken for a replica of this one holds exactly the stream up to the
@@ -545,6 +541,33 @@ impl Follower {
         self.relay(request.raw());
         self.serve_woken_readers(woke).await;
         Ok(())
+    }
+
+    /// Pass on `request`, a `command` from the leader refused before it
+    /// ran, or an unknown one, which an open block fails with, as Redis'
+    /// `rejectCommand` does with its master client's.
+    fn refused(&mut self, command: Option<Command>, request: &Request) {
+        if let Some(command) = command {
+            self.count_rejected(command, request);
+        }
+        self.config.commandstats.unexpected_error();
+        // As Redis' `execCommandAbort` shows it.
+        if command == Some(Command::Exec) {
+            self.feed_monitors(Command::Exec, request);
+        }
+        // Not counted as run, as Redis' `call` does not run it.
+        match (command, &mut self.transaction) {
+            // As Redis' `execCommandAbort`: the block ends, unapplied.
+            (Some(Command::Exec), Some(_)) => {
+                let mut transaction = self.transaction.take().expect("matched Some");
+                transaction.bytes.extend_from_slice(request.raw());
+                self.hub.publish(&transaction.bytes);
+                return;
+            }
+            (_, Some(transaction)) => transaction.aborted = true,
+            (_, None) => {}
+        }
+        self.relay(request.raw());
     }
 
     /// Why `command` is refused, if it is. Checked before it runs, is
@@ -760,17 +783,21 @@ impl Follower {
         for request in &transaction.queued {
             // Queued only once known, so this does not fail.
             if let Ok(command) = server::extract_command(request) {
+                let started = Instant::now();
                 if command == Command::ReplConf {
                     // Counted as run here, as Redis runs it inside `EXEC`.
                     self.ran(command, request);
+                    self.count_call(command, request, started, false);
                     getacks += 1;
                     continue;
                 }
-                if let Err(e) = self.apply(command, request) {
+                let result = self.apply(command, request);
+                if let Err(e) = &result {
                     let name = String::from_utf8_lossy(request.name());
                     eprintln!("Error applying {name} from the leader: {e}");
                 }
                 self.ran(command, request);
+                self.count_call(command, request, started, result.is_err());
             }
         }
         if let (Some(block), Some(aof)) = (self.exec_log.take(), self.aof()) {
@@ -818,6 +845,37 @@ impl Follower {
         self.count_commands(1);
     }
 
+    /// Count `request`, a `command` from the leader that ran from
+    /// `started`, in its `commandstats`, as Redis' `call` does for its
+    /// master client. A failure is an error replied to the leader, which
+    /// Redis counts as unexpected.
+    fn count_call(&self, command: Command, request: &Request, started: Instant, failed: bool) {
+        let spec = server::running_spec(command, request.args());
+        let stats = &self.config.commandstats;
+        if spec.is_implemented() {
+            stats.called(spec.name, started.elapsed(), failed);
+        }
+        if failed {
+            stats.unexpected_error();
+        }
+    }
+
+    /// Count `request`, a `command` from the leader refused before it ran,
+    /// as Redis' `rejectCommand` does, but for an unknown subcommand,
+    /// which Redis does not look up.
+    fn count_rejected(&self, command: Command, request: &Request) {
+        let unknown = check_arity(command, request.args()).is_err_and(|e| {
+            matches!(
+                e.downcast_ref::<RedisError>(),
+                Some(RedisError::UnknownSubcommand(..))
+            )
+        });
+        let spec = server::running_spec(command, request.args());
+        if !unknown && spec.is_implemented() {
+            self.config.commandstats.rejected(spec.name);
+        }
+    }
+
     /// Count `n` commands run by the link's client, for its `tot-cmds` and
     /// `INFO`'s `total_commands_processed`.
     fn count_commands(&self, n: usize) {
@@ -837,7 +895,14 @@ impl Follower {
                 // sends a `DEL` for each key that expired there.
                 let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
                 self.log(request);
-                let result = self.dispatch_write(command, request.args());
+                // Its error, if any, is the one Redis would reply to the
+                // leader, which the caller logs and counts. A write this
+                // server cannot replay is skipped, as before.
+                let result = self.replay_write(command, request.args()).map(|applied| {
+                    if !applied {
+                        eprintln!("Skipped {command}: not a write command");
+                    }
+                });
                 self.dbs.set_expiry_mode(mode);
                 result
             }

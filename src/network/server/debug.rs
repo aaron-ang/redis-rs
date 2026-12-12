@@ -399,7 +399,10 @@ impl Server {
                     if let Some(base) = base {
                         config.dbs.replace_from_rdb(&base)?;
                     }
-                    AofReplayer::new(std::rc::Rc::clone(&config.dbs)).replay(&commands)
+                    let failed =
+                        AofReplayer::new(std::rc::Rc::clone(&config.dbs)).replay(&commands)?;
+                    config.commandstats.add_unexpected_errors(failed);
+                    Ok(())
                 });
         if let Err(e) = loaded {
             eprintln!("Error loading the AOF: {e:#}");

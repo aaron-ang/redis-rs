@@ -54,12 +54,12 @@ async fn arity_errors_name_the_subcommand() {
     );
     // A Redis subcommand not implemented here is checked, then refused.
     assert_eq!(
-        c.call(&["CONFIG", "resetstat", "a"]).await,
-        arity("config|resetstat")
+        c.call(&["CONFIG", "rewrite", "a"]).await,
+        arity("config|rewrite")
     );
     assert_eq!(
-        c.call(&["CONFIG", "RESETSTAT"]).await,
-        err("ERR Unsupported CONFIG subcommand: RESETSTAT")
+        c.call(&["CONFIG", "REWRITE"]).await,
+        err("ERR Unsupported CONFIG subcommand: REWRITE")
     );
     c.finish().await;
 }

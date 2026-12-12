@@ -1114,6 +1114,11 @@ impl ReplicationHub {
         self.rdb_saves.get()
     }
 
+    /// Count saves from zero again, as `CONFIG RESETSTAT` does.
+    pub fn reset_rdb_saves(&self) {
+        self.rdb_saves.set(0);
+    }
+
     /// Count a save of the RDB file in `rdb_saves`, as Redis counts its
     /// saves to disk with its snapshots for replicas.
     pub fn count_rdb_save(&self) {

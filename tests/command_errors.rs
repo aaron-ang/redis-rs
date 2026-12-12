@@ -256,7 +256,7 @@ async fn command_takes_redis_subcommands() {
     assert!(names.contains(&bulk("command")));
     assert!(names.contains(&bulk("zadd")));
     assert!(names.contains(&bulk("config|get")));
-    assert!(!names.contains(&bulk("config|resetstat")));
+    assert!(!names.contains(&bulk("config|rewrite")));
     assert_eq!(
         names
             .iter()
@@ -271,6 +271,7 @@ async fn command_takes_redis_subcommands() {
             bulk("config"),
             bulk("config|get"),
             bulk("config|help"),
+            bulk("config|resetstat"),
             bulk("config|set")
         ])
     );
