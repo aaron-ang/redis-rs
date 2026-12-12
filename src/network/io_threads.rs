@@ -24,7 +24,6 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
 use tokio::{
-    net::TcpStream,
     runtime,
     sync::{mpsc, Notify},
     task::{AbortHandle, LocalSet},
@@ -36,6 +35,7 @@ use super::connection::{self, ClientState, Connection, OutputBufferLimit, QueryB
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{encode_into, ParseError};
+use super::socket::{StdStream, Stream};
 
 /// A batch of parsed requests and the bytes they took, or the read error
 /// that ended the connection.
@@ -81,7 +81,7 @@ struct Input {
 
 /// From the command thread to an I/O thread.
 enum ToIo {
-    Open(ConnId, std::net::TcpStream, SocketEnd, Input),
+    Open(ConnId, StdStream, SocketEnd, Input),
     Socket(ConnId, ToSocket),
     /// The command thread dropped the connection.
     Close(ConnId),
@@ -919,7 +919,7 @@ impl IoThreads {
     /// Returns an error if the socket cannot be moved or the thread is gone.
     pub fn assign(
         &self,
-        stream: TcpStream,
+        stream: impl Into<Stream>,
         limits: Arc<Live>,
         state: Arc<ClientState>,
     ) -> Result<ClientConn> {
@@ -929,7 +929,7 @@ impl IoThreads {
         if link.stopped.get() {
             bail!("I/O thread {} has stopped", i + 1);
         }
-        let stream = stream.into_std()?;
+        let stream = stream.into().into_std()?;
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let batches = Rc::new(Queue::default());
@@ -1065,13 +1065,13 @@ enum Read {
 /// drops its end.
 async fn run_socket(
     id: ConnId,
-    stream: std::net::TcpStream,
+    stream: StdStream,
     input: Input,
     inbox: &Queue<ToSocket>,
     outbox: &Outbox<ToCmd>,
     unwritten: &Unwritten,
 ) {
-    let Ok(stream) = TcpStream::from_std(stream) else {
+    let Ok(stream) = Stream::from_std(stream) else {
         return;
     };
     let mut conn = Connection::with_limits(stream, input.limits, input.state);

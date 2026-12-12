@@ -196,6 +196,16 @@ fn server(config: &Config, info: &mut Info) {
     info.field("executable", executable.display());
     info.field("config_file", "");
     info.field("io_threads_active", u8::from(config.io_threads > 1));
+    // As Redis' listeners, by their index in its connection types: TCP,
+    // bound to the loopback address here, then TLS, which this server
+    // does not have, then Unix.
+    info.field(
+        "listener0",
+        format!("name=tcp,bind=127.0.0.1,port={}", config.port),
+    );
+    if !config.unixsocket.is_empty() {
+        info.field("listener2", format!("name=unix,bind={}", config.unixsocket));
+    }
 }
 
 /// The system, as Redis' `os` field gives it from `uname`.

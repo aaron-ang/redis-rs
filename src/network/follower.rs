@@ -225,6 +225,7 @@ impl Follower {
                 .context("Reading the link's own address")?
                 .to_string(),
             fd: stream.as_raw_fd(),
+            unix: false,
         };
         let mut leader = Connection::new(stream);
         self.link.state.set(LinkState::Handshake);
