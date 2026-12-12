@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
-use crate::config::options::{lookup, Set, Setting, SETTINGS};
+use crate::config::options::{lookup, settings, Set, Setting};
 use crate::config::Config;
 use crate::data::string2ll;
 use crate::pattern::string_match;
@@ -60,7 +60,7 @@ fn config_get(config: &Config, patterns: &[Bytes]) -> Value {
             }
             continue;
         }
-        for setting in SETTINGS {
+        for setting in settings() {
             for name in setting.names {
                 if string_match(pattern, name.as_bytes(), true) {
                     add(&mut matches, name.as_bytes(), setting);

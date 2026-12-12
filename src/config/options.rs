@@ -1,12 +1,42 @@
-//! The options this server has, each named as Redis names it, with how
-//! `CONFIG GET` shows it and whether `CONFIG SET` may change it.
+//! The options this server has, each declared once in [`OPTIONS`]: its
+//! name and aliases as Redis has them, its command-line flag, how startup
+//! applies the flag's value, how `CONFIG GET` shows it, and whether and
+//! how `CONFIG SET` changes it.
+//!
+//! Adding an option means adding its entry here, plus the code that reads
+//! it and, if it is new state, the field that holds it.
 
-use std::time::Duration;
+use std::{ffi::OsString, rc::Rc, str::FromStr, sync::LazyLock, time::Duration};
 
-use crate::config::Config;
-use crate::data::idmp;
+use anyhow::Result;
+use clap::builder::{PathBufValueParser, StringValueParser, TypedValueParser};
+use clap::{value_parser, Arg, ArgMatches, Command};
 
-/// A setting `CONFIG GET` reads and `CONFIG SET` may change.
+use crate::config::{AofOptions, Config, ProtectedAction};
+use crate::data::{idmp, Databases};
+use crate::network::ReplicationHub;
+
+/// One option.
+pub(crate) struct ConfigOption {
+    /// Its name, then any aliases, as Redis names them. Its flag, if it
+    /// has one, is `--` and the name.
+    names: &'static [&'static str],
+    /// Its command-line flag, if it has one.
+    flag: Option<&'static (dyn CliFlag + Sync)>,
+    /// How `CONFIG GET` and `CONFIG SET` treat it, or `None` if they do
+    /// not know it.
+    runtime: Option<Runtime>,
+}
+
+/// How `CONFIG GET` shows an option and how `CONFIG SET` changes it.
+struct Runtime {
+    get: fn(&Config) -> String,
+    set: Set,
+}
+
+/// A setting `CONFIG GET` reads and `CONFIG SET` may change, with every
+/// name it goes by.
+#[derive(Clone, Copy)]
 pub(crate) struct Setting {
     /// Its name, then any aliases, which Redis also matches.
     pub(crate) names: &'static [&'static str],
@@ -16,6 +46,7 @@ pub(crate) struct Setting {
 
 /// How `CONFIG SET` changes a setting. Every argument is checked before
 /// any is applied, so a `CONFIG SET` that fails changes nothing.
+#[derive(Clone, Copy)]
 pub(crate) enum Set {
     /// A whole number in `min..=max`.
     Integer {
@@ -27,6 +58,50 @@ pub(crate) enum Set {
     Bool(fn(&Config, bool)),
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
+}
+
+/// A command-line flag whose value `parser` reads as a `T`, which `apply`
+/// sets in the config at startup. A flag left out keeps the config's
+/// default, unless it has a `default` of its own.
+struct Flag<T, P> {
+    /// Its help, as `--help` shows it.
+    help: Option<&'static str>,
+    /// The value it takes when left out, which `--help` shows.
+    default: Option<&'static str>,
+    parser: fn() -> P,
+    apply: fn(&mut Config, T),
+}
+
+/// A [`Flag`], whatever type its value has.
+trait CliFlag {
+    /// The flag, for the option named `name`.
+    fn arg(&self, name: &'static str) -> Arg;
+    /// Set the flag's value, if it was given or has a default, in `config`.
+    fn apply(&self, name: &str, matches: &ArgMatches, config: &mut Config);
+}
+
+impl<T, P> CliFlag for Flag<T, P>
+where
+    T: Clone + Send + Sync + 'static,
+    P: TypedValueParser<Value = T>,
+{
+    fn arg(&self, name: &'static str) -> Arg {
+        let arg = Arg::new(name)
+            .long(name)
+            .value_name(name.to_ascii_uppercase().replace('-', "_"))
+            .help(self.help)
+            .value_parser((self.parser)());
+        match self.default {
+            Some(default) => arg.default_value(default),
+            None => arg,
+        }
+    }
+
+    fn apply(&self, name: &str, matches: &ArgMatches, config: &mut Config) {
+        if let Some(value) = matches.get_one::<T>(name) {
+            (self.apply)(config, value.clone());
+        }
+    }
 }
 
 /// As Redis refuses settings fixed at startup.
@@ -41,180 +116,567 @@ fn yes_no(on: bool) -> String {
     if on { "yes" } else { "no" }.to_owned()
 }
 
-/// The settings, in order of name.
-pub(crate) static SETTINGS: &[Setting] = &[
-    Setting {
-        names: &["appenddirname"],
-        get: |config| config.appenddirname.clone(),
-        set: Set::Refused(IMMUTABLE),
+/// Change the replication hub, which only startup does, while no one else
+/// holds it.
+fn change_hub(config: &mut Config, change: impl FnOnce(ReplicationHub) -> ReplicationHub) {
+    let hub = Rc::get_mut(&mut config.replication).expect("only startup changes the hub");
+    *hub = change(std::mem::take(hub));
+}
+
+/// The options, with the flags in the order `--help` lists them.
+static OPTIONS: &[ConfigOption] = &[
+    ConfigOption {
+        names: &["port"],
+        flag: Some(&Flag {
+            help: None,
+            default: Some("6379"),
+            parser: || value_parser!(u16),
+            apply: |config, port| config.port = port,
+        }),
+        runtime: None,
     },
-    Setting {
-        names: &["appendfilename"],
-        get: |config| config.appendfilename.clone(),
-        set: Set::Refused(IMMUTABLE),
+    ConfigOption {
+        names: &["replicaof"],
+        flag: Some(&Flag {
+            help: None,
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, leader| config.replicaof = Some(leader),
+        }),
+        runtime: None,
     },
-    Setting {
-        names: &["appendfsync"],
-        get: |config| config.appendfsync.clone(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["appendonly"],
-        get: |config| yes_no(config.appendonly),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["auto-aof-rewrite-min-size"],
-        get: |config| config.auto_aof_rewrite_min_size.to_string(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["auto-aof-rewrite-percentage"],
-        get: |config| config.auto_aof_rewrite_percentage.to_string(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["client-query-buffer-limit"],
-        get: |config| config.input_limits.query_buffer.to_string(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["databases"],
-        get: |config| config.dbs.len().to_string(),
-        set: Set::Refused(IMMUTABLE),
-    },
-    Setting {
-        names: &["dbfilename"],
-        get: |config| config.dbfilename.clone(),
-        set: Set::Refused(PROTECTED),
-    },
-    Setting {
+    ConfigOption {
         names: &["dir"],
-        get: |config| config.dir.to_string_lossy().into_owned(),
-        set: Set::Refused(PROTECTED),
+        flag: Some(&Flag {
+            help: None,
+            default: None,
+            parser: PathBufValueParser::new,
+            apply: |config, dir| config.dir = dir,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.dir.to_string_lossy().into_owned(),
+            set: Set::Refused(PROTECTED),
+        }),
     },
-    Setting {
-        names: &["enable-debug-command"],
-        get: |config| config.enable_debug_command.name().to_owned(),
-        set: Set::Refused(IMMUTABLE),
+    ConfigOption {
+        names: &["dbfilename"],
+        flag: Some(&Flag {
+            help: Some(
+                "The RDB file's name in `dir`: a file name, not a path, as Redis' \
+                `dbfilename`",
+            ),
+            default: None,
+            parser: || parse_dbfilename,
+            apply: |config, name| config.dbfilename = name,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.dbfilename.clone(),
+            set: Set::Refused(PROTECTED),
+        }),
     },
-    Setting {
-        names: &["enable-module-command"],
-        get: |config| config.enable_module_command.name().to_owned(),
-        set: Set::Refused(IMMUTABLE),
+    ConfigOption {
+        names: &["appendonly"],
+        flag: Some(&Flag {
+            help: None,
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.appendonly = on,
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.appendonly),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
-    Setting {
-        names: &["latency-monitor-threshold"],
-        get: |config| config.latency.threshold().to_string(),
-        set: Set::Integer {
-            min: 0,
-            max: i64::MAX,
-            apply: |config, ms| config.latency.set_threshold(ms),
-        },
+    ConfigOption {
+        names: &["appenddirname"],
+        flag: Some(&Flag {
+            help: None,
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, name| config.appenddirname = name,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.appenddirname.clone(),
+            set: Set::Refused(IMMUTABLE),
+        }),
     },
-    Setting {
-        names: &["latency-tracking"],
-        get: |config| yes_no(config.latency.tracking()),
-        set: Set::Bool(|config, on| config.latency.set_tracking(on)),
+    ConfigOption {
+        names: &["appendfilename"],
+        flag: Some(&Flag {
+            help: None,
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, name| config.appendfilename = name,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.appendfilename.clone(),
+            set: Set::Refused(IMMUTABLE),
+        }),
     },
-    Setting {
-        names: &["off-cpu-tracking"],
-        get: |config| yes_no(config.slowlog.off_cpu_tracking()),
-        set: Set::Bool(|config, on| config.slowlog.set_off_cpu_tracking(on)),
+    ConfigOption {
+        names: &["appendfsync"],
+        flag: Some(&Flag {
+            help: None,
+            default: None,
+            parser: StringValueParser::new,
+            apply: |config, policy| config.appendfsync = policy,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.appendfsync.clone(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
-    Setting {
+    ConfigOption {
+        names: &["auto-aof-rewrite-percentage"],
+        flag: Some(&Flag {
+            help: Some(
+                "How much the AOF must grow since the last rewrite, in percent, \
+                for another to start, or 0 never to: from 0 to `INT_MAX`, as Redis allows",
+            ),
+            default: None,
+            parser: || value_parser!(u32).range(0..=i64::from(i32::MAX)),
+            apply: |config, percentage| config.auto_aof_rewrite_percentage = percentage,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.auto_aof_rewrite_percentage.to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["auto-aof-rewrite-min-size"],
+        flag: Some(&Flag {
+            help: Some("The size the AOF must pass for that, such as `64mb`"),
+            default: None,
+            parser: || parse_memory_or_zero,
+            apply: |config, size| config.auto_aof_rewrite_min_size = size as u64,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.auto_aof_rewrite_min_size.to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["databases"],
+        flag: Some(&Flag {
+            help: Some("Number of databases, as Redis' `databases`: from 1 to 2147483647"),
+            default: Some("16"),
+            parser: || parse_databases,
+            apply: |config, count| config.dbs = Rc::new(Databases::new(count)),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.dbs.len().to_string(),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
         names: &["proto-max-bulk-len"],
-        get: |config| config.input_limits.max_bulk_len.to_string(),
-        set: Set::Refused(NOT_SETTABLE),
+        flag: Some(&Flag {
+            help: Some("Longest argument a request may have, such as `512mb`"),
+            default: None,
+            parser: || parse_limit,
+            apply: |config, len| config.input_limits.max_bulk_len = len,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.input_limits.max_bulk_len.to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
-    Setting {
-        names: &["repl-backlog-size"],
-        get: |config| config.replication.backlog_size().to_string(),
-        set: Set::Refused(NOT_SETTABLE),
+    ConfigOption {
+        names: &["client-query-buffer-limit"],
+        flag: Some(&Flag {
+            help: Some(
+                "Most bytes a client may have buffered unparsed or queued in MULTI \
+                before it is disconnected, such as `1gb`",
+            ),
+            default: None,
+            parser: || parse_limit,
+            apply: |config, limit| config.input_limits.query_buffer = limit,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.input_limits.query_buffer.to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
-    Setting {
-        names: &["repl-backlog-ttl"],
-        get: |config| config.replication.backlog_ttl().as_secs().to_string(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
+    ConfigOption {
         names: &["repl-ping-replica-period", "repl-ping-slave-period"],
-        get: |config| config.replication.ping_period().as_secs().to_string(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["repl-timeout"],
-        get: |config| config.replication.timeout().as_secs().to_string(),
-        set: Set::Refused(NOT_SETTABLE),
-    },
-    Setting {
-        names: &["shutdown-timeout"],
-        get: |config| config.shutdown.timeout().as_secs().to_string(),
-        set: Set::Integer {
-            min: 0,
-            max: i32::MAX as i64,
+        flag: Some(&Flag {
+            help: Some(
+                "Seconds a leader's stream to its replicas may carry nothing before \
+                it pings them, as Redis' `repl-ping-replica-period`: from 1 to `INT_MAX`, \
+                as Redis allows",
+            ),
+            default: None,
+            parser: || value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)),
             apply: |config, secs| {
-                let secs = u64::try_from(secs).unwrap_or_default();
-                config.shutdown.set_timeout(Duration::from_secs(secs));
+                change_hub(config, |hub| {
+                    hub.with_ping_period(Duration::from_secs(secs))
+                });
             },
-        },
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.replication.ping_period().as_secs().to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
-    Setting {
+    ConfigOption {
+        names: &["repl-timeout"],
+        flag: Some(&Flag {
+            help: Some(
+                "Seconds a replica may go without taking what its leader sends, or a \
+                leader without being heard from by its replica, before the link is \
+                dropped, as Redis' `repl-timeout`: from 1 to `INT_MAX`, as Redis allows",
+            ),
+            default: None,
+            parser: || value_parser!(u64).range(1..=u64::from(u32::MAX >> 1)),
+            apply: |config, secs| {
+                change_hub(config, |hub| hub.with_timeout(Duration::from_secs(secs)));
+            },
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.replication.timeout().as_secs().to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["repl-backlog-size"],
+        flag: Some(&Flag {
+            help: Some(
+                "Most of the replication stream kept for replicas to continue from, \
+                such as `1mb`. Less than 16 KiB counts as 16 KiB, as in Redis",
+            ),
+            default: None,
+            parser: || parse_memory,
+            apply: |config, size| {
+                change_hub(config, |hub| {
+                    let ttl = hub.backlog_ttl();
+                    hub.with_backlog(size, ttl)
+                });
+            },
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.replication.backlog_size().to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["repl-backlog-ttl"],
+        flag: Some(&Flag {
+            help: Some("Seconds a leader with no replicas keeps its backlog, or 0 for ever"),
+            default: None,
+            parser: || value_parser!(u64),
+            apply: |config, secs| {
+                change_hub(config, |hub| {
+                    let size = hub.backlog_size();
+                    hub.with_backlog(size, Duration::from_secs(secs))
+                });
+            },
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.replication.backlog_ttl().as_secs().to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["shutdown-timeout"],
+        flag: Some(&Flag {
+            help: Some(
+                "Seconds a `SHUTDOWN` waits for lagging replicas, as Redis' \
+                `shutdown-timeout`, or 0 not to wait",
+            ),
+            default: None,
+            parser: || value_parser!(u64).range(0..=u64::from(u32::MAX >> 1)),
+            apply: |config, secs| config.shutdown.set_timeout(Duration::from_secs(secs)),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.shutdown.timeout().as_secs().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, secs| {
+                    let secs = u64::try_from(secs).unwrap_or_default();
+                    config.shutdown.set_timeout(Duration::from_secs(secs));
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["enable-debug-command"],
+        flag: Some(&Flag {
+            help: Some(
+                "Who may run `DEBUG`: `no` (the default), `yes`, or `local` for \
+                clients on the loopback address, as Redis' `enable-debug-command`",
+            ),
+            default: Some("no"),
+            parser: || ProtectedAction::from_str,
+            apply: |config, who| config.enable_debug_command = who,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.enable_debug_command.name().to_owned(),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["enable-module-command"],
+        flag: Some(&Flag {
+            help: Some(
+                "Who may run `MODULE LOAD`, `LOADEX` and `UNLOAD`, as Redis' \
+                `enable-module-command`",
+            ),
+            default: Some("no"),
+            parser: || ProtectedAction::from_str,
+            apply: |config, who| config.enable_module_command = who,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.enable_module_command.name().to_owned(),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["io-threads"],
+        flag: Some(&Flag {
+            help: Some("Threads for socket I/O, counting the one that runs commands, as in Redis"),
+            default: Some("1"),
+            parser: || value_parser!(u16).range(1..=128),
+            apply: |config, threads| config.io_threads = usize::from(threads),
+        }),
+        runtime: None,
+    },
+    ConfigOption {
+        names: &["latency-monitor-threshold"],
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| config.latency.threshold().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i64::MAX,
+                apply: |config, ms| config.latency.set_threshold(ms),
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["latency-tracking"],
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.latency.tracking()),
+            set: Set::Bool(|config, on| config.latency.set_tracking(on)),
+        }),
+    },
+    ConfigOption {
+        names: &["off-cpu-tracking"],
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.slowlog.off_cpu_tracking()),
+            set: Set::Bool(|config, on| config.slowlog.set_off_cpu_tracking(on)),
+        }),
+    },
+    ConfigOption {
         names: &["slowlog-entry-max-argc"],
-        get: |config| config.slowlog.max_argc().to_string(),
-        set: Set::Integer {
-            min: 2,
-            max: i32::MAX as i64,
-            apply: |config, argc| config.slowlog.set_max_argc(argc),
-        },
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| config.slowlog.max_argc().to_string(),
+            set: Set::Integer {
+                min: 2,
+                max: i32::MAX as i64,
+                apply: |config, argc| config.slowlog.set_max_argc(argc),
+            },
+        }),
     },
-    Setting {
+    ConfigOption {
         names: &["slowlog-entry-max-string-len"],
-        get: |config| config.slowlog.max_string_len().to_string(),
-        set: Set::Integer {
-            min: 1,
-            max: i64::MAX,
-            apply: |config, len| config.slowlog.set_max_string_len(len),
-        },
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| config.slowlog.max_string_len().to_string(),
+            set: Set::Integer {
+                min: 1,
+                max: i64::MAX,
+                apply: |config, len| config.slowlog.set_max_string_len(len),
+            },
+        }),
     },
-    Setting {
+    ConfigOption {
         names: &["slowlog-log-slower-than"],
-        get: |config| config.slowlog.log_slower_than().to_string(),
-        set: Set::Integer {
-            min: -1,
-            max: i64::MAX,
-            apply: |config, us| config.slowlog.set_log_slower_than(us),
-        },
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| config.slowlog.log_slower_than().to_string(),
+            set: Set::Integer {
+                min: -1,
+                max: i64::MAX,
+                apply: |config, us| config.slowlog.set_log_slower_than(us),
+            },
+        }),
     },
-    Setting {
+    ConfigOption {
         names: &["slowlog-max-len"],
-        get: |config| config.slowlog.max_len().to_string(),
-        set: Set::Integer {
-            min: 0,
-            max: i64::MAX,
-            apply: |config, len| config.slowlog.set_max_len(len),
-        },
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| config.slowlog.max_len().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i64::MAX,
+                apply: |config, len| config.slowlog.set_max_len(len),
+            },
+        }),
     },
-    Setting {
+    ConfigOption {
         names: &["stream-idmp-duration"],
-        get: |_| idmp::DEFAULT_DURATION.to_string(),
-        set: Set::Refused(NOT_SETTABLE),
+        flag: None,
+        runtime: Some(Runtime {
+            get: |_| idmp::DEFAULT_DURATION.to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
-    Setting {
+    ConfigOption {
         names: &["stream-idmp-maxsize"],
-        get: |_| idmp::DEFAULT_MAX_SIZE.to_string(),
-        set: Set::Refused(NOT_SETTABLE),
+        flag: None,
+        runtime: Some(Runtime {
+            get: |_| idmp::DEFAULT_MAX_SIZE.to_string(),
+            set: Set::Refused(NOT_SETTABLE),
+        }),
     },
 ];
 
+/// The settings `CONFIG GET` and `CONFIG SET` know, in order of name.
+pub(crate) fn settings() -> &'static [Setting] {
+    static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+        let mut settings: Vec<Setting> = OPTIONS
+            .iter()
+            .filter_map(|option| {
+                option.runtime.as_ref().map(|runtime| Setting {
+                    names: option.names,
+                    get: runtime.get,
+                    set: runtime.set,
+                })
+            })
+            .collect();
+        settings.sort_unstable_by_key(|setting| setting.names[0]);
+        settings
+    });
+    &SETTINGS
+}
+
 /// The setting named `name`, or one of its aliases, without regard to case.
 pub(crate) fn lookup(name: &[u8]) -> Option<&'static Setting> {
-    SETTINGS.iter().find(|setting| {
+    settings().iter().find(|setting| {
         setting
             .names
             .iter()
             .any(|known| known.as_bytes().eq_ignore_ascii_case(name))
     })
+}
+
+/// The command line, with a flag for each option that has one.
+fn command() -> Command {
+    OPTIONS
+        .iter()
+        .filter_map(|option| option.flag.map(|flag| flag.arg(option.names[0])))
+        .fold(
+            Command::new(env!("CARGO_PKG_NAME")).version(env!("CARGO_PKG_VERSION")),
+            Command::arg,
+        )
+}
+
+impl Config {
+    /// The config the command line `args` asks for, its first item the
+    /// program's name: each flag given, or with a default, applied in
+    /// turn, then the RDB file loaded unless the AOF is on, which alone
+    /// holds the dataset then and is loaded later. On a bad flag, or
+    /// `--help` or `--version`, print as clap does and exit.
+    ///
+    /// # Errors
+    /// Returns an error if the RDB file cannot be read or parsed.
+    pub fn from_args(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> Result<Self> {
+        let matches = command().get_matches_from(args);
+        let config = Self::from_matches(&matches);
+        if !config.appendonly {
+            let path = config.dir.join(&config.dbfilename);
+            config.dbs.load_file(&path, config.replicaof.is_none())?;
+        }
+        Ok(config)
+    }
+
+    /// The config `matches` asks for, without loading a dataset.
+    fn from_matches(matches: &ArgMatches) -> Self {
+        // Every field the flags set starts at its default, the port and
+        // databases at their flags'.
+        let dbs = Rc::new(Databases::new(1));
+        let mut config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        for option in OPTIONS {
+            if let Some(flag) = option.flag {
+                flag.apply(option.names[0], matches, &mut config);
+            }
+        }
+        config
+    }
+}
+
+/// `yes` or `no`, in any case, as Redis reads a boolean option.
+fn parse_yes_no(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        other => Err(format!("expected 'yes' or 'no', got '{other}'")),
+    }
+}
+
+/// Take a `dbfilename` only as a file name, as Redis' `isValidDBfilename`:
+/// a save renames over it, so a path could name any file, an AOF's
+/// among them.
+fn parse_dbfilename(s: &str) -> Result<String, String> {
+    if s.contains(['/', '\\']) {
+        return Err("dbfilename can't be a path, just a filename".into());
+    }
+    Ok(s.to_owned())
+}
+
+/// Parse a database count, from 1 up to `i32::MAX` as Redis accepts.
+fn parse_databases(s: &str) -> Result<usize, String> {
+    s.parse::<i32>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| format!("argument must be between 1 and 2147483647 inclusive: '{s}'"))
+}
+
+/// Parse an input limit, an amount of memory of at least 1 MiB, as Redis
+/// requires.
+fn parse_limit(s: &str) -> Result<usize, String> {
+    const MIN: usize = 1024 * 1024;
+    let bytes = parse_memory(s)?;
+    if bytes < MIN {
+        return Err(format!("must be at least {MIN} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// Parse a positive amount of memory as Redis does, such as `1048576`,
+/// `64kb` or `1gb` (`k`, `m` and `g` are powers of 1000).
+fn parse_memory(s: &str) -> Result<usize, String> {
+    parse_memory_or_zero(s)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("invalid memory amount '{s}'"))
+}
+
+/// Parse an amount of memory as [`parse_memory`] does, or 0.
+fn parse_memory_or_zero(s: &str) -> Result<usize, String> {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = s.split_at(digits);
+    let unit: usize = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" => 1000,
+        "kb" => 1024,
+        "m" => 1000 * 1000,
+        "mb" => 1024 * 1024,
+        "g" => 1000 * 1000 * 1000,
+        "gb" => 1024 * 1024 * 1024,
+        _ => return Err(format!("invalid memory amount '{s}'")),
+    };
+    let bytes = number
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("invalid memory amount '{s}'"))?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -223,7 +685,7 @@ mod tests {
 
     #[test]
     fn settings_are_in_order_of_name() {
-        for pair in SETTINGS.windows(2) {
+        for pair in settings().windows(2) {
             assert!(pair[0].names[0] < pair[1].names[0], "{}", pair[1].names[0]);
         }
     }
@@ -234,5 +696,43 @@ mod tests {
         assert_eq!(ping.names[0], "repl-ping-replica-period");
         assert!(lookup(b"slowlog-max-len").is_some());
         assert!(lookup(b"nosuch").is_none());
+    }
+
+    #[test]
+    fn a_database_count_is_between_one_and_i32_max() {
+        assert_eq!(parse_databases("1"), Ok(1));
+        assert_eq!(parse_databases("16"), Ok(16));
+        assert_eq!(parse_databases("2147483647"), Ok(2_147_483_647));
+        assert!(parse_databases("0").is_err());
+        assert!(parse_databases("-1").is_err());
+        assert!(parse_databases("2147483648").is_err());
+        assert!(parse_databases("x").is_err());
+    }
+
+    #[test]
+    fn parses_memory_amounts_as_redis_does() {
+        assert_eq!(parse_limit("1048576"), Ok(1024 * 1024));
+        assert_eq!(parse_limit("1mb"), Ok(1024 * 1024));
+        assert_eq!(parse_limit("2M"), Ok(2_000_000));
+        assert_eq!(parse_limit("1GB"), Ok(1024 * 1024 * 1024));
+        assert_eq!(parse_limit("1024kb"), Ok(1024 * 1024));
+        assert!(parse_limit("1048575").is_err());
+        assert!(parse_limit("1k").is_err());
+        assert!(parse_limit("-1mb").is_err());
+        assert!(parse_limit("mb").is_err());
+        assert!(parse_limit("1tb").is_err());
+        assert!(parse_limit("99999999999999999999gb").is_err());
+    }
+
+    #[test]
+    fn a_backlog_size_may_be_small_but_not_zero() {
+        assert_eq!(parse_memory("16kb"), Ok(16 * 1024));
+        assert_eq!(parse_memory("1"), Ok(1));
+        assert!(parse_memory("0").is_err());
+        assert!(parse_memory("0mb").is_err());
+        // `auto-aof-rewrite-min-size` may be 0.
+        assert_eq!(parse_memory_or_zero("0"), Ok(0));
+        assert_eq!(parse_memory_or_zero("64mb"), Ok(64 * 1024 * 1024));
+        assert!(parse_memory_or_zero("-1").is_err());
     }
 }
