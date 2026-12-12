@@ -714,7 +714,9 @@ const MAX_RELATIVE_SECONDS: i64 = 2000;
 const SECONDS: &[&str] = &["1000", "2000", "0", "-5", "x", "+1000", "01000"];
 const MILLIS: &[&str] = &["1000000", "2000000", "0", "-5"];
 /// Absolute expiries, in the past or far in the future.
-const UNIX_SECONDS: &[&str] = &["1", "4000000000"];
+/// A time far in the future, in seconds.
+const FUTURE_SECONDS: &str = "4000000000";
+const UNIX_SECONDS: &[&str] = &["1", FUTURE_SECONDS];
 const UNIX_MILLIS: &[&str] = &["1", "4000000000000"];
 const DBS: &[&str] = &["0", "1", "2"];
 
@@ -941,7 +943,10 @@ fn msetex_command(rng: &mut Rng, k: String) -> Vec<String> {
     }
     match rng.below(4) {
         0 => c.extend(args(&["PX", rng.pick(MILLIS)])),
-        1 => c.extend(args(&["EXAT", rng.pick(UNIX_SECONDS)])),
+        // Only a future time: unlike SET, MSETEX stores keys whose time
+        // has passed, on both servers, and Redis' active expiry then
+        // removes them at a moment of its own, which DBSIZE would show.
+        1 => c.extend(args(&["EXAT", FUTURE_SECONDS])),
         2 => c.push("KEEPTTL".into()),
         _ => {}
     }
