@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{array, bulk, encode, int, ok, proxy, simple, Client, Value};
 use redis_rs::{AofSink, AofWriter, AppendFsync, ReplicationHub};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
@@ -16,15 +16,21 @@ const RDB: &[u8] = include_bytes!(concat!(
     "/tests/fixtures/redis-8.12-all-types.rdb"
 ));
 
+/// How many times the `wait_for_*` helpers poll, `POLL_INTERVAL` apart,
+/// before they give up: long enough to ride out the stalls of a heavily
+/// loaded machine, since they return as soon as the state is reached.
+const POLLS: usize = 500;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Poll the replica until `key` has a value, so tests do not race the
 /// replication stream.
 async fn wait_for_key(replica: &mut Client, key: &str) -> Value {
-    for _ in 0..100 {
+    for _ in 0..POLLS {
         let reply = replica.call(&["GET", key]).await;
         if reply != Value::Null {
             return reply;
         }
-        sleep(Duration::from_millis(20)).await;
+        sleep(POLL_INTERVAL).await;
     }
     panic!("{key} never reached the replica");
 }
@@ -1074,6 +1080,12 @@ async fn del_removes_keys_and_reaches_the_replica() {
 
 const SHORT_REPL_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// A replication timeout for tests whose link must last, through a sync or
+/// while it is kept alive. Under heavy load, a test's thread or a server's
+/// can be held up for more than a second, so the timeout, less the time
+/// between the signs of life that keep the link, must be longer than that.
+const LOADED_REPL_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[tokio::test]
 async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
     let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
@@ -1087,7 +1099,10 @@ async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
 
     let mut replica = Client::connect(leader_port).await;
     replica.send(&["PSYNC", "?", "-1"]).await;
-    sleep(SHORT_REPL_TIMEOUT * 4).await;
+    // Registered before it is sent; dropped once the snapshot stalls for
+    // the timeout. Nothing more is read until then.
+    replica.read_until(b"FULLRESYNC").await;
+    wait_for_replicas(&mut leader, 0).await;
     // Only what was already on its way arrives before the close.
     assert!(replica.read_to_close().await.0.len() < keys * value.len());
 }
@@ -1123,7 +1138,10 @@ async fn clients_are_served_while_a_snapshot_encodes() {
         matches!(&early, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "the snapshot was encoded before the PING was served ({ping:?}): {early:?}"
     );
-    replica.read_until(b"$").await;
+    // Encoding so many elements may take a while on a loaded machine.
+    replica
+        .read_until_within(b"$", Duration::from_secs(30))
+        .await;
 }
 
 #[tokio::test]
@@ -1175,13 +1193,15 @@ async fn wait_counts_an_ack_sent_while_a_write_to_the_replica_waits() {
 /// loads a snapshot is alive, like one that acknowledges.
 #[tokio::test]
 async fn a_replica_that_sends_only_newlines_is_kept() {
-    let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
+    let leader_port = common::start_server_with_repl_timeout(LOADED_REPL_TIMEOUT);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
     let start = Instant::now();
-    while start.elapsed() < SHORT_REPL_TIMEOUT * 4 {
+    while start.elapsed() < LOADED_REPL_TIMEOUT * 2 {
+        sleep(Duration::from_millis(100)).await;
+        // Last just before the write, so the write has a whole timeout to
+        // reach the replica.
         replica.raw_write(b"\n").await;
-        sleep(SHORT_REPL_TIMEOUT / 4).await;
     }
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     replica.read_until(&encode(&["SET", "k", "v"])).await;
@@ -1292,11 +1312,11 @@ async fn link_status(replica: &mut Client) -> String {
 
 /// Poll the replica until it reports `status` in `INFO`.
 async fn wait_for_link_status(replica: &mut Client, status: &str) {
-    for _ in 0..250 {
+    for _ in 0..POLLS {
         if link_status(replica).await == status {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        sleep(POLL_INTERVAL).await;
     }
     panic!("the replica never reported {status}");
 }
@@ -1625,11 +1645,11 @@ async fn a_replica_beyond_the_leaders_backlog_resyncs_in_full() {
 
 /// Poll the leader until `INFO` reports `count` connected replicas.
 async fn wait_for_replicas(leader: &mut Client, count: usize) {
-    for _ in 0..250 {
+    for _ in 0..POLLS {
         if info_field(leader, "connected_slaves").await == count.to_string() {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        sleep(POLL_INTERVAL).await;
     }
     panic!("the leader never had {count} replicas");
 }
@@ -1692,11 +1712,11 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
 
 /// Poll `server` until `field` in its `INFO` is `value`.
 async fn wait_for_info(server: &mut Client, field: &str, value: &str) {
-    for _ in 0..250 {
+    for _ in 0..POLLS {
         if info_field(server, field).await == value {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        sleep(POLL_INTERVAL).await;
     }
     let last = info_field(server, field).await;
     panic!("{field} never became {value}, it is {last}");
@@ -2053,7 +2073,7 @@ async fn a_replica_drops_a_leader_that_goes_silent() {
 /// offset moves on with the leader's.
 #[tokio::test]
 async fn an_idle_link_is_kept_by_the_leaders_pings() {
-    let repl_timeout = Duration::from_millis(500);
+    let repl_timeout = LOADED_REPL_TIMEOUT;
     let leader_port = start_pinging_leader();
     let replica_port = common::start_replica_with_repl_timeout(leader_port, repl_timeout);
     let mut leader = Client::connect(leader_port).await;
@@ -2064,14 +2084,14 @@ async fn an_idle_link_is_kept_by_the_leaders_pings() {
 
     // A reconnect would leave the link down for a second, which this sees.
     let idle = Instant::now();
-    while idle.elapsed() < repl_timeout * 4 {
+    while idle.elapsed() < repl_timeout * 2 {
         assert_eq!(link_status(&mut replica).await, "master_link_status:up");
         sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(
-        info_field(&mut replica, "master_last_io_seconds_ago").await,
-        "0"
-    );
+    // Whole seconds, so after a stall the pings not yet read may leave it
+    // at 1, though still within the timeout.
+    let ago = info_number(&mut replica, "master_last_io_seconds_ago").await;
+    assert!(ago < repl_timeout.as_secs().try_into().unwrap(), "{ago}");
     assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
     let offset = info_number(&mut replica, "master_repl_offset").await;
     assert!(offset > synced, "{synced} {offset}");
@@ -2119,18 +2139,27 @@ async fn a_chained_replica_relays_the_leaders_pings() {
 /// link even while an acknowledgement waits on a full socket.
 #[tokio::test]
 async fn a_replica_drops_a_leader_that_stops_reading() {
-    let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // A small receive buffer, so the acknowledgements fill it, and the
+    // replica's send buffer, after a small part of the burst below. With
+    // the kernel's own sizing, it could take most of the burst, which the
+    // replica would then have to read and acknowledge before it stalls.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let leader = socket.listen(16).unwrap();
     let leader_port = leader.local_addr().unwrap().port();
-    let replica_port = common::start_replica_with_repl_timeout(leader_port, SHORT_REPL_TIMEOUT);
+    let replica_port = common::start_replica_with_repl_timeout(leader_port, LOADED_REPL_TIMEOUT);
     let mut conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
     // Far more acknowledgements than the socket buffers hold, none read.
     let burst = encode(&["REPLCONF", "GETACK", "*"]).repeat(1_000_000);
+    // Held open, so the replica drops the link because the leader is
+    // silent, not because it closed.
     let stalled = tokio::spawn(async move {
-        let _ = timeout(Duration::from_secs(10), conn.raw_write(&burst)).await;
-        sleep(Duration::from_secs(10)).await;
+        let _ = conn.try_raw_write(&burst).await;
+        std::future::pending::<()>().await;
     });
 
-    let (retried, _) = timeout(Duration::from_secs(8), leader.accept())
+    let (retried, _) = timeout(Duration::from_secs(20), leader.accept())
         .await
         .expect("the replica drops the leader and connects again")
         .unwrap();
