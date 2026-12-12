@@ -8,7 +8,7 @@ use resp::Value;
 use crate::config::options::{lookup, settings, Set, Setting};
 use crate::config::{parse_save_rules, Config, SaveRule};
 use crate::data::{string2ll, Classes, INVALID_CLASSES};
-use crate::network::{parse_output_limits, ClientClass, OutputLimit};
+use crate::network::{parse_output_limits, ClientClass, OutputLimit, ShutdownFlags};
 use crate::pattern::string_match;
 use crate::types::quotable;
 
@@ -24,6 +24,7 @@ enum Checked {
     OutputLimits(Vec<(ClientClass, OutputLimit)>),
     SaveRules(Vec<SaveRule>, fn(&Config, Vec<SaveRule>)),
     Classes(Classes, fn(&Config, Classes)),
+    ShutdownFlags(ShutdownFlags, fn(&Config, ShutdownFlags)),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -141,6 +142,7 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
             Checked::SaveRules(rules, apply) => apply(config, rules),
             Checked::Toggle(..) => {}
             Checked::Classes(classes, apply) => apply(config, classes),
+            Checked::ShutdownFlags(flags, apply) => apply(config, flags),
         }
     }
     Ok(Value::String("OK".to_owned()))
@@ -224,6 +226,11 @@ fn check(
         }
         Set::Classes(apply) => Checked::Classes(
             Classes::parse(value).ok_or_else(|| fail(INVALID_CLASSES.to_owned()))?,
+            apply,
+        ),
+        Set::ShutdownFlags(apply) => Checked::ShutdownFlags(
+            ShutdownFlags::parse(&split_at_spaces(value))
+                .map_err(|reason| fail(reason.to_owned()))?,
             apply,
         ),
         Set::Refused(_) => unreachable!("refused above"),
@@ -407,6 +414,7 @@ mod tests {
                 ],
                 Set::SaveRules(_) => vec![String::new(), "3600 1 300 100 60 10000".to_owned()],
                 Set::Classes(_) => vec!["KEA".to_owned(), String::new()],
+                Set::ShutdownFlags(_) => vec!["save now force".to_owned(), "default".to_owned()],
                 Set::Refused(reason) => {
                     let before = shown(&config, name);
                     // A value it does not have, so a wrongly applied one shows.
@@ -479,5 +487,54 @@ mod tests {
         // Redis copies the digits into 128 bytes, ending in a NUL.
         assert_eq!(memtoull("0".repeat(127).as_bytes()), Some(0));
         assert_eq!(memtoull("0".repeat(128).as_bytes()), None);
+    }
+
+    /// The flags a signal shuts down with, as Redis 8.12 reads and shows
+    /// them, checked against it.
+    #[test]
+    fn shutdown_flags_read_and_show_as_redis_does() {
+        const NOT_ONE: &str =
+            "argument(s) must be one of the following: default, save, nosave, now, force";
+        const BOTH: &str = "shutdown options SAVE and NOSAVE can't be used simultaneously";
+        let dbs = Rc::new(Databases::new(1));
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        let name = "shutdown-on-sigint";
+        assert_eq!(shown(&config, name), pair(name, "default"));
+        for (value, expected) in [
+            ("save", "save"),
+            ("SAVE NOW", "save now"),
+            ("force now save", "save now force"),
+            ("default", "default"),
+            ("default nosave", "nosave"),
+            ("now now", "now"),
+            ("nosave force", "nosave force"),
+            ("Default", "default"),
+            ("default default", "default"),
+            ("now force", "now force"),
+        ] {
+            assert_eq!(
+                call(&config, &["SET", name, value]).unwrap(),
+                Value::String("OK".to_owned()),
+                "{value:?}"
+            );
+            assert_eq!(shown(&config, name), pair(name, expected), "{value:?}");
+        }
+        for (value, reason) in [
+            ("", NOT_ONE),
+            ("save nosave", BOTH),
+            ("save  now", NOT_ONE),
+            ("bogus", NOT_ONE),
+            ("save,now", NOT_ONE),
+            (" save", NOT_ONE),
+            ("save ", NOT_ONE),
+        ] {
+            let error = call(&config, &["SET", name, value]).unwrap_err();
+            assert_eq!(error.to_string(), set_failed(name, reason).to_string());
+            assert_eq!(shown(&config, name), pair(name, "now force"), "{value:?}");
+        }
+        assert_eq!(
+            shown(&config, "shutdown-on-sigterm"),
+            pair("shutdown-on-sigterm", "default")
+        );
     }
 }

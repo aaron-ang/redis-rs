@@ -378,13 +378,93 @@ impl Persistence {
 }
 
 /// The options of a `SHUTDOWN`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ShutdownFlags {
     pub nosave: bool,
     pub save: bool,
     pub now: bool,
     pub force: bool,
+}
+
+/// The names `shutdown-on-sigterm` and `shutdown-on-sigint` take, each
+/// with its bit, in the order of Redis' `shutdown_on_sig_enum`.
+const SHUTDOWN_FLAG_NAMES: [(&str, u8); 5] = [
+    ("default", 0),
+    ("save", 1),
+    ("nosave", 2),
+    ("now", 4),
+    ("force", 8),
+];
+
+/// Why Redis refuses a word that names no shutdown flag.
+const NOT_A_SHUTDOWN_FLAG: &str =
+    "argument(s) must be one of the following: default, save, nosave, now, force";
+
+impl ShutdownFlags {
+    /// As Redis' `SHUTDOWN_SAVE` and the others make a value.
+    #[must_use]
+    pub fn bits(self) -> u8 {
+        u8::from(self.save)
+            | u8::from(self.nosave) << 1
+            | u8::from(self.now) << 2
+            | u8::from(self.force) << 3
+    }
+
+    /// The flags of a value [`bits`](Self::bits) made.
+    #[must_use]
+    pub fn from_bits(bits: u8) -> Self {
+        Self {
+            save: bits & 1 != 0,
+            nosave: bits & 2 != 0,
+            now: bits & 4 != 0,
+            force: bits & 8 != 0,
+        }
+    }
+
+    /// The flags `words` name, in any case and order, as Redis'
+    /// `configEnumGetValue` reads a multi-argument enum, where `default`
+    /// names none; or Redis' reason they are refused: no words, one that
+    /// names no flag, or both `save` and `nosave`, which Redis'
+    /// `isValidShutdownOnSigFlags` refuses.
+    ///
+    /// # Errors
+    ///
+    /// The reason, as Redis words it.
+    pub fn parse(words: &[&[u8]]) -> Result<Self, &'static str> {
+        if words.is_empty() {
+            return Err(NOT_A_SHUTDOWN_FLAG);
+        }
+        let mut bits = 0;
+        for word in words {
+            let (_, bit) = SHUTDOWN_FLAG_NAMES
+                .iter()
+                .find(|(name, _)| word.eq_ignore_ascii_case(name.as_bytes()))
+                .ok_or(NOT_A_SHUTDOWN_FLAG)?;
+            bits |= bit;
+        }
+        let flags = Self::from_bits(bits);
+        if flags.save && flags.nosave {
+            return Err("shutdown options SAVE and NOSAVE can't be used simultaneously");
+        }
+        Ok(flags)
+    }
+
+    /// The flags as Redis' `configEnumGetName` names them: `default` for
+    /// none, else each set one, in the order of its table.
+    #[must_use]
+    pub fn names(self) -> String {
+        let bits = self.bits();
+        if bits == 0 {
+            return "default".to_owned();
+        }
+        SHUTDOWN_FLAG_NAMES
+            .iter()
+            .filter(|&&(_, bit)| bit != 0 && bits & bit == bit)
+            .map(|&(name, _)| name)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// As Redis' `shutdown-timeout` default.
@@ -570,9 +650,10 @@ impl Shutdown {
     }
 }
 
-/// Shut down on `SIGTERM` or `SIGINT` as a `SHUTDOWN` with no options
-/// does, as Redis' `sigShutdownHandler` has its cron do: saving if a
-/// `save` rule is set, and waiting for lagging replicas. A shutdown that
+/// Shut down on `SIGTERM` or `SIGINT` as a `SHUTDOWN` with the flags
+/// `shutdown-on-sigterm` or `shutdown-on-sigint` give does, as Redis'
+/// `sigShutdownHandler` has its cron do. With none, the default, it saves
+/// if a `save` rule is set and waits for lagging replicas. A shutdown that
 /// fails leaves the server running. A second `SIGINT` while one from a
 /// signal is under way exits at once, with status 1, as Redis does.
 ///
@@ -604,11 +685,17 @@ pub fn shut_down_on_signals(config: &Config) -> std::io::Result<()> {
             }
             eprintln!("Received {name} scheduling shutdown...");
             asked.set(true);
+            // As Redis' `serverCron` reads them when it starts the shutdown.
+            let flags = if name == "SIGINT" {
+                config.live.shutdown_on_sigint()
+            } else {
+                config.live.shutdown_on_sigterm()
+            };
             let (asked, config) = (Rc::clone(&asked), config.clone());
             tokio::task::spawn_local(async move {
                 let shutdown = Rc::clone(&config.shutdown);
                 // Complete only once the shutdown fails, or is aborted.
-                shutdown.shut_down(&config, ShutdownFlags::default()).await;
+                shutdown.shut_down(&config, flags).await;
                 asked.set(false);
             });
         }

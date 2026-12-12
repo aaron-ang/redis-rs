@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::data::Classes;
-use crate::network::{AppendFsync, ClientClass, InputLimits, OutputLimit};
+use crate::network::{AppendFsync, ClientClass, InputLimits, OutputLimit, ShutdownFlags};
 
 /// Settings that change at runtime, held where each connection, the cron
 /// and the I/O threads read their value of now. `CONFIG GET` shows the
@@ -46,6 +46,12 @@ pub struct Live {
     /// sync wrote on a server without persistence. Replication here writes
     /// none, so there is nothing for it to remove.
     rdb_del_sync_files: AtomicBool,
+    /// `shutdown-on-sigint`: the flags a SIGINT shuts down with, as
+    /// [`ShutdownFlags::bits`] gives them.
+    shutdown_on_sigint: AtomicU8,
+    /// `shutdown-on-sigterm`: the flags a SIGTERM shuts down with, as
+    /// [`ShutdownFlags::bits`] gives them.
+    shutdown_on_sigterm: AtomicU8,
 }
 
 /// One class's output limits, each read on its own: a check that runs
@@ -191,6 +197,8 @@ impl Default for Live {
             replica_ignore_disk_write_errors: AtomicBool::new(false),
             stop_writes_on_bgsave_error: AtomicBool::new(true),
             rdb_del_sync_files: AtomicBool::new(false),
+            shutdown_on_sigint: AtomicU8::new(0),
+            shutdown_on_sigterm: AtomicU8::new(0),
         }
     }
 }
@@ -348,6 +356,28 @@ impl Live {
     /// Set `rdb-del-sync-files`.
     pub fn set_rdb_del_sync_files(&self, on: bool) {
         self.rdb_del_sync_files.store(on, Ordering::Relaxed);
+    }
+
+    /// The flags a SIGINT shuts down with.
+    pub fn shutdown_on_sigint(&self) -> ShutdownFlags {
+        ShutdownFlags::from_bits(self.shutdown_on_sigint.load(Ordering::Relaxed))
+    }
+
+    /// Change the flags a SIGINT shuts down with.
+    pub fn set_shutdown_on_sigint(&self, flags: ShutdownFlags) {
+        self.shutdown_on_sigint
+            .store(flags.bits(), Ordering::Relaxed);
+    }
+
+    /// The flags a SIGTERM shuts down with.
+    pub fn shutdown_on_sigterm(&self) -> ShutdownFlags {
+        ShutdownFlags::from_bits(self.shutdown_on_sigterm.load(Ordering::Relaxed))
+    }
+
+    /// Change the flags a SIGTERM shuts down with.
+    pub fn set_shutdown_on_sigterm(&self, flags: ShutdownFlags) {
+        self.shutdown_on_sigterm
+            .store(flags.bits(), Ordering::Relaxed);
     }
 
     /// Whether any `save` rule is set: Redis' `saveparamslen > 0`.

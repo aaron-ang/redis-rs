@@ -73,6 +73,10 @@ Options:
           Whether a replica applies its leader's writes while it cannot write them to its AOF, rather than exit as it does by default
       --shutdown-timeout <SHUTDOWN_TIMEOUT>
           Seconds a `SHUTDOWN` waits for lagging replicas, as Redis' `shutdown-timeout`, or 0 not to wait
+      --shutdown-on-sigint <FLAGS>...
+          The flags a SIGINT shuts down with, as `SHUTDOWN`'s: default (none), save, nosave, now or force, one or more
+      --shutdown-on-sigterm <FLAGS>...
+          The flags a SIGTERM shuts down with, as `SHUTDOWN`'s: default (none), save, nosave, now or force, one or more
       --enable-debug-command <ENABLE_DEBUG_COMMAND>
           Who may run `DEBUG`: `no` (the default), `yes`, or `local` for clients on the loopback address, as Redis' `enable-debug-command` [default: no]
       --enable-module-command <ENABLE_MODULE_COMMAND>
