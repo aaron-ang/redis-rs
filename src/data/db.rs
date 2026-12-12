@@ -1461,7 +1461,7 @@ pub(super) mod tests {
 
         // The store itself has every write.
         assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b", "c"]);
-        assert_eq!(store.zrange("z", 0, -1).unwrap(), ["m"]);
+        assert_eq!(store.zrange("z", 0, -1).unwrap(), [("m".to_owned(), 3.0)]);
         assert!(store.with_string("s", |v| **v.unwrap() == *b"2").unwrap());
         assert_eq!(store.db_size(), 5);
     }
@@ -1515,7 +1515,14 @@ pub(super) mod tests {
         let snapshot = store.snapshot();
         store.zadd("z", &[(-1.0, "m5000"), (0.5, "new")]).unwrap();
         store.zrem("z", &["m0"]).unwrap();
-        assert_eq!(store.zrange("z", 0, 2).unwrap(), ["m5000", "new", "m1"]);
+        assert_eq!(
+            store.zrange("z", 0, 2).unwrap(),
+            [
+                ("m5000".to_owned(), -1.0),
+                ("new".to_owned(), 0.5),
+                ("m1".to_owned(), 1.0)
+            ]
+        );
         let entries = store.entries.borrow();
         let Value::SortedSet(taken) = &snapshot.dbs[0].1[0].1.value else {
             panic!("z is not a sorted set")
