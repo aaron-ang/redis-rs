@@ -651,20 +651,19 @@ async fn a_replica_publishes_the_writes_it_applies() {
         &[&["SET", "k", "1"], &["INCR", "k"], &["DEL", "k"]],
     )
     .await;
+    // Up to the DEL's event: the key is missing as well before the SET
+    // reaches the replica.
+    let del = "__keyspace@0__:k del".to_owned();
+    let mut applied = Vec::new();
     for attempt in 0.. {
         assert!(attempt < 100, "the DEL never reached the replica");
-        if replica.call(&["EXISTS", "k"]).await == int(0) {
+        applied.extend(watcher.events(&mut replica).await);
+        if applied.contains(&del) {
             break;
         }
         sleep(Duration::from_millis(20)).await;
     }
-    let events = watcher.events(&mut replica).await;
-    // The replica's own `EXISTS` calls may have missed the key before it
-    // was set.
-    let applied: Vec<String> = events
-        .into_iter()
-        .filter(|event| !event.contains("keymiss"))
-        .collect();
+    assert_eq!(replica.call(&["EXISTS", "k"]).await, int(0));
     assert_eq!(
         applied,
         expected(&[
