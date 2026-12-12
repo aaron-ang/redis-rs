@@ -717,7 +717,9 @@ const MEMBERS: &[&str] = &[
     "e",
     "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
 ];
-const SCORES: &[&str] = &["0", "1", "2", "-1", "1.5", "10", "+inf", "-inf", "abc"];
+const SCORES: &[&str] = &[
+    "0", "-0", "1", "2", "-1", "1.5", "10", "+inf", "-inf", "abc",
+];
 const SCORE_BOUNDS: &[&str] = &[
     "-inf", "+inf", "0", "1", "(1", "2", "(2", "1.5", "x", "(-inf", "", "1e999", " 1", "nan",
 ];
