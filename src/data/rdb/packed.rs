@@ -19,10 +19,6 @@ impl Element {
         }
     }
 
-    pub(super) fn into_utf8(self) -> Result<String> {
-        Ok(String::from_utf8(self.into_bytes())?)
-    }
-
     pub(super) fn to_int(&self) -> Result<i64> {
         match self {
             Element::Int(i) => Ok(*i),

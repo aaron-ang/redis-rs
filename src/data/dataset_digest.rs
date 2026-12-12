@@ -67,8 +67,8 @@ pub(super) fn mix_value(digest: &mut Sha, entry: &Entry) {
                 let (ms, seq) = id.parts();
                 mix(digest, format!("{ms}.{seq}").as_bytes());
                 for (field, value) in fields {
-                    mix(digest, field.as_bytes());
-                    mix(digest, value.as_bytes());
+                    mix(digest, field);
+                    mix(digest, value);
                 }
             }
         }

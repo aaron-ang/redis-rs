@@ -31,9 +31,9 @@ pub use sort::SortSource;
 pub use sorted_set::{
     LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, ZAddCompare, ZAddOnly, ZAddRules,
 };
+pub(crate) use stream::{bytes_until_nul, string2ll, until_nul};
 pub use stream::{
     parse_range_count, AddTrimArgs, IdmpArg, StreamEntryId, StreamValue, Trimmed, XAdded,
     XReadLimits,
 };
-pub(crate) use stream::{string2ll, until_nul};
 pub use string::{Current, Ttl, TOO_LONG};

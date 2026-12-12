@@ -51,10 +51,7 @@ impl<'a> NodeLayout<'a> {
     /// A node whose master entry is `id`'s: its count, its deleted count,
     /// its fields and their number, then a terminating 0.
     fn new(id: StreamEntryId, fields: &'a StreamFields) -> Self {
-        let names: usize = fields
-            .iter()
-            .map(|(f, _)| listpack_entry_size(f.as_bytes()))
-            .sum();
+        let names: usize = fields.iter().map(|(f, _)| listpack_entry_size(f)).sum();
         let bytes = LISTPACK_OVERHEAD
             + listpack_int_size(1)
             + listpack_int_size(0)
@@ -94,15 +91,13 @@ impl<'a> NodeLayout<'a> {
         if same {
             bytes += fields
                 .iter()
-                .map(|(_, v)| listpack_entry_size(v.as_bytes()))
+                .map(|(_, v)| listpack_entry_size(v))
                 .sum::<usize>();
         } else {
             bytes += listpack_int_size(n)
                 + fields
                     .iter()
-                    .map(|(f, v)| {
-                        listpack_entry_size(f.as_bytes()) + listpack_entry_size(v.as_bytes())
-                    })
+                    .map(|(f, v)| listpack_entry_size(f) + listpack_entry_size(v))
                     .sum::<usize>();
             count += n + 1;
         }
@@ -562,7 +557,7 @@ impl StreamRecord {
 /// them in order, duplicates included, and never looks one up by name.
 /// Names are shared, so entries loaded with a node's master field names
 /// (`SAMEFIELDS`) point at one copy, as Redis' listpack stores them once.
-pub type StreamFields = Vec<(Arc<str>, String)>;
+pub type StreamFields = Vec<(Arc<[u8]>, Arc<[u8]>)>;
 
 /// Entries copied out of a stream, in ID order unless reversed.
 #[derive(Clone, Default)]
@@ -887,27 +882,28 @@ pub struct AddTrimArgs {
 /// the entry's fields and values.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IdmpArg {
-    pub pid: String,
-    pub iid: Option<String>,
+    pub pid: Vec<u8>,
+    pub iid: Option<Vec<u8>>,
 }
 
 impl IdmpArg {
-    /// `IDMPAUTO`'s producer ID, or `IDMP`'s producer ID and IID.
+    /// `IDMPAUTO`'s producer ID, or `IDMP`'s producer ID and IID, which
+    /// may be any bytes, as in Redis.
     ///
     /// # Errors
     /// Returns Redis' error for an empty one.
-    fn parse(args: &[&str]) -> Result<Self> {
+    fn parse(args: &[&[u8]]) -> Result<Self> {
         match *args {
-            [""] => bail!(RedisError::IdmpAutoEmptyProducer),
+            [b""] => bail!(RedisError::IdmpAutoEmptyProducer),
             [pid] => Ok(Self {
-                pid: pid.to_owned(),
+                pid: pid.to_vec(),
                 iid: None,
             }),
-            ["", _] => bail!(RedisError::IdmpEmptyProducer),
-            [_, ""] => bail!(RedisError::IdmpEmptyIid),
+            [b"", _] => bail!(RedisError::IdmpEmptyProducer),
+            [_, b""] => bail!(RedisError::IdmpEmptyIid),
             [pid, iid] => Ok(Self {
-                pid: pid.to_owned(),
-                iid: Some(iid.to_owned()),
+                pid: pid.to_vec(),
+                iid: Some(iid.to_vec()),
             }),
             _ => unreachable!("IDMP takes two arguments, IDMPAUTO one"),
         }
@@ -916,6 +912,8 @@ impl IdmpArg {
 
 impl AddTrimArgs {
     /// Parses `args`, the arguments after the command name, the key first.
+    /// They are bytes, since `XADD`'s fields and values, and the producer
+    /// and IID of `IDMP`, may be any bytes, as in Redis.
     /// For `XADD` the options end at the ID. `obey` is for a command from
     /// the leader or the AOF, which takes any `LIMIT` and ignores it, since
     /// the trim it carries was rewritten to be exact.
@@ -925,7 +923,7 @@ impl AddTrimArgs {
     ///
     /// # Errors
     /// Returns the errors Redis does, in its order.
-    pub fn parse(args: &[&str], xadd: bool, obey: bool) -> Result<Self> {
+    pub fn parse(args: &[&[u8]], xadd: bool, obey: bool) -> Result<Self> {
         let mut parsed = Self {
             id_pos: args.len(),
             id: None,
@@ -942,28 +940,28 @@ impl AddTrimArgs {
         while i < args.len() {
             let more = args.len() - 1 - i;
             // Redis compares options as C strings, which end at a NUL.
-            let opt = until_nul(args[i]);
-            let is = |name: &str| opt.eq_ignore_ascii_case(name);
+            let opt = bytes_until_nul(args[i]);
+            let is = |name: &str| opt.eq_ignore_ascii_case(name.as_bytes());
             if (is("maxlen") || is("minid")) && more > 0 {
                 if parsed.trim.is_some() {
                     bail!(RedisError::TrimStrategyConflict);
                 }
                 approx = false;
                 if more >= 2 {
-                    match until_nul(args[i + 1]) {
-                        "~" => {
+                    match bytes_until_nul(args[i + 1]) {
+                        b"~" => {
                             approx = true;
                             i += 1;
                         }
-                        "=" => i += 1,
+                        b"=" => i += 1,
                         _ => {}
                     }
                 }
                 let to = if is("maxlen") {
-                    let max_len = string2ll(args[i + 1]).ok_or(RedisError::InvalidInteger)?;
+                    let max_len = integer_arg(args[i + 1])?;
                     TrimTo::MaxLen(u64::try_from(max_len).map_err(|_| RedisError::NegativeMaxLen)?)
                 } else {
-                    TrimTo::MinId(StreamEntryId::parse_strict(args[i + 1])?)
+                    TrimTo::MinId(StreamEntryId::parse_strict(id_arg(args[i + 1])?)?)
                 };
                 i += 1;
                 parsed.trim = Some(Trim {
@@ -974,7 +972,7 @@ impl AddTrimArgs {
                 });
                 parsed.trim_arg = i;
             } else if is("limit") && more > 0 {
-                let n = string2ll(args[i + 1]).ok_or(RedisError::InvalidInteger)?;
+                let n = integer_arg(args[i + 1])?;
                 limit = u64::try_from(n).map_err(|_| RedisError::NegativeLimit)?;
                 limit_given = true;
                 i += 1;
@@ -996,8 +994,8 @@ impl AddTrimArgs {
             } else if xadd {
                 // An ID, or else not an option.
                 parsed.id_pos = i;
-                parsed.id = Some(args[i].parse()?);
-                if parsed.idmp.is_some() && !args[i].starts_with('*') && !obey {
+                parsed.id = Some(xadd_id(args[i])?);
+                if parsed.idmp.is_some() && !args[i].starts_with(b"*") && !obey {
                     bail!(RedisError::IdmpExplicitId);
                 }
                 break;
@@ -1093,6 +1091,44 @@ fn parse_id(s: &str, missing_seq: u64, strict: bool, seq_star: bool) -> Result<P
 /// `s` up to its first NUL, where Redis, reading it as a C string, stops.
 pub(crate) fn until_nul(s: &str) -> &str {
     s.split('\0').next().unwrap_or_default()
+}
+
+/// `bytes` up to its first NUL, as a C string reads it.
+pub(crate) fn bytes_until_nul(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(bytes, |end| &bytes[..end])
+}
+
+/// An integer argument as Redis's `string2ll` reads it, which bytes that
+/// are not UTF-8 never are.
+fn integer_arg(arg: &[u8]) -> Result<i64> {
+    std::str::from_utf8(arg)
+        .ok()
+        .and_then(string2ll)
+        .ok_or_else(|| RedisError::InvalidInteger.into())
+}
+
+/// An ID argument as text. Redis reads an ID of at most 127 bytes as a C
+/// string, so bytes after a NUL, UTF-8 or not, do not count, and an ID
+/// that is not UTF-8 before it is invalid.
+fn id_arg(arg: &[u8]) -> Result<&str> {
+    if arg.len() > 127 {
+        bail!(RedisError::InvalidStreamId);
+    }
+    std::str::from_utf8(bytes_until_nul(arg)).map_err(|_| RedisError::InvalidStreamId.into())
+}
+
+/// `XADD`'s ID argument. Redis compares it with `*` as a C string before
+/// it reads an ID, so `*` and a NUL mean `*` whatever follows, even past
+/// the length an ID may have.
+fn xadd_id(arg: &[u8]) -> Result<XAddId> {
+    if bytes_until_nul(arg) == b"*" {
+        Ok(XAddId::Auto)
+    } else {
+        id_arg(arg)?.parse()
+    }
 }
 
 /// An `XRANGE` bound and whether it is exclusive, as Redis's
@@ -1599,7 +1635,7 @@ mod tests {
     }
 
     fn parse_args(args: &str, xadd: bool, obey: bool) -> Result<AddTrimArgs, String> {
-        let args: Vec<&str> = args.split(' ').collect();
+        let args: Vec<&[u8]> = args.split(' ').map(str::as_bytes).collect();
         AddTrimArgs::parse(&args, xadd, obey).map_err(|e| e.to_string())
     }
 
@@ -1678,6 +1714,56 @@ mod tests {
                 "{args}"
             );
         }
+    }
+
+    #[test]
+    fn xadd_options_parse_from_any_bytes() {
+        let parse = |args: &[&[u8]]| AddTrimArgs::parse(args, true, false);
+        // Options and IDs end at a NUL, as C strings do.
+        let p = parse(&[
+            b"k",
+            b"MAXLEN\0\xff",
+            b"~\0\xff",
+            b"5",
+            b"9-1\0\xff",
+            b"\xff",
+            b"\xfe",
+        ])
+        .unwrap();
+        assert_eq!((p.id_pos, p.id), (4, Some(XAddId::Exact(id(9, 1)))));
+        assert_eq!(
+            p.trim,
+            Some(trim(TrimTo::MaxLen(5), true, 10_000, RefStrategy::KeepRef))
+        );
+        // `*` and a NUL is `*`, however long, where an ID is at most 127
+        // bytes.
+        let star = [&b"*\0"[..], &[0xff; 200]].concat();
+        assert_eq!(
+            parse(&[b"k", &star, b"f", b"v"]).unwrap().id,
+            Some(XAddId::Auto)
+        );
+        let long = [&b"5-1\0"[..], &[b'a'; 200]].concat();
+        let errors: [(&[&[u8]], &str); 4] = [
+            (&[b"k", &long, b"f", b"v"], INVALID_ID),
+            (&[b"k", b"\xff", b"f", b"v"], INVALID_ID),
+            (&[b"k", b"MINID", b"\xff", b"*", b"f", b"v"], INVALID_ID),
+            (
+                &[b"k", b"MAXLEN", b"\xff", b"*", b"f", b"v"],
+                "ERR value is not an integer or out of range",
+            ),
+        ];
+        for (args, expected) in errors {
+            assert_eq!(parse(args).unwrap_err().to_string(), expected);
+        }
+        // A producer and an IID are any bytes, NULs included.
+        let p = parse(&[b"k", b"IDMP", b"\xff\0p", b"\xfe", b"*", b"f", b"v"]).unwrap();
+        assert_eq!(
+            p.idmp,
+            Some(IdmpArg {
+                pid: b"\xff\0p".to_vec(),
+                iid: Some(b"\xfe".to_vec()),
+            })
+        );
     }
 
     #[test]
@@ -1816,7 +1902,7 @@ mod tests {
                 seq += next() % 3 + 1;
             }
             let id = StreamEntryId::new(ms, seq);
-            let fields = vec![("i".into(), i.to_string())];
+            let fields = vec![(b"i"[..].into(), i.to_string().as_bytes().into())];
             assert_eq!(stream.xadd(&id.to_string(), fields.clone()).unwrap(), id);
             model.insert(id, fields);
             check(&stream);
@@ -1872,7 +1958,7 @@ mod tests {
 
     #[test]
     fn a_write_copies_only_the_last_chunk_of_a_shared_stream() {
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let mut stream = StreamRecord::new();
         for i in 1..=10 * CHUNK + 5 {
             stream.xadd(&format!("{i}-0"), fields()).unwrap();
@@ -1925,7 +2011,7 @@ mod tests {
         let mut stream = StreamRecord::new();
         let fields: StreamFields = [("z", "1"), ("a", "2"), ("z", "3")]
             .iter()
-            .map(|&(k, v)| (k.into(), v.into()))
+            .map(|&(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
             .collect();
         stream.xadd("1-1", fields.clone()).unwrap();
         let all = stream.xrange(StreamEntryId::default(), StreamEntryId::MAX, false);
@@ -1936,7 +2022,7 @@ mod tests {
     #[test]
     fn xadd_rejects_a_time_past_u64() {
         let mut stream = StreamRecord::new();
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         assert!(stream.xadd("18446744073709551616-0", fields()).is_err());
         assert!(stream.xadd("18446744073709551616-*", fields()).is_err());
         assert!(stream.xadd("18446744073709551615-1", fields()).is_ok());
@@ -1944,7 +2030,7 @@ mod tests {
 
     /// The Redis error message of a failed `XADD`.
     fn xadd_err(stream: &mut StreamRecord, id: &str) -> String {
-        let fields = vec![("f".into(), "v".to_owned())];
+        let fields = vec![(b"f"[..].into(), b"v"[..].into())];
         stream.xadd(id, fields).unwrap_err().to_string()
     }
 
@@ -1956,7 +2042,7 @@ mod tests {
 
     #[test]
     fn auto_sequence_after_the_largest_sequence_number_is_rejected() {
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let mut stream = StreamRecord::new();
         let top = format!("5-{}", u64::MAX);
         stream.xadd(&top, fields()).unwrap();
@@ -1972,7 +2058,7 @@ mod tests {
 
     #[test]
     fn auto_id_after_the_largest_sequence_number_moves_to_the_next_millisecond() {
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let mut stream = StreamRecord::new();
         // A millisecond far past the clock, so `*` builds on the last ID.
         let ms = u64::MAX - 1;
@@ -1992,7 +2078,7 @@ mod tests {
 
     #[test]
     fn a_stream_at_the_largest_id_is_exhausted() {
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let mut stream = StreamRecord::new();
         let max = StreamEntryId::MAX.to_string();
         stream.xadd(&max, fields()).unwrap();
@@ -2101,10 +2187,18 @@ mod tests {
     fn xread_budget_counts_reply_bytes_as_redis() {
         let mut stream = StreamRecord::new();
         let wide = (0..5)
-            .map(|i| (format!("f{i}").into(), "v".repeat(10)))
+            .map(|i| {
+                (
+                    format!("f{i}").as_bytes().into(),
+                    "v".repeat(10).as_bytes().into(),
+                )
+            })
             .collect::<StreamFields>();
         stream.push(id(1, 0), wide);
-        stream.push(id(10_000_000_000, 12), vec![("f".into(), "v".into())]);
+        stream.push(
+            id(10_000_000_000, 12),
+            vec![(b"f"[..].into(), b"v"[..].into())],
+        );
         let read = |max_size| {
             let mut budget = XReadBudget::new(XReadLimits {
                 max_size: Some(max_size),
@@ -2169,7 +2263,7 @@ mod tests {
 
     #[test]
     fn xadd_zero_id_errors_match_redis() {
-        let fields = || vec![("f".into(), "v".to_owned())];
+        let fields = || vec![(b"f"[..].into(), b"v"[..].into())];
         let mut stream = StreamRecord::new();
         assert_eq!(xadd_err(&mut stream, "0-0"), ZERO);
         assert_eq!(
@@ -2208,7 +2302,7 @@ mod tests {
     fn xadd_rejects_other_types() {
         let store = Store::default();
         store.set("s", Arc::from(&b"v"[..]), None);
-        let err = store.add_stream_entry("s", "1-1", vec![("f".into(), "v".into())]);
+        let err = store.add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())]);
         assert!(err.unwrap_err().to_string().starts_with("WRONGTYPE"));
         assert_eq!(store.type_("s"), "string");
     }
@@ -2227,7 +2321,7 @@ mod tests {
 
     /// `XADD key IDMP p iid id f v`.
     fn idmp_xadd(store: &Store, key: &str, id: XAddId, iid: &str) -> Option<XAdded> {
-        let fields = vec![("f".into(), "v".to_owned())];
+        let fields = vec![(b"f"[..].into(), b"v"[..].into())];
         let idmp = Some((&b"p"[..], iid.as_bytes()));
         store.xadd_with(key, id, fields, false, None, idmp).unwrap()
     }
@@ -2334,7 +2428,7 @@ mod tests {
     #[test]
     fn failed_xadd_does_not_create_the_key() {
         let store = Store::default();
-        let err = store.add_stream_entry("s", "0-0", vec![("f".into(), "v".into())]);
+        let err = store.add_stream_entry("s", "0-0", vec![(b"f"[..].into(), b"v"[..].into())]);
         assert!(err.is_err());
         assert_eq!(store.type_("s"), "none");
     }
@@ -2374,7 +2468,7 @@ mod tests {
         let ids: Vec<String> = (1..=N).map(|i| format!("{i}-1")).collect();
         time("XADD of one entry", N, || {
             for id in &ids {
-                let fields = vec![("field".into(), "value".to_owned())];
+                let fields = vec![(b"field"[..].into(), b"value"[..].into())];
                 store.add_stream_entry("s", id, fields).unwrap();
             }
         });
