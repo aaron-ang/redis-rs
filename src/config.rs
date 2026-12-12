@@ -7,8 +7,8 @@ use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    ActiveExpire, AofWriter, AppendFsync, Backup, Clients, HotKeys, Latency, Maxmemory,
-    Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
+    ActiveExpire, AofWriter, AppendFsync, Backup, ClientClass, Clients, HotKeys, Latency,
+    Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
 };
 
 pub use live::Live;
@@ -202,6 +202,7 @@ impl Config {
         if let Some(policy) = aof.appendfsync {
             live.set_appendfsync(policy);
         }
+        let live = Arc::new(live);
         Config {
             port,
             dir: dir.unwrap_or_else(default_dir),
@@ -220,12 +221,12 @@ impl Config {
             replicaof,
             role: Rc::default(),
             replication: Rc::default(),
-            pubsub: Rc::default(),
+            pubsub: Rc::new(PubSub::new(Arc::clone(&live))),
             clients: Rc::default(),
             acl_users: Rc::new(RefCell::new(acl_users)),
             aof: None,
             aof_rewrites: Rc::default(),
-            live: Arc::new(live),
+            live,
             slowlog: Rc::default(),
             latency: Rc::default(),
             persistence: Rc::default(),
@@ -238,6 +239,20 @@ impl Config {
             run_id: crate::network::random_hex_id().into(),
             maxmemory: Rc::default(),
         }
+    }
+
+    /// Set each class's output limits in `limits`, in order, so a later
+    /// one for the same class wins: `client-output-buffer-limit`.
+    pub fn set_output_limits(&self, limits: &[(ClientClass, OutputLimit)]) {
+        for &(class, limit) in limits {
+            self.live.set_output_limit(class, limit);
+            if class == ClientClass::Replica {
+                self.replication.set_replica_output_limit(limit);
+            }
+        }
+        // As Redis' `clientsCron` checks every client against the new
+        // limits, idle ones included.
+        self.pubsub.check_limits();
     }
 }
 

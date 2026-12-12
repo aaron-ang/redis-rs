@@ -17,7 +17,7 @@ use crate::data::{string2ll, Snapshot};
 use super::aof::AofWriter;
 use super::block::{select_frame, Block};
 use super::io_threads::{clock, ClientConn, ConnWriter};
-use super::output_limit::OutputLimit;
+use super::output_limit::{ClientClass, OutputLimit};
 use super::request::Request;
 
 pub mod decide;
@@ -30,20 +30,17 @@ pub enum ReplicaType {
     Follower,
 }
 
-/// Bytes queued for one replica at which it is dropped, Redis' default
-/// `client-output-buffer-limit replica` hard limit, which a hub raises to
-/// its `repl-backlog-size` if that is larger.
-const MAX_QUEUED: usize = 256 * 1024 * 1024;
-
 /// Redis' default `client-output-buffer-limit replica 256mb 64mb 60`. The
 /// limits are checked as the stream grows, and once a second besides, so
 /// an idle stream drops a replica as soon as its soft time runs out.
 /// A hub raises each limit to its `repl-backlog-size` if that is larger.
-const REPLICA_LIMIT: OutputLimit = OutputLimit {
-    hard: MAX_QUEUED,
-    soft: 64 * 1024 * 1024,
-    soft_time: Duration::from_secs(60),
-};
+/// `client-output-buffer-limit replica` changes them.
+const REPLICA_LIMIT: OutputLimit = ClientClass::Replica.default_limit();
+
+/// Bytes queued for one replica at which it is dropped by default, which
+/// a hub raises to its `repl-backlog-size` if that is larger.
+#[cfg(test)]
+const MAX_QUEUED: usize = REPLICA_LIMIT.hard;
 
 /// How long a replica may go without taking any of what is written to it,
 /// or once online without sending anything, before it is dropped: Redis'
@@ -460,7 +457,9 @@ pub struct ReplicationHub {
     backlog: RefCell<Option<Backlog>>,
     /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
     backlog_size: Cell<usize>,
-    /// `REPLICA_LIMIT`, raised to `backlog_size` as Redis raises it.
+    /// A replica's output limits, `client-output-buffer-limit replica`.
+    replica_base_limit: Cell<OutputLimit>,
+    /// `replica_base_limit`, raised to `backlog_size` as Redis raises it.
     replica_limit: Cell<OutputLimit>,
     /// How long a leader keeps its backlog with no replicas, or forever if
     /// `None`: `repl-backlog-ttl`.
@@ -520,6 +519,7 @@ impl ReplicationHub {
             offset: Cell::default(),
             backlog: RefCell::default(),
             backlog_size: Cell::new(BACKLOG_SIZE),
+            replica_base_limit: Cell::new(REPLICA_LIMIT),
             replica_limit: Cell::new(REPLICA_LIMIT.at_least(BACKLOG_SIZE)),
             backlog_ttl: Some(BACKLOG_TTL),
             no_replicas_since: Cell::default(),
@@ -628,13 +628,28 @@ impl ReplicationHub {
     pub fn set_backlog_size(&self, size: usize) {
         let size = size.max(MIN_BACKLOG_SIZE);
         self.backlog_size.set(size);
-        let limit = REPLICA_LIMIT.at_least(size);
+        self.update_replica_limit();
+        if let Some(backlog) = self.backlog.borrow_mut().as_mut() {
+            backlog.resize(size);
+        }
+    }
+
+    /// Hold replicas to `limit` from now on, raised to the backlog size as
+    /// Redis raises it: `client-output-buffer-limit replica`. Each replica
+    /// is next checked against it as the stream grows, or by the cron.
+    pub fn set_replica_output_limit(&self, limit: OutputLimit) {
+        self.replica_base_limit.set(limit);
+        self.update_replica_limit();
+    }
+
+    fn update_replica_limit(&self) {
+        let limit = self
+            .replica_base_limit
+            .get()
+            .at_least(self.backlog_size.get());
         self.replica_limit.set(limit);
         for replica in self.replicas.borrow().values() {
             replica.feed.soft_limit.set(limit.soft);
-        }
-        if let Some(backlog) = self.backlog.borrow_mut().as_mut() {
-            backlog.resize(size);
         }
     }
 
@@ -642,7 +657,11 @@ impl ReplicationHub {
     /// continuing from the backlog, so it has room under its hard limit
     /// for the writes made while it catches up.
     fn max_join_backlog(&self) -> usize {
-        decide::max_join_backlog(self.replica_limit.get().hard)
+        match self.replica_limit.get().hard {
+            // No hard limit, which Redis takes as none, so no cap either.
+            0 => usize::MAX,
+            hard => decide::max_join_backlog(hard),
+        }
     }
 
     /// A replica's hard and soft output limits, for tests of how a hub is

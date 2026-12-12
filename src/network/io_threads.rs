@@ -1083,8 +1083,9 @@ async fn run_socket(
     // requests are parsed on, as Redis keeps reading a client whose output
     // waits: a subscriber, or a client that has not authenticated, is
     // closed once its output passes its limit. A normal client's replies
-    // have no bound, as Redis sets no output limit for it; only pushed
-    // bytes wait while more than `MAX_UNWRITTEN` are unwritten.
+    // have no bound here, as Redis sets no normal limit by default, though
+    // a monitor is held to one set; only pushed bytes wait while more than
+    // `MAX_UNWRITTEN` are unwritten.
     let replies = Cell::new(0_usize);
     // The reply or bytes being written wait for the socket to take them.
     let stalled = Cell::new(false);

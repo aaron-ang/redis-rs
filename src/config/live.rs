@@ -3,8 +3,9 @@
 //! read too.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::time::Duration;
 
-use crate::network::{AppendFsync, InputLimits};
+use crate::network::{AppendFsync, ClientClass, InputLimits, OutputLimit};
 
 /// Settings that change at runtime, held where each connection, the cron
 /// and the I/O threads read their value of now. `CONFIG GET` shows the
@@ -23,6 +24,27 @@ pub struct Live {
     auto_aof_rewrite_percentage: AtomicU32,
     /// `auto-aof-rewrite-min-size`: the size the AOF must pass for that.
     auto_aof_rewrite_min_size: AtomicU64,
+    /// `client-output-buffer-limit`, for each class in
+    /// [`ClientClass::ALL`]'s order.
+    output_limits: [OutputLimitCell; 3],
+}
+
+/// One class's output limits, each read on its own: a check that runs
+/// as `CONFIG SET` changes them may see some old and some new.
+struct OutputLimitCell {
+    hard: AtomicUsize,
+    soft: AtomicUsize,
+    soft_seconds: AtomicU64,
+}
+
+impl OutputLimitCell {
+    fn new(limit: OutputLimit) -> Self {
+        Self {
+            hard: AtomicUsize::new(limit.hard),
+            soft: AtomicUsize::new(limit.soft),
+            soft_seconds: AtomicU64::new(limit.soft_time.as_secs()),
+        }
+    }
 }
 
 /// Redis' default `auto-aof-rewrite-percentage`.
@@ -40,6 +62,8 @@ impl Default for Live {
             appendfsync: AtomicU8::new(AppendFsync::EverySec.code()),
             auto_aof_rewrite_percentage: AtomicU32::new(DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE),
             auto_aof_rewrite_min_size: AtomicU64::new(DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE),
+            output_limits: ClientClass::ALL
+                .map(|class| OutputLimitCell::new(class.default_limit())),
         }
     }
 }
@@ -107,5 +131,29 @@ impl Live {
     pub fn set_auto_aof_rewrite_min_size(&self, size: u64) {
         self.auto_aof_rewrite_min_size
             .store(size, Ordering::Relaxed);
+    }
+
+    /// The output limits for `class`: `client-output-buffer-limit`.
+    #[must_use]
+    pub fn output_limit(&self, class: ClientClass) -> OutputLimit {
+        let cell = &self.output_limits[class as usize];
+        OutputLimit {
+            hard: cell.hard.load(Ordering::Relaxed),
+            soft: cell.soft.load(Ordering::Relaxed),
+            soft_time: Duration::from_secs(cell.soft_seconds.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Set the output limits for `class`, which each client of it is
+    /// next checked against. The caller tells the replication hub too:
+    /// see [`ReplicationHub::set_replica_output_limit`].
+    ///
+    /// [`ReplicationHub::set_replica_output_limit`]: crate::network::ReplicationHub::set_replica_output_limit
+    pub fn set_output_limit(&self, class: ClientClass, limit: OutputLimit) {
+        let cell = &self.output_limits[class as usize];
+        cell.hard.store(limit.hard, Ordering::Relaxed);
+        cell.soft.store(limit.soft, Ordering::Relaxed);
+        cell.soft_seconds
+            .store(limit.soft_time.as_secs(), Ordering::Relaxed);
     }
 }

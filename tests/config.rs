@@ -607,3 +607,241 @@ async fn auto_aof_rewrite_settings_apply_at_once() {
     }
     panic!("no rewrite started");
 }
+
+const OBUF: &str = "client-output-buffer-limit";
+
+/// `client-output-buffer-limit`'s value as `CONFIG GET` shows it.
+async fn output_limits(c: &mut Client) -> Value {
+    c.call(&["CONFIG", "GET", OBUF]).await
+}
+
+/// `client-output-buffer-limit` reads as Redis 8.12's
+/// `updateClientOutputBufferLimit` reads it, from a value split at each
+/// space, and shows each class, the replica one as `slave`.
+#[tokio::test]
+async fn client_output_buffer_limit_parses_as_redis_does() {
+    let mut c = Client::connect(common::start_server(None)).await;
+    let default = "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60";
+    assert_eq!(output_limits(&mut c).await, pairs(&[OBUF, default]));
+    for value in [
+        "normal",
+        "normal 1 2",
+        "normal 1 2 3 slave",
+        "normal 1 2 3 4",
+    ] {
+        assert_eq!(
+            c.call(&["CONFIG", "SET", OBUF, value]).await,
+            set_failed(
+                OBUF,
+                "Wrong number of arguments in buffer limit configuration."
+            ),
+            "{value}"
+        );
+    }
+    for value in ["master 1 2 3", "nosuch 1 2 3", "normal 1 2 3 monitor 1 2 3"] {
+        assert_eq!(
+            c.call(&["CONFIG", "SET", OBUF, value]).await,
+            set_failed(
+                OBUF,
+                "Invalid client class specified in buffer limit configuration."
+            ),
+            "{value}"
+        );
+    }
+    for value in [
+        "normal x 2 3",
+        "normal 1 -2 3",
+        "normal 1 2 -3",
+        "normal 1 2 3x",
+        "normal 1 2 x",
+        "normal 1 2 9223372036854775807",
+        "normal 1 2 3 pubsub 1 2 -1",
+    ] {
+        assert_eq!(
+            c.call(&["CONFIG", "SET", OBUF, value]).await,
+            set_failed(
+                OBUF,
+                "Error in hard, soft or soft_seconds setting in buffer limit configuration."
+            ),
+            "{value}"
+        );
+    }
+    // A value refused in part changes nothing.
+    assert_eq!(output_limits(&mut c).await, pairs(&[OBUF, default]));
+    for (value, shown) in [
+        // Nothing to set.
+        ("", default),
+        // A later group for a class wins, by either name.
+        (
+            "replica 1gb 2k 7 slave 3 4 5",
+            "normal 0 0 0 slave 3 4 5 pubsub 33554432 8388608 60",
+        ),
+        (
+            "NORMAL 10 20 30",
+            "normal 10 20 30 slave 3 4 5 pubsub 33554432 8388608 60",
+        ),
+        // An amount past 64 bits saturates.
+        (
+            "pubsub 99999999999999999999 1 +3",
+            "normal 10 20 30 slave 3 4 5 pubsub 18446744073709551615 1 3",
+        ),
+        // A double space is an empty argument, which is 0.
+        (
+            "normal  1 2",
+            "normal 0 1 2 slave 3 4 5 pubsub 18446744073709551615 1 3",
+        ),
+    ] {
+        assert_eq!(
+            c.call(&["CONFIG", "SET", OBUF, value]).await,
+            ok(),
+            "{value}"
+        );
+        assert_eq!(
+            output_limits(&mut c).await,
+            pairs(&[OBUF, shown]),
+            "{value}"
+        );
+    }
+    c.finish().await;
+}
+
+/// A client whose socket takes little, so its output waits in the server.
+async fn slow_reader(port: u16) -> Client {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket
+        .connect(([127, 0, 0, 1], port).into())
+        .await
+        .unwrap()
+        .into()
+}
+
+/// A lowered pubsub limit closes a subscriber that falls behind past it,
+/// long before the default 32 MiB.
+#[tokio::test]
+async fn a_lowered_pubsub_limit_closes_a_subscriber() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(
+        c.call(&["CONFIG", "SET", OBUF, "pubsub 1mb 0 0"]).await,
+        ok()
+    );
+    let mut sub = slow_reader(port).await;
+    assert_eq!(
+        sub.call(&["SUBSCRIBE", "ch"]).await,
+        array(vec![bulk("subscribe"), bulk("ch"), int(1)])
+    );
+    let payload = "x".repeat(1024 * 1024);
+    let mut counts = Vec::new();
+    for _ in 0..16 {
+        let Value::Integer(n) = c.call(&["PUBLISH", "ch", &payload]).await else {
+            panic!("PUBLISH replies with a count");
+        };
+        counts.push(n);
+    }
+    assert_eq!(counts.last(), Some(&0), "{counts:?}");
+    let (received, _) = sub.read_to_close().await;
+    assert!(received.len() < 16 * 1024 * 1024, "{}", received.len());
+    c.finish().await;
+}
+
+/// A limit lowered below what an idle subscriber has waiting closes it,
+/// though nothing more is published to it, as Redis' `clientsCron`
+/// checks every client.
+#[tokio::test]
+async fn a_lowered_pubsub_limit_closes_an_idle_subscriber() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    let mut sub = slow_reader(port).await;
+    assert_eq!(
+        sub.call(&["SUBSCRIBE", "ch"]).await,
+        array(vec![bulk("subscribe"), bulk("ch"), int(1)])
+    );
+    let payload = "x".repeat(1024 * 1024);
+    for _ in 0..8 {
+        assert_eq!(c.call(&["PUBLISH", "ch", &payload]).await, int(1));
+    }
+    assert_eq!(
+        c.call(&["CONFIG", "SET", OBUF, "pubsub 1mb 0 0"]).await,
+        ok()
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(10), sub.read_to_close()).await;
+    let (received, _) = closed.expect("the subscriber is closed");
+    assert!(received.len() < 8 * 1024 * 1024, "{}", received.len());
+    c.finish().await;
+}
+
+/// The normal limit, which Redis sets none of by default, holds a monitor,
+/// a normal client: one that falls behind past it is closed.
+#[tokio::test]
+async fn the_normal_limit_closes_a_monitor() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(
+        c.call(&["CONFIG", "SET", OBUF, "normal 1mb 0 0"]).await,
+        ok()
+    );
+    let mut monitor = slow_reader(port).await;
+    assert_eq!(monitor.call(&["MONITOR"]).await, simple("OK"));
+    let value = "x".repeat(1024 * 1024);
+    for i in 0..16 {
+        assert_eq!(c.call(&["SET", &format!("k{i}"), &value]).await, ok());
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(10), monitor.read_to_close()).await;
+    let (received, _) = closed.expect("the monitor is closed");
+    assert!(received.len() < 16 * 1024 * 1024, "{}", received.len());
+    c.finish().await;
+}
+
+/// A lowered replica limit, raised to `repl-backlog-size` as Redis raises
+/// it, drops a replica that falls behind past it.
+#[tokio::test]
+async fn a_lowered_replica_limit_drops_a_replica() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    let _replica = fake_replica(port).await;
+    assert_eq!(
+        c.call(&[
+            "CONFIG",
+            "SET",
+            "repl-backlog-size",
+            "16kb",
+            OBUF,
+            "replica 1 0 0"
+        ])
+        .await,
+        ok()
+    );
+    let value = "x".repeat(1024 * 1024);
+    for i in 0..32 {
+        assert_eq!(c.call(&["SET", &format!("k{i}"), &value]).await, ok());
+    }
+    for _ in 0..100 {
+        if info_field(&mut c, "replication", "connected_slaves").await == "0" {
+            c.finish().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the replica was not dropped");
+}
+
+/// A bad value at startup stops the server, with Redis' reason.
+#[test]
+fn client_output_buffer_limit_is_read_at_startup() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+        .args([
+            "--port",
+            "0",
+            "--client-output-buffer-limit",
+            "pubsub 1mb 2mb",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Wrong number of arguments in buffer limit configuration."),
+        "{stderr}"
+    );
+}
