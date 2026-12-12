@@ -18,7 +18,7 @@ Options:
       --stop-writes-on-bgsave-error <STOP_WRITES_ON_BGSAVE_ERROR>
           Whether writes are refused with `MISCONF` while the last `BGSAVE` failed and a `save` rule is set, as Redis' `stop-writes-on-bgsave-error`
       --rdb-del-sync-files <RDB_DEL_SYNC_FILES>
-          Accepted as Redis' `rdb-del-sync-files`, which removes the RDB files a sync wrote: replication here writes none
+          Whether a replica without `save` rules removes the RDB file a full sync wrote once it has loaded it, as Redis' `rdb-del-sync-files`
       --appendonly <APPENDONLY>
 
       --appenddirname <APPENDDIRNAME>
@@ -61,6 +61,8 @@ Options:
           Output a client of a class (normal, replica or pubsub) may have waiting: closed at the hard limit, or past the soft one for longer than the seconds, such as `pubsub 32mb 8mb 60`
       --client-query-buffer-limit <CLIENT_QUERY_BUFFER_LIMIT>
           Most bytes a client may have buffered unparsed or queued in MULTI before it is disconnected, such as `1gb`
+      --repl-diskless-load <REPL_DISKLESS_LOAD>
+          How a replica loads the snapshot of a full sync, as Redis' `repl-diskless-load`: `disabled` (the default) writes it to the RDB file first, `on-empty-db`, `swapdb` or `flushdb`
       --repl-ping-replica-period <REPL_PING_REPLICA_PERIOD>
           Seconds a leader's stream to its replicas may carry nothing before it pings them, as Redis' `repl-ping-replica-period`: from 1 to `INT_MAX`, as Redis allows
       --repl-timeout <REPL_TIMEOUT>

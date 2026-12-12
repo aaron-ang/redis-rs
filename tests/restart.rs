@@ -367,7 +367,9 @@ async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> Serve
     commands.push(done);
     conn.send_many(&commands).await;
 
-    for _ in 0..250 {
+    // Ten seconds: the replica fsyncs the snapshot it receives, and the
+    // directory it renames it in, which a loaded disk can hold up.
+    for _ in 0..500 {
         // The AOF is written in the batch that applied the commands,
         // before any client sees them, but the manifest names the new
         // files only once the restart, which runs meanwhile, is done.

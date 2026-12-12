@@ -16,7 +16,7 @@ use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 
 use crate::acl::ConfiguredUser;
 use crate::config::{
-    parse_save_rules, save_rules_text, AofOptions, Config, ProtectedAction, SaveRule,
+    parse_save_rules, save_rules_text, AofOptions, Config, DisklessLoad, ProtectedAction, SaveRule,
 };
 use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
@@ -545,8 +545,8 @@ static OPTIONS: &[ConfigOption] = &[
         names: &["rdb-del-sync-files"],
         flag: Some(&Flag {
             help: Some(
-                "Accepted as Redis' `rdb-del-sync-files`, which removes the RDB files \
-                a sync wrote: replication here writes none",
+                "Whether a replica without `save` rules removes the RDB file a full \
+                sync wrote once it has loaded it, as Redis' `rdb-del-sync-files`",
             ),
             default: None,
             parser: || parse_yes_no,
@@ -936,6 +936,26 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: Some(Runtime {
             get: |config| config.live.input_limits().query_buffer.to_string(),
             set: Set::Refused(NOT_SETTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["repl-diskless-load"],
+        flag: Some(&Flag {
+            help: Some(
+                "How a replica loads the snapshot of a full sync, as Redis' \
+                `repl-diskless-load`: `disabled` (the default) writes it to the RDB \
+                file first, `on-empty-db`, `swapdb` or `flushdb`",
+            ),
+            default: None,
+            parser: || parse_diskless_load,
+            apply: |config, mode| config.live.set_repl_diskless_load(mode),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.repl_diskless_load().name().to_owned(),
+            set: Set::Enum {
+                values: &DisklessLoad::NAMES,
+                apply: |config, i| config.live.set_repl_diskless_load(DisklessLoad::ALL[i]),
+            },
         }),
     },
     ConfigOption {
@@ -1532,6 +1552,16 @@ fn parse_appendfsync(s: &str) -> Result<AppendFsync, String> {
     s.parse().map_err(|e: anyhow::Error| e.to_string())
 }
 
+/// Parse `repl-diskless-load`, in any case.
+fn parse_diskless_load(s: &str) -> Result<DisklessLoad, String> {
+    DisklessLoad::from_name(s).ok_or_else(|| {
+        format!(
+            "argument(s) must be one of the following: {}",
+            DisklessLoad::NAMES.join(", ")
+        )
+    })
+}
+
 /// Parse `maxmemory` as Redis' `memtoull` reads it.
 fn parse_maxmemory(s: &str) -> Result<u64, String> {
     memtoull(s.as_bytes()).ok_or_else(|| "argument must be a memory value".to_owned())
@@ -1881,6 +1911,7 @@ mod tests {
                 "normal 0 0 0 slave 268435456 67108864 60 pubsub 1048576 2000 3",
             ),
             ("client-query-buffer-limit", "3M", "3000000"),
+            ("repl-diskless-load", "SWAPDB", "swapdb"),
             ("repl-ping-replica-period", "7", "7"),
             ("repl-timeout", "33", "33"),
             // Less than 16 KiB counts as 16 KiB.
