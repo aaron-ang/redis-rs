@@ -696,7 +696,13 @@ impl Shutdown {
     /// once the shutdown fails; once it succeeds, never, as the server
     /// exits (see [`exited`](Self::exited)). A `SHUTDOWN` sent while one
     /// waits for replicas joins it, whatever its flags.
-    pub async fn shut_down(self: &Rc<Self>, config: &Config, flags: ShutdownFlags) {
+    pub async fn shut_down(self: &Rc<Self>, config: &Config, mut flags: ShutdownFlags) {
+        // As Redis' `prepareForShutdown`: never a save of a dataset half
+        // loaded.
+        if config.loading.active() {
+            flags.save = false;
+            flags.nosave = true;
+        }
         let failed = self.failed.notified();
         tokio::pin!(failed);
         failed.as_mut().enable();

@@ -355,7 +355,8 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 /// `auto-aof-rewrite-min-size`.
 pub(super) fn cron(config: &Config) {
     // Nor once a `SHUTDOWN` succeeded: the AOF has had its final flush.
-    if config.shutdown.exiting() {
+    // Nor while a dataset loads, as Redis' `serverCron` does not run then.
+    if config.shutdown.exiting() || config.loading.active() {
         return;
     }
     config.backup.cron(config);

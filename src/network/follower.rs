@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -23,6 +24,7 @@ use super::clients::{Blocked, Client, Peer};
 use super::connection::Connection;
 use super::failover;
 use super::io_threads::clock;
+use super::loading;
 use super::persistence::{self, Persistence};
 use super::replication::{decide, silence, ReplicationHub};
 use super::reply::Reply;
@@ -897,7 +899,7 @@ impl Follower {
                 // stream, so a failure must lead to another full resync.
                 self.role.set_psync_replid(None);
                 self.link.syncing();
-                let stream_db = self.load_snapshot(leader).await?;
+                let stream_db = self.load_snapshot(leader, replid).await?;
                 // Until the AOF restarts from the snapshot, it holds the
                 // dataset the snapshot replaced, as Redis'
                 // `AOF_WAIT_REWRITE`, which only a successful load starts.
@@ -944,11 +946,21 @@ impl Follower {
     /// while the snapshot loads. A diskless load first flushes the
     /// dataset, so a sync that fails leaves it empty, unless it swaps the
     /// snapshot in once loaded, which keeps the dataset as it was until
-    /// then. Clients are served meanwhile, rather than refused with
-    /// `-LOADING` or kept waiting as Redis does. A snapshot that fails to
-    /// load may stop the server instead: see
-    /// [`load_failed`](Self::load_failed).
-    async fn load_snapshot(&mut self, leader: &mut Connection) -> Result<Option<usize>> {
+    /// then.
+    ///
+    /// As in Redis, the dataset is loading from when a diskless load
+    /// starts to read the snapshot, or a load from the file once it has
+    /// all arrived, until it is loaded, and clients are refused with
+    /// `-LOADING` meanwhile (see [`loading`](super::loading)). A swap
+    /// loads asynchronously, still serving the old dataset, if it is of
+    /// the same history, as Redis judges it: this server's replication
+    /// ID is the leader's `replid`. A snapshot that fails to load may
+    /// stop the server instead: see [`load_failed`](Self::load_failed).
+    async fn load_snapshot(
+        &mut self,
+        leader: &mut Connection,
+        replid: &str,
+    ) -> Result<Option<usize>> {
         let mode = self.config.live.repl_diskless_load();
         let diskless = match mode {
             DisklessLoad::Disabled => false,
@@ -965,14 +977,17 @@ impl Follower {
             self.prepare_to_load(true);
             let path = self.config.dir.join(&self.config.dbfilename);
             received.install(&path)?;
-            let loaded = fs::read(&path)
-                .with_context(|| format!("Reading {}", path.display()))
-                .and_then(|rdb| {
-                    self.dbs
-                        .load_rdb(&rdb)
+            let loaded = match fs::File::open(&path) {
+                Ok(file) => {
+                    let total = file.metadata().map_or(0, |meta| meta.len());
+                    let _loading = self.config.loading.start(total, false);
+                    self.read_snapshot(io::BufReader::new(file))
+                        .await
                         .map_err(|e| self.load_failed(e, true))
-                })
-                .context("Failed trying to load the MASTER synchronization DB from disk");
+                }
+                Err(e) => Err(anyhow::Error::new(e).context(format!("Opening {}", path.display()))),
+            }
+            .context("Failed trying to load the MASTER synchronization DB from disk");
             // As Redis exits before it would remove the file.
             if self.config.live.rdb_del_sync_files()
                 && !self.config.live.saves()
@@ -987,6 +1002,11 @@ impl Follower {
             return loaded;
         }
         let swap = mode == DisklessLoad::Swapdb;
+        let asynchronous = swap && self.hub.replid() == replid;
+        let _loading = self
+            .config
+            .loading
+            .start(u64::try_from(len).unwrap_or(u64::MAX), asynchronous);
         self.prepare_to_load(!swap);
         if !swap {
             println!("MASTER <-> REPLICA sync: Flushing old data");
@@ -1003,8 +1023,8 @@ impl Follower {
             .read_rdb(len, |size, read| link.transferred(size, read))
             .await?;
         let stream_db = self
-            .dbs
-            .load_rdb(&rdb)
+            .read_snapshot(&rdb[..])
+            .await
             .map_err(|e| self.load_failed(e, false))?;
         if swap {
             self.hub.attach_to_new_leader();
@@ -1013,6 +1033,19 @@ impl Follower {
         // dataset without a save.
         self.dbs.dirtied(1);
         Ok(stream_db)
+    }
+
+    /// Read the snapshot `r` holds, serving clients as it goes (see
+    /// [`loading::read_rdb`]), and install it in place of the dataset.
+    /// The link counts as heard from meanwhile, as Redis' replication
+    /// cron, which would time it out, does not run while it loads.
+    async fn read_snapshot(&self, r: impl io::Read) -> Result<Option<usize>> {
+        let heard = &self.link.heard;
+        let loaded = loading::read_rdb(&self.config, r, 0, || {
+            heard.store(clock(), Ordering::Relaxed);
+        })
+        .await?;
+        self.dbs.install_rdb(loaded)
     }
 
     /// Log `e`, the error the snapshot of a full sync failed to load with,

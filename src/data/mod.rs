@@ -23,6 +23,7 @@ mod store_access;
 mod stream;
 mod string;
 
+pub(crate) use databases::Loaded;
 pub use databases::{Databases, DEFAULT_DATABASES};
 pub use db::{
     snapshots_alive, BlockedClient, Entry, ExpiryMode, ListEffect, Snapshot, Store, StreamReady,
@@ -33,7 +34,7 @@ pub use evict::{EvictionPool, Policy, Victim};
 pub use key::Key;
 pub use list::{set_packed_threshold, Element};
 pub use notify::{messages as keyspace_messages, Classes, Invalidation, INVALID_CLASSES};
-pub(crate) use rdb::{BadHeader, Corrupt};
+pub(crate) use rdb::{BadHeader, Corrupt, Step};
 pub use sort::SortSource;
 pub use sorted_set::{
     GeoPoint, LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, SortedSetRecord, ZAddCompare,

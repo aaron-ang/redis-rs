@@ -183,7 +183,8 @@ impl ActiveExpire {
 /// gave an expiry (see [`expire_replica_keys`]).
 pub fn run(config: &Config, kind: Cycle) {
     let state = &config.active_expire;
-    if !state.enabled.get() {
+    // Nor while a dataset loads, as Redis runs no cycle then.
+    if !state.enabled.get() || config.loading.active() {
         return;
     }
     if !config.role.is_leader() {

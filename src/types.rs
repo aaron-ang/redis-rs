@@ -127,6 +127,9 @@ pub enum RedisError {
     SyntaxError,
     #[error("READONLY You can't write against a read only replica.")]
     ReadOnlyReplica,
+    /// As Redis' `shared.loadingerr`, while a dataset loads.
+    #[error("LOADING Redis is loading the dataset in memory")]
+    Loading,
     #[error("EXECABORT Transaction discarded because of previous errors.")]
     ExecAbort,
     #[error("MISCONF Errors writing to the AOF file: {0}")]
