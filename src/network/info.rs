@@ -315,6 +315,8 @@ fn stats(config: &Config, info: &mut Info) {
         config.commandstats.unexpected_errors(),
     );
     info.field("total_error_replies", config.commandstats.total_errors());
+    // Redis' come after fields this server does not track.
+    config.commandstats.slowlog_info(info);
     for (name, count) in config.acl.info_fields() {
         info.field(name, count);
     }

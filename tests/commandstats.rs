@@ -258,6 +258,88 @@ async fn a_command_in_the_slow_log_shows_its_slow_log_counts() {
     );
 }
 
+/// The slow log fields of `INFO stats`: its count, longest and total time.
+async fn slowlog_stats(c: &mut Client) -> (u64, f64, f64) {
+    let info = info(c, &["stats"]).await;
+    let ms = |name: &str| -> f64 {
+        let value = info
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap_or_else(|| panic!("no {name} in {info}"));
+        // In milliseconds with two decimals, as Redis 8.12.
+        assert_eq!(
+            value.split_once('.').map(|(_, f)| f.len()),
+            Some(2),
+            "{info}"
+        );
+        value.parse().unwrap()
+    };
+    let count = info
+        .lines()
+        .find_map(|line| line.strip_prefix("slowlog_commands_count:"))
+        .unwrap_or_else(|| panic!("no slowlog_commands_count in {info}"));
+    (
+        count.parse().unwrap(),
+        ms("slowlog_commands_time_ms_max:"),
+        ms("slowlog_commands_time_ms_sum:"),
+    )
+}
+
+/// As Redis 8.12 counts every command put in the slow log server-wide.
+#[tokio::test]
+async fn the_slow_log_counts_show_in_info_stats() {
+    let mut c = reset_client().await;
+    // So nothing is logged until the test means it to be, however slow.
+    assert_eq!(
+        c.call(&["CONFIG", "SET", "slowlog-log-slower-than", "-1"])
+            .await,
+        ok()
+    );
+    assert_eq!(c.call(&["CONFIG", "RESETSTAT"]).await, ok());
+    // After `total_error_replies`, the fields between not tracked here.
+    let stats = info(&mut c, &["stats"]).await;
+    assert!(
+        stats.contains(
+            "\r\ntotal_error_replies:0\r\nslowlog_commands_count:0\r\n\
+             slowlog_commands_time_ms_max:0.00\r\nslowlog_commands_time_ms_sum:0.00\r\n"
+        ),
+        "{stats}"
+    );
+    // `CONFIG SET` is logged as it ends, so it is counted. Each `INFO`
+    // reads the counts before it is itself logged.
+    assert_eq!(
+        c.call(&["CONFIG", "SET", "slowlog-log-slower-than", "0"])
+            .await,
+        ok()
+    );
+    assert_eq!(slowlog_stats(&mut c).await.0, 1);
+    assert_eq!(c.call(&["SET", "a", "1"]).await, ok());
+    assert_eq!(c.call(&["GET", "a"]).await, bulk("1"));
+    let (count, max, sum) = slowlog_stats(&mut c).await;
+    assert_eq!(count, 4);
+    assert!(max <= sum, "{max} {sum}");
+    // Nothing is put in a slow log of no length, the `INFO` included.
+    assert_eq!(
+        c.call(&["CONFIG", "SET", "slowlog-max-len", "0"]).await,
+        ok()
+    );
+    assert_eq!(c.call(&["SET", "a", "2"]).await, ok());
+    assert_eq!(slowlog_stats(&mut c).await.0, 5);
+    assert_eq!(
+        c.call(&["CONFIG", "SET", "slowlog-max-len", "128"]).await,
+        ok()
+    );
+    // Emptying the slow log does not reset them.
+    assert_eq!(c.call(&["SLOWLOG", "RESET"]).await, ok());
+    assert_eq!(slowlog_stats(&mut c).await.0, 7);
+    // `CONFIG RESETSTAT` does, times too, and is then logged itself.
+    assert_eq!(c.call(&["CONFIG", "RESETSTAT"]).await, ok());
+    let (count, max, sum) = slowlog_stats(&mut c).await;
+    assert_eq!(count, 1);
+    assert!((max - sum).abs() < f64::EPSILON, "{max} {sum}");
+    c.finish().await;
+}
+
 #[tokio::test]
 async fn config_resetstat_resets_the_statistics() {
     let port = common::start_server(None);
