@@ -231,11 +231,13 @@ async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
     // the batch deletes `x` again. A read that ran only after the batch
     // would find `s` hidden and `x` missing, and keep waiting.
     let mut reader = Client::connect(replica_port).await;
+    let mut observer = Client::connect(replica_port).await;
+    let id = reader.id().await;
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "x", "0", "0"])
         .await;
     // Let the read block: `s` is hidden and `x` is missing.
-    sleep(Duration::from_millis(50)).await;
+    observer.wait_until_blocked(id).await;
     leader_sends(
         &mut conn,
         &[
@@ -256,12 +258,14 @@ async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "t", "y", "0", "0"])
         .await;
-    sleep(Duration::from_millis(50)).await;
+    observer.wait_until_blocked(id).await;
     leader_sends(
         &mut conn,
         &[&["XADD", "t", "4-1", "f", "c"], &["SET", "y", "v"]],
     )
     .await;
+    // Kept: it lets the replica apply this append on its own, and the
+    // read stay blocked through it, before the next one arrives.
     sleep(Duration::from_millis(50)).await;
     leader_sends(
         &mut conn,
@@ -274,6 +278,7 @@ async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
         array(vec![array(vec![bulk("t"), array(vec![entry])])])
     );
     reader.finish().await;
+    observer.finish().await;
 }
 
 /// Loading the AOF applies its writes to keys that have expired since they

@@ -308,10 +308,11 @@ async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
     let mut client = Client::connect(port).await;
 
     assert_eq!(blocked.call(&["SELECT", "1"]).await, ok());
+    let id = blocked.id().await;
     blocked
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "s", "0-0"])
         .await;
-    sleep(Duration::from_millis(50)).await;
+    client.wait_until_blocked(id).await;
     assert_eq!(
         client.call(&["XADD", "s", "1-1", "f", "v"]).await,
         bulk("1-1")
@@ -326,7 +327,7 @@ async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
     blocked
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "t", "0-0"])
         .await;
-    sleep(Duration::from_millis(50)).await;
+    client.wait_until_blocked(id).await;
     assert_eq!(
         client.call(&["XADD", "t", "2-1", "f", "v"]).await,
         bulk("2-1")
@@ -346,8 +347,9 @@ async fn swapdb_and_move_wake_a_client_blocked_in_the_target() {
     let mut client = Client::connect(port).await;
 
     assert_eq!(blocked.call(&["SELECT", "1"]).await, ok());
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "l", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    client.wait_until_blocked(id).await;
     // A push in another database leaves it blocked.
     assert_eq!(client.call(&["RPUSH", "l", "a", "b"]).await, int(2));
     sleep(Duration::from_millis(50)).await;
@@ -356,7 +358,7 @@ async fn swapdb_and_move_wake_a_client_blocked_in_the_target() {
     assert_eq!(blocked.reply().await, array(vec![bulk("l"), bulk("a")]));
 
     blocked.send(&["BLPOP", "m", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    client.wait_until_blocked(id).await;
     assert_eq!(client.call(&["RPUSH", "m", "c"]).await, int(1));
     assert_eq!(client.call(&["MOVE", "m", "1"]).await, int(1));
     assert_eq!(blocked.reply().await, array(vec![bulk("m"), bulk("c")]));
@@ -429,8 +431,9 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
     // so does the DEL of an expired key in MOVE's destination.
     let mut blocked = Client::connect(port).await;
     assert_eq!(blocked.call(&["SELECT", "1"]).await, ok());
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "m", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    client.wait_until_blocked(id).await;
     assert_eq!(client.call(&["RPUSH", "m", "x"]).await, int(1));
     assert_eq!(client.call(&["MOVE", "m", "1"]).await, int(1));
     assert_eq!(blocked.reply().await, array(vec![bulk("m"), bulk("x")]));
