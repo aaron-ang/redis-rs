@@ -23,6 +23,14 @@ const UNAUTHENTICATED_MAX_ARGS: usize = 10;
 /// Longest argument a client that has not authenticated may declare, as
 /// in Redis' `processMultibulkBuffer`.
 const UNAUTHENTICATED_MAX_BULK_LEN: usize = 16 * 1024;
+/// Requests Redis parses in one go before it runs them, as its
+/// `lookahead` default. It checks each bulk length against the limit in
+/// force as it parses, so the requests parsed with a `CONFIG SET` keep the
+/// limit from before it. Each call to [`RequestParser::split`] starts such
+/// a window, where Redis starts one once it has run all it parsed, so the
+/// windows can differ where Redis' reads of 16 KiB would have ended
+/// within a frame that is buffered here in full.
+const LOOKAHEAD: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -99,6 +107,10 @@ struct Partial {
     count: Option<usize>,
     /// Offset just past the last complete argument.
     pos: usize,
+    /// The length and data offset of the argument after it, once its
+    /// header has been parsed and checked, as Redis keeps `bulklen`: a
+    /// limit set meanwhile does not apply to it.
+    bulk: Option<(usize, usize)>,
     parts: SmallVec<[(usize, usize); INLINE_ARGS]>,
     /// Buffer length needed before parsing can progress.
     need: usize,
@@ -109,6 +121,15 @@ struct Partial {
 pub struct RequestParser {
     partial: Partial,
     rules: Rules,
+    /// A malformed frame found after complete requests, reported on the
+    /// next call as found, as Redis reports a read error it found while
+    /// parsing ahead once the requests before it have run.
+    error: Option<ParseError>,
+    /// A `CONFIG SET` was split off since the last `EXEC`, `DISCARD` or
+    /// `RESET`, so it may be queued in `MULTI` for the next `EXEC` to run.
+    config_set_queued: bool,
+    /// The requests the last call split off may change the limits.
+    limits_may_change: bool,
 }
 
 /// What a parser accepts.
@@ -125,6 +146,10 @@ struct Rules {
     /// request is split off at a time, so a pipelined `AUTH` takes effect
     /// before the requests after it are parsed.
     authenticated: bool,
+    /// A client's: once a request that may change the limits is split
+    /// off, stop at the end of Redis' [`LOOKAHEAD`], so those after it are
+    /// parsed with the limits it leaves.
+    lookahead: bool,
 }
 
 impl Default for RequestParser {
@@ -138,7 +163,11 @@ impl Default for RequestParser {
                 max_bulk_len: usize::MAX,
                 canonical: false,
                 authenticated: true,
+                lookahead: false,
             },
+            error: None,
+            config_set_queued: false,
+            limits_may_change: false,
         }
     }
 }
@@ -159,7 +188,11 @@ impl RequestParser {
                 max_bulk_len,
                 canonical: true,
                 authenticated: true,
+                lookahead: true,
             },
+            error: None,
+            config_set_queued: false,
+            limits_may_change: false,
         }
     }
 
@@ -176,10 +209,16 @@ impl RequestParser {
         self.rules.authenticated = authenticated;
     }
 
-    /// Move every complete request at the front of `buf` into `out`, or
-    /// only the first for a client that has not authenticated, and
+    /// Move the complete requests at the front of `buf` into `out`, and
     /// return the number of bytes consumed. Empty arrays and empty lines are
     /// skipped, as Redis does, but still count as consumed; a partial frame stays in `buf`.
+    ///
+    /// That is every complete request, except for a client: one that has
+    /// not authenticated gets only the first, and once a request that may
+    /// change the limits is split off (see
+    /// [`limits_may_change`](Self::limits_may_change)), splitting stops at
+    /// the end of Redis' window of [`LOOKAHEAD`] frames, counted from the
+    /// first frame of this call, empty ones included, as Redis counts them.
     ///
     /// # Errors
     /// Returns `ParseError` if the first frame is malformed. A malformed
@@ -190,18 +229,28 @@ impl RequestParser {
         buf: &mut BytesMut,
         out: &mut Vec<Request>,
     ) -> Result<usize, ParseError> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
         let mut frames = SmallVec::<[Frame; INLINE_FRAMES]>::new();
         let mut consumed = 0;
         let mut has_request = false;
+        self.limits_may_change = false;
         loop {
             match parse_frame(&buf[consumed..], &mut self.partial, self.rules) {
                 Ok(Some(frame)) => {
+                    if self.rules.lookahead {
+                        self.note_limit_changes(&buf[consumed..consumed + frame.len], &frame);
+                    }
                     consumed += frame.len;
                     has_request |= !frame.parts.is_empty();
                     frames.push(frame);
                     if has_request && !self.rules.authenticated {
                         // As Redis' lookahead of one before `AUTH`: the
                         // next request is parsed once this one has run.
+                        break;
+                    }
+                    if self.limits_may_change && frames.len().is_multiple_of(LOOKAHEAD) {
                         break;
                     }
                 }
@@ -214,6 +263,7 @@ impl RequestParser {
                     if !has_request {
                         return Err(e);
                     }
+                    self.error = Some(e);
                     break;
                 }
             }
@@ -237,6 +287,40 @@ impl RequestParser {
             start = end;
         }
         Ok(consumed)
+    }
+}
+
+impl RequestParser {
+    /// Whether the requests the last [`split`](Self::split) returned may
+    /// change the limits the requests after them are parsed with, once
+    /// they have run: `CONFIG SET`, an `EXEC` that may run one queued in
+    /// `MULTI`, or `RESET`, which may take the client back to the limits of
+    /// one that has not authenticated. Always false but for a client.
+    #[must_use]
+    pub fn limits_may_change(&self) -> bool {
+        self.limits_may_change
+    }
+
+    /// Note whether the request in `frame`, whose bytes are `raw`, may
+    /// change the limits: see [`limits_may_change`](Self::limits_may_change).
+    fn note_limit_changes(&mut self, raw: &[u8], frame: &Frame) {
+        let part = |i: usize| frame.parts.get(i).map(|&(from, to)| &raw[from..to]);
+        let Some(name) = part(0) else {
+            return;
+        };
+        if name.eq_ignore_ascii_case(b"config") {
+            if part(1).is_some_and(|sub| sub.eq_ignore_ascii_case(b"set")) {
+                self.config_set_queued = true;
+                self.limits_may_change = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"exec") {
+            self.limits_may_change |= std::mem::take(&mut self.config_set_queued);
+        } else if name.eq_ignore_ascii_case(b"discard") {
+            self.config_set_queued = false;
+        } else if name.eq_ignore_ascii_case(b"reset") {
+            self.config_set_queued = false;
+            self.limits_may_change = true;
+        }
     }
 }
 
@@ -293,15 +377,21 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
     };
 
     while p.parts.len() < count {
-        let Some((len, data)) =
-            parse_header(buf, p.pos, b'$', rules.max_bulk_len, rules.canonical)?
-        else {
-            return Ok(None);
+        let (len, data) = if let Some(bulk) = p.bulk {
+            bulk
+        } else {
+            let Some((len, data)) =
+                parse_header(buf, p.pos, b'$', rules.max_bulk_len, rules.canonical)?
+            else {
+                return Ok(None);
+            };
+            let len = len.ok_or(ParseError(INVALID_BULK_LEN))?;
+            if len > UNAUTHENTICATED_MAX_BULK_LEN && !rules.authenticated {
+                return Err(ParseError("unauthenticated bulk length"));
+            }
+            p.bulk = Some((len, data));
+            (len, data)
         };
-        let len = len.ok_or(ParseError(INVALID_BULK_LEN))?;
-        if len > UNAUTHENTICATED_MAX_BULK_LEN && !rules.authenticated {
-            return Err(ParseError("unauthenticated bulk length"));
-        }
         let end = data + len;
         if buf.len() < end + 2 {
             p.need = end + 2;
@@ -312,6 +402,7 @@ fn parse_frame(buf: &[u8], p: &mut Partial, rules: Rules) -> Result<Option<Frame
         }
         p.parts.push((data, end));
         p.pos = end + 2;
+        p.bulk = None;
     }
     let frame = Frame {
         len: p.pos,

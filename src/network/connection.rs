@@ -280,6 +280,9 @@ struct Input {
     /// drop (for `EXEC`), so only the buffer is checked; the command
     /// thread checks the queue itself as it grows.
     batches_out: VecDeque<usize>,
+    /// The latest batch out holds a request that may change the limits
+    /// the next is parsed with, so it waits for the batches out to finish.
+    limits_may_change: bool,
     /// While the client has not authenticated: the bytes left of the
     /// input Redis would have read in one go with the request being
     /// answered. Redis writes replies only between reads, so the replies
@@ -362,8 +365,8 @@ impl Connection {
     /// A client connection that enforces the input limits `live` holds,
     /// and Redis' tighter ones while `state` says the client has not
     /// authenticated, counting the bytes queued in `state` against its
-    /// query buffer limit. A new `proto-max-bulk-len` applies from the
-    /// next read on.
+    /// query buffer limit. A new `proto-max-bulk-len` applies as in Redis:
+    /// see [`RequestParser::split`].
     pub fn with_limits(
         stream: impl Into<Stream>,
         live: Arc<Live>,
@@ -395,6 +398,7 @@ impl Connection {
                 state,
                 over_limit: false,
                 batches_out: VecDeque::new(),
+                limits_may_change: false,
                 read_left: 0,
                 later_reads: VecDeque::new(),
                 read_replies: 0,
@@ -495,11 +499,12 @@ impl Connection {
         while !self.read_ahead_full() && self.read_ahead().await.is_ok() {}
     }
 
-    /// Replace `out` with every complete request currently buffered, reading
-    /// from the socket until at least one is available, and return the bytes
-    /// consumed, including skipped empty arrays. Each request's `offset` is
-    /// relative to the start of those bytes. Cancel-safe: the buffer only
-    /// changes after a read completes.
+    /// Replace `out` with the complete requests currently buffered, as
+    /// [`RequestParser::split`] splits them off, reading from the socket
+    /// until at least one is available, and return the bytes consumed,
+    /// including skipped empty arrays. Each request's `offset` is relative
+    /// to the start of those bytes. Cancel-safe: the buffer only changes
+    /// after a read completes.
     ///
     /// # Errors
     /// Returns an error if the connection closes or fails, or for malformed
@@ -875,12 +880,13 @@ impl Input {
         self.parser.set_authenticated(authenticated);
         loop {
             // Read again after each wait, so a `CONFIG SET` made meanwhile
-            // applies to the bytes that ended it.
+            // applies to the headers in the bytes that ended it.
             if let Some(live) = &self.live {
                 self.parser.set_max_bulk_len(live.max_bulk_len());
             }
             let mut consumed = self.parser.split(&mut self.buffer, out)?;
             if !out.is_empty() {
+                self.limits_may_change = self.parser.limits_may_change();
                 if !authenticated {
                     self.count_request(consumed);
                     consumed += self.split_same_read(consumed, out);
@@ -916,6 +922,7 @@ impl Input {
             let start = out.len();
             let mut read = self.buffer.split_to(self.read_left.min(self.buffer.len()));
             let split = self.parser.split(&mut read, out);
+            self.limits_may_change |= self.parser.limits_may_change();
             read.unsplit(std::mem::take(&mut self.buffer));
             self.buffer = read;
             let Ok(more) = split else {
@@ -1001,9 +1008,11 @@ impl Reader<'_> {
     /// Whether the next batch may be parsed now. For a client that has not
     /// authenticated, only once the batches out have finished: Redis
     /// parses one request at a time for it, so a pipelined `AUTH` lifts
-    /// the limits before the requests after it are parsed.
+    /// the limits before the requests after it are parsed. Likewise after
+    /// a batch that may change the limits, such as with `CONFIG SET`.
     pub fn may_parse(&self) -> bool {
-        self.input.batches_out.is_empty() || self.input.state.authenticated()
+        self.input.batches_out.is_empty()
+            || (self.input.state.authenticated() && !self.input.limits_may_change)
     }
 
     /// Note that a batch of `consumed` bytes went to the command thread,
