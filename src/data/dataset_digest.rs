@@ -115,7 +115,7 @@ impl Store {
     /// or all zeros if it is absent. A key that has expired but is still
     /// held counts, as Redis looks it up without expiring it.
     #[must_use]
-    pub fn value_digest(&self, key: &str) -> Sha {
+    pub fn value_digest(&self, key: &[u8]) -> Sha {
         let mut digest = Sha::default();
         if let Some(entry) = self.entries.borrow().get(key) {
             mix_value(&mut digest, entry);

@@ -44,7 +44,7 @@ impl Store {
         &self,
         cursor: u64,
         count: usize,
-        mut visit: impl FnMut(&str, u64),
+        mut visit: impl FnMut(&[u8], u64),
     ) -> u64 {
         self.entries
             .borrow_mut()
@@ -69,7 +69,7 @@ impl Store {
         &self,
         num: usize,
         now: u64,
-        mut on_expired: impl FnMut(&str),
+        mut on_expired: impl FnMut(&[u8]),
     ) -> ExpireSample {
         let mut sample = ExpireSample::default();
         let mut shards = 0;
@@ -110,7 +110,7 @@ impl Store {
     }
 
     /// Drop `key`, which the active expire cycle found expired.
-    fn drop_expired(&self, key: &str) {
+    fn drop_expired(&self, key: &[u8]) {
         let entry = self.entries.borrow_mut().remove(key);
         if let Some(entry) = entry {
             self.free_value(entry.value);
@@ -170,9 +170,9 @@ mod tests {
     fn fill(store: &Store, keys: usize, expiring_at: impl Fn(usize) -> Option<i64>) {
         for i in 0..keys {
             let key = format!("k{i}");
-            store.set(&key, Arc::from(&b"v"[..]), None);
+            store.set(key.as_bytes(), Arc::from(&b"v"[..]), None);
             if let Some(at) = expiring_at(i) {
-                store.expire_at(&key, at);
+                store.expire_at(key.as_bytes(), at);
             }
         }
     }

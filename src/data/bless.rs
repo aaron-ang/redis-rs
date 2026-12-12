@@ -5,7 +5,7 @@
 //! [`Keyspace`]: super::db::Keyspace
 
 use super::databases::Databases;
-use super::db::Store;
+use super::db::{Key, Store};
 use super::notify::Classes;
 
 impl Store {
@@ -16,7 +16,7 @@ impl Store {
     /// there is no such key. A change touches the key's watchers, sends
     /// the generic keyspace event `bless` or `unbless`, and counts as one
     /// change to the keyspace.
-    pub fn bless(&self, key: &str, no_evict: bool) -> Option<bool> {
+    pub fn bless(&self, key: &[u8], no_evict: bool) -> Option<bool> {
         drop(self.live(key)?);
         let changed = self.entries.borrow_mut().set_no_evict(key, no_evict)?;
         if changed {
@@ -32,7 +32,7 @@ impl Store {
     /// there is no such key. Not counted as an access, as Redis looks it
     /// up with `LOOKUP_NOTOUCH`.
     #[must_use]
-    pub fn blessed(&self, key: &str) -> Option<bool> {
+    pub fn blessed(&self, key: &[u8]) -> Option<bool> {
         self.live_untouched(key).map(|entry| entry.no_evict)
     }
 
@@ -41,7 +41,7 @@ impl Store {
     /// return the next cursor with those that have not expired. As Redis'
     /// `blessScanCommand`, an expired key is skipped, not dropped.
     #[must_use]
-    pub fn scan_blessed(&self, cursor: u64, count: usize) -> (u64, Vec<String>) {
+    pub fn scan_blessed(&self, cursor: u64, count: usize) -> (u64, Vec<Key>) {
         let mut keys = Vec::new();
         // As Redis, which walks at most ten buckets per key asked for.
         let shards = count.saturating_mul(10).saturating_add(1);
@@ -50,7 +50,7 @@ impl Store {
             .borrow()
             .scan_blessed(cursor, count, shards, |key, entry| {
                 if !self.expired(entry) {
-                    keys.push(key.to_string());
+                    keys.push(key.clone());
                 }
             });
         (next, keys)

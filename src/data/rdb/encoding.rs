@@ -86,11 +86,6 @@ pub(super) fn read_bytes<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     })
 }
 
-/// A string that the store keeps as UTF-8, such as a key or a list element.
-pub(super) fn read_utf8<R: Read>(r: &mut R) -> Result<String> {
-    Ok(String::from_utf8(read_bytes(r)?)?)
-}
-
 /// A sorted set score in the old text format: a length byte, with three
 /// values reserved for NaN and the infinities.
 pub(super) fn read_text_double<R: Read>(r: &mut R) -> Result<f64> {

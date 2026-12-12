@@ -372,7 +372,7 @@ impl StreamRecord {
     /// name is counted, and then answers with no entries.
     pub fn entries_after(
         &self,
-        key: &str,
+        key: &[u8],
         start: StreamEntryId,
         budget: &mut XReadBudget,
     ) -> Option<StreamValue> {
@@ -639,7 +639,7 @@ impl XReadBudget {
     }
 
     /// Count a stream's two-element array and its name.
-    fn begin_stream(&mut self, key: &str) {
+    fn begin_stream(&mut self, key: &[u8]) {
         self.bytes += array_len(2) + bulk_len(key.len());
     }
 
@@ -1220,7 +1220,7 @@ impl Store {
     /// Returns `WrongType` or an `XADD` error from `StreamRecord::add`.
     pub fn xadd_with(
         &self,
-        key: &str,
+        key: &[u8],
         entry_id: XAddId,
         values: StreamFields,
         no_mkstream: bool,
@@ -1311,7 +1311,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `NoSuchKey`, `WrongType`, or the error in `params`.
-    pub fn xcfgset(&self, key: &str, params: Result<(Option<u64>, Option<u64>)>) -> Result<bool> {
+    pub fn xcfgset(&self, key: &[u8], params: Result<(Option<u64>, Option<u64>)>) -> Result<bool> {
         let changed = self.with_value_get_mut(key, None, |stream: &mut StreamRecord| {
             let (duration, max_size) = params?;
             Ok((Some(stream.idmp_configure(duration, max_size)), false))
@@ -1326,7 +1326,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
-    pub fn xtrim(&self, key: &str, trim: &Trim) -> Result<Trimmed> {
+    pub fn xtrim(&self, key: &[u8], trim: &Trim) -> Result<Trimmed> {
         self.with_value_get_mut(
             key,
             Some((Classes::STREAM, "xtrim")),
@@ -1346,7 +1346,7 @@ impl Store {
     #[cfg(test)]
     pub fn add_stream_entry(
         &self,
-        key: &str,
+        key: &[u8],
         entry_id: &str,
         values: StreamFields,
     ) -> Result<StreamEntryId> {
@@ -1363,7 +1363,7 @@ impl Store {
     #[cfg(test)]
     pub fn get_range_stream_entries(
         &self,
-        key: &str,
+        key: &[u8],
         start: &str,
         end: &str,
         rev: bool,
@@ -1378,7 +1378,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
-    pub fn xlen(&self, key: &str) -> Result<i64> {
+    pub fn xlen(&self, key: &[u8]) -> Result<i64> {
         let Some(entry) = self.read(key) else {
             return Ok(0);
         };
@@ -1396,7 +1396,7 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-stream value.
     pub fn stream_range(
         &self,
-        key: &str,
+        key: &[u8],
         start: StreamEntryId,
         end: StreamEntryId,
         rev: bool,
@@ -2216,7 +2216,7 @@ mod tests {
                 max_size: Some(max_size),
                 ..XReadLimits::default()
             });
-            let found = stream.entries_after("k", StreamEntryId::default(), &mut budget);
+            let found = stream.entries_after(b"k", StreamEntryId::default(), &mut budget);
             (found.map(|found| found.0.len()), budget.bytes)
         };
         // `*2`, `$1 k`, then `*2`, `$3 1-0`, `*10`, five `$2 fN` and five
@@ -2229,7 +2229,7 @@ mod tests {
         // Nothing after the newest entry leaves the stream out.
         let mut budget = XReadBudget::new(XReadLimits::default());
         assert!(stream
-            .entries_after("k", id(10_000_000_000, 12), &mut budget)
+            .entries_after(b"k", id(10_000_000_000, 12), &mut budget)
             .is_none());
         assert_eq!(budget.bytes, 0);
     }
@@ -2313,15 +2313,15 @@ mod tests {
     #[test]
     fn xadd_rejects_other_types() {
         let store = Store::default();
-        store.set("s", Arc::from(&b"v"[..]), None);
-        let err = store.add_stream_entry("s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())]);
+        store.set(b"s", Arc::from(&b"v"[..]), None);
+        let err = store.add_stream_entry(b"s", "1-1", vec![(b"f"[..].into(), b"v"[..].into())]);
         assert!(err.unwrap_err().to_string().starts_with("WRONGTYPE"));
-        assert_eq!(store.type_("s"), "string");
+        assert_eq!(store.type_(b"s"), "string");
     }
 
     /// How many IIDs the stream at `key` tracks, and how many duplicates
     /// it counted, if it ever used IDMP.
-    fn idmp_counts(store: &Store, key: &str) -> Option<(usize, u64)> {
+    fn idmp_counts(store: &Store, key: &[u8]) -> Option<(usize, u64)> {
         let entries = store.entries.borrow();
         let Value::Stream(stream) = &entries.get(key)?.value else {
             return None;
@@ -2332,7 +2332,7 @@ mod tests {
     }
 
     /// `XADD key IDMP p iid id f v`.
-    fn idmp_xadd(store: &Store, key: &str, id: XAddId, iid: &str) -> Option<XAdded> {
+    fn idmp_xadd(store: &Store, key: &[u8], id: XAddId, iid: &str) -> Option<XAdded> {
         let fields = vec![(b"f"[..].into(), b"v"[..].into())];
         let idmp = Some((&b"p"[..], iid.as_bytes()));
         store.xadd_with(key, id, fields, false, None, idmp).unwrap()
@@ -2347,20 +2347,20 @@ mod tests {
         let store = Store::default();
         store.set_expiry_mode(ExpiryMode::Ignore);
         let at = |ms| XAddId::Exact(StreamEntryId::new(ms, 0));
-        idmp_xadd(&store, "s", at(1_000), "i");
+        idmp_xadd(&store, b"s", at(1_000), "i");
         // `IDMP-DURATION` after `1000-0`, so `i` expires.
-        idmp_xadd(&store, "s", at(101_000), "j");
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
-        assert!(idmp_xadd(&store, "s", XAddId::Auto, "i").is_none());
-        assert_eq!(store.xlen("s").unwrap(), 2);
+        idmp_xadd(&store, b"s", at(101_000), "j");
+        assert_eq!(idmp_counts(&store, b"s"), Some((1, 0)));
+        assert!(idmp_xadd(&store, b"s", XAddId::Auto, "i").is_none());
+        assert_eq!(store.xlen(b"s").unwrap(), 2);
         // Counted, as the leader counted it.
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 1)));
+        assert_eq!(idmp_counts(&store, b"s"), Some((1, 1)));
         assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "j"),
+            idmp_xadd(&store, b"s", XAddId::Auto, "j"),
             Some(XAdded::Duplicate(id)) if id == StreamEntryId::new(101_000, 0)
         ));
-        assert!(idmp_xadd(&store, "t", XAddId::Auto, "i").is_none());
-        assert_eq!(store.type_("t"), "none");
+        assert!(idmp_xadd(&store, b"t", XAddId::Auto, "i").is_none());
+        assert_eq!(store.type_(b"t"), "none");
     }
 
     /// The cron pass frees expired IIDs of a stream no one writes, and
@@ -2369,22 +2369,22 @@ mod tests {
     fn the_idmp_cron_frees_expired_iids_of_an_idle_stream() {
         let store = Store::default();
         let now = idmp::now_ms();
-        idmp_xadd(&store, "s", XAddId::Auto, "i");
-        idmp_xadd(&store, "gone", XAddId::Auto, "i");
-        store.del(&["gone"]);
+        idmp_xadd(&store, b"s", XAddId::Auto, "i");
+        idmp_xadd(&store, b"gone", XAddId::Auto, "i");
+        store.del(&[b"gone"]);
         let later = now + idmp::DEFAULT_DURATION * 1000 + 1000;
         // Nothing expires while the leader's writes or the AOF apply.
         store.set_expiry_mode(ExpiryMode::Ignore);
         store.expire_idmp(later);
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
+        assert_eq!(idmp_counts(&store, b"s"), Some((1, 0)));
         store.set_expiry_mode(ExpiryMode::Hide);
         store.expire_idmp(now);
-        assert_eq!(idmp_counts(&store, "s"), Some((1, 0)));
+        assert_eq!(idmp_counts(&store, b"s"), Some((1, 0)));
         assert_eq!(store.idmp_keys.borrow().len(), 1);
         // A snapshot keeps the IIDs it shares.
-        let shared = store.entries.borrow()["s"].value.clone();
+        let shared = store.entries.borrow()[b"s"].value.clone();
         store.expire_idmp(later);
-        assert_eq!(idmp_counts(&store, "s"), Some((0, 0)));
+        assert_eq!(idmp_counts(&store, b"s"), Some((0, 0)));
         assert!(store.idmp_keys.borrow().is_empty());
         let Value::Stream(shared) = shared else {
             unreachable!()
@@ -2402,18 +2402,18 @@ mod tests {
         let time = |ms| Some(NonZeroU64::new(ms).unwrap());
         store.set_command_time(time(5_000));
         assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "i"),
+            idmp_xadd(&store, b"s", XAddId::Auto, "i"),
             Some(XAdded::New { id, .. }) if id == StreamEntryId::new(5_000, 0)
         ));
         // A millisecond before its duration ends, `i` has not expired.
         store.set_command_time(time(5_000 + idmp::DEFAULT_DURATION * 1000 - 1));
         assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "i"),
+            idmp_xadd(&store, b"s", XAddId::Auto, "i"),
             Some(XAdded::Duplicate(id)) if id == StreamEntryId::new(5_000, 0)
         ));
         store.set_command_time(time(5_000 + idmp::DEFAULT_DURATION * 1000));
         assert!(matches!(
-            idmp_xadd(&store, "s", XAddId::Auto, "i"),
+            idmp_xadd(&store, b"s", XAddId::Auto, "i"),
             Some(XAdded::New { id, .. })
                 if id == StreamEntryId::new(5_000 + idmp::DEFAULT_DURATION * 1000, 0)
         ));
@@ -2429,39 +2429,34 @@ mod tests {
         ));
         let store = Store::default();
         store.load_rdb(IDMP_RDB).unwrap();
-        assert_eq!(idmp_counts(&store, "s").map(|(iids, _)| iids), Some(4));
+        assert_eq!(idmp_counts(&store, b"s").map(|(iids, _)| iids), Some(4));
         // The fixture's IIDs last a second: the one stamped with the clock
         // when it was made has expired, and those after its far-future
         // entry have not.
         store.expire_idmp(idmp::now_ms());
-        assert_eq!(idmp_counts(&store, "s").map(|(iids, _)| iids), Some(3));
+        assert_eq!(idmp_counts(&store, b"s").map(|(iids, _)| iids), Some(3));
     }
 
     #[test]
     fn failed_xadd_does_not_create_the_key() {
         let store = Store::default();
-        let err = store.add_stream_entry("s", "0-0", vec![(b"f"[..].into(), b"v"[..].into())]);
+        let err = store.add_stream_entry(b"s", "0-0", vec![(b"f"[..].into(), b"v"[..].into())]);
         assert!(err.is_err());
-        assert_eq!(store.type_("s"), "none");
+        assert_eq!(store.type_(b"s"), "none");
     }
 
     #[test]
     fn a_stream_moved_or_copied_is_visited_by_the_idmp_cron() {
         let store = Store::default();
-        idmp_xadd(&store, "s", XAddId::Auto, "i");
+        idmp_xadd(&store, b"s", XAddId::Auto, "i");
         store.idmp_keys.borrow_mut().clear();
-        assert!(store.rename("s", "t", false).unwrap());
-        assert!(store.copy("t", &store, "u", false));
-        let tracked: HashSet<String> = store
-            .idmp_keys
-            .borrow()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(tracked, HashSet::from(["t".to_owned(), "u".to_owned()]));
+        assert!(store.rename(b"s", b"t", false).unwrap());
+        assert!(store.copy(b"t", &store, b"u", false));
+        let tracked: HashSet<Key> = store.idmp_keys.borrow().iter().cloned().collect();
+        assert_eq!(tracked, HashSet::from([Key::from("t"), Key::from("u")]));
         store.expire_idmp(idmp::now_ms() + idmp::DEFAULT_DURATION * 1000 + 1000);
-        assert_eq!(idmp_counts(&store, "t"), Some((0, 0)));
-        assert_eq!(idmp_counts(&store, "u"), Some((0, 0)));
+        assert_eq!(idmp_counts(&store, b"t"), Some((0, 0)));
+        assert_eq!(idmp_counts(&store, b"u"), Some((0, 0)));
     }
 
     /// Prints what stream commands cost with no snapshot holding the
@@ -2481,27 +2476,27 @@ mod tests {
         time("XADD of one entry", N, || {
             for id in &ids {
                 let fields = vec![(b"field"[..].into(), b"value"[..].into())];
-                store.add_stream_entry("s", id, fields).unwrap();
+                store.add_stream_entry(b"s", id, fields).unwrap();
             }
         });
         time("XRANGE of 100 entries", N / 10, || {
             for _ in 0..N / 10 {
                 store
-                    .get_range_stream_entries("s", "-", "100-1", false)
+                    .get_range_stream_entries(b"s", "-", "100-1", false)
                     .unwrap();
             }
         });
         time("XRANGE of 100 entries from the middle", N / 10, || {
             for _ in 0..N / 10 {
                 store
-                    .get_range_stream_entries("s", "500000", "500099-1", false)
+                    .get_range_stream_entries(b"s", "500000", "500099-1", false)
                     .unwrap();
             }
         });
         time("XRANGE of the last entry", N, || {
             for _ in 0..N {
                 store
-                    .get_range_stream_entries("s", "1000000", "+", false)
+                    .get_range_stream_entries(b"s", "1000000", "+", false)
                     .unwrap();
             }
         });

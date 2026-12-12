@@ -190,7 +190,7 @@ impl std::fmt::Display for Classes {
 /// Takes each event, of a class, on a key in a database, and publishes
 /// it if its class is turned on: what the server installs, so the store
 /// needs nothing of pub/sub or of the settings.
-pub type Sink = Rc<dyn Fn(Classes, &str, &str, usize)>;
+pub type Sink = Rc<dyn Fn(Classes, &str, &[u8], usize)>;
 
 /// Where the events of every database of a server go.
 #[derive(Default)]
@@ -212,28 +212,30 @@ pub fn messages<'a>(
     classes: Classes,
     class: Classes,
     event: &'a str,
-    key: &'a str,
+    key: &'a [u8],
     db: usize,
-) -> impl Iterator<Item = (String, &'a str)> {
+) -> impl Iterator<Item = (Vec<u8>, &'a [u8])> {
     let on = classes.intersects(class);
-    let keyspace = (on && classes.contains(Classes::KEYSPACE))
-        .then(|| (format!("__keyspace@{db}__:{key}"), event));
+    let keyspace = (on && classes.contains(Classes::KEYSPACE)).then(|| {
+        let channel = [format!("__keyspace@{db}__:").as_bytes(), key].concat();
+        (channel, event.as_bytes())
+    });
     let keyevent = (on && classes.contains(Classes::KEYEVENT))
-        .then(|| (format!("__keyevent@{db}__:{event}"), key));
+        .then(|| (format!("__keyevent@{db}__:{event}").into_bytes(), key));
     keyspace.into_iter().chain(keyevent)
 }
 
 impl Store {
     /// Report `event` on `key`, of class `class`, as Redis'
     /// `notifyKeyspaceEvent`. The one place events leave the store.
-    pub fn notify(&self, class: Classes, event: &str, key: &str) {
+    pub fn notify(&self, class: Classes, event: &str, key: &[u8]) {
         if let Some(sink) = self.shared.notifier.sink.borrow().as_ref() {
             sink(class, event, key, self.index());
         }
     }
 
     /// A read that found no `key`, as Redis' `lookupKeyRead` reports one.
-    pub fn notify_miss(&self, key: &str) {
+    pub fn notify_miss(&self, key: &[u8]) {
         self.notify(Classes::KEY_MISS, "keymiss", key);
     }
 
@@ -242,7 +244,7 @@ impl Store {
     /// it: `new` for a key that was missing, and otherwise `overwritten`,
     /// then `type_changed` if the type differs. The command's own event
     /// follows.
-    pub fn notify_stored(&self, key: &str, old: Option<&str>, new: &str) {
+    pub fn notify_stored(&self, key: &[u8], old: Option<&str>, new: &str) {
         match old {
             None => self.notify(Classes::NEW, "new", key),
             Some(old) => self.notify_overwritten(key, old, new),
@@ -252,7 +254,7 @@ impl Store {
     /// `overwritten`, then `type_changed` if `new` is another type than
     /// `old`, as `RENAME`, `COPY` and `RESTORE` report a key they replaced
     /// after their own events.
-    pub fn notify_overwritten(&self, key: &str, old: &str, new: &str) {
+    pub fn notify_overwritten(&self, key: &[u8], old: &str, new: &str) {
         self.notify(Classes::OVERWRITTEN, "overwritten", key);
         if old != new {
             self.notify(Classes::TYPE_CHANGED, "type_changed", key);
@@ -295,31 +297,33 @@ mod tests {
         let sent = |classes: &[u8], class, event, key| {
             let classes = Classes::parse(classes).unwrap();
             messages(classes, class, event, key, 3)
-                .map(|(channel, message)| format!("{channel} {message}"))
+                .map(|(channel, message)| {
+                    format!("{} {}", channel.escape_ascii(), message.escape_ascii())
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            sent(b"", Classes::GENERIC, "del", "k"),
+            sent(b"", Classes::GENERIC, "del", b"k"),
             Vec::<String>::new()
         );
         assert_eq!(
-            sent(b"KE$", Classes::GENERIC, "del", "k"),
+            sent(b"KE$", Classes::GENERIC, "del", b"k"),
             Vec::<String>::new()
         );
         assert_eq!(
-            sent(b"g", Classes::GENERIC, "del", "k"),
+            sent(b"g", Classes::GENERIC, "del", b"k"),
             Vec::<String>::new()
         );
         assert_eq!(
-            sent(b"Kg", Classes::GENERIC, "del", "k"),
+            sent(b"Kg", Classes::GENERIC, "del", b"k"),
             ["__keyspace@3__:k del"]
         );
         assert_eq!(
-            sent(b"KEA", Classes::STRING, "set", "k"),
+            sent(b"KEA", Classes::STRING, "set", b"k"),
             ["__keyspace@3__:k set", "__keyevent@3__:set k"]
         );
         assert_eq!(
-            sent(b"Em", Classes::KEY_MISS, "keymiss", "k"),
+            sent(b"Em", Classes::KEY_MISS, "keymiss", b"k"),
             ["__keyevent@3__:keymiss k"]
         );
     }
@@ -329,17 +333,17 @@ mod tests {
         let store = Store::default();
         let sent = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&sent);
-        store.notify(Classes::GENERIC, "del", "before");
+        store.notify(Classes::GENERIC, "del", b"before");
         store.shared.notifier.set_sink(Rc::new(
-            move |class: Classes, event: &str, key: &str, db: usize| {
+            move |class: Classes, event: &str, key: &[u8], db: usize| {
                 log.borrow_mut()
                     .push((class, event.to_owned(), key.to_owned(), db));
             },
         ));
-        store.notify(Classes::GENERIC, "del", "k");
+        store.notify(Classes::GENERIC, "del", b"k");
         assert_eq!(
             *sent.borrow(),
-            [(Classes::GENERIC, "del".to_owned(), "k".to_owned(), 0)]
+            [(Classes::GENERIC, "del".to_owned(), b"k".to_vec(), 0)]
         );
     }
 }

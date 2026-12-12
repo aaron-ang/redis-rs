@@ -70,7 +70,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
-    pub fn get_string(&self, key: &str) -> Result<Option<Arc<[u8]>>> {
+    pub fn get_string(&self, key: &[u8]) -> Result<Option<Arc<[u8]>>> {
         self.with_string(key, |value| value.map(Arc::clone))
     }
 
@@ -80,7 +80,7 @@ impl Store {
     /// decides on what this returns then stores with
     /// [`Store::store_string`], which does not look again, so the key
     /// cannot expire between the two.
-    pub fn current(&self, key: &str) -> Current {
+    pub fn current(&self, key: &[u8]) -> Current {
         if self.expire_if_needed(key) {
             return Current::Missing;
         }
@@ -99,7 +99,7 @@ impl Store {
     /// key up once to decide and again to store: an access for its LRU or
     /// LFU clock, which expires nothing, so a key the write itself just
     /// stored with an expiry already past is not dropped.
-    pub fn looked_up_again(&self, key: &str) {
+    pub fn looked_up_again(&self, key: &[u8]) {
         if let Some(entry) = self.entries.borrow().get(key) {
             self.accessed(entry);
         }
@@ -107,7 +107,7 @@ impl Store {
 
     /// Store `value` at `key`, replacing whatever it held, with its time
     /// to live as `ttl` says.
-    pub fn set_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) {
+    pub fn set_string(&self, key: &[u8], value: Arc<[u8]>, ttl: Ttl) {
         // As Redis' `setKey`, which looks the key up first.
         self.current(key);
         self.store_string(key, value, ttl);
@@ -126,17 +126,17 @@ impl Store {
             let mut name = prefix.to_vec();
             name.extend_from_slice(format!(":{n}").as_bytes());
             name.truncate(127);
-            let key = String::from_utf8_lossy(&name);
-            self.expire_if_needed(&key);
-            if self.object_exists(&key) {
+            let key = &name[..];
+            self.expire_if_needed(key);
+            if self.object_exists(key) {
                 continue;
             }
             let mut value = format!("value:{n}").into_bytes();
             if size != 0 {
                 value.resize(size, 0);
             }
-            self.store_string(&key, value.into(), Ttl::Clear);
-            self.notify(Classes::NEW, "new", &key);
+            self.store_string(key, value.into(), Ttl::Clear);
+            self.notify(Classes::NEW, "new", key);
         }
     }
 
@@ -145,13 +145,19 @@ impl Store {
     /// expiry it had then, even one that has passed since. Returns the type
     /// of the value it replaced, if any, for the caller to report the
     /// write as its command does (see [`Store::notify_stored`]).
-    pub fn store_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) -> Option<&'static str> {
+    pub fn store_string(&self, key: &[u8], value: Arc<[u8]>, ttl: Ttl) -> Option<&'static str> {
         self.put_string(key, value, ttl, false)
     }
 
     /// [`Store::store_string`], held as Redis' `raw` encoding if `raw`, as
     /// Redis leaves a string that `APPEND` or `SETRANGE` changed in place.
-    fn put_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl, raw: bool) -> Option<&'static str> {
+    fn put_string(
+        &self,
+        key: &[u8],
+        value: Arc<[u8]>,
+        ttl: Ttl,
+        raw: bool,
+    ) -> Option<&'static str> {
         let mut entries = self.entries.borrow_mut();
         let expiry = match ttl {
             Ttl::Clear => None,
@@ -178,7 +184,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds another type, `InvalidInteger`
     /// if its value is not an integer, and an error if the sum overflows.
-    pub fn incr_by(&self, key: &str, delta: i64) -> Result<i64> {
+    pub fn incr_by(&self, key: &[u8], delta: i64) -> Result<i64> {
         self.add(key, delta, integer)
     }
 
@@ -188,13 +194,13 @@ impl Store {
     ///
     /// # Errors
     /// As [`Store::incr_by`].
-    pub fn replay_incr_by(&self, key: &str, delta: i64) -> Result<i64> {
+    pub fn replay_incr_by(&self, key: &[u8], delta: i64) -> Result<i64> {
         self.add(key, delta, |value| {
             integer(value).or_else(|| std::str::from_utf8(value).ok()?.parse().ok())
         })
     }
 
-    fn add(&self, key: &str, delta: i64, parse: impl Fn(&[u8]) -> Option<i64>) -> Result<i64> {
+    fn add(&self, key: &[u8], delta: i64, parse: impl Fn(&[u8]) -> Option<i64>) -> Result<i64> {
         let n = self.with_value_mut(
             key,
             Some((Classes::STRING, "incrby")),
@@ -221,7 +227,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds another type, and an error if
     /// the string would be longer than `max_len`.
-    pub fn append(&self, key: &str, tail: &[u8], max_len: Option<usize>) -> Result<usize> {
+    pub fn append(&self, key: &[u8], tail: &[u8], max_len: Option<usize>) -> Result<usize> {
         let current = match self.current(key) {
             Current::String(current) => current,
             Current::Other => bail!(RedisError::WrongType),
@@ -252,7 +258,7 @@ impl Store {
     /// the string would be longer than `max_len`.
     pub fn set_range(
         &self,
-        key: &str,
+        key: &[u8],
         offset: usize,
         bytes: &[u8],
         max_len: Option<usize>,
@@ -308,7 +314,7 @@ impl Entry {
     /// integer, else `embstr` if it fits one cache line with its key, as
     /// Redis' `tryObjectEncoding` and `kvobjSet` decide, else `raw`. A
     /// string Redis made `raw` stays so (see [`Entry::raw`]).
-    pub(super) fn string_encoding(&self, key: &str) -> &'static str {
+    pub(super) fn string_encoding(&self, key: &[u8]) -> &'static str {
         let Value::String(value) = &self.value else {
             return "";
         };
@@ -329,7 +335,7 @@ impl Store {
     /// hold, into cache before a batch of reads runs. The lookups here are
     /// independent, so the CPU overlaps their memory accesses; done one
     /// command at a time, each miss would wait for the last.
-    pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+    pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
         let entries = self.entries.borrow();
         for key in keys {
             if let Some(Entry {
@@ -348,7 +354,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
-    pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
+    pub fn with_string<R>(&self, key: &[u8], f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
         let Some(entry) = self.read(key) else {
             return Ok(f(None));
         };
@@ -358,7 +364,7 @@ impl Store {
         }
     }
 
-    pub fn set(&self, key: &str, value: Arc<[u8]>, expiry: Option<SystemTime>) {
+    pub fn set(&self, key: &[u8], value: Arc<[u8]>, expiry: Option<SystemTime>) {
         self.notify_watchers(key);
         self.dirtied(1);
         let entry = Entry::new(Value::String(value), expiry);
@@ -409,19 +415,19 @@ mod tests {
     #[test]
     fn a_write_lookup_counts_as_an_access() {
         let store = Store::default();
-        store.set("k", Arc::from(&b"v"[..]), None);
+        store.set(b"k", Arc::from(&b"v"[..]), None);
         let earlier = store.lru_clock().wrapping_sub(5) & Store::LRU_CLOCK_MAX;
-        store.entries.borrow()["k"].touch(earlier);
-        assert_eq!(store.object_idletime("k"), Some(5));
-        assert!(matches!(store.current("k"), Current::String(_)));
-        assert_eq!(store.object_idletime("k"), Some(0));
+        store.entries.borrow()[b"k"].touch(earlier);
+        assert_eq!(store.object_idletime(b"k"), Some(5));
+        assert!(matches!(store.current(b"k"), Current::String(_)));
+        assert_eq!(store.object_idletime(b"k"), Some(0));
     }
 
-    fn string(store: &Store, key: &str) -> Option<Vec<u8>> {
+    fn string(store: &Store, key: &[u8]) -> Option<Vec<u8>> {
         store.get_string(key).unwrap().map(|value| value.to_vec())
     }
 
-    fn expiry(store: &Store, key: &str) -> Option<u64> {
+    fn expiry(store: &Store, key: &[u8]) -> Option<u64> {
         store
             .entries
             .borrow()
@@ -434,50 +440,50 @@ mod tests {
     fn set_string_clears_keeps_or_sets_the_ttl() {
         let store = Store::default();
         let later = SystemTime::now() + Duration::from_secs(100);
-        store.set_string("k", Arc::from(&b"a"[..]), Ttl::At(later));
-        let at = expiry(&store, "k");
+        store.set_string(b"k", Arc::from(&b"a"[..]), Ttl::At(later));
+        let at = expiry(&store, b"k");
         assert!(at.is_some());
-        store.set_string("k", Arc::from(&b"b"[..]), Ttl::Keep);
-        assert_eq!(expiry(&store, "k"), at);
-        assert_eq!(string(&store, "k").as_deref(), Some(&b"b"[..]));
-        store.set_string("k", Arc::from(&b"c"[..]), Ttl::Clear);
-        assert_eq!(expiry(&store, "k"), None);
+        store.set_string(b"k", Arc::from(&b"b"[..]), Ttl::Keep);
+        assert_eq!(expiry(&store, b"k"), at);
+        assert_eq!(string(&store, b"k").as_deref(), Some(&b"b"[..]));
+        store.set_string(b"k", Arc::from(&b"c"[..]), Ttl::Clear);
+        assert_eq!(expiry(&store, b"k"), None);
         // Keeping the TTL of a missing key leaves it without one.
-        store.set_string("new", Arc::from(&b"d"[..]), Ttl::Keep);
-        assert_eq!(expiry(&store, "new"), None);
+        store.set_string(b"new", Arc::from(&b"d"[..]), Ttl::Keep);
+        assert_eq!(expiry(&store, b"new"), None);
     }
 
     #[test]
     fn set_string_with_keep_does_not_keep_an_expired_ttl() {
         let store = Store::default();
         let past = SystemTime::now() - Duration::from_secs(1);
-        store.set("k", Arc::from(&b"a"[..]), Some(past));
-        store.set_string("k", Arc::from(&b"b"[..]), Ttl::Keep);
-        assert_eq!(expiry(&store, "k"), None);
-        assert_eq!(string(&store, "k").as_deref(), Some(&b"b"[..]));
+        store.set(b"k", Arc::from(&b"a"[..]), Some(past));
+        store.set_string(b"k", Arc::from(&b"b"[..]), Ttl::Keep);
+        assert_eq!(expiry(&store, b"k"), None);
+        assert_eq!(string(&store, b"k").as_deref(), Some(&b"b"[..]));
     }
 
     #[test]
     fn incr_by_reads_integers_as_redis_does() {
         let store = Store::default();
-        assert_eq!(store.incr_by("n", 5).unwrap(), 5);
-        assert_eq!(store.incr_by("n", -7).unwrap(), -2);
+        assert_eq!(store.incr_by(b"n", 5).unwrap(), 5);
+        assert_eq!(store.incr_by(b"n", -7).unwrap(), -2);
         for value in ["+1", "01", " 1", "1.0", "", "-0"] {
-            store.set("s", Arc::from(value.as_bytes()), None);
-            let error = store.incr_by("s", 1).unwrap_err();
+            store.set(b"s", Arc::from(value.as_bytes()), None);
+            let error = store.incr_by(b"s", 1).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "ERR value is not an integer or out of range",
                 "{value:?}"
             );
         }
-        store.set("max", Arc::from(&b"9223372036854775807"[..]), None);
+        store.set(b"max", Arc::from(&b"9223372036854775807"[..]), None);
         assert_eq!(
-            store.incr_by("max", 1).unwrap_err().to_string(),
+            store.incr_by(b"max", 1).unwrap_err().to_string(),
             "ERR increment or decrement would overflow"
         );
         assert_eq!(
-            string(&store, "max").as_deref(),
+            string(&store, b"max").as_deref(),
             Some(&b"9223372036854775807"[..])
         );
     }
@@ -486,11 +492,11 @@ mod tests {
     fn replay_incr_by_reads_what_older_versions_logged() {
         let store = Store::default();
         for (value, sum) in [("01", 2), ("+1", 2), ("-01", 0), ("7", 8)] {
-            store.set("s", Arc::from(value.as_bytes()), None);
-            assert_eq!(store.replay_incr_by("s", 1).unwrap(), sum, "{value:?}");
+            store.set(b"s", Arc::from(value.as_bytes()), None);
+            assert_eq!(store.replay_incr_by(b"s", 1).unwrap(), sum, "{value:?}");
         }
-        store.set("s", Arc::from(&b" 1"[..]), None);
-        assert!(store.replay_incr_by("s", 1).is_err());
+        store.set(b"s", Arc::from(&b" 1"[..]), None);
+        assert!(store.replay_incr_by(b"s", 1).is_err());
     }
 
     /// Replay has no length limit, but a length no allocation can hold is
@@ -499,69 +505,69 @@ mod tests {
     fn writes_without_a_limit_refuse_lengths_no_allocation_holds() {
         let store = Store::default();
         let huge = isize::MAX.unsigned_abs();
-        assert!(store.set_range("k", huge, b"x", None).is_err());
-        assert!(store.set_range("k", usize::MAX, b"x", None).is_err());
+        assert!(store.set_range(b"k", huge, b"x", None).is_err());
+        assert!(store.set_range(b"k", usize::MAX, b"x", None).is_err());
         #[cfg(target_pointer_width = "64")]
-        assert!(store.set_range("k", 1 << 62, b"x", None).is_err());
-        assert!(string(&store, "k").is_none());
+        assert!(store.set_range(b"k", 1 << 62, b"x", None).is_err());
+        assert!(string(&store, b"k").is_none());
     }
 
     #[test]
     fn incr_by_keeps_the_ttl() {
         let store = Store::default();
         let later = SystemTime::now() + Duration::from_secs(100);
-        store.set("n", Arc::from(&b"1"[..]), Some(later));
-        let at = expiry(&store, "n");
-        store.incr_by("n", 1).unwrap();
-        assert_eq!(expiry(&store, "n"), at);
+        store.set(b"n", Arc::from(&b"1"[..]), Some(later));
+        let at = expiry(&store, b"n");
+        store.incr_by(b"n", 1).unwrap();
+        assert_eq!(expiry(&store, b"n"), at);
     }
 
     #[test]
     fn append_creates_or_extends_and_keeps_the_ttl() {
         let store = Store::default();
-        assert_eq!(store.append("k", b"ab", None).unwrap(), 2);
+        assert_eq!(store.append(b"k", b"ab", None).unwrap(), 2);
         let later = SystemTime::now() + Duration::from_secs(100);
-        store.set("k", Arc::from(&b"ab"[..]), Some(later));
-        let at = expiry(&store, "k");
-        assert_eq!(store.append("k", b"cd", None).unwrap(), 4);
-        assert_eq!(string(&store, "k").as_deref(), Some(&b"abcd"[..]));
-        assert_eq!(expiry(&store, "k"), at);
+        store.set(b"k", Arc::from(&b"ab"[..]), Some(later));
+        let at = expiry(&store, b"k");
+        assert_eq!(store.append(b"k", b"cd", None).unwrap(), 4);
+        assert_eq!(string(&store, b"k").as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(expiry(&store, b"k"), at);
         assert_eq!(
-            store.append("k", b"e", Some(4)).unwrap_err().to_string(),
+            store.append(b"k", b"e", Some(4)).unwrap_err().to_string(),
             TOO_LONG
         );
-        assert_eq!(store.append("k", b"", Some(4)).unwrap(), 4);
+        assert_eq!(store.append(b"k", b"", Some(4)).unwrap(), 4);
     }
 
     #[test]
     fn set_range_pads_with_zeros() {
         let store = Store::default();
-        assert_eq!(store.set_range("k", 3, b"", None).unwrap(), 0);
-        assert!(string(&store, "k").is_none());
-        assert_eq!(store.set_range("k", 2, b"ab", None).unwrap(), 4);
-        assert_eq!(string(&store, "k").as_deref(), Some(&b"\0\0ab"[..]));
-        assert_eq!(store.set_range("k", 1, b"x", None).unwrap(), 4);
-        assert_eq!(string(&store, "k").as_deref(), Some(&b"\0xab"[..]));
-        assert_eq!(store.set_range("k", 9, b"", None).unwrap(), 4);
+        assert_eq!(store.set_range(b"k", 3, b"", None).unwrap(), 0);
+        assert!(string(&store, b"k").is_none());
+        assert_eq!(store.set_range(b"k", 2, b"ab", None).unwrap(), 4);
+        assert_eq!(string(&store, b"k").as_deref(), Some(&b"\0\0ab"[..]));
+        assert_eq!(store.set_range(b"k", 1, b"x", None).unwrap(), 4);
+        assert_eq!(string(&store, b"k").as_deref(), Some(&b"\0xab"[..]));
+        assert_eq!(store.set_range(b"k", 9, b"", None).unwrap(), 4);
         assert_eq!(
             store
-                .set_range("k", 4, b"z", Some(4))
+                .set_range(b"k", 4, b"z", Some(4))
                 .unwrap_err()
                 .to_string(),
             TOO_LONG
         );
-        assert_eq!(store.set_range("k", 3, b"z", Some(4)).unwrap(), 4);
+        assert_eq!(store.set_range(b"k", 3, b"z", Some(4)).unwrap(), 4);
     }
 
     #[test]
     fn writes_to_other_types_fail() {
         let store = Store::default();
-        store.rpush("l", &["a"]).unwrap();
+        store.rpush(b"l", &["a"]).unwrap();
         for result in [
-            store.incr_by("l", 1).map(|_| ()),
-            store.append("l", b"x", None).map(|_| ()),
-            store.set_range("l", 0, b"x", None).map(|_| ()),
-            store.get_string("l").map(|_| ()),
+            store.incr_by(b"l", 1).map(|_| ()),
+            store.append(b"l", b"x", None).map(|_| ()),
+            store.set_range(b"l", 0, b"x", None).map(|_| ()),
+            store.get_string(b"l").map(|_| ()),
         ] {
             assert_eq!(
                 result.unwrap_err().to_string(),
@@ -573,12 +579,12 @@ mod tests {
     #[test]
     fn with_string_rejects_other_types() {
         let store = Store::default();
-        store.rpush("list", &["a"]).unwrap();
-        let err = store.with_string("list", |_| ()).unwrap_err();
+        store.rpush(b"list", &["a"]).unwrap();
+        let err = store.with_string(b"list", |_| ()).unwrap_err();
         assert_eq!(
             err.to_string(),
             "WRONGTYPE Operation against a key holding the wrong kind of value"
         );
-        assert!(store.with_string("missing", |rec| rec.is_none()).unwrap());
+        assert!(store.with_string(b"missing", |rec| rec.is_none()).unwrap());
     }
 }

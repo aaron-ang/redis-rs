@@ -9,7 +9,7 @@ use resp::Value;
 
 use crate::commands::KeyspaceCommand;
 use crate::data::bytes_until_nul;
-use crate::network::args::{arg_str, is_option, Args};
+use crate::network::args::{arg_key, is_option, Args};
 use crate::network::dump::{handle_dump, handle_restore, Propagate};
 use crate::network::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
 use crate::network::migrate::handle_migrate;
@@ -69,8 +69,8 @@ impl Server {
                         Value::Integer(0).into()
                     }
                     ExpireOutcome::Deleted => {
-                        let key = args.bulk(0)?.to_owned();
-                        call.propagate = Some(Cow::Owned(del_frame([&key])));
+                        let key = args.key(0)?;
+                        call.propagate = Some(Cow::Owned(del_frame([key])));
                         Value::Integer(1).into()
                     }
                     ExpireOutcome::Set(when) => {
@@ -83,7 +83,7 @@ impl Server {
                 }
             }
             KeyspaceCommand::ExpireTime => {
-                Value::Integer(ttl(self.store(), args.bulk(0)?, false, true)).into()
+                Value::Integer(ttl(self.store(), args.key(0)?, false, true)).into()
             }
             KeyspaceCommand::Keys => self.handle_keys(args)?.into(),
             KeyspaceCommand::Migrate => {
@@ -103,22 +103,22 @@ impl Server {
             }
             KeyspaceCommand::Object => self.handle_object(args)?.into(),
             KeyspaceCommand::Persist => {
-                let removed = self.store().persist(args.bulk(0)?);
+                let removed = self.store().persist(args.key(0)?);
                 if !removed {
                     call.propagate = None;
                 }
                 Value::Integer(removed.into()).into()
             }
             KeyspaceCommand::PExpireTime => {
-                Value::Integer(ttl(self.store(), args.bulk(0)?, true, true)).into()
+                Value::Integer(ttl(self.store(), args.key(0)?, true, true)).into()
             }
             KeyspaceCommand::PTtl => {
-                Value::Integer(ttl(self.store(), args.bulk(0)?, true, false)).into()
+                Value::Integer(ttl(self.store(), args.key(0)?, true, false)).into()
             }
             KeyspaceCommand::RandomKey => self
                 .store()
                 .random_key()
-                .map_or(Value::Null, Value::Bulk)
+                .map_or(Value::Null, |key| Value::BufBulk(key.into()))
                 .into(),
             KeyspaceCommand::Rename | KeyspaceCommand::RenameNx => {
                 let (reply, moved) =
@@ -146,7 +146,7 @@ impl Server {
                 sorted.reply.into()
             }
             KeyspaceCommand::Ttl => {
-                Value::Integer(ttl(self.store(), args.bulk(0)?, false, false)).into()
+                Value::Integer(ttl(self.store(), args.key(0)?, false, false)).into()
             }
             KeyspaceCommand::Type => self.handle_type(args)?.into(),
             KeyspaceCommand::Wait => self.handle_wait(args).await?.into(),
@@ -158,7 +158,7 @@ impl Server {
     // EXISTS key [key ...], or with `touch` TOUCH key [key ...]
     fn handle_exists(&self, args: &[Bytes], touch: bool) -> Result<Value> {
         args.min_len(1)?;
-        let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
+        let keys = args.keys_from(0)?;
         let store = self.store();
         let found = if touch {
             store.touch(&keys)
@@ -172,7 +172,11 @@ impl Server {
     fn handle_keys(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
         let keys = self.store().keys(&args[0]);
-        Ok(Value::Array(keys.into_iter().map(Value::Bulk).collect()))
+        Ok(Value::Array(
+            keys.into_iter()
+                .map(|key| Value::BufBulk(key.into()))
+                .collect(),
+        ))
     }
 
     // OBJECT ENCODING | FREQ | IDLETIME | REFCOUNT key, or OBJECT HELP
@@ -188,7 +192,7 @@ impl Server {
                 Command::Object
             ));
         };
-        let key = arg_str(key)?;
+        let key = arg_key(key)?;
         Ok(if is_option(subcommand, b"encoding") {
             store
                 .object_encoding(key)
@@ -267,14 +271,18 @@ impl Server {
         let (next, keys) = self.store().scan(cursor, count, pattern, type_.as_deref());
         Ok(Value::Array(vec![
             Value::Bulk(next.to_string()),
-            Value::Array(keys.into_iter().map(Value::Bulk).collect()),
+            Value::Array(
+                keys.into_iter()
+                    .map(|key| Value::BufBulk(key.into()))
+                    .collect(),
+            ),
         ]))
     }
 
     // TYPE key
     fn handle_type(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(1)?;
-        Ok(Value::String(self.store().type_(args.bulk(0)?)))
+        Ok(Value::String(self.store().type_(args.key(0)?)))
     }
 }
 
@@ -290,7 +298,7 @@ trait KeyspaceWrites: StoreCommands {
         args.min_len(2)?;
         let subcommand = &args[0];
         if is_option(subcommand, b"get") {
-            let key = arg_str(&args[1])?;
+            let key = args.key(1)?;
             let blessed = store.blessed(key).ok_or(RedisError::NoSuchKey)?;
             let flags = if blessed {
                 vec![Value::Bulk("NO-EVICT".to_owned())]
@@ -328,7 +336,11 @@ trait KeyspaceWrites: StoreCommands {
             let (next, keys) = store.scan_blessed(cursor, count);
             let reply = Value::Array(vec![
                 Value::Bulk(next.to_string()),
-                Value::Array(keys.into_iter().map(Value::Bulk).collect()),
+                Value::Array(
+                    keys.into_iter()
+                        .map(|key| Value::BufBulk(key.into()))
+                        .collect(),
+                ),
             ]);
             return Ok((reply, false));
         }
@@ -340,7 +352,7 @@ trait KeyspaceWrites: StoreCommands {
         if !is_option(&args[2], b"no-evict") {
             bail!(RedisError::SyntaxError);
         }
-        let key = arg_str(&args[1])?;
+        let key = args.key(1)?;
         let changed = store.bless(key, no_evict).ok_or(RedisError::NoSuchKey)?;
         Ok((Value::Integer(changed.into()), changed))
     }
@@ -348,7 +360,7 @@ trait KeyspaceWrites: StoreCommands {
     // DEL key [key ...]
     fn handle_del(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(1)?;
-        let keys = args.iter().map(arg_str).collect::<Result<Vec<_>>>()?;
+        let keys = args.keys_from(0)?;
         let removed = self.store().del(&keys);
         Ok(Value::Integer(i64::try_from(removed).unwrap_or(i64::MAX)))
     }
@@ -357,7 +369,7 @@ trait KeyspaceWrites: StoreCommands {
     // whether the key moved, which only then is propagated.
     fn handle_rename(&self, args: &[Bytes], nx: bool) -> Result<(Value, bool)> {
         args.exact_len(2)?;
-        let moved = self.store().rename(args.bulk(0)?, args.bulk(1)?, nx)?;
+        let moved = self.store().rename(args.key(0)?, args.key(1)?, nx)?;
         let reply = if nx {
             Value::Integer(i64::from(moved))
         } else {
@@ -370,7 +382,7 @@ trait KeyspaceWrites: StoreCommands {
     // and whether it copied, which only then is propagated.
     fn handle_copy(&self, args: &[Bytes]) -> Result<(Value, bool)> {
         args.min_len(2)?;
-        let (from, to) = (args.bulk(0)?, args.bulk(1)?);
+        let (from, to) = (args.key(0)?, args.key(1)?);
         let mut replace = false;
         let mut db = None;
         let mut i = 2;
@@ -399,7 +411,7 @@ trait KeyspaceWrites: StoreCommands {
     // MOVE key db: whether it moved the key.
     fn handle_move(&self, args: &[Bytes]) -> Result<bool> {
         args.exact_len(2)?;
-        let key = args.bulk(0)?;
+        let key = args.key(0)?;
         // Checked in Redis' order: the index, then whether it is this one.
         let index = parse_db_index(&args[1], None)?;
         let db = self.db_at(index).context("ERR DB index is out of range")?;
@@ -469,8 +481,12 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
     args: &[Bytes],
 ) -> Result<bool> {
     match command {
+        // The leader deletes keys it evicts or expires as they are, of
+        // any bytes, so these are not read as key arguments.
         KeyspaceCommand::Del | KeyspaceCommand::Unlink => {
-            store.handle_del(args)?;
+            args.min_len(1)?;
+            let keys: Vec<&[u8]> = args.iter().map(|key| &key[..]).collect();
+            store.store().del(&keys);
         }
         KeyspaceCommand::Restore => {
             handle_restore(store.store(), args, true)?;
@@ -486,7 +502,7 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
             expire(store.store(), command.into(), args, false)?;
         }
         KeyspaceCommand::Persist => {
-            store.store().persist(args.bulk(0)?);
+            store.store().persist(args.key(0)?);
         }
         KeyspaceCommand::Rename | KeyspaceCommand::RenameNx => {
             store.handle_rename(args, command == KeyspaceCommand::RenameNx)?;

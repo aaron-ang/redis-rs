@@ -24,7 +24,7 @@ impl Store {
     /// `OBJECT ENCODING`: the name of Redis' encoding for the value at
     /// `key`, or `None` if it is absent or has expired. Not an access.
     #[must_use]
-    pub fn object_encoding(&self, key: &str) -> Option<&'static str> {
+    pub fn object_encoding(&self, key: &[u8]) -> Option<&'static str> {
         let entry = self.live_untouched(key)?;
         Some(match &entry.value {
             Value::String(_) => entry.string_encoding(key),
@@ -37,7 +37,7 @@ impl Store {
     /// `OBJECT IDLETIME`: the seconds since the key was last looked up, or
     /// `None` if it is absent or has expired. Not an access.
     #[must_use]
-    pub fn object_idletime(&self, key: &str) -> Option<u64> {
+    pub fn object_idletime(&self, key: &[u8]) -> Option<u64> {
         let entry = self.live_untouched(key)?;
         Some(self.idle_seconds(&entry))
     }
@@ -47,7 +47,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns an error if a stream ID does not fit the RDB format.
-    pub fn debug_object(&self, key: &str) -> Result<Option<DebugObject>> {
+    pub fn debug_object(&self, key: &[u8]) -> Result<Option<DebugObject>> {
         let Some(entry) = self.live_untouched(key) else {
             return Ok(None);
         };
@@ -77,7 +77,7 @@ impl Store {
     /// number of elements and whether it is plain, or `None` if `key` holds
     /// no list. Not an access.
     #[must_use]
-    pub fn list_layout(&self, key: &str) -> Option<Vec<(usize, bool)>> {
+    pub fn list_layout(&self, key: &[u8]) -> Option<Vec<(usize, bool)>> {
         match &self.live_untouched(key)?.value {
             Value::List(list) => Some(list.node_layout()),
             _ => None,
@@ -87,7 +87,7 @@ impl Store {
     /// Whether `key` exists and has not expired, as `OBJECT` looks it up:
     /// not an access.
     #[must_use]
-    pub fn object_exists(&self, key: &str) -> bool {
+    pub fn object_exists(&self, key: &[u8]) -> bool {
         self.live_untouched(key).is_some()
     }
 }

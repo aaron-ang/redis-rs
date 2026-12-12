@@ -698,7 +698,7 @@ impl SortedSetRecord {
 impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zadd(&self, key: &str, members: &[(f64, &[u8])]) -> Result<i64> {
+    pub fn zadd(&self, key: &[u8], members: &[(f64, &[u8])]) -> Result<i64> {
         Ok(self.zadd_with(key, members, ZAddRules::default())?.added)
     }
 
@@ -710,7 +710,7 @@ impl Store {
     /// with more than one member.
     pub fn zadd_with(
         &self,
-        key: &str,
+        key: &[u8],
         members: &[(f64, &[u8])],
         rules: ZAddRules,
     ) -> Result<ZAdded> {
@@ -760,7 +760,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zcard(&self, key: &str) -> Result<i64> {
+    pub fn zcard(&self, key: &[u8]) -> Result<i64> {
         let Some(entry) = self.read(key) else {
             return Ok(0);
         };
@@ -774,7 +774,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<(Arc<[u8]>, f64)>> {
+    pub fn zrange(&self, key: &[u8], start: i64, end: i64) -> Result<Vec<(Arc<[u8]>, f64)>> {
         self.zrange_by(
             key,
             &RangeQuery {
@@ -791,7 +791,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrange_by(&self, key: &str, query: &RangeQuery) -> Result<Vec<(Arc<[u8]>, f64)>> {
+    pub fn zrange_by(&self, key: &[u8], query: &RangeQuery) -> Result<Vec<(Arc<[u8]>, f64)>> {
         let Some(entry) = self.read(key) else {
             return Ok(Vec::new());
         };
@@ -803,7 +803,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>> {
+    pub fn zrank(&self, key: &[u8], member: &[u8]) -> Result<Option<i64>> {
         let Some(entry) = self.read(key) else {
             return Ok(None);
         };
@@ -815,7 +815,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrem(&self, key: &str, members: &[&[u8]]) -> Result<i64> {
+    pub fn zrem(&self, key: &[u8], members: &[&[u8]]) -> Result<i64> {
         // Removing nothing must not copy a set that a snapshot shares.
         if let Some(entry) = self.live_untouched(key) {
             if let Value::SortedSet(set) = &entry.value {
@@ -839,7 +839,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zscore(&self, key: &str, member: &[u8]) -> Result<Option<f64>> {
+    pub fn zscore(&self, key: &[u8], member: &[u8]) -> Result<Option<f64>> {
         let Some(entry) = self.read(key) else {
             return Ok(None);
         };
@@ -851,7 +851,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn geodist(&self, key: &str, member1: &[u8], member2: &[u8]) -> Result<Option<f64>> {
+    pub fn geodist(&self, key: &[u8], member1: &[u8], member2: &[u8]) -> Result<Option<f64>> {
         let (score1, score2) = {
             let Some(entry) = self.read(key) else {
                 return Ok(None);
@@ -874,7 +874,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn geopos(&self, key: &str, members: &[&[u8]]) -> Result<Vec<Option<(f64, f64)>>> {
+    pub fn geopos(&self, key: &[u8], members: &[&[u8]]) -> Result<Vec<Option<(f64, f64)>>> {
         let Some(entry) = self.read(key) else {
             return Ok(vec![None; members.len()]);
         };
@@ -898,7 +898,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn geo_set(&self, key: &str) -> Result<Option<Arc<SortedSetRecord>>> {
+    pub fn geo_set(&self, key: &[u8]) -> Result<Option<Arc<SortedSetRecord>>> {
         match self.read(key).as_deref().map(|entry| &entry.value) {
             None => Ok(None),
             Some(Value::SortedSet(sorted_set)) => Ok(Some(Arc::clone(sorted_set))),
@@ -909,7 +909,7 @@ impl Store {
     /// Replace `key` with a sorted set of `members`, or delete it if there
     /// are none, as GEOSEARCHSTORE stores its results, with its events.
     /// Returns whether the store changed.
-    pub fn geo_store(&self, key: &str, members: &[(&[u8], f64)]) -> bool {
+    pub fn geo_store(&self, key: &[u8], members: &[(&[u8], f64)]) -> bool {
         if members.is_empty() {
             return self.del(&[key]) > 0;
         }
@@ -1189,15 +1189,15 @@ mod tests {
     #[test]
     fn zrem_on_a_missing_key_does_not_create_it() {
         let store = Store::default();
-        assert_eq!(store.zrem("z", &[&b"m"[..]]).unwrap(), 0);
-        assert_eq!(store.type_("z"), "none");
+        assert_eq!(store.zrem(b"z", &[&b"m"[..]]).unwrap(), 0);
+        assert_eq!(store.type_(b"z"), "none");
     }
 
     #[test]
     fn a_failed_zadd_changes_nothing() {
         let store = Store::default();
         store
-            .zadd("z", &[(1.0, &b"a"[..]), (f64::INFINITY, &b"b"[..])])
+            .zadd(b"z", &[(1.0, &b"a"[..]), (f64::INFINITY, &b"b"[..])])
             .unwrap();
         let incr = ZAddRules {
             incr: true,
@@ -1205,7 +1205,7 @@ mod tests {
         };
         let err = store
             .zadd_with(
-                "z",
+                b"z",
                 &[(1.0, &b"a"[..]), (f64::NEG_INFINITY, &b"b"[..])],
                 incr,
             )
@@ -1215,17 +1215,17 @@ mod tests {
             "ERR INCR option supports a single increment-element pair"
         );
         let err = store
-            .zadd_with("z", &[(f64::NEG_INFINITY, &b"b"[..])], incr)
+            .zadd_with(b"z", &[(f64::NEG_INFINITY, &b"b"[..])], incr)
             .unwrap_err();
         assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
         // A NaN given as a score is refused before the members before it
         // are added.
         let err = store
-            .zadd("z", &[(2.0, &b"a"[..]), (f64::NAN, &b"b"[..])])
+            .zadd(b"z", &[(2.0, &b"a"[..]), (f64::NAN, &b"b"[..])])
             .unwrap_err();
         assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
-        assert_eq!(store.zscore("z", b"a").unwrap(), Some(1.0));
-        assert_eq!(store.zscore("z", b"b").unwrap(), Some(f64::INFINITY));
+        assert_eq!(store.zscore(b"z", b"a").unwrap(), Some(1.0));
+        assert_eq!(store.zscore(b"z", b"b").unwrap(), Some(f64::INFINITY));
     }
 
     /// Prints what sorted set commands cost with no snapshot holding the
@@ -1252,37 +1252,37 @@ mod tests {
         let store = Store::default();
         time("ZADD of a new member", N, || {
             for (member, &score) in members.iter().zip(&scores) {
-                store.zadd("z", &[(score, member.as_bytes())]).unwrap();
+                store.zadd(b"z", &[(score, member.as_bytes())]).unwrap();
             }
         });
         time("ZADD that changes a score", N, || {
             for member in &members {
-                store.zadd("z", &[(next(), member.as_bytes())]).unwrap();
+                store.zadd(b"z", &[(next(), member.as_bytes())]).unwrap();
             }
         });
         time("ZSCORE", N, || {
             for member in &members {
-                store.zscore("z", member.as_bytes()).unwrap();
+                store.zscore(b"z", member.as_bytes()).unwrap();
             }
         });
         time("ZRANK", N, || {
             for member in &members {
-                store.zrank("z", member.as_bytes()).unwrap();
+                store.zrank(b"z", member.as_bytes()).unwrap();
             }
         });
         time("ZRANGE of 100 members", N / 10, || {
             for _ in 0..N / 10 {
-                store.zrange("z", 0, 99).unwrap();
+                store.zrange(b"z", 0, 99).unwrap();
             }
         });
         time("ZRANGE of 100 members from the middle", N / 10, || {
             for _ in 0..N / 10 {
-                store.zrange("z", 500_000, 500_099).unwrap();
+                store.zrange(b"z", 500_000, 500_099).unwrap();
             }
         });
         time("ZREM until empty", N, || {
             for member in &members {
-                store.zrem("z", &[member.as_bytes()]).unwrap();
+                store.zrem(b"z", &[member.as_bytes()]).unwrap();
             }
         });
     }

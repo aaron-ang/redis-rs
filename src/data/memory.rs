@@ -48,7 +48,7 @@ impl Store {
     /// exist. `samples` bounds the members or entries a large sorted set or
     /// stream is estimated from, 0 for all of them, where Redis, which
     /// counts their allocations as it makes them, ignores it.
-    pub fn memory_usage(&self, key: &str, samples: usize) -> Option<usize> {
+    pub fn memory_usage(&self, key: &[u8], samples: usize) -> Option<usize> {
         let entry = self.live_untouched(key)?;
         Some(entry_size(key, &entry, samples))
     }
@@ -63,7 +63,7 @@ impl Store {
 
 /// What `MEMORY USAGE` reports for `entry` at `key` (see
 /// [`Store::memory_usage`]).
-pub(super) fn entry_size(key: &str, entry: &Entry, samples: usize) -> usize {
+pub(super) fn entry_size(key: &[u8], entry: &Entry, samples: usize) -> usize {
     let expiry = if entry.expiry.is_some() || key.len() >= KEY_WITH_EXPIRY_ROOM {
         EXPIRY
     } else {
@@ -81,7 +81,7 @@ pub(super) fn entry_size(key: &str, entry: &Entry, samples: usize) -> usize {
 /// The bytes of the string `entry` of `len` bytes at `key`, whose object
 /// with its key and any expiry is `object` bytes. An embedded string shares
 /// the object's allocation, expiry included.
-fn string_size(entry: &Entry, key: &str, len: usize, object: usize) -> usize {
+fn string_size(entry: &Entry, key: &[u8], len: usize, object: usize) -> usize {
     match entry.string_encoding(key) {
         // The integer is held in the object's pointer.
         "int" => object,
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(headers, [1, 3, 3, 5, 5, 9]);
     }
 
-    fn string_usage(key: &str, value: &str) -> Option<usize> {
+    fn string_usage(key: &[u8], value: &str) -> Option<usize> {
         let store = Store::default();
         store.set(key, Arc::from(value.as_bytes()), None);
         store.memory_usage(key, 5)
@@ -131,13 +131,13 @@ mod tests {
     /// The figures Redis 8.12 reports for the same keys.
     #[test]
     fn strings_count_as_redis_does() {
-        assert_eq!(string_usage("s", "hello"), Some(32));
-        assert_eq!(string_usage("n", "12345"), Some(20));
-        assert_eq!(string_usage("big", &"x".repeat(77)), Some(118));
-        assert_eq!(string_usage("e45", &"x".repeat(45)), Some(78));
-        assert_eq!(string_usage("r", &"x".repeat(5000)), Some(5140));
-        assert_eq!(string_usage(&"k".repeat(40), "v"), Some(80));
-        assert_eq!(string_usage(&"k".repeat(130), "hello"), Some(166));
-        assert_eq!(Store::default().memory_usage("missing", 5), None);
+        assert_eq!(string_usage(b"s", "hello"), Some(32));
+        assert_eq!(string_usage(b"n", "12345"), Some(20));
+        assert_eq!(string_usage(b"big", &"x".repeat(77)), Some(118));
+        assert_eq!(string_usage(b"e45", &"x".repeat(45)), Some(78));
+        assert_eq!(string_usage(b"r", &"x".repeat(5000)), Some(5140));
+        assert_eq!(string_usage("k".repeat(40).as_bytes(), "v"), Some(80));
+        assert_eq!(string_usage("k".repeat(130).as_bytes(), "hello"), Some(166));
+        assert_eq!(Store::default().memory_usage(b"missing", 5), None);
     }
 }
