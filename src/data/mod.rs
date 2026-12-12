@@ -3,6 +3,7 @@ pub mod dataset_digest;
 mod db;
 mod dump;
 pub(crate) mod idmp;
+mod keyspace;
 mod lazy_free;
 mod list;
 mod memory;
