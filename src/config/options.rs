@@ -735,4 +735,158 @@ mod tests {
         assert_eq!(parse_memory_or_zero("64mb"), Ok(64 * 1024 * 1024));
         assert!(parse_memory_or_zero("-1").is_err());
     }
+
+    /// The config the command line `args`, after the program's name, asks
+    /// for, without a dataset.
+    fn parsed(args: &[&str]) -> Config {
+        let args = std::iter::once("redis-rs").chain(args.iter().copied());
+        Config::from_matches(&command().get_matches_from(args))
+    }
+
+    /// Every setting's value in `config`, by name, as `CONFIG GET` shows it.
+    fn shown(config: &Config) -> Vec<(&'static str, String)> {
+        settings()
+            .iter()
+            .map(|setting| (setting.names[0], (setting.get)(config)))
+            .collect()
+    }
+
+    #[test]
+    fn names_are_unique_without_regard_to_case() {
+        let mut seen = std::collections::HashSet::new();
+        for name in OPTIONS.iter().flat_map(|option| option.names) {
+            assert!(seen.insert(name.to_ascii_lowercase()), "{name}");
+            assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_option_has_a_flag_or_a_setting() {
+        for option in OPTIONS {
+            assert!(
+                option.flag.is_some() || option.runtime.is_some(),
+                "{}",
+                option.names[0]
+            );
+        }
+    }
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        command().debug_assert();
+    }
+
+    /// The flags and their help, as `--help` lists them.
+    #[test]
+    fn help_lists_every_flag() {
+        // Line by line, ignoring trailing whitespace: clap pads empty help
+        // with spaces that editors strip, and CRLF checkouts add carriage
+        // returns.
+        fn lines(text: &str) -> Vec<&str> {
+            text.lines().map(str::trim_end).collect()
+        }
+        let help = command().render_help().to_string();
+        assert_eq!(
+            lines(&help),
+            lines(include_str!("../../tests/fixtures/cli-help.txt"))
+        );
+    }
+
+    /// No flag leaves the config as `Config::new` makes it, but for the
+    /// port, which has no default there.
+    #[test]
+    fn flag_defaults_are_the_config_defaults() {
+        let dbs = Rc::new(Databases::default());
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        let parsed = parsed(&[]);
+        assert_eq!(shown(&parsed), shown(&config));
+        assert_eq!(parsed.port, 6379);
+        assert_eq!(parsed.replicaof, None);
+        assert_eq!(parsed.io_threads, config.io_threads);
+    }
+
+    /// Each setting with a flag, given the value `CONFIG GET` shows for it,
+    /// keeps that value, as Redis' `CONFIG REWRITE` relies on.
+    #[test]
+    fn a_value_shown_is_one_a_flag_takes() {
+        let defaults = parsed(&[]);
+        for option in OPTIONS.iter().filter(|option| option.flag.is_some()) {
+            let Some(runtime) = &option.runtime else {
+                continue;
+            };
+            let name = option.names[0];
+            let value = (runtime.get)(&defaults);
+            let config = parsed(&[&format!("--{name}"), &value]);
+            assert_eq!((runtime.get)(&config), value, "{name}");
+        }
+    }
+
+    /// `--repl-backlog-size` raises a replica's output limits to it when
+    /// larger, as Redis does, and keeps `--repl-backlog-ttl` whichever
+    /// comes first.
+    #[test]
+    fn a_large_backlog_raises_the_replica_limits() {
+        const MB: usize = 1024 * 1024;
+        let defaults = parsed(&[]).replication.replica_limits();
+        assert_eq!(defaults, (256 * MB, 64 * MB));
+        for args in [
+            ["--repl-backlog-size", "512mb", "--repl-backlog-ttl", "5"],
+            ["--repl-backlog-ttl", "5", "--repl-backlog-size", "512mb"],
+        ] {
+            let config = parsed(&args);
+            assert_eq!(config.replication.replica_limits(), (512 * MB, 512 * MB));
+            assert_eq!(config.replication.backlog_size(), 512 * MB);
+            assert_eq!(config.replication.backlog_ttl(), Duration::from_secs(5));
+        }
+        // Between the two, it raises only the soft limit.
+        let between = parsed(&["--repl-backlog-size", "100mb"]);
+        assert_eq!(between.replication.replica_limits(), (256 * MB, 100 * MB));
+    }
+
+    /// Each flag sets its option, which `CONFIG GET` then shows.
+    #[test]
+    fn every_flag_sets_its_option() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("port", "7000", ""),
+            ("replicaof", "127.0.0.1 7001", ""),
+            ("dir", "/var/data", "/var/data"),
+            ("dbfilename", "x.rdb", "x.rdb"),
+            ("appendonly", "YES", "yes"),
+            ("appenddirname", "ad", "ad"),
+            ("appendfilename", "af.aof", "af.aof"),
+            ("appendfsync", "always", "always"),
+            ("auto-aof-rewrite-percentage", "55", "55"),
+            ("auto-aof-rewrite-min-size", "1mb", "1048576"),
+            ("databases", "5", "5"),
+            ("proto-max-bulk-len", "2mb", "2097152"),
+            ("client-query-buffer-limit", "3M", "3000000"),
+            ("repl-ping-replica-period", "7", "7"),
+            ("repl-timeout", "33", "33"),
+            // Less than 16 KiB counts as 16 KiB.
+            ("repl-backlog-size", "1k", "16384"),
+            ("repl-backlog-ttl", "0", "0"),
+            ("shutdown-timeout", "4", "4"),
+            ("enable-debug-command", "local", "local"),
+            ("enable-module-command", "yes", "yes"),
+            ("io-threads", "3", ""),
+        ];
+        let flags: Vec<&str> = OPTIONS
+            .iter()
+            .filter(|option| option.flag.is_some())
+            .map(|option| option.names[0])
+            .collect();
+        let named: Vec<&str> = cases.iter().map(|&(name, ..)| name).collect();
+        assert_eq!(named, flags, "a case for each flag, in order");
+        for &(name, value, expected) in cases {
+            let config = parsed(&[&format!("--{name}"), value]);
+            match lookup(name.as_bytes()) {
+                Some(setting) => assert_eq!((setting.get)(&config), expected, "{name}"),
+                None => assert_eq!(expected, "", "{name} is not a setting"),
+            }
+        }
+        let config = parsed(&["--port", "7000", "--replicaof", "h 1", "--io-threads", "3"]);
+        assert_eq!(config.port, 7000);
+        assert_eq!(config.replicaof.as_deref(), Some("h 1"));
+        assert_eq!(config.io_threads, 3);
+    }
 }

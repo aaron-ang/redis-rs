@@ -604,6 +604,13 @@ impl ReplicationHub {
         self.replica_limit.hard / 2
     }
 
+    /// A replica's hard and soft output limits, for tests of how a hub is
+    /// built.
+    #[cfg(test)]
+    pub(crate) fn replica_limits(&self) -> (usize, usize) {
+        (self.replica_limit.hard, self.replica_limit.soft)
+    }
+
     /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
     #[must_use]
     pub fn backlog_size(&self) -> usize {

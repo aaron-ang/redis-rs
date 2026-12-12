@@ -191,3 +191,68 @@ pub(super) fn help_reply(command: &str, lines: &[&str]) -> Value {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::config::AofOptions;
+    use crate::data::Databases;
+
+    fn call(config: &Config, args: &[&str]) -> Result<Value> {
+        let args: Vec<Bytes> = args
+            .iter()
+            .map(|arg| Bytes::from(arg.to_string()))
+            .collect();
+        handle_config(config, &args)
+    }
+
+    fn shown(config: &Config, name: &str) -> Value {
+        call(config, &["GET", name]).unwrap()
+    }
+
+    fn pair(name: &str, value: &str) -> Value {
+        Value::Array(vec![
+            Value::BufBulk(name.as_bytes().to_vec()),
+            Value::Bulk(value.to_owned()),
+        ])
+    }
+
+    /// Every setting `CONFIG SET` may change takes each end of its range,
+    /// which `CONFIG GET` then shows, and every other refuses, as Redis
+    /// words it, and keeps its value.
+    #[test]
+    fn every_setting_round_trips_or_is_refused() {
+        let dbs = Rc::new(Databases::new(1));
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        for setting in settings() {
+            let name = setting.names[0];
+            let values = match setting.set {
+                Set::Integer { min, max, .. } => vec![min.to_string(), max.to_string()],
+                Set::Bool(_) => vec!["no".to_owned(), "yes".to_owned()],
+                Set::Refused(reason) => {
+                    let before = shown(&config, name);
+                    // A value it does not have, so a wrongly applied one shows.
+                    let value = if (setting.get)(&config) == "1" {
+                        "2"
+                    } else {
+                        "1"
+                    };
+                    let error = call(&config, &["SET", name, value]).unwrap_err();
+                    assert_eq!(error.to_string(), set_failed(name, reason).to_string());
+                    assert_eq!(shown(&config, name), before, "{name}");
+                    continue;
+                }
+            };
+            for value in values {
+                assert_eq!(
+                    call(&config, &["SET", name, &value]).unwrap(),
+                    Value::String("OK".to_owned()),
+                    "{name} {value}"
+                );
+                assert_eq!(shown(&config, name), pair(name, &value), "{name}");
+            }
+        }
+    }
+}
