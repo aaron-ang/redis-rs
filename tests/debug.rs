@@ -18,7 +18,7 @@ const MODULE_REFUSED: &str = "ERR MODULE command not allowed. If the enable-modu
 
 /// A leader that lets every client run `DEBUG`, saving RDB files in `dir`.
 fn start_debug_server(dir: PathBuf) -> u16 {
-    common::start_server_with(move |config| {
+    common::start_server_with(None, move |config| {
         config.dir = dir;
         config.enable_debug_command = ProtectedAction::Yes;
     })
@@ -109,7 +109,7 @@ async fn debug_and_module_writes_are_refused_by_default() {
 
 #[tokio::test]
 async fn local_lets_a_loopback_client_run_them() {
-    let port = common::start_server_with(|config| {
+    let port = common::start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Local;
         config.enable_module_command = ProtectedAction::Local;
     });
@@ -321,7 +321,7 @@ async fn reload_saves_and_loads_the_rdb_file_back() {
 async fn loadaof_reloads_the_aof_files() {
     let dir = tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(move |config| {
+    let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof = Some(Rc::new(aof));
@@ -349,7 +349,7 @@ async fn loadaof_reloads_the_aof_files() {
 async fn loadaof_reloads_a_rewritten_aof() {
     let dir = tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(move |config| {
+    let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof = Some(Rc::new(aof));
@@ -398,7 +398,7 @@ async fn loadaof_is_refused_while_a_rewrite_runs() {
     let hold = Arc::new(Mutex::new(()));
     let rewrite_held = hold.lock().unwrap();
     let gate = Arc::clone(&hold);
-    let port = common::start_server_with(move |config| {
+    let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof = Some(Rc::new(aof.with_restart_held(gate)));
@@ -433,7 +433,7 @@ async fn loadaof_is_refused_while_a_rewrite_runs() {
 async fn loadaof_after_a_write_in_a_transaction_is_refused() {
     let dir = tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(move |config| {
+    let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof = Some(Rc::new(aof));
@@ -732,7 +732,7 @@ async fn a_loadaof_in_a_transaction_serves_blocked_clients_after_it() {
     .unwrap();
     let path = dir.path().to_owned();
     // The server starts empty: it does not load the AOF it sets up.
-    let port = common::start_server_with(move |config| {
+    let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof = Some(Rc::new(aof));
