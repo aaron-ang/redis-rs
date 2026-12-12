@@ -146,3 +146,14 @@ One GET at a time per connection.
 - **RESP Protocol**: Full Redis Serialization Protocol support.
 - **Persistence**: RDB file loading for data recovery.
 - **Pipelining**: Batch command processing for improved throughput.
+
+# Testing
+
+`cargo test` runs the unit and integration tests. `tests/differential_fuzz.rs` also compares redis-rs with a reference Redis 8.12: it sends random command sequences to both, compares the replies, and shrinks each mismatch to a minimal sequence. It is skipped unless `REDIS_RS_REFERENCE_SERVER` names a `redis-server` binary, which it starts on a Unix socket in a temporary directory:
+
+```bash
+REDIS_RS_REFERENCE_SERVER=/path/to/redis-server REDIS_RS_FUZZ_CASES=2000 REDIS_RS_FUZZ_SEED=1 \
+    cargo test --test differential_fuzz -- --nocapture
+```
+
+A failure prints the seed of each failing case, so the same command with `REDIS_RS_FUZZ_SEED=<seed> REDIS_RS_FUZZ_CASES=1` reruns it alone. Without `REDIS_RS_FUZZ_CASES`, the run is a 200-case smoke test. The module documentation lists the other settings, and `equivalent` in the same file lists the replies it treats as equal.
