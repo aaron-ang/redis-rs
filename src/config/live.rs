@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::data::Classes;
 use crate::network::{AppendFsync, ClientClass, InputLimits, OutputLimit};
 
 /// Settings that change at runtime, held where each connection, the cron
@@ -32,6 +33,8 @@ pub struct Live {
     /// `FLUSHALL` save. With no rules, the cron never saves, and neither
     /// `SHUTDOWN` nor `FLUSHALL` saves unless told to.
     save_rules: Mutex<Vec<SaveRule>>,
+    /// `notify-keyspace-events`, as [`Classes::bits`] gives it.
+    notify_keyspace_events: AtomicU32,
 }
 
 /// One class's output limits, each read on its own: a check that runs
@@ -173,6 +176,7 @@ impl Default for Live {
             output_limits: ClientClass::ALL
                 .map(|class| OutputLimitCell::new(class.default_limit())),
             save_rules: Mutex::new(DEFAULT_SAVE_RULES.to_vec()),
+            notify_keyspace_events: AtomicU32::new(Classes::NONE.bits()),
         }
     }
 }
@@ -265,6 +269,19 @@ impl Live {
         cell.soft_seconds
             .store(limit.soft_time.as_secs(), Ordering::Relaxed);
     }
+
+    /// `notify-keyspace-events`: the keyspace notifications to publish.
+    #[must_use]
+    pub fn notify_keyspace_events(&self) -> Classes {
+        Classes::from_bits(self.notify_keyspace_events.load(Ordering::Relaxed))
+    }
+
+    /// Set `notify-keyspace-events`, which the next event reads.
+    pub fn set_notify_keyspace_events(&self, classes: Classes) {
+        self.notify_keyspace_events
+            .store(classes.bits(), Ordering::Relaxed);
+    }
+
     /// `save`.
     #[must_use]
     pub fn save_rules(&self) -> Vec<SaveRule> {

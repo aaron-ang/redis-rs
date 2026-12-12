@@ -10,6 +10,7 @@ use crate::types::RedisError;
 
 use super::db::{unix_millis, Entry, Key, Store, Value};
 use super::list::as_integer;
+use super::notify::Classes;
 use super::stream::string2ll;
 
 /// What writing a string does to its key's time to live.
@@ -135,19 +136,22 @@ impl Store {
                 value.resize(size, 0);
             }
             self.store_string(&key, value.into(), Ttl::Clear);
+            self.notify(Classes::NEW, "new", &key);
         }
     }
 
     /// [`Store::set_string`] for a write that has already looked the key
     /// up with [`Store::current`]. With `Ttl::Keep`, the key keeps the
-    /// expiry it had then, even one that has passed since.
-    pub fn store_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) {
-        self.put_string(key, value, ttl, false);
+    /// expiry it had then, even one that has passed since. Returns the type
+    /// of the value it replaced, if any, for the caller to report the
+    /// write as its command does (see [`Store::notify_stored`]).
+    pub fn store_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl) -> Option<&'static str> {
+        self.put_string(key, value, ttl, false)
     }
 
     /// [`Store::store_string`], held as Redis' `raw` encoding if `raw`, as
     /// Redis leaves a string that `APPEND` or `SETRANGE` changed in place.
-    fn put_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl, raw: bool) {
+    fn put_string(&self, key: &str, value: Arc<[u8]>, ttl: Ttl, raw: bool) -> Option<&'static str> {
         let mut entries = self.entries.borrow_mut();
         let expiry = match ttl {
             Ttl::Clear => None,
@@ -161,9 +165,11 @@ impl Store {
         drop(entries);
         self.notify_watchers(key);
         self.dirtied(1);
-        if let Some(old) = old {
+        old.map(|old| {
+            let replaced = old.value.type_name();
             self.free_value(old.value);
-        }
+            replaced
+        })
     }
 
     /// `INCRBY`: add `delta` to the integer at `key`, which counts as 0 if
@@ -189,14 +195,18 @@ impl Store {
     }
 
     fn add(&self, key: &str, delta: i64, parse: impl Fn(&[u8]) -> Option<i64>) -> Result<i64> {
-        let n = self.with_value_mut(key, |value: &mut Arc<[u8]>| {
-            let n = parse(value).ok_or(RedisError::InvalidInteger)?;
-            let n = n
-                .checked_add(delta)
-                .ok_or_else(|| anyhow!("ERR increment or decrement would overflow"))?;
-            *value = Arc::from(itoa::Buffer::new().format(n).as_bytes());
-            Ok((n, true))
-        })?;
+        let n = self.with_value_mut(
+            key,
+            Some((Classes::STRING, "incrby")),
+            |value: &mut Arc<[u8]>| {
+                let n = parse(value).ok_or(RedisError::InvalidInteger)?;
+                let n = n
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("ERR increment or decrement would overflow"))?;
+                *value = Arc::from(itoa::Buffer::new().format(n).as_bytes());
+                Ok((n, true))
+            },
+        )?;
         // As Redis, which stores the sum as a new integer string.
         if let Some(entry) = self.entries.borrow_mut().get_mut(key) {
             entry.raw = false;
@@ -218,6 +228,8 @@ impl Store {
             Current::Missing => {
                 // Redis checks only a string that grows.
                 self.store_string(key, Arc::from(tail), Ttl::Clear);
+                self.notify(Classes::NEW, "new", key);
+                self.notify(Classes::STRING, "append", key);
                 return Ok(tail.len());
             }
         };
@@ -226,6 +238,7 @@ impl Store {
         value.extend_from_slice(&current);
         value.extend_from_slice(tail);
         self.put_string(key, value.into(), Ttl::Keep, true);
+        self.notify(Classes::STRING, "append", key);
         Ok(total)
     }
 
@@ -270,6 +283,10 @@ impl Store {
         };
         // As Redis, which makes a new string `raw` too.
         self.put_string(key, value.into(), ttl, true);
+        if current.is_none() {
+            self.notify(Classes::NEW, "new", key);
+        }
+        self.notify(Classes::STRING, "setrange", key);
         Ok(len)
     }
 }
@@ -332,7 +349,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds another type.
     pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(f(None));
         };
         match &entry.value {

@@ -11,6 +11,7 @@ use ordered_float::OrderedFloat;
 use super::{
     db::{Store, Value},
     list::{listpack_entry_size, LISTPACK_OVERHEAD},
+    notify::Classes,
     rank_tree::RankTree,
     shard_map::ShardMap,
 };
@@ -747,10 +748,12 @@ impl Store {
             let changed = done.added + done.updated > 0;
             Ok((done, changed))
         };
+        // As Redis' `zaddGenericCommand`, which reports a change only.
+        let event = Some((Classes::ZSET, if rules.incr { "zincr" } else { "zadd" }));
         let done = if rules.only == ZAddOnly::Existing {
-            self.with_value_get_mut(key, add)
+            self.with_value_get_mut(key, event, add)
         } else {
-            self.with_value_mut(key, add)
+            self.with_value_mut(key, event, add)
         };
         done.inspect(|done| self.dirtied(usize::try_from(done.added + done.updated).unwrap_or(0)))
     }
@@ -758,7 +761,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zcard(&self, key: &str) -> Result<i64> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(0);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -789,7 +792,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrange_by(&self, key: &str, query: &RangeQuery) -> Result<Vec<(Arc<[u8]>, f64)>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(Vec::new());
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -801,7 +804,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -823,17 +826,21 @@ impl Store {
                 }
             }
         }
-        self.with_value_get_mut(key, |s: &mut SortedSetRecord| {
-            let removed = s.remove(members);
-            Ok((removed, removed > 0))
-        })
+        self.with_value_get_mut(
+            key,
+            Some((Classes::ZSET, "zrem")),
+            |s: &mut SortedSetRecord| {
+                let removed = s.remove(members);
+                Ok((removed, removed > 0))
+            },
+        )
         .inspect(|&removed| self.dirtied(usize::try_from(removed).unwrap_or(0)))
     }
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn zscore(&self, key: &str, member: &[u8]) -> Result<Option<f64>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(None);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -846,7 +853,7 @@ impl Store {
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn geodist(&self, key: &str, member1: &[u8], member2: &[u8]) -> Result<Option<f64>> {
         let (score1, score2) = {
-            let Some(entry) = self.live(key) else {
+            let Some(entry) = self.read(key) else {
                 return Ok(None);
             };
             let Value::SortedSet(sorted_set) = &entry.value else {
@@ -868,7 +875,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
     pub fn geopos(&self, key: &str, members: &[&[u8]]) -> Result<Vec<Option<(f64, f64)>>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(vec![None; members.len()]);
         };
         let Value::SortedSet(sorted_set) = &entry.value else {
@@ -902,7 +909,7 @@ impl Store {
         key: &str,
         query: impl FnOnce() -> Result<(f64, f64, f64)>,
     ) -> Result<Vec<Arc<[u8]>>> {
-        let entry = self.live(key);
+        let entry = self.read(key);
         let sorted_set = match entry.as_deref().map(|entry| &entry.value) {
             None => None,
             Some(Value::SortedSet(sorted_set)) => Some(sorted_set),

@@ -174,7 +174,7 @@ trait ListWrites: StoreCommands {
             None => elements
                 .pop()
                 .map_or(Value::Null, |element| Value::BufBulk(element.to_vec())),
-            Some(0) if self.store().exists(&[key]) > 0 => Value::Array(Vec::new()),
+            Some(0) if self.store().object_exists(key) => Value::Array(Vec::new()),
             Some(_) if elements.is_empty() => Value::NullArray,
             Some(_) => Value::Array(
                 elements

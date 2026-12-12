@@ -10,8 +10,12 @@ use crate::types::RedisError;
 
 use super::db::{Entry, ExpiryMode, Store, Value};
 use super::list::ListRecord;
+use super::notify::Classes;
 use super::sorted_set::SortedSetRecord;
 use super::stream::StreamRecord;
+
+/// A keyspace event a write reports, with its class.
+pub(super) type Event = (Classes, &'static str);
 
 /// Maps a `Value` variant to the inner value type it holds.
 pub(super) trait ValueVariant: Sized {
@@ -85,9 +89,11 @@ impl Store {
     /// is absent or expired. If `f` fails, a created entry is removed again.
     /// The closure returns `(result, changed)`; watchers fire when `changed`
     /// or when an expired entry was dropped (see [`Store::take_list_effects`]).
+    /// A key created reports `new`, then `event`, if any, when `changed`.
     pub(super) fn with_value_mut<T: ValueVariant, R>(
         &self,
         key: &str,
+        event: Option<Event>,
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
         let mut entries = self.entries.borrow_mut();
@@ -112,8 +118,14 @@ impl Store {
             self.expired_dropped(key);
         }
         let (result, changed) = outcome?;
+        if created {
+            self.notify(Classes::NEW, "new", key);
+        }
         if changed {
             self.notify_watchers(key);
+            if let Some((class, name)) = event {
+                self.notify(class, name, key);
+            }
         }
         Ok(result)
     }
@@ -121,13 +133,16 @@ impl Store {
     /// Run `f` against the value at `key` only if it exists and has not
     /// expired; return `R::default()` otherwise. A list or sorted set that
     /// `f` empties is deleted. In `ExpiryMode::Drop`, an
-    /// expired key is removed and its watchers notified.
+    /// expired key is removed and its watchers notified. When `f` reports
+    /// a change, `event`, if any, is reported, then `del` for a key it
+    /// emptied, as Redis' commands report them.
     pub(super) fn with_value_get_mut<T: ValueVariant, R: Default>(
         &self,
         key: &str,
+        event: Option<Event>,
         f: impl FnOnce(&mut T) -> Result<(R, bool)>,
     ) -> Result<R> {
-        let (result, changed) = {
+        let (result, changed, emptied) = {
             let mut entries = self.entries.borrow_mut();
             let Some(entry) = entries.get_mut(key) else {
                 return Ok(R::default());
@@ -151,10 +166,18 @@ impl Store {
             if emptied {
                 entries.remove(key);
             }
-            (result, changed || emptied)
+            (result, changed, emptied)
         };
-        if changed {
+        if changed || emptied {
             self.notify_watchers(key);
+        }
+        if changed {
+            if let Some((class, name)) = event {
+                self.notify(class, name, key);
+            }
+        }
+        if emptied {
+            self.notify(Classes::GENERIC, "del", key);
         }
         Ok(result)
     }

@@ -10,6 +10,7 @@ use super::{
     db::{ExpiryMode, Key, Store, Value},
     idmp::Idmp,
     list::{listpack_entry_size, listpack_int_size, LISTPACK_OVERHEAD},
+    notify::Classes,
 };
 use crate::types::RedisError;
 
@@ -1269,10 +1270,17 @@ impl Store {
             Ok((Some(XAdded::New { id, trimmed }), true))
         };
         let added = if no_mkstream || leader_duplicate {
-            self.with_value_get_mut(key, add)?
+            self.with_value_get_mut(key, None, add)?
         } else {
-            self.with_value_mut(key, add)?
+            self.with_value_mut(key, None, add)?
         };
+        // As Redis' `xaddCommand`: an entry trimmed others out too.
+        if let Some(XAdded::New { trimmed, .. }) = &added {
+            self.notify(Classes::STREAM, "xadd", key);
+            if trimmed.as_ref().is_some_and(|trimmed| trimmed.deleted > 0) {
+                self.notify(Classes::STREAM, "xtrim", key);
+            }
+        }
         if duplicate.get() || matches!(added, Some(XAdded::New { .. })) {
             // Entries trimmed by the same `XADD` do not count, as in Redis.
             self.dirtied(1);
@@ -1304,7 +1312,7 @@ impl Store {
     /// # Errors
     /// Returns `NoSuchKey`, `WrongType`, or the error in `params`.
     pub fn xcfgset(&self, key: &str, params: Result<(Option<u64>, Option<u64>)>) -> Result<bool> {
-        let changed = self.with_value_get_mut(key, |stream: &mut StreamRecord| {
+        let changed = self.with_value_get_mut(key, None, |stream: &mut StreamRecord| {
             let (duration, max_size) = params?;
             Ok((Some(stream.idmp_configure(duration, max_size)), false))
         })?;
@@ -1319,11 +1327,15 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
     pub fn xtrim(&self, key: &str, trim: &Trim) -> Result<Trimmed> {
-        self.with_value_get_mut(key, |stream: &mut StreamRecord| {
-            let trimmed = stream.trim(trim);
-            let changed = trimmed.deleted > 0;
-            Ok((trimmed, changed))
-        })
+        self.with_value_get_mut(
+            key,
+            Some((Classes::STREAM, "xtrim")),
+            |stream: &mut StreamRecord| {
+                let trimmed = stream.trim(trim);
+                let changed = trimmed.deleted > 0;
+                Ok((trimmed, changed))
+            },
+        )
         .inspect(|trimmed| self.dirtied(trimmed.deleted))
     }
 
@@ -1367,7 +1379,7 @@ impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-stream value.
     pub fn xlen(&self, key: &str) -> Result<i64> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(0);
         };
         let Value::Stream(stream) = &entry.value else {
@@ -1390,7 +1402,7 @@ impl Store {
         rev: bool,
         count: Option<usize>,
     ) -> Result<Option<StreamValue>> {
-        let Some(entry) = self.live(key) else {
+        let Some(entry) = self.read(key) else {
             return Ok(None);
         };
         let Value::Stream(stream) = &entry.value else {
