@@ -240,6 +240,23 @@ async fn read_after_reply_before_subscribe(commands: &[&[&str]], wait: Duration)
 }
 
 #[tokio::test]
+async fn a_reply_before_a_subscribe_sent_apart_counts_toward_its_limit() {
+    // As Redis 8.12, which reads the `SUBSCRIBE` while the reply waits
+    // for the socket, and counts that reply in full until it is written,
+    // so `clientsCron` closes the client before it reads the reply.
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let value = "x".repeat(33 * MIB);
+    assert_eq!(client.call(&["SET", "big", &value]).await, common::ok());
+    client.send(&["GET", "big"]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.send(&["SUBSCRIBE", "a"]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 33 * MIB, "{}", received.len());
+}
+
+#[tokio::test]
 async fn a_reply_before_a_subscribe_in_the_batch_counts_toward_its_limit() {
     // As Redis 8.12, which has the reply in the output buffer as the
     // client subscribes, so `clientsCron` closes it.

@@ -185,8 +185,7 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
         .collect();
     stream.write_all(&gets).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // Sent on its own task: without I/O threads the server reads it only
-    // once the replies are read.
+    // Sent on its own task, as the test reads on this one.
     let (mut reader, mut writer) = stream.into_split();
     let sent = tokio::spawn(async move {
         let _ = writer
@@ -205,14 +204,9 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
     });
     read.await.expect("the server should close the connection");
     drop(sent.await.unwrap());
-    if std::env::var("REDIS_RS_TEST_IO_THREADS").is_ok_and(|n| n != "1") {
-        // The I/O thread reads while replies wait, so it sees the limit
-        // and drops the replies still queued, as Redis frees the client.
-        assert!(received < GETS * reply_len, "{received}");
-    } else {
-        // The command thread reads nothing until the replies are written.
-        assert_eq!(received, GETS * reply_len);
-    }
+    // The server reads while replies wait, so it sees the limit and drops
+    // the replies still queued, as Redis frees the client.
+    assert!(received < GETS * reply_len, "{received}");
     expect_unset(port, "j").await;
 }
 
