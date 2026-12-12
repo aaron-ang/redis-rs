@@ -409,6 +409,41 @@ async fn client_reply_skip_in_exec_skips_the_command_after_exec() {
 }
 
 #[tokio::test]
+async fn client_reply_on_ends_a_skip_and_replies() {
+    // As Redis 8.12, where `ON` clears the skip it was to be skipped by.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["CLIENT", "REPLY", "SKIP"],
+            &["CLIENT", "REPLY", "ON"],
+            &["PING", "x"],
+        ])
+        .await;
+    client.expect_raw("+OK\r\n$1\r\nx\r\n").await;
+}
+
+#[tokio::test]
+async fn client_reply_on_in_exec_keeps_a_skip_asked_before_it() {
+    // As Redis 8.12, where `ON` does not clear a `SKIP` that is to take
+    // effect once the `EXEC` ends.
+    let mut client = Client::connect(common::start_server(None)).await;
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["CLIENT", "REPLY", "SKIP"],
+            &["CLIENT", "REPLY", "ON"],
+            &["PING"],
+            &["EXEC"],
+            &["PING", "a"],
+            &["PING", "b"],
+        ])
+        .await;
+    client
+        .expect_raw("+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n+OK\r\n+PONG\r\n$1\r\nb\r\n")
+        .await;
+}
+
+#[tokio::test]
 async fn client_reply_off_drops_an_exec_that_fails() {
     // As Redis 8.12, which drops the `EXECABORT` and the null reply.
     let port = common::start_server(None);
