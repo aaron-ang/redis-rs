@@ -14,8 +14,9 @@ use tokio::{
     net::{tcp, TcpStream},
 };
 
-use super::io_threads::clock;
+use crate::config::Live;
 
+use super::io_threads::clock;
 use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
 use super::resp::find_crlf;
@@ -258,6 +259,9 @@ struct Input {
     heard: Option<Arc<AtomicU64>>,
     /// See [`InputLimits::query_buffer`].
     query_buffer: usize,
+    /// Where `proto-max-bulk-len` is read before each parse, for a
+    /// client connection.
+    live: Option<Arc<Live>>,
     /// Set by the command thread. The bytes queued in `MULTI` count
     /// against `query_buffer`.
     state: Arc<ClientState>,
@@ -346,12 +350,17 @@ impl Connection {
         )
     }
 
-    /// A client connection that enforces `limits`, and Redis' tighter
-    /// ones while `state` says the client has not authenticated, counting
-    /// the bytes queued in `state` against its query buffer limit.
-    pub fn with_limits(stream: TcpStream, limits: InputLimits, state: Arc<ClientState>) -> Self {
+    /// A client connection that enforces the input limits `live` holds,
+    /// and Redis' tighter ones while `state` says the client has not
+    /// authenticated, counting the bytes queued in `state` against its
+    /// query buffer limit. A new `proto-max-bulk-len` applies from the
+    /// next read on.
+    pub fn with_limits(stream: TcpStream, live: Arc<Live>, state: Arc<ClientState>) -> Self {
+        let limits = live.input_limits();
         let parser = RequestParser::new(limits.max_bulk_len);
-        Self::build(stream, parser, limits, state)
+        let mut conn = Self::build(stream, parser, limits, state);
+        conn.input.live = Some(live);
+        conn
     }
 
     fn build(
@@ -368,6 +377,7 @@ impl Connection {
                 skipped: 0,
                 heard: None,
                 query_buffer: limits.query_buffer,
+                live: None,
                 state,
                 over_limit: false,
                 batches_out: VecDeque::new(),
@@ -781,6 +791,11 @@ impl Input {
         let authenticated = self.state.authenticated();
         self.parser.set_authenticated(authenticated);
         loop {
+            // Read again after each wait, so a `CONFIG SET` made meanwhile
+            // applies to the bytes that ended it.
+            if let Some(live) = &self.live {
+                self.parser.set_max_bulk_len(live.max_bulk_len());
+            }
             let mut consumed = self.parser.split(&mut self.buffer, out)?;
             if !out.is_empty() {
                 if !authenticated {
@@ -1091,12 +1106,13 @@ mod tests {
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let limits = InputLimits {
+        let live = crate::config::Live::default();
+        live.set_input_limits(InputLimits {
             max_bulk_len: 4 * LIMIT,
             query_buffer,
-        };
+        });
         let state = Arc::new(ClientState::new(authenticated));
-        let conn = Connection::with_limits(stream, limits, Arc::clone(&state));
+        let conn = Connection::with_limits(stream, Arc::new(live), Arc::clone(&state));
         (conn, peer, state)
     }
 

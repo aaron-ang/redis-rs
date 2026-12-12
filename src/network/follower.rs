@@ -49,9 +49,6 @@ pub struct Follower {
     /// The link to the leader, as `INFO` reports it. The time bytes last
     /// arrived over it also times out the link.
     link: Rc<LeaderLink>,
-    /// How long the link may go without hearing from the leader, while
-    /// connecting, syncing or synced: the server's replication timeout.
-    timeout: time::Duration,
     /// The server's role, which holds the replication ID the leader last
     /// sent, once a sync has given one that a later sync may continue
     /// under, so a follower of the next leader may continue under it too.
@@ -123,7 +120,6 @@ impl Follower {
             leader_addr,
             dbs: Rc::clone(&config.dbs),
             link,
-            timeout: config.replication.timeout(),
             role: Rc::clone(&config.role),
             hub: Rc::clone(&config.replication),
             aof: config.aof.clone(),
@@ -176,10 +172,13 @@ impl Follower {
         if self.aof.as_ref().is_some_and(|aof| aof.restarting()) {
             bail!("An AOF restart from an earlier sync is still in progress");
         }
-        let limit = self.timeout;
+        // How long the link may go without hearing from the leader, while
+        // connecting, syncing or synced: the replication timeout of now.
+        let hub = Rc::clone(&self.hub);
+        let limit = || hub.timeout();
         let (host, port) = &self.leader_addr;
         self.link.state.set(LinkState::Connecting);
-        let stream = time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
+        let stream = time::timeout(limit(), TcpStream::connect((host.as_str(), *port)))
             .await
             .context("Timed out connecting to the leader")?
             .context("Connecting to the leader")?;
@@ -196,7 +195,7 @@ impl Follower {
         leader.split().0.track_reads(Arc::clone(&heard));
         let resynced = tokio::select! {
             synced = self.connect_to_leader(&mut leader) => synced?,
-            () = silence(&heard, limit) => {
+            limit = silence(&heard, limit) => {
                 bail!("Timed out syncing with the leader: nothing received for {limit:?}");
             }
         };
@@ -249,7 +248,7 @@ impl Follower {
         leader: &mut Connection,
         restart: &mut Option<(String, PendingRestart)>,
     ) -> Result<()> {
-        let limit = self.timeout;
+        let hub = Rc::clone(&self.hub);
         // Loading the snapshot read nothing, so the timeout starts over
         // here. The AOF restart reads on.
         self.link.heard.store(clock(), Ordering::Relaxed);
@@ -289,7 +288,7 @@ impl Follower {
                     self.pass_on_skipped(start + consumed);
                 }
                 // Timed from the last bytes received, as Redis' `lastinteraction`.
-                () = silence(&self.link.heard, limit) => {
+                limit = silence(&self.link.heard, || hub.timeout()) => {
                     bail!("Leader timed out: nothing received for {limit:?}");
                 }
             }
@@ -449,10 +448,9 @@ impl Follower {
             .unwrap_or_else(|| self.hub.offset());
         // With an AOF, how far it is fsynced, for the leader's `WAITAOF`.
         let fsynced = self.aof.as_ref().map(|aof| aof.fsynced_offset());
-        let limit = self.timeout;
         tokio::select! {
             sent = send_ack(leader, offset, fsynced) => sent,
-            () = silence(&self.link.heard, limit) => {
+            limit = silence(&self.link.heard, || self.hub.timeout()) => {
                 bail!("Leader timed out: nothing received for {limit:?}");
             }
         }

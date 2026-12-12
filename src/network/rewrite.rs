@@ -319,9 +319,9 @@ pub(super) fn cron(config: &Config) {
     let Some(aof) = &config.aof else {
         return;
     };
-    let percentage = u64::from(config.auto_aof_rewrite_percentage);
+    let percentage = u64::from(config.live.auto_aof_rewrite_percentage());
     let (size, base) = aof.sizes();
-    if percentage == 0 || size <= config.auto_aof_rewrite_min_size {
+    if percentage == 0 || size <= config.live.auto_aof_rewrite_min_size() {
         return;
     }
     let growth = (size * 100 / base.max(1)).saturating_sub(100);

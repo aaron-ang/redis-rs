@@ -385,7 +385,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             .is_some_and(|user| user.flags.contains("nopass"));
         let state = Arc::new(ClientState::new(authenticated));
         let conn = match &threads {
-            Some(threads) => match threads.assign(stream, config.input_limits, state) {
+            Some(threads) => match threads.assign(stream, Arc::clone(&config.live), state) {
                 Ok(conn) => conn,
                 Err(e) => {
                     eprintln!("Dropping connection from {addr}: {e:?}");
@@ -394,7 +394,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             },
             None => ClientConn::Direct(Box::new(Connection::with_limits(
                 stream,
-                config.input_limits,
+                Arc::clone(&config.live),
                 state,
             ))),
         };
