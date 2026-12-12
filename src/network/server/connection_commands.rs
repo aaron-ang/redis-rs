@@ -561,17 +561,13 @@ impl Server {
         let pushed = matches!(command, Some(Command::Subscribe | Command::Unsubscribe))
             && !matches!(response, Response::Value(Value::Error(_)))
             && !matches!(self.mode, ClientMode::Transaction { .. });
-        let mut mark = self.log.logged.then_some(self.log.aof_owed);
+        let mark = self.log.logged.then_some(self.log.aof_owed);
         let response = match response {
-            response if pushed => response,
+            // An `EXEC`, which dropped its replies as they were made, as
+            // Redis checks the mode as each is added.
+            response if pushed || response.is_array() => response,
             Response::Messages(messages, _) if silenced => {
                 Response::Messages(messages, Box::new(no_reply()))
-            }
-            // An `EXEC` still sends what Redis pushes, with no AOF error
-            // in place of the replies dropped.
-            response if silenced && response.is_array() => {
-                mark = None;
-                response.pushed_only()
             }
             _ if silenced => return,
             response => response,

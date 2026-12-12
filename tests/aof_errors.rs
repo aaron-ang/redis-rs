@@ -563,6 +563,33 @@ async fn always_replies_misconf_to_each_write_of_a_failed_batch() {
     client.finish().await;
 }
 
+#[tokio::test]
+async fn always_replies_misconf_only_to_the_exec_replies_sent() {
+    let sink = FlakySink::new();
+    let port = start(&sink, AppendFsync::Always);
+    let mut client = Client::connect(port).await;
+
+    sink.allow(0);
+    // The write before `CLIENT REPLY OFF` gets the error; the one after,
+    // whose reply is dropped, sends nothing in its place.
+    client
+        .send_many(&[
+            &["MULTI"],
+            &["SET", "a", "1"],
+            &["CLIENT", "REPLY", "OFF"],
+            &["SET", "b", "2"],
+            &["EXEC"],
+            &["CLIENT", "REPLY", "ON"],
+        ])
+        .await;
+    client
+        .expect_raw(format!(
+            "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n-{MISCONF}\r\n+OK\r\n"
+        ))
+        .await;
+    client.finish().await;
+}
+
 /// With `always`, a duplicate `XADD` names the entry of the write before
 /// it, so when that write cannot be written, it gets the error too.
 #[tokio::test]
