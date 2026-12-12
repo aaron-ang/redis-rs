@@ -62,6 +62,28 @@ pub fn encode(latitude: f64, longitude: f64) -> u64 {
     interleave(lat_int, lon_int)
 }
 
+/// The latitude and longitude of a sorted-set score, as Redis'
+/// `decodeGeohash` reads it. Any score decodes, as in Redis: its
+/// `(uint64_t)` cast saturates on the reference build, as `as` does, so a
+/// negative score reads as 0 and one past `u64::MAX`, or +inf, as
+/// `u64::MAX`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn decode_score(score: f64) -> (f64, f64) {
+    decode(score as u64)
+}
+
+/// Whether `score` is in the range of a geohash, `0..2^52`. Redis'
+/// GEOSEARCH looks members up by the score ranges of geohash boxes, so it
+/// never finds one outside it, wherever its score decodes to.
+#[must_use]
+pub fn is_geohash_score(score: f64) -> bool {
+    (0.0..GEOHASH_LIMIT).contains(&score)
+}
+
+/// One past the largest geohash: 26 bits each of latitude and longitude.
+const GEOHASH_LIMIT: f64 = 4_503_599_627_370_496.0;
+
 #[must_use]
 pub fn decode(geo_code: u64) -> (f64, f64) {
     // Align bits of both latitude and longitude to take even-numbered position
@@ -102,21 +124,28 @@ fn compact_int64_to_int32(v: u64) -> u32 {
     ((result | (result >> 16)) & 0x0000_0000_FFFF_FFFF) as u32
 }
 
+/// The midpoint of the grid cell, as Redis' `geohashDecode` and
+/// `geohashDecodeAreaToLongLat` find it. A score that is not a geohash
+/// gives cell numbers past `2^26`: as in Redis, the cell's upper edge
+/// wraps around as a `u32`, and the midpoint is clamped to the valid
+/// coordinates.
 fn convert_grid_numbers_to_coordinates(
     grid_latitude_number: u32,
     grid_longitude_number: u32,
 ) -> (f64, f64) {
     let grid_latitude_min =
         MIN_LATITUDE + LATITUDE_RANGE * (f64::from(grid_latitude_number) / 2.0_f64.powi(26));
-    let grid_latitude_max =
-        MIN_LATITUDE + LATITUDE_RANGE * (f64::from(grid_latitude_number + 1) / 2.0_f64.powi(26));
+    let grid_latitude_max = MIN_LATITUDE
+        + LATITUDE_RANGE * (f64::from(grid_latitude_number.wrapping_add(1)) / 2.0_f64.powi(26));
     let grid_longitude_min =
         MIN_LONGITUDE + LONGITUDE_RANGE * (f64::from(grid_longitude_number) / 2.0_f64.powi(26));
-    let grid_longitude_max =
-        MIN_LONGITUDE + LONGITUDE_RANGE * (f64::from(grid_longitude_number + 1) / 2.0_f64.powi(26));
+    let grid_longitude_max = MIN_LONGITUDE
+        + LONGITUDE_RANGE * (f64::from(grid_longitude_number.wrapping_add(1)) / 2.0_f64.powi(26));
 
-    let latitude = f64::midpoint(grid_latitude_min, grid_latitude_max);
-    let longitude = f64::midpoint(grid_longitude_min, grid_longitude_max);
+    let latitude =
+        f64::midpoint(grid_latitude_min, grid_latitude_max).clamp(MIN_LATITUDE, MAX_LATITUDE);
+    let longitude =
+        f64::midpoint(grid_longitude_min, grid_longitude_max).clamp(MIN_LONGITUDE, MAX_LONGITUDE);
 
     (latitude, longitude)
 }
