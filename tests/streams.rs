@@ -896,6 +896,8 @@ async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
     let mut by_count = Client::connect(port).await;
     let mut by_size = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
+    let by_count_id = by_count.id().await;
+    let by_size_id = by_size.id().await;
     by_count
         .send(&[
             "XREAD", "MAXCOUNT", "4", "BLOCK", "0", "STREAMS", "k", "j", "$", "$",
@@ -908,8 +910,10 @@ async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
         .await;
     // Read from `$`, a read that ran only after the transaction would wait
     // for later entries, and never reply: a reply proves the transaction
-    // woke the reader.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // woke the reader. So both must be blocked before it runs, which a
+    // fixed sleep does not ensure on a loaded machine.
+    writer.wait_until_blocked(by_count_id).await;
+    writer.wait_until_blocked(by_size_id).await;
     writer
         .send_many(&[
             &["MULTI"],
