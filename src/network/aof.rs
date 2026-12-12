@@ -1604,7 +1604,7 @@ fn write_from(file: &mut dyn AofSink, buf: &[u8]) -> (usize, io::Result<()>) {
 
 /// The error's description without Rust's ` (os error N)` suffix, as
 /// Redis' `strerror` reports it.
-pub(super) fn strerror(e: &io::Error) -> String {
+pub(crate) fn strerror(e: &io::Error) -> String {
     let message = e.to_string();
     match message.rfind(" (os error ") {
         Some(end) if e.raw_os_error().is_some() => message[..end].to_string(),
@@ -1708,7 +1708,7 @@ fn check_earlier_incr(path: &Path, valid: u64, len: u64, later: &[u64]) -> Resul
 }
 
 /// Fsync `dir`, so the files created and renamed in it last.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 

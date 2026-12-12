@@ -30,6 +30,7 @@ mod rewrite;
 mod role;
 mod server;
 mod settings;
+pub(crate) use aof::strerror;
 pub(crate) use settings::{memory_or_percent, memory_or_percent_text, memtoull};
 mod slowlog;
 mod socket;
