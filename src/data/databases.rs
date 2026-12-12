@@ -212,6 +212,7 @@ impl Databases {
                 self.len()
             );
         }
+        self.forget_replica_keys();
         for db in self.iter() {
             db.replace_entries(loaded.remove(&db.index()).unwrap_or_default());
         }
@@ -329,6 +330,7 @@ impl Databases {
     /// `FLUSHALL`: empty every database, freeing the keys in the
     /// background if `lazy`.
     pub fn flush(&self, lazy: bool) {
+        self.forget_replica_keys();
         for db in self.iter() {
             if lazy {
                 db.flush_async();

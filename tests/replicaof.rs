@@ -958,3 +958,155 @@ async fn a_writable_replica_keeps_its_clients_writes_to_itself() {
     replica.finish().await;
     leader.finish().await;
 }
+
+/// `INFO stats`' `slave_expires_tracked_keys`, the keys a writable
+/// replica's clients gave an expiry.
+async fn tracked(client: &mut Client) -> String {
+    let Value::Bulk(info) = client.call(&["INFO", "stats"]).await else {
+        panic!("INFO is not a bulk string");
+    };
+    let line = info
+        .lines()
+        .find_map(|l| l.strip_prefix("slave_expires_tracked_keys:"));
+    line.unwrap_or_else(|| panic!("no slave_expires_tracked_keys: {info}"))
+        .to_owned()
+}
+
+/// A writable replica connected to a fresh leader, with both clients.
+async fn writable_replica(replica_port: u16, leader_port: u16) -> (Client, Client) {
+    let leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    wait_for_field(&mut replica, "master_link_status", "up").await;
+    assert_eq!(
+        replica
+            .call(&["CONFIG", "SET", "replica-read-only", "no"])
+            .await,
+        ok()
+    );
+    (leader, replica)
+}
+
+/// Poll until `DBSIZE` is `size`.
+async fn wait_for_dbsize(client: &mut Client, size: i64) {
+    for _ in 0..250 {
+        if client.call(&["DBSIZE"]).await == int(size) {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("DBSIZE never became {size}");
+}
+
+/// As Redis' `setExpire` on a writable replica, each write that gives a key
+/// an expiry tracks it, and `FLUSHALL` forgets them all. `KEEPTTL` keeps
+/// an expiry rather than give one, Redis 8.12 tracks none for a key
+/// `COPY` or `RENAME` adds with its expiry, and the leader's writes are
+/// the leader's to expire.
+#[tokio::test]
+async fn a_writable_replica_tracks_the_keys_its_clients_give_an_expiry() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server_without_active_expiry(Some(leader_port));
+    let (mut leader, mut replica) = writable_replica(replica_port, leader_port).await;
+    assert_eq!(tracked(&mut replica).await, "0");
+    for command in [
+        &["SET", "set", "v", "EX", "100"][..],
+        &["SET", "plain", "v"],
+        &["SET", "kept", "v", "KEEPTTL"],
+        &["EXPIRE", "plain", "100"],
+        &["SET", "getex", "v"],
+        &["GETEX", "getex", "PX", "100000"],
+        &["MSETEX", "1", "msetex", "v", "EX", "100"],
+        &["COPY", "set", "copy"],
+        &["RENAME", "copy", "renamed"],
+    ] {
+        assert!(!matches!(replica.call(command).await, Value::Error(_)));
+    }
+    assert_eq!(replica.call(&["SELECT", "1"]).await, ok());
+    assert_eq!(replica.call(&["SET", "set", "v", "EX", "100"]).await, ok());
+    // `set`, `plain`, `getex` and `msetex`: one entry per name, whatever
+    // databases hold it.
+    assert_eq!(tracked(&mut replica).await, "4");
+
+    assert_eq!(replica.call(&["SELECT", "0"]).await, ok());
+    assert_eq!(
+        leader.call(&["SET", "theirs", "v", "EX", "100"]).await,
+        ok()
+    );
+    wait_for_value(&mut replica, "theirs", &bulk("v")).await;
+    assert_eq!(tracked(&mut replica).await, "4");
+
+    assert_eq!(replica.call(&["FLUSHALL"]).await, ok());
+    assert_eq!(tracked(&mut replica).await, "0");
+    replica.finish().await;
+    leader.finish().await;
+}
+
+/// As Redis' `expireSlaveKeys`, a writable replica expires the keys its
+/// own clients gave an expiry, which its leader knows nothing of, and logs
+/// their `DEL`s to its own AOF; the leader's keys stay its leader's to
+/// expire.
+#[tokio::test]
+async fn a_writable_replica_expires_the_keys_its_clients_gave_an_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader_port = common::start_server_without_active_expiry(None);
+    let replica_port = common::start_server_in(Some(leader_port), dir.path().to_owned());
+    let (mut leader, mut replica) = writable_replica(replica_port, leader_port).await;
+    assert_eq!(
+        replica.call(&["CONFIG", "SET", "appendonly", "yes"]).await,
+        ok()
+    );
+    wait_for_field(&mut replica, "aof_rewrites", "1").await;
+    wait_for_field(&mut replica, "aof_rewrite_in_progress", "0").await;
+    assert_eq!(replica.call(&["CONFIG", "SET", "hz", "100"]).await, ok());
+
+    assert_eq!(
+        leader.call(&["SET", "theirs", "v", "PX", "100"]).await,
+        ok()
+    );
+    wait_for_dbsize(&mut replica, 1).await;
+    assert_eq!(replica.call(&["SET", "mine", "v", "PX", "500"]).await, ok());
+    assert_eq!(tracked(&mut replica).await, "1");
+    sleep(Duration::from_millis(550)).await;
+    wait_for_field(&mut replica, "master_link_status", "up").await;
+    wait_for_dbsize(&mut replica, 1).await;
+    assert_eq!(tracked(&mut replica).await, "0");
+    // The leader's key is hidden, but kept for the leader's `DEL`.
+    assert_eq!(replica.call(&["GET", "theirs"]).await, Value::Null);
+    assert_eq!(replica.call(&["DBSIZE"]).await, int(1));
+
+    let del = encode(&["DEL", "mine"]);
+    let logged = || {
+        std::fs::read_dir(dir.path().join("appendonlydir"))
+            .unwrap()
+            .any(|file| {
+                let bytes = std::fs::read(file.unwrap().path()).unwrap();
+                bytes.windows(del.len()).any(|window| window == del)
+            })
+    };
+    for _ in 0..250 {
+        if logged() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(logged(), "no DEL for mine in the replica's AOF");
+    replica.finish().await;
+    leader.finish().await;
+}
+
+/// As Redis' `EXPIRE_FORCE_DELETE_EXPIRED`, a writable replica's client
+/// write deletes the expired key it looks up, where a read only hides it.
+#[tokio::test]
+async fn a_writable_replicas_writes_delete_the_expired_keys_they_find() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server_without_active_expiry(Some(leader_port));
+    let (leader, mut replica) = writable_replica(replica_port, leader_port).await;
+    assert_eq!(replica.call(&["SET", "mine", "v", "PX", "50"]).await, ok());
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(replica.call(&["GET", "mine"]).await, Value::Null);
+    assert_eq!(replica.call(&["DBSIZE"]).await, int(1));
+    assert_eq!(replica.call(&["EXPIRE", "mine", "100"]).await, int(0));
+    assert_eq!(replica.call(&["DBSIZE"]).await, int(0));
+    replica.finish().await;
+    leader.finish().await;
+}
