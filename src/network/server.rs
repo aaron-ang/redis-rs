@@ -783,10 +783,10 @@ impl Server {
         }
     }
 
-    /// Log a read failure; for malformed RESP, tell the client before the
-    /// connection is closed, as Redis does.
+    /// For malformed RESP, tell the client before the connection is closed,
+    /// as Redis does. Redis logs neither this nor a plain disconnect at its
+    /// default `loglevel`.
     async fn report_read_error(&mut self, e: &anyhow::Error) {
-        eprintln!("Error reading from stream: {e}");
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let error = format!("ERR {parse_error}");
             self.config.commandstats.error_replied(&error);
@@ -1340,10 +1340,7 @@ impl Server {
                 self.log.logged = false;
             }
         }
-        let response = response.unwrap_or_else(|e| {
-            eprintln!("Error processing command: {e}");
-            Value::Error(e.to_string()).into()
-        });
+        let response = response.unwrap_or_else(|e| Value::Error(e.to_string()).into());
         // Even if `CLIENT REPLY` drops it, as Redis counts it.
         for error in response.errors().into_iter().filter(|_| !raw_error) {
             self.config.commandstats.error_replied(error);
