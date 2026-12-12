@@ -33,8 +33,8 @@ pub enum ReplicaType {
 const MAX_QUEUED: usize = 256 * 1024 * 1024;
 
 /// Redis' default `client-output-buffer-limit replica 256mb 64mb 60`. The
-/// soft limit is checked as the stream grows, which the leader's `PING`s
-/// make it do while it is idle.
+/// limits are checked as the stream grows, and once a second besides, so
+/// an idle stream drops a replica as soon as its soft time runs out.
 const REPLICA_LIMIT: OutputLimit = OutputLimit {
     hard: MAX_QUEUED,
     soft: 64 * 1024 * 1024,
@@ -67,6 +67,18 @@ struct Replica {
     /// on, 0 until it says: how `FAILOVER` names it, as Redis'
     /// `findReplica`.
     addr: (String, u16),
+}
+
+/// Whether `replica`, with `queued` bytes queued, is past its output
+/// buffer limit at `now`, in which case it is dropped.
+fn over_limit(id: usize, replica: &Replica, queued: usize, now: tokio::time::Instant) -> bool {
+    if !REPLICA_LIMIT.exceeded(queued, &replica.feed.soft_since, now) {
+        return false;
+    }
+    eprintln!("Dropping replica {id}: {queued} bytes queued, past its output buffer limit");
+    // Also stops a write the replica is not reading.
+    replica.feed.drop_replica("too much queued");
+    true
 }
 
 /// A new random replication ID: 40 hex digits, as Redis makes one for each
@@ -525,7 +537,8 @@ impl ReplicationHub {
     /// into the stream and counts in the offset. Checked once a second, as
     /// Redis' cron does, or once a period if that is shorter. A replica
     /// sends none of its own: it passes on its leader's. Runs on replicas
-    /// too, which may be promoted.
+    /// too, which may be promoted. Each tick also drops any replica past
+    /// its output buffer limit, leader or not, as Redis' `clientsCron`.
     pub async fn ping_replicas(&self) {
         const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
         // At least a millisecond, so a zero period cannot stop the task.
@@ -539,6 +552,7 @@ impl ReplicationHub {
             // off the next `PING` by a tick.
             let now = ticks.tick().await;
             self.expire_backlog();
+            self.check_output_limits();
             if self.offset() != seen {
                 last_io = now;
             } else if !self.follows_leader.get()
@@ -629,6 +643,21 @@ impl ReplicationHub {
         }
     }
 
+    /// Drop each replica whose queue has stayed past the soft limit for
+    /// too long, as Redis' `clientsCron` checks every client each second,
+    /// so an idle stream does not keep one until it next grows.
+    fn check_output_limits(&self) {
+        let now = tokio::time::Instant::now();
+        let mut replicas = self.replicas.borrow_mut();
+        let before = replicas.len();
+        replicas.retain(|id, replica| !over_limit(*id, replica, replica.feed.queued.get(), now));
+        let dropped = replicas.len() < before;
+        drop(replicas);
+        if dropped {
+            self.note_replicas_gone();
+        }
+    }
+
     /// Start the backlog's TTL if the last replica has gone.
     fn note_replicas_gone(&self) {
         if self.replicas.borrow().is_empty()
@@ -702,12 +731,7 @@ impl ReplicationHub {
         let now = tokio::time::Instant::now();
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
-            if REPLICA_LIMIT.exceeded(queued, &replica.feed.soft_since, now) {
-                eprintln!(
-                    "Dropping replica {id}: {queued} bytes queued, past its output buffer limit"
-                );
-                // Also stops a write the replica is not reading.
-                replica.feed.drop_replica("too much queued");
+            if over_limit(*id, replica, queued, now) {
                 return false;
             }
             replica.feed.queued.set(queued);
@@ -1731,6 +1755,32 @@ mod tests {
         hub.publish(b"y");
         assert_eq!(hub.num_replicas(), 1);
         drop(feed);
+    }
+
+    /// An idle leader drops a replica past the soft limit within a second
+    /// of its time running out, as Redis' `clientsCron` checks every
+    /// client each second, not only at the next `PING`.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_leader_drops_a_replica_once_its_soft_time_runs_out() {
+        let period = Duration::from_secs(30);
+        let hub = Rc::new(ReplicationHub::default().with_ping_period(period));
+        let pinger = Rc::clone(&hub);
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(async move { pinger.ping_replicas().await });
+        local
+            .run_until(async {
+                let (_, feed) = hub.register([], 0);
+                let write = vec![b'x'; 1024 * 1024];
+                for _ in 0..64 {
+                    hub.publish(&write);
+                }
+                sleep(REPLICA_LIMIT.soft_time).await;
+                assert_eq!(hub.num_replicas(), 1, "dropped before its time ran out");
+                sleep(Duration::from_secs(2)).await;
+                assert_eq!(hub.num_replicas(), 0, "kept until the next PING");
+                drop(feed);
+            })
+            .await;
     }
 
     /// A leader pings its replicas only once the stream has carried

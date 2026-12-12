@@ -385,7 +385,8 @@ pub async fn serve(listener: TcpListener, config: Config, io_threads: usize) -> 
     memory::note_startup();
     // A replica passes on its leader's pings rather than sending its own,
     // so its replicas count the same offsets: the task pings only while
-    // the server is a leader.
+    // the server is a leader. It checks its replicas' output limits
+    // either way.
     let hub = Rc::clone(&config.replication);
     let _ping_replicas = AbortOnDrop(
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
