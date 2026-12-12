@@ -24,7 +24,7 @@ use crate::types::{RedisError, XReadBlockType};
 
 use super::dataset_digest::{self, Sha};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
-use super::list::{as_integer, ListRecord, QuicklistStats};
+use super::list::{ListRecord, QuicklistStats};
 use super::rdb;
 use super::shard_map::ShardMap;
 use super::sorted_set::SortedSetRecord;
@@ -148,38 +148,7 @@ impl Value {
     }
 }
 
-/// The most bytes Redis' `int` encoding holds: no longer string spells an
-/// `i64`.
-const INT_ENCODING_MAX: usize = 20;
-
-/// The most bytes Redis' `embstr` encoding holds (`OBJ_ENCODING_EMBSTR_SIZE_LIMIT`).
-const EMBSTR_MAX: usize = 44;
-
-/// What Redis' `kvobjSet` counts to embed a string with its key: the
-/// object header, the key's and the value's string headers and NULs, which
-/// must fit in a cache line with the key and value bytes.
-const EMBSTR_OVERHEAD: usize = 16 + 1 + 2 + 4;
-
 impl Entry {
-    /// Redis' encoding of the string at `key`: `int` if it spells an
-    /// integer, else `embstr` if it fits one cache line with its key, as
-    /// Redis' `tryObjectEncoding` and `kvobjSet` decide, else `raw`. A
-    /// string Redis made `raw` stays so (see [`Entry::raw`]).
-    pub(super) fn string_encoding(&self, key: &str) -> &'static str {
-        let Value::String(value) = &self.value else {
-            return "";
-        };
-        if self.raw {
-            "raw"
-        } else if value.len() <= INT_ENCODING_MAX && as_integer(value).is_some() {
-            "int"
-        } else if value.len() <= EMBSTR_MAX && EMBSTR_OVERHEAD + key.len() + value.len() <= 64 {
-            "embstr"
-        } else {
-            "raw"
-        }
-    }
-
     /// Whether this entry, at `key`, is a string Redis holds as `raw`: one
     /// that keeps that encoding under any other name.
     fn is_raw_string(&self, key: &str) -> bool {
@@ -1896,50 +1865,6 @@ impl Store {
         }
     }
 
-    /// Bring the entries for `keys`, and the counters of the strings they
-    /// hold, into cache before a batch of reads runs. The lookups here are
-    /// independent, so the CPU overlaps their memory accesses; done one
-    /// command at a time, each miss would wait for the last.
-    pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
-        let entries = self.entries.borrow();
-        for key in keys {
-            if let Some(Entry {
-                value: Value::String(value),
-                ..
-            }) = entries.get(key)
-            {
-                // Reading the value takes its reference count, a write.
-                prefetch_for_write(Arc::as_ptr(value).cast::<u8>());
-            }
-        }
-    }
-
-    /// Run `f` on the string at `key`, or on `None` if the key is missing.
-    /// `f` must not touch the store.
-    ///
-    /// # Errors
-    /// Returns `WrongType` if the key holds another type.
-    pub fn with_string<R>(&self, key: &str, f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
-        let Some(entry) = self.live(key) else {
-            return Ok(f(None));
-        };
-        match &entry.value {
-            Value::String(rec) => Ok(f(Some(rec))),
-            _ => bail!(RedisError::WrongType),
-        }
-    }
-
-    pub fn set(&self, key: &str, value: Arc<[u8]>, expiry: Option<SystemTime>) {
-        self.notify_watchers(key);
-        self.dirtied(1);
-        let entry = Entry::new(Value::String(value), expiry);
-        entry.touch(self.lru_clock());
-        let old = self.entries.borrow_mut().insert(Key::from(key), entry);
-        if let Some(old) = old {
-            self.free_value(old.value);
-        }
-    }
-
     /// # Errors
     /// Returns `WrongType` if the key holds a non-list value.
     pub fn rpush(&self, key: &str, elements: &[&str]) -> Result<i64> {
@@ -2971,26 +2896,6 @@ impl Store {
             XReadBlockType::NoWait => unreachable!(),
         }
     }
-}
-
-/// Hint that the cache line holding an `Arc`'s reference counts, just
-/// before its data at `data`, will be written soon.
-#[inline]
-fn prefetch_for_write(data: *const u8) {
-    // The counts are the two words before the data.
-    let counts = data.wrapping_sub(2 * std::mem::size_of::<usize>());
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: a prefetch is a hint: it never faults or changes memory.
-    unsafe {
-        std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) counts, options(nostack, preserves_flags, readonly));
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: as above.
-    unsafe {
-        std::arch::x86_64::_mm_prefetch(counts.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let _ = counts;
 }
 
 #[cfg(test)]
@@ -4970,18 +4875,6 @@ mod tests {
         assert_eq!(store.llen("l").unwrap(), 0);
         assert_eq!(store.db_size(), 0);
         assert_eq!(expired_keys(&store), ["l"]);
-    }
-
-    #[test]
-    fn with_string_rejects_other_types() {
-        let store = Store::default();
-        store.rpush("list", &["a"]).unwrap();
-        let err = store.with_string("list", |_| ()).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "WRONGTYPE Operation against a key holding the wrong kind of value"
-        );
-        assert!(store.with_string("missing", |rec| rec.is_none()).unwrap());
     }
 
     #[test]
