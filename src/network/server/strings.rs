@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
 
+use crate::commands::StringCommand;
 use crate::data::{string2ll, Current, Store, Ttl};
 use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
@@ -19,7 +20,7 @@ use super::super::args::{arg_str, integer_arg, is_option, Args};
 use super::super::request::Request;
 use super::super::resp::{encode_bulk_bytes, encode_header};
 use super::StoreCommands;
-use super::{Response, Server};
+use super::{Call, Response, Server};
 
 /// What a write sends to replicas and the AOF.
 pub(super) enum Propagate {
@@ -1266,7 +1267,7 @@ impl Server {
     }
 
     /// Run a string command.
-    pub(super) fn handle_string_command(
+    fn handle_string_command(
         &self,
         command: Command,
         request: &Request,
@@ -1394,6 +1395,63 @@ impl Server {
             value.map(|value| substring(value, start, end).to_vec())
         })?;
         Ok(Value::BufBulk(part.unwrap_or_default()).into())
+    }
+
+    /// Run a command of Redis' `string` group.
+    pub(super) fn string_command(
+        &mut self,
+        command: StringCommand,
+        call: &mut Call<'_>,
+    ) -> Result<Response> {
+        let args = call.args;
+        Ok(match command {
+            StringCommand::Get => self.handle_get(args)?,
+            StringCommand::Append
+            | StringCommand::Decr
+            | StringCommand::DecrBy
+            | StringCommand::DelEx
+            | StringCommand::Digest
+            | StringCommand::GetDel
+            | StringCommand::GetEx
+            | StringCommand::GetRange
+            | StringCommand::GetSet
+            | StringCommand::Incr
+            | StringCommand::IncrBy
+            | StringCommand::IncrByFloat
+            | StringCommand::IncrEx
+            | StringCommand::Lcs
+            | StringCommand::MGet
+            | StringCommand::MSet
+            | StringCommand::MSetEx
+            | StringCommand::MSetNx
+            | StringCommand::PSetEx
+            | StringCommand::Set
+            | StringCommand::SetEx
+            | StringCommand::SetNx
+            | StringCommand::SetRange
+            | StringCommand::StrLen
+            | StringCommand::SubStr => {
+                let (reply, sent) = self.handle_string_command(call.command, call.request)?;
+                call.propagate = sent.resolve(call.propagate.take());
+                // A write that changed nothing still replies with what
+                // it read, such as `SET ... NX GET`, so with
+                // `appendfsync always` it waits for the AOF as a read.
+                if call.propagate.is_none() && self.aof_always().is_some() {
+                    self.await_logged_writes();
+                }
+                reply
+            }
+        })
+    }
+
+    // GET key
+    fn handle_get(&self, args: &[Bytes]) -> Result<Response> {
+        let key = args.bulk(0)?;
+        self.store().with_string(key, |rec| match rec {
+            // Shares the stored value: the guard is held only for a refcount increment.
+            Some(value) => Response::Bulk(Arc::clone(value)),
+            None => Value::Null.into(),
+        })
     }
 }
 

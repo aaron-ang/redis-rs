@@ -6,140 +6,12 @@ use std::{
 };
 
 use anyhow::Result;
-use strum::{Display, EnumString, VariantArray};
 use thiserror::Error;
 
 use crate::commands::{self, CommandSpec};
 
-#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, VariantArray)]
-#[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
-pub enum Command {
-    Acl,
-    Append,
-    Auth,
-    BgRewriteAof,
-    BgSave,
-    BLPop,
-    Client,
-    #[strum(serialize = "COMMAND")]
-    Cmd,
-    Config,
-    Copy,
-    DbSize,
-    Debug,
-    Decr,
-    DecrBy,
-    Del,
-    DelEx,
-    Digest,
-    Discard,
-    Dump,
-    Echo,
-    Exec,
-    Exists,
-    Expire,
-    ExpireAt,
-    ExpireTime,
-    Failover,
-    FlushAll,
-    FlushDb,
-    GeoAdd,
-    GeoDist,
-    GeoPos,
-    GeoSearch,
-    Get,
-    GetDel,
-    GetEx,
-    GetRange,
-    GetSet,
-    Hello,
-    Hotkeys,
-    Incr,
-    IncrBy,
-    IncrByFloat,
-    IncrEx,
-    Info,
-    Keys,
-    LastSave,
-    Latency,
-    Lcs,
-    LLen,
-    Lolwut,
-    LPop,
-    LPush,
-    LRange,
-    Memory,
-    MGet,
-    Migrate,
-    Module,
-    Monitor,
-    Move,
-    MSet,
-    MSetEx,
-    MSetNx,
-    Multi,
-    Object,
-    Persist,
-    PExpire,
-    PExpireAt,
-    PExpireTime,
-    Ping,
-    PSetEx,
-    PTtl,
-    Publish,
-    PSync,
-    Quit,
-    RandomKey,
-    Rename,
-    RenameNx,
-    ReplConf,
-    ReplicaOf,
-    Reset,
-    Restore,
-    Role,
-    RPush,
-    Save,
-    Scan,
-    Select,
-    Set,
-    SetEx,
-    SetNx,
-    SetRange,
-    Shutdown,
-    SlaveOf,
-    SlowLog,
-    Sort,
-    #[strum(serialize = "SORT_RO")]
-    SortRo,
-    StrLen,
-    Subscribe,
-    SubStr,
-    SwapDb,
-    Sync,
-    Time,
-    Touch,
-    Ttl,
-    Type,
-    Unlink,
-    Unsubscribe,
-    Unwatch,
-    Wait,
-    WaitAof,
-    Watch,
-    XAdd,
-    XCfgSet,
-    XLen,
-    XRange,
-    XRead,
-    XRevRange,
-    XTrim,
-    ZAdd,
-    ZCard,
-    ZRange,
-    ZRank,
-    ZRem,
-    ZScore,
-}
+/// Generated with Redis' metadata, in `commands/table.rs`.
+pub use crate::commands::Command;
 
 impl Command {
     /// Redis' metadata for the command, which drives its arity check and
@@ -180,10 +52,9 @@ impl Command {
     /// Whether the command can wait for other clients or replicas.
     #[must_use]
     pub fn may_block(self) -> bool {
-        matches!(
-            self,
-            Command::BLPop | Command::Shutdown | Command::Wait | Command::WaitAof | Command::XRead
-        )
+        // `SHUTDOWN` waits too, for lagging replicas, though Redis does
+        // not flag it `blocking`.
+        self.is_blocking() || self == Command::Shutdown
     }
 }
 

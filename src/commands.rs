@@ -5,7 +5,10 @@
 
 mod table;
 
-use crate::types::Command;
+pub use table::{
+    Command, ConnectionCommand, Family, GeoCommand, KeyspaceCommand, ListCommand, PubSubCommand,
+    ServerCommand, SortedSetCommand, StreamCommand, StringCommand, TransactionsCommand,
+};
 
 /// One command or subcommand, as Redis' `COMMAND INFO` and `COMMAND DOCS`
 /// describe it.
@@ -259,6 +262,49 @@ mod tests {
                 "{command:?}"
             );
         }
+    }
+
+    #[test]
+    fn family_holds_the_command_in_its_redis_group() {
+        for &command in Command::VARIANTS {
+            let (family, back) = match command.family() {
+                Family::Connection(c) => ("connection", Command::from(c)),
+                Family::Geo(c) => ("geo", c.into()),
+                Family::Keyspace(c) => ("generic", c.into()),
+                Family::List(c) => ("list", c.into()),
+                Family::PubSub(c) => ("pubsub", c.into()),
+                Family::Server(c) => ("server", c.into()),
+                Family::SortedSet(c) => ("sorted-set", c.into()),
+                Family::Stream(c) => ("stream", c.into()),
+                Family::String(c) => ("string", c.into()),
+                Family::Transactions(c) => ("transactions", c.into()),
+            };
+            assert_eq!(back, command);
+            assert_eq!(family, spec(command).docs.group, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn blocking_follows_the_flag() {
+        for &command in Command::VARIANTS {
+            let flagged = spec(command).has_flag("blocking");
+            assert_eq!(command.is_blocking(), flagged, "{command:?}");
+        }
+        let may_block: Vec<Command> = Command::VARIANTS
+            .iter()
+            .copied()
+            .filter(|c| c.may_block())
+            .collect();
+        assert_eq!(
+            may_block,
+            [
+                Command::BLPop,
+                Command::Shutdown,
+                Command::Wait,
+                Command::WaitAof,
+                Command::XRead
+            ]
+        );
     }
 
     #[test]
