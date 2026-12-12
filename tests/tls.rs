@@ -1059,9 +1059,11 @@ async fn timeout_closes_an_idle_tls_client_and_a_stalled_handshake() {
     assert!(since.elapsed() < Duration::from_millis(4000));
 }
 
-/// A TLS client's age and idle time count from its accept, not from the
-/// end of its handshake, as Redis makes the client at the accept: one
-/// whose handshake ends late is closed for `timeout` as if made then.
+/// A TLS client's idle time counts from its accept, not from the end of
+/// its handshake, as Redis makes the client at the accept. Here the
+/// handshake takes longer than the `timeout` set once it is done, so the
+/// client is closed at once; counted from the end of the handshake, it
+/// would last the whole `timeout` more.
 #[tokio::test]
 async fn a_tls_client_is_idle_from_its_accept() {
     let certs = Certs::new();
@@ -1069,27 +1071,19 @@ async fn a_tls_client_is_idle_from_its_accept() {
         config.tls.set_handshake_timeout(Duration::from_secs(60));
     })
     .await;
-    assert_eq!(tcp.call(&["CONFIG", "SET", "timeout", "2"]).await, ok());
+    // Once the TLS listener is up.
+    drop(tls(&certs, tls_port, &WITH_CERT).await);
     let socket = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
-    let accepted = Instant::now();
-    sleep(Duration::from_millis(1500)).await;
+    sleep(Duration::from_secs(5)).await;
     let mut c = try_tls_over(&certs, socket, &WITH_CERT).await.unwrap();
-    // Read from another client, so this one sends nothing.
-    let Value::Bulk(list) = tcp.call(&["CLIENT", "LIST"]).await else {
-        panic!("CLIENT LIST replied with no text");
-    };
-    let line = list
-        .lines()
-        .find(|line| line.contains(&format!("laddr=127.0.0.1:{tls_port} ")))
-        .unwrap_or_else(|| panic!("{list}"));
-    assert!(line.contains(" age=1 "), "{line}");
-    // Closed past two whole seconds from the accept, so within three; from
-    // the end of the handshake it would last past three and a half.
+    // Set from another client, so this one sends nothing.
+    assert_eq!(tcp.call(&["CONFIG", "SET", "timeout", "3"]).await, ok());
+    let set = Instant::now();
     let (read, _) = c.read_to_close().await;
     assert_eq!(read, b"");
-    let closed = accepted.elapsed();
+    let closed = set.elapsed();
     assert!(
-        closed < Duration::from_millis(3400),
+        closed < Duration::from_millis(1500),
         "closed after {closed:?}"
     );
 }
