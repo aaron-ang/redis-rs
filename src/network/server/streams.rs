@@ -184,7 +184,8 @@ impl Server {
             self.log.before_wait(&self.config),
             ready_check,
         );
-        let entries = unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), read).await?;
+        let entries =
+            unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), None, read).await?;
         // Also for a read that fails once woken, such as with `WRONGTYPE`.
         self.log.settle_wait(&self.config);
         let entries = entries.done()?.transpose()?.unwrap_or_default();

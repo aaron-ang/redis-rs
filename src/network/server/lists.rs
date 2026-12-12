@@ -107,8 +107,14 @@ impl Server {
         let popped = store.blpop(&keys, timeout, self.log.before_wait(&self.config), waiter);
         // Dropping the wait before it takes its element puts the element
         // back for other clients.
-        let popped =
-            unless_closed(&mut self.conn, &mut self.hung_up, Some(&client), popped).await?;
+        let popped = unless_closed(
+            &mut self.conn,
+            &mut self.hung_up,
+            Some(&client),
+            None,
+            popped,
+        )
+        .await?;
         self.log.settle_wait(&self.config);
         let Some(popped) = popped.done()?.transpose()?.flatten() else {
             return Ok((None, false));

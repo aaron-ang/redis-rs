@@ -117,6 +117,7 @@ impl Server {
             &mut self.conn,
             &mut self.hung_up,
             None,
+            None,
             shutdown.shut_down(&config, flags),
         )
         .await;
