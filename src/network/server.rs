@@ -1300,10 +1300,10 @@ impl Server {
     /// it. Any other client that runs meanwhile sends the change first,
     /// with its own command. If a waiter was served from the elements put
     /// back, the change goes now: that waiter must not run before its pop
-    /// is sent. A replica refuses `BLPOP` as a write, so it never has
-    /// elements to put back and has no reason to wait.
+    /// is sent. A replica with `replica-read-only no` serves `BLPOP`s
+    /// too, so it waits the same way, for its AOF.
     async fn propagate_returns(&mut self) {
-        if self.config.role.is_leader() && self.config.dbs.only_returns_pending() {
+        if self.config.dbs.only_returns_pending() {
             tokio::task::yield_now().await;
         }
         self.log.propagate(&self.config, None);
@@ -1340,15 +1340,19 @@ impl Server {
         }
     }
 
-    /// As in Redis with `replica-read-only yes`: a replica's data comes
-    /// only from its leader. Also, as Redis' `writeCommandsDeniedByDiskError`,
-    /// writes and `PING` are refused while the AOF cannot be written, so
-    /// none is applied that the file might never hold, or while the last
-    /// `BGSAVE` failed under `stop-writes-on-bgsave-error`. Commands run by
-    /// EXEC were checked when it started, so it is not cut short.
     /// [`check_writable`](Self::check_writable), or the refusal it gave as
     /// the pause check ran: an AOF retry in between must not let a write
     /// that a pause would hold run at once.
+    ///
+    /// As in Redis with `replica-read-only yes`: a replica's data comes
+    /// only from its leader. With `no`, its clients' writes stay on it and
+    /// its AOF, and go to none of its replicas.
+    ///
+    /// Also, as Redis' `writeCommandsDeniedByDiskError`, writes and `PING`
+    /// are refused while the AOF cannot be written, so none is applied
+    /// that the file might never hold, or while the last `BGSAVE` failed
+    /// under `stop-writes-on-bgsave-error`. Commands run by EXEC were
+    /// checked when it started, so it is not cut short.
     fn writable(&mut self, command: Command, args: &[Bytes]) -> Result<()> {
         match self.refused.take() {
             Some(refusal) => Err(refusal),
@@ -1374,7 +1378,7 @@ impl Server {
                 aof.check()?;
             }
         }
-        if writes && !self.config.role.is_leader() {
+        if writes && !self.config.role.is_leader() && self.config.live.replica_read_only() {
             bail!(RedisError::ReadOnlyReplica)
         }
         Ok(())

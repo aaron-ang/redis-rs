@@ -911,3 +911,50 @@ async fn a_replica_refuses_blpop_rather_than_block() {
     );
     replica.finish().await;
 }
+
+/// As in Redis with `replica-read-only no`, a replica takes its clients'
+/// writes, `BLPOP` among them, which neither its leader nor its own
+/// replicas see, while it still applies its leader's.
+#[tokio::test]
+async fn a_writable_replica_keeps_its_clients_writes_to_itself() {
+    let leader_port = common::start_server(None);
+    let replica_port = common::start_server(Some(leader_port));
+    let mut leader = Client::connect(leader_port).await;
+    let mut replica = Client::connect(replica_port).await;
+    let mut chained = Client::connect(common::start_server(Some(replica_port))).await;
+    wait_for_field(&mut replica, "master_link_status", "up").await;
+    wait_for_field(&mut chained, "master_link_status", "up").await;
+    assert_eq!(
+        replica
+            .call(&["CONFIG", "SET", "replica-read-only", "no"])
+            .await,
+        ok()
+    );
+    assert_eq!(replica.call(&["SET", "mine", "1"]).await, ok());
+    assert_eq!(replica.call(&["GET", "mine"]).await, bulk("1"));
+    let mut other = Client::connect(replica_port).await;
+    let (reply, pushed) = tokio::join!(replica.call(&["BLPOP", "q", "5"]), async {
+        sleep(Duration::from_millis(100)).await;
+        other.call(&["RPUSH", "q", "x"]).await
+    });
+    assert_eq!(pushed, int(1));
+    assert_eq!(reply, array(vec![bulk("q"), bulk("x")]));
+
+    assert_eq!(leader.call(&["SET", "theirs", "2"]).await, ok());
+    wait_for_value(&mut chained, "theirs", &bulk("2")).await;
+    assert_eq!(replica.call(&["GET", "theirs"]).await, bulk("2"));
+    assert_eq!(chained.call(&["GET", "mine"]).await, Value::Null);
+    assert_eq!(leader.call(&["GET", "mine"]).await, Value::Null);
+
+    assert_eq!(
+        replica
+            .call(&["CONFIG", "SET", "replica-read-only", "yes"])
+            .await,
+        ok()
+    );
+    assert_eq!(replica.call(&["SET", "mine", "3"]).await, err(READONLY));
+    other.finish().await;
+    chained.finish().await;
+    replica.finish().await;
+    leader.finish().await;
+}

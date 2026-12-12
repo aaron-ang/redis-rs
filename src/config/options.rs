@@ -1048,6 +1048,61 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["replica-priority", "slave-priority"],
+        flag: Some(&Flag {
+            help: Some(
+                "The priority a replica reports to Sentinel in `INFO`, as Redis' \
+                `replica-priority`: lower is preferred, and 0 never promoted",
+            ),
+            default: None,
+            parser: || value_parser!(u32).range(0..=i64::from(i32::MAX)),
+            apply: |config, priority| config.live.set_replica_priority(priority),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.replica_priority().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i32::MAX as i64,
+                apply: |config, priority| {
+                    let priority = u32::try_from(priority).unwrap_or_default();
+                    config.live.set_replica_priority(priority);
+                },
+            },
+        }),
+    },
+    ConfigOption {
+        names: &["replica-read-only", "slave-read-only"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether a replica refuses writes from its clients, as Redis' \
+                `replica-read-only`. Writes a replica takes stay on it and its AOF",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.live.set_replica_read_only(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.live.replica_read_only()),
+            set: Set::Bool(|config, on| config.live.set_replica_read_only(on)),
+        }),
+    },
+    ConfigOption {
+        names: &["replica-announced"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether a replica asks Sentinel to announce it, which it reports in \
+                `INFO`, as Redis' `replica-announced`",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.live.set_replica_announced(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.live.replica_announced()),
+            set: Set::Bool(|config, on| config.live.set_replica_announced(on)),
+        }),
+    },
+    ConfigOption {
         names: &["shutdown-timeout"],
         flag: Some(&Flag {
             help: Some(
@@ -1832,6 +1887,9 @@ mod tests {
             ("repl-backlog-size", "1k", "16384"),
             ("repl-backlog-ttl", "0", "0"),
             ("replica-ignore-disk-write-errors", "yes", "yes"),
+            ("replica-priority", "7", "7"),
+            ("replica-read-only", "no", "no"),
+            ("replica-announced", "NO", "no"),
             ("shutdown-timeout", "4", "4"),
             ("shutdown-on-sigint", "save now", "save now"),
             ("shutdown-on-sigterm", "NOSAVE", "nosave"),

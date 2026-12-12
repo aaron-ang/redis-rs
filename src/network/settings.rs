@@ -120,15 +120,14 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
     }
     let mut checked = Vec::with_capacity(settings.len());
     for (setting, pair) in settings.iter().zip(pairs) {
-        // As Redis names the setting itself here, not as it was given.
-        let fail = |reason: String| set_failed(setting.names[0], &reason);
+        let fail = |reason: String| set_failed(own_name(setting, &pair[0]), &reason);
         let value = &pair[1];
         checked.push(check(setting, value, fail)?);
     }
-    for (value, setting) in checked.iter().zip(&settings) {
+    for ((value, setting), pair) in checked.iter().zip(&settings).zip(pairs) {
         if let Checked::Toggle(on, apply) = *value {
             if let Err(reason) = apply(config, on, in_exec) {
-                bail!(set_failed(setting.names[0], reason));
+                bail!(set_failed(own_name(setting, &pair[0]), reason));
             }
         }
     }
@@ -318,6 +317,15 @@ pub(crate) fn memory_or_percent_text(n: i64) -> String {
     }
 }
 
+/// The name of `setting` that `given` matched, in Redis' case, as Redis
+/// names a setting in an error once the value is checked: an alias is a
+/// setting of its own there.
+fn own_name(setting: &Setting, given: &[u8]) -> &'static str {
+    let names = setting.names.iter();
+    let mut matched = names.filter(|name| name.as_bytes().eq_ignore_ascii_case(given));
+    matched.next().unwrap_or(&setting.names[0])
+}
+
 fn set_failed(name: &str, reason: &str) -> anyhow::Error {
     anyhow::anyhow!("ERR CONFIG SET failed (possibly related to argument '{name}') - {reason}")
 }
@@ -383,6 +391,22 @@ mod tests {
             Value::BufBulk(name.as_bytes().to_vec()),
             Value::Bulk(value.to_owned()),
         ])
+    }
+
+    /// As Redis, whose aliases are settings of their own: an error about a
+    /// value names the alias it was given under, in Redis' case.
+    #[test]
+    fn a_bad_value_is_reported_under_the_name_given() {
+        let dbs = Rc::new(Databases::new(1));
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        let range = "argument must be between 0 and 2147483647 inclusive";
+        for (given, named) in [
+            ("replica-priority", "replica-priority"),
+            ("SLAVE-Priority", "slave-priority"),
+        ] {
+            let error = call(&config, &["SET", given, "-1"]).unwrap_err();
+            assert_eq!(error.to_string(), set_failed(named, range).to_string());
+        }
     }
 
     /// Every setting `CONFIG SET` may change takes each end of its range,
