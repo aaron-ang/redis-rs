@@ -354,7 +354,7 @@ async fn command_list_filters_by_acl_category() {
     assert_eq!(
         c.call(&["COMMAND", "LIST", "FILTERBY", "ACLCAT", "GEO"])
             .await,
-        bulks(&["geoadd", "geodist", "geopos", "geosearch"])
+        bulks(&["geoadd", "geodist", "geopos", "geosearch", "geosearchstore"])
     );
     // Subcommands are filtered by their own categories.
     let Value::Array(admin) = c

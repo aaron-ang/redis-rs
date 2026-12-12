@@ -276,6 +276,59 @@ async fn writes_count_their_changes_as_redis_does() {
     client.finish().await;
 }
 
+/// GEOSEARCHSTORE counts each member it stores, or one for the
+/// destination it deletes, as Redis 8.12 does, checked against it.
+#[tokio::test]
+async fn geosearchstore_counts_its_changes_as_redis_does() {
+    let port = common::start_server(None);
+    let mut client = Client::connect(port).await;
+    let search = |source, radius| {
+        [
+            "GEOSEARCHSTORE",
+            "gd",
+            source,
+            "FROMLONLAT",
+            "15",
+            "37",
+            "BYRADIUS",
+            radius,
+            "km",
+        ]
+    };
+    let mut storedist = search("gs", "200").to_vec();
+    storedist.push("STOREDIST");
+    let commands: &[(&[&str], i64)] = &[
+        (
+            &[
+                "GEOADD",
+                "gs",
+                "13.361389",
+                "38.115556",
+                "Palermo",
+                "15.087269",
+                "37.502669",
+                "Catania",
+            ],
+            2,
+        ),
+        (&search("gs", "200"), 4),
+        (&storedist, 6),
+        // Nothing found deletes the destination, once.
+        (&search("gs", "1"), 7),
+        (&search("gs", "1"), 7),
+        (&search("nosuch", "1"), 7),
+        (&search("gs", "100"), 8),
+        // So does a missing source.
+        (&search("nosuch", "1"), 9),
+    ];
+    for &(command, expected) in commands {
+        let reply = client.call(command).await;
+        assert!(!reply.is_error(), "{command:?}: {reply:?}");
+        assert_eq!(changes(&mut client).await, expected, "after {command:?}");
+    }
+    client.finish().await;
+}
+
 /// The string commands count as Redis 8.12 counts, checked against it.
 #[tokio::test]
 async fn string_writes_count_their_changes_as_redis_does() {

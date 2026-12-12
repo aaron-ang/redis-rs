@@ -16,7 +16,7 @@ use super::{
     shard_map::ShardMap,
 };
 use crate::fpconv::d2string;
-use crate::geo::{decode_score, get_distance, search_boxes};
+use crate::geo::{decode_score, get_distance, search_boxes, Shape};
 use crate::types::RedisError;
 
 /// Ordered by score, then by member as Redis' `sdscmp` orders them: byte
@@ -893,50 +893,97 @@ impl Store {
         Ok(positions)
     }
 
-    /// The members within `radius` meters of `longitude`, `latitude`, as
-    /// Redis' GEOSEARCH finds them: box by box, in the order
-    /// `membersOfAllNeighbors` scans the geohash boxes around the center,
-    /// and in score order within a box. `query` reads the arguments to
-    /// `(longitude, latitude, radius)`; as in Redis, it runs after the key
-    /// is looked up and its type checked, and before a missing key gives
-    /// no members.
+    /// The sorted set at `key`, for GEOSEARCH to read, as Redis'
+    /// `georadiusGeneric` looks it up: `None` if there is none.
     ///
     /// # Errors
-    /// Returns `WrongType` if the key holds a non-sorted-set value, or the
-    /// error of `query`.
-    pub fn geosearch(
-        &self,
-        key: &str,
-        query: impl FnOnce() -> Result<(f64, f64, f64)>,
-    ) -> Result<Vec<Arc<[u8]>>> {
-        let entry = self.read(key);
-        let sorted_set = match entry.as_deref().map(|entry| &entry.value) {
-            None => None,
-            Some(Value::SortedSet(sorted_set)) => Some(sorted_set),
+    /// Returns `WrongType` if the key holds a non-sorted-set value.
+    pub fn geo_set(&self, key: &str) -> Result<Option<Arc<SortedSetRecord>>> {
+        match self.read(key).as_deref().map(|entry| &entry.value) {
+            None => Ok(None),
+            Some(Value::SortedSet(sorted_set)) => Ok(Some(Arc::clone(sorted_set))),
             Some(_) => bail!(RedisError::WrongType),
-        };
-        let (longitude, latitude, radius) = query()?;
-        let Some(sorted_set) = sorted_set else {
-            return Ok(Vec::new());
-        };
+        }
+    }
 
-        let mut results = Vec::new();
-        for (min, max) in search_boxes(longitude, latitude, radius) {
-            let start = sorted_set
-                .by_score
-                .count_below(|e| e.score < OrderedFloat(min));
-            for entry in sorted_set.by_score.iter_from(start) {
+    /// Replace `key` with a sorted set of `members`, or delete it if there
+    /// are none, as GEOSEARCHSTORE stores its results, with its events.
+    /// Returns whether the store changed.
+    pub fn geo_store(&self, key: &str, members: &[(&[u8], f64)]) -> bool {
+        if members.is_empty() {
+            return self.del(&[key]) > 0;
+        }
+        // As Redis' `zsetTypeCreate`, sized for the results.
+        let mut set = SortedSetRecord::new();
+        set.before_zadd(members.len(), 0);
+        for &(member, score) in members {
+            set.add(member, score);
+        }
+        // As Redis' `setKey`, a key replaced counts as accessed by its
+        // lookup and keeps its clock.
+        let old = self.live(key).map(|entry| entry.lru());
+        let replaced = self.put_restored(key, Value::SortedSet(Arc::new(set)), None, None, None);
+        if let Some(lru) = old {
+            if let Some(entry) = self.entries.borrow().get(key) {
+                self.stamp_replacing(entry, || Some(lru));
+            }
+        }
+        self.notify_stored(key, replaced, "zset");
+        self.notify(Classes::ZSET, "geosearchstore", key);
+        // A change for each member stored, as Redis counts, the first
+        // counted by `put_restored`.
+        self.dirtied(members.len() - 1);
+        true
+    }
+}
+
+/// A member GEOSEARCH found, as Redis' `geoPoint`.
+#[derive(Clone, Debug)]
+pub struct GeoPoint {
+    pub member: Arc<[u8]>,
+    pub score: f64,
+    pub longitude: f64,
+    pub latitude: f64,
+    /// From the center of the search, in meters.
+    pub distance: f64,
+}
+
+impl SortedSetRecord {
+    /// The members in `shape`, as Redis' GEOSEARCH finds them: box by
+    /// box, in the order `membersOfAllNeighbors` scans the geohash boxes
+    /// around the center, and in score order within a box. With a `limit`
+    /// other than 0, as for `ANY`, the search stops once it has found that
+    /// many.
+    #[must_use]
+    pub fn geo_search(&self, shape: &Shape, limit: usize) -> Vec<GeoPoint> {
+        let mut found = Vec::new();
+        let full = |found: &Vec<GeoPoint>| limit != 0 && found.len() >= limit;
+        for (min, max) in search_boxes(shape) {
+            if full(&found) {
+                break;
+            }
+            let start = self.by_score.count_below(|e| e.score < OrderedFloat(min));
+            for entry in self.by_score.iter_from(start) {
                 let score = entry.score.into_inner();
                 if score >= max {
                     break;
                 }
-                let (lat, lon) = decode_score(score);
-                if get_distance(longitude, latitude, lon, lat) <= radius {
-                    results.push(Arc::clone(&entry.member));
+                let (latitude, longitude) = decode_score(score);
+                if let Some(distance) = shape.distance_to(longitude, latitude) {
+                    found.push(GeoPoint {
+                        member: Arc::clone(&entry.member),
+                        score,
+                        longitude,
+                        latitude,
+                        distance,
+                    });
+                    if full(&found) {
+                        break;
+                    }
                 }
             }
         }
-        Ok(results)
+        found
     }
 }
 
