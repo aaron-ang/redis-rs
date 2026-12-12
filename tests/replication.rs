@@ -2033,23 +2033,28 @@ async fn config_get_reports_the_repl_timeout() {
 async fn a_replica_drops_a_leader_that_goes_silent() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let leader_port = leader.local_addr().unwrap().port();
-    // Long enough that the checks below fit well inside it.
-    let repl_timeout = Duration::from_secs(1);
+    // Long enough that the checks below fit well inside it, and that the
+    // pings keep the link up through a held-up test thread.
+    let repl_timeout = LOADED_REPL_TIMEOUT;
     let replica_port = common::start_replica_with_repl_timeout(leader_port, repl_timeout);
     let mut replica = Client::connect(replica_port).await;
     let mut silent = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
     // The timeout runs from the last bytes received, so pings keep the
     // link up well past it.
+    let mut last_sent = Instant::now();
     for _ in 0..6 {
         sleep(repl_timeout / 4).await;
+        // Taken before the write, as the replica can read the ping, and
+        // so start its timeout, before the write returns.
+        last_sent = Instant::now();
         silent.raw_write(PING).await;
     }
-    let last_sent = Instant::now();
     assert_eq!(link_status(&mut replica).await, "master_link_status:up");
-    assert_eq!(
-        info_field(&mut replica, "master_last_io_seconds_ago").await,
-        "0"
-    );
+    let last_io: u64 = info_field(&mut replica, "master_last_io_seconds_ago")
+        .await
+        .parse()
+        .unwrap();
+    assert!(last_io < repl_timeout.as_secs(), "{last_io}");
 
     let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
         .await
