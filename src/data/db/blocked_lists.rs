@@ -11,7 +11,7 @@ use tokio::{
     time::{self, Duration, Instant},
 };
 
-use crate::data::list::ListRecord;
+use crate::data::list::{Element, ListRecord};
 
 use super::Store;
 
@@ -39,7 +39,7 @@ pub enum ListEffect {
     Returned {
         key: String,
         replaced: usize,
-        head: VecDeque<String>,
+        head: VecDeque<Element>,
         expiry: Option<NonZeroU64>,
     },
 }
@@ -88,7 +88,7 @@ impl ListEffects {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Popped {
     pub key: String,
-    pub value: String,
+    pub value: Element,
     /// Whether it was popped for the call while blocked, and recorded for
     /// [`Store::take_list_effects`], rather than found at once.
     pub served: bool,
@@ -126,7 +126,7 @@ pub(super) struct ListWaiter {
     /// Its client: one known to be gone is not served, as Redis never
     /// serves a client it has freed.
     client: Box<dyn BlockedClient>,
-    tx: mpsc::Sender<(String, String)>,
+    tx: mpsc::Sender<(String, Element)>,
     /// Where the pop made for it ends (see [`Popped::sent`]).
     sent: Cell<Option<usize>>,
     /// The AOF mark that covers that pop (see [`Popped::logged`]).
@@ -169,7 +169,7 @@ pub(super) struct InFlight {
 struct ListWait<'a> {
     store: &'a Store,
     waiter: Rc<ListWaiter>,
-    rx: mpsc::Receiver<(String, String)>,
+    rx: mpsc::Receiver<(String, Element)>,
 }
 
 impl<'a> ListWait<'a> {
@@ -427,7 +427,7 @@ impl Store {
     /// pop. A list the pop emptied is created again with the expiry it had,
     /// unless that has passed, when the element is dropped with the list,
     /// as in Redis it would have expired with it.
-    fn return_list_element(&self, value: String, served: &Served) {
+    fn return_list_element(&self, value: Element, served: &Served) {
         let key = served.key.as_str();
         let at = match self.in_flight.borrow().get(key) {
             Some(list) if list.changed_at <= served.changes => {
@@ -464,13 +464,16 @@ impl Store {
             } else {
                 // The list holds those elements: nothing changed since.
                 let put_back = |list: &mut ListRecord| {
-                    let ahead: Vec<String> = (0..at).map_while(|_| list.pop_front()).collect();
+                    let ahead: Vec<Element> = (0..at).map_while(|_| list.pop_front()).collect();
                     debug_assert_eq!(ahead.len(), at, "the list holds the run");
                     // Never so, but if it were, the change would not match.
                     let copies = (ahead.len() == at).then(|| ahead[from..].to_vec());
                     // The pops may have made it a listpack again.
-                    let back = copies.as_ref().map(|_| value.as_str());
-                    list.before_push(back.into_iter().chain(ahead.iter().map(String::as_str)));
+                    let back = copies.as_ref().map(|_| &value[..]);
+                    list.before_push(
+                        back.into_iter()
+                            .chain(ahead.iter().map(|element| &element[..])),
+                    );
                     if copies.is_some() {
                         list.push_front(value.clone());
                     }
@@ -590,9 +593,9 @@ impl Store {
     /// Push `value` at the head of the list at `key`, unless the key holds
     /// another type, or is absent and `create` is false. Returns whether it
     /// did.
-    fn push_front(&self, key: &str, value: String, create: bool) -> bool {
+    fn push_front(&self, key: &str, value: Element, create: bool) -> bool {
         let push = |list: &mut ListRecord| {
-            list.before_push([value.as_str()]);
+            list.before_push([&value[..]]);
             list.push_front(value);
             Ok((true, true))
         };
@@ -695,7 +698,7 @@ impl Store {
     }
 
     /// Pop from the first non-empty list of `keys`, in order.
-    fn pop_first(&self, keys: &[&str]) -> Result<Option<(String, String)>> {
+    fn pop_first(&self, keys: &[&str]) -> Result<Option<(String, Element)>> {
         for &key in keys {
             let popped = self.with_value_get_mut(key, |list: &mut ListRecord| {
                 let popped = list.pop_front();
@@ -720,6 +723,7 @@ mod tests {
 
     use super::super::tests::{expired_keys, expiry_of, pair, pending_pop};
     use super::*;
+    use crate::data::list::strings;
 
     /// A change putting `head` back at the head of `k` in place of its
     /// first `replaced` elements.
@@ -727,7 +731,10 @@ mod tests {
         ListEffect::Returned {
             key: "k".into(),
             replaced,
-            head: head.iter().map(|&element| element.to_owned()).collect(),
+            head: head
+                .iter()
+                .map(|&element| Element::from(element.as_bytes()))
+                .collect(),
             expiry: None,
         }
     }
@@ -823,7 +830,7 @@ mod tests {
                 let a = blocked_pop(&store, &["k"]).await;
                 let b = blocked_pop(&store, &["x", "k"]).await;
                 store.rpush("x", &["v"]).unwrap();
-                assert_eq!(store.lpop("x", 1).unwrap(), ["v"]);
+                assert_eq!(strings(store.lpop("x", 1).unwrap()), ["v"]);
                 store.rpush("k", &["a", "b"]).unwrap();
                 store.serve_blocked_lists();
                 assert_eq!(popped(b).await, ("k".to_owned(), "b".to_owned()));
@@ -926,7 +933,7 @@ mod tests {
                 let c = blocked_pop(&store, &["y"]).await;
                 store.rpush("x", &["1"]).unwrap();
                 store.rpush("y", &["2"]).unwrap();
-                assert_eq!(store.lpop("x", 1).unwrap(), ["1"]);
+                assert_eq!(strings(store.lpop("x", 1).unwrap()), ["1"]);
                 store.serve_blocked_lists();
                 assert_eq!(popped(a).await, ("y".to_owned(), "2".to_owned()));
                 store.rpush("y", &["3"]).unwrap();
@@ -950,7 +957,7 @@ mod tests {
                 let second = blocked_pop(&store, &["k"]).await;
                 let third = blocked_pop(&store, &["k"]).await;
                 store.rpush("k", &["a", "b"]).unwrap();
-                assert_eq!(store.lpop("k", 2).unwrap(), ["a", "b"]);
+                assert_eq!(strings(store.lpop("k", 2).unwrap()), ["a", "b"]);
                 store.serve_blocked_lists();
                 tokio::task::yield_now().await;
                 store.rpush("k", &["c"]).unwrap();
@@ -1021,7 +1028,7 @@ mod tests {
                 lists.logged_at(5);
                 let served = |value: &str, offset| Popped {
                     key: "k".into(),
-                    value: value.into(),
+                    value: Element::from(value.as_bytes()),
                     served: true,
                     sent: Some(offset),
                     logged: Some(5),
@@ -1034,7 +1041,7 @@ mod tests {
                     .unwrap();
                 let found = Popped {
                     key: "k".into(),
-                    value: "c".into(),
+                    value: Element::from(&b"c"[..]),
                     served: false,
                     sent: None,
                     logged: None,
@@ -1085,7 +1092,7 @@ mod tests {
                 store.rpush("k", &["a", "b"]).unwrap();
                 store.serve_blocked_lists();
                 assert_eq!(popped(waiter).await, ("k".to_owned(), "a".to_owned()));
-                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["b"]);
+                assert_eq!(strings(store.lrange("k", 0, -1).unwrap()), ["b"]);
                 assert!(store.list_waiters.borrow().is_empty());
             })
             .await;
@@ -1133,12 +1140,38 @@ mod tests {
                 assert!(store.list_effects_taken());
                 waiter.abort();
                 assert!(waiter.await.unwrap_err().is_cancelled());
-                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
+                assert_eq!(strings(store.lrange("k", 0, -1).unwrap()), ["a"]);
                 assert!(store.only_returns_pending());
                 assert!(!store.list_effects_taken());
                 assert_eq!(store.take_list_effects().effects, [returned(0, &["a"])]);
                 assert!(store.list_effects_taken());
                 assert!(store.list_waiters.borrow().is_empty());
+            })
+            .await;
+    }
+
+    /// An element put back keeps its bytes, which may be any, in the list
+    /// and in the change sent for it.
+    #[tokio::test]
+    async fn a_dropped_waiter_returns_an_element_of_any_bytes() {
+        let store = Rc::new(Store::default());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let waiter = blocked_pop(&store, &["k"]).await;
+                store.rpush("k", &[b"\xff\x00"]).unwrap();
+                store.serve_blocked_lists();
+                store.take_list_effects();
+                waiter.abort();
+                assert!(waiter.await.unwrap_err().is_cancelled());
+                let list = store.lrange("k", 0, -1).unwrap();
+                assert_eq!(list.len(), 1);
+                assert_eq!(&*list[0], b"\xff\x00");
+                let ListEffect::Returned { head, .. } = &store.take_list_effects().effects[0]
+                else {
+                    panic!("no element went back");
+                };
+                assert_eq!(head.len(), 1);
+                assert_eq!(&*head[0], b"\xff\x00");
             })
             .await;
     }
@@ -1158,7 +1191,7 @@ mod tests {
         store.set("other", Arc::from(&b"v"[..]), None);
         store.del(&["absent"]);
         drop(first);
-        assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+        assert_eq!(strings(store.lrange("k", 0, -1).unwrap()), ["a", "b"]);
     }
 
     /// A dropped waiter does not put its element back once its key has
@@ -1191,7 +1224,11 @@ mod tests {
                             expected.clear();
                         }
                         let what = format!("{pushed:?} {change}");
-                        assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{what}");
+                        assert_eq!(
+                            strings(store.lrange("k", 0, -1).unwrap()),
+                            expected,
+                            "{what}"
+                        );
                         assert_eq!(store.take_list_effects().effects, [], "{what}");
                         store.del(&["k"]);
                     }
@@ -1221,7 +1258,7 @@ mod tests {
                 for waiter in waiters {
                     assert!(waiter.await.unwrap_err().is_cancelled());
                 }
-                assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b", "c"]);
+                assert_eq!(strings(store.lrange("k", 0, -1).unwrap()), ["a", "b", "c"]);
                 let popped = || ListEffect::Popped("k".into());
                 assert_eq!(
                     store.take_list_effects().effects,
@@ -1262,7 +1299,8 @@ mod tests {
                         let mut rest = head.iter();
                         assert!(popped.iter().all(|p| rest.any(|h| h == p)), "{popped:?}");
                     }
-                    let pushed: Vec<&str> = head.iter().rev().map(String::as_str).collect();
+                    let pushed: Vec<&[u8]> =
+                        head.iter().rev().map(|element| &element[..]).collect();
                     replica.lpush(key, &pushed).unwrap();
                     if expiry.is_some() {
                         replica
@@ -1321,12 +1359,12 @@ mod tests {
                     replay(&replica, effects);
                 }
                 assert_eq!(
-                    store.lrange("k", 0, -1).unwrap(),
+                    strings(store.lrange("k", 0, -1).unwrap()),
                     ["a", "b", "c", "d"],
                     "{what}"
                 );
                 assert_eq!(
-                    replica.lrange("k", 0, -1).unwrap(),
+                    strings(replica.lrange("k", 0, -1).unwrap()),
                     ["a", "b", "c", "d"],
                     "{what}"
                 );
@@ -1373,16 +1411,22 @@ mod tests {
         store.serve_blocked_lists();
         replay(&replica, &store.take_list_effects().effects);
         drop(waiter);
-        assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+        assert_eq!(strings(store.lrange("k", 0, -1).unwrap()), ["a", "b"]);
         // It expires, and a read drops it, before the change is taken.
         expire_at(&store, 1);
-        assert_eq!(store.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            strings(store.lrange("k", 0, -1).unwrap()),
+            Vec::<String>::new()
+        );
         let ListEffects {
             effects, expired, ..
         } = store.take_list_effects();
         assert_eq!(effects, [returned(0, &["a"])]);
         replay_with_dels(&replica, &effects, &expired);
-        assert_eq!(replica.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            strings(replica.lrange("k", 0, -1).unwrap()),
+            Vec::<String>::new()
+        );
         assert_eq!(expired, [(1, "k".to_owned())]);
     }
 
@@ -1417,8 +1461,16 @@ mod tests {
                 &["a", "c"]
             };
             replay(&replica, &store.take_list_effects().effects);
-            assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{late_goes}");
-            assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected, "{late_goes}");
+            assert_eq!(
+                strings(store.lrange("k", 0, -1).unwrap()),
+                expected,
+                "{late_goes}"
+            );
+            assert_eq!(
+                strings(replica.lrange("k", 0, -1).unwrap()),
+                expected,
+                "{late_goes}"
+            );
         }
     }
 
@@ -1494,11 +1546,19 @@ mod tests {
                 assert!(!replica.entries.borrow().contains_key("k"), "{what}");
                 continue;
             }
-            assert_eq!(store.lrange("k", 0, -1).unwrap(), expected, "{what}");
+            assert_eq!(
+                strings(store.lrange("k", 0, -1).unwrap()),
+                expected,
+                "{what}"
+            );
             assert_eq!(expiry_of(&store, "k"), Some(far), "{what}");
             // Indexed again for the active expire cycle once created again.
             assert_eq!(store.volatile_count(), 1, "{what}");
-            assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected, "{what}");
+            assert_eq!(
+                strings(replica.lrange("k", 0, -1).unwrap()),
+                expected,
+                "{what}"
+            );
             assert_eq!(expiry_of(&replica, "k"), Some(far), "{what}");
         }
     }
@@ -1515,7 +1575,10 @@ mod tests {
         store.entries.borrow_mut().get_mut("k").unwrap().expiry = Some(at);
         store.serve_blocked_lists();
         store.set_command_time(at.checked_add(1));
-        assert_eq!(store.lrange("k", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            strings(store.lrange("k", 0, -1).unwrap()),
+            Vec::<String>::new()
+        );
         store.set_command_time(None);
         drop(waiter);
         assert!(!store.entries.borrow().contains_key("k"));
@@ -1562,10 +1625,10 @@ mod tests {
         for (waiter, expected) in [(first, &["a"][..]), (second, &["a", "b"])] {
             drop(waiter);
             replay(&replica, &store.take_list_effects().effects);
-            assert_eq!(replica.lrange("k", 0, -1).unwrap(), expected);
+            assert_eq!(strings(replica.lrange("k", 0, -1).unwrap()), expected);
             assert_eq!(expiry_of(&replica, "k"), Some(far), "{expected:?}");
         }
-        assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a", "b"]);
+        assert_eq!(strings(store.lrange("k", 0, -1).unwrap()), ["a", "b"]);
         assert_eq!(expiry_of(&store, "k"), Some(far));
     }
 

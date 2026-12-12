@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 
 use super::db::{Store, Value};
-use super::list::ListRecord;
+use super::list::{Element, ListRecord};
 use super::sorted_set::SortedSetRecord;
 use crate::types::RedisError;
 
@@ -40,7 +40,7 @@ impl Store {
     /// `SORT ... STORE`: replace `key` with a list of `elements`, which must
     /// not be empty, with no expiry. As any new list, it wakes the clients
     /// blocked on the key.
-    pub fn sort_store(&self, key: &str, elements: Vec<String>) {
+    pub fn sort_store(&self, key: &str, elements: Vec<Element>) {
         let stored = elements.len();
         let list: ListRecord = elements.into_iter().collect();
         self.restore(key, Value::List(Arc::new(list)), None, None);
@@ -63,7 +63,7 @@ impl SortSource {
     #[must_use]
     pub fn elements(&self) -> Vec<&[u8]> {
         match self {
-            Self::List(list) => list.iter().map(String::as_bytes).collect(),
+            Self::List(list) => list.iter().collect(),
             Self::SortedSet(sorted_set) => sorted_set.members().collect(),
         }
     }

@@ -238,7 +238,8 @@ fn replay_pops_for_blpop_whatever_its_timeout() {
         .replay(&commands)
         .unwrap();
     let store = dbs.db(0);
-    assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b"]);
+    assert_eq!(&*store.lrange("l", 0, -1).unwrap()[0], b"b");
+    assert_eq!(store.llen("l").unwrap(), 1);
 }
 
 #[test]
@@ -378,7 +379,8 @@ fn replay_applies_writes_older_versions_accepted() {
         .replay(&commands)
         .unwrap();
     let store = dbs.db(0);
-    assert_eq!(store.lrange("l", 0, -1).unwrap(), ["c"]);
+    assert_eq!(&*store.lrange("l", 0, -1).unwrap()[0], b"c");
+    assert_eq!(store.llen("l").unwrap(), 1);
     assert!(store.with_string("s", |v| v.is_some()).unwrap());
     // As Redis, which relays a repeated `PXAT` as sent, the last one counts.
     assert!(store.with_string("r", |v| v.is_some()).unwrap());
@@ -416,7 +418,8 @@ fn replay_applies_a_del() {
         .replay(&commands)
         .unwrap();
     let store = dbs.db(0);
-    assert_eq!(store.lrange("k", 0, -1).unwrap(), ["a"]);
+    assert_eq!(&*store.lrange("k", 0, -1).unwrap()[0], b"a");
+    assert_eq!(store.llen("k").unwrap(), 1);
 }
 
 /// Write `files` and a manifest naming them, in order, as `type i` files,

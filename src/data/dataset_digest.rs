@@ -51,7 +51,7 @@ pub(super) fn mix_value(digest: &mut Sha, entry: &Entry) {
         Value::String(value) => mix(digest, value),
         Value::List(list) => {
             for element in list.iter() {
-                mix(digest, element.as_bytes());
+                mix(digest, element);
             }
         }
         Value::SortedSet(set) => {

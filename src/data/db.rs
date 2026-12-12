@@ -1010,6 +1010,7 @@ pub(super) mod tests {
 
     use super::blocked_lists::Popped;
     use super::*;
+    use crate::data::list::strings;
     use crate::data::stream::{StreamValue, XReadLimits};
     use crate::types::{RedisError, XReadBlockType};
 
@@ -1029,7 +1030,7 @@ pub(super) mod tests {
         assert_eq!(store.type_("k"), "list");
 
         store.set("k", Arc::from(&b"v"[..]), past);
-        assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
+        assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new());
     }
 
     #[test]
@@ -1069,7 +1070,10 @@ pub(super) mod tests {
                 Entry::new(Value::List(Arc::default()), past).expiry;
         }
 
-        assert_eq!(store.lpop("popped", 1).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            strings(store.lpop("popped", 1).unwrap()),
+            Vec::<String>::new()
+        );
         assert!(popped.get());
         assert!(store.add_stream_entry("failed", "0-0", vec![]).is_err());
         assert!(failed.get());
@@ -1077,7 +1081,10 @@ pub(super) mod tests {
         assert!(read.get());
 
         let missing = watch("missing");
-        assert_eq!(store.lpop("missing", 1).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            strings(store.lpop("missing", 1).unwrap()),
+            Vec::<String>::new()
+        );
         assert!(!missing.get());
 
         // A key that had expired before the watch changes nothing when dropped.
@@ -1089,7 +1096,12 @@ pub(super) mod tests {
 
     /// The key and value of a pop.
     pub(super) fn pair(popped: Option<Popped>) -> Option<(String, String)> {
-        popped.map(|popped| (popped.key, popped.value))
+        popped.map(|popped| {
+            (
+                popped.key,
+                String::from_utf8(popped.value.to_vec()).unwrap(),
+            )
+        })
     }
 
     /// A `BLPOP` on `keys` that waits forever, polled until it blocks, so
@@ -1107,11 +1119,11 @@ pub(super) mod tests {
     fn emptying_a_list_or_sorted_set_deletes_the_key() {
         let store = Store::default();
         store.rpush("l", &["a", "b"]).unwrap();
-        assert_eq!(store.lpop("l", 1).unwrap(), ["a"]);
+        assert_eq!(strings(store.lpop("l", 1).unwrap()), ["a"]);
         assert_eq!(store.type_("l"), "list");
         let watched = Rc::new(Cell::new(false));
         store.add_watcher("l", Rc::clone(&watched));
-        assert_eq!(store.lpop("l", 5).unwrap(), ["b"]);
+        assert_eq!(strings(store.lpop("l", 5).unwrap()), ["b"]);
         assert_eq!(store.type_("l"), "none");
         assert!(watched.get());
 
@@ -1124,10 +1136,10 @@ pub(super) mod tests {
         assert_eq!(store.type_("b"), "none");
 
         // Deleting an already-empty list notifies watchers, too.
-        store.rpush("e", &[]).unwrap();
+        store.rpush("e", &[] as &[&[u8]]).unwrap();
         let empty = Rc::new(Cell::new(false));
         store.add_watcher("e", Rc::clone(&empty));
-        assert_eq!(store.lpop("e", 0).unwrap(), Vec::<String>::new());
+        assert_eq!(strings(store.lpop("e", 0).unwrap()), Vec::<String>::new());
         assert_eq!(store.type_("e"), "none");
         assert!(empty.get());
 
@@ -1314,7 +1326,10 @@ pub(super) mod tests {
         );
 
         store.set_expiry_mode(ExpiryMode::Hide);
-        assert_eq!(store.lrange("l", 0, -1).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            strings(store.lrange("l", 0, -1).unwrap()),
+            Vec::<String>::new()
+        );
         assert_eq!(store.llen("l").unwrap(), 0);
         assert_eq!(store.db_size(), 1);
 
@@ -1370,7 +1385,7 @@ pub(super) mod tests {
         let paths: [fn(&Store); 4] = [
             |store| assert!(store.with_string("k", |rec| rec.is_none()).unwrap()),
             |store| assert_eq!(store.keys(b"*"), Vec::<String>::new()),
-            |store| assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new()),
+            |store| assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new()),
             |store| {
                 store
                     .add_stream_entry("k", "*", vec![("f".into(), "v".into())])
@@ -1391,7 +1406,7 @@ pub(super) mod tests {
         let store = Store::default();
         store.set_expiry_mode(ExpiryMode::Hide);
         insert(&store, "k", big_list(), Some(NonZeroU64::MIN));
-        assert_eq!(store.lpop("k", 1).unwrap(), Vec::<String>::new());
+        assert_eq!(strings(store.lpop("k", 1).unwrap()), Vec::<String>::new());
         assert_eq!(store.db_size(), 1);
         assert!(!store.shared.lazy_free.is_started());
     }
@@ -1484,7 +1499,7 @@ pub(super) mod tests {
         assert_eq!(taken, before);
 
         // The store itself has every write.
-        assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b", "c"]);
+        assert_eq!(strings(store.lrange("l", 0, -1).unwrap()), ["b", "c"]);
         assert_eq!(
             store.zrange("z", 0, -1).unwrap(),
             [(Arc::from(&b"m"[..]), 3.0)]
@@ -1516,7 +1531,7 @@ pub(super) mod tests {
         let snapshot = store.snapshot();
         store.rpush("l", &["back"]).unwrap();
         store.lpush("l", &["front"]).unwrap();
-        assert_eq!(store.lpop("l", 2).unwrap(), ["front", "0"]);
+        assert_eq!(strings(store.lpop("l", 2).unwrap()), ["front", "0"]);
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
             (&entries["l"].value, &snapshot.dbs[0].1[0].1.value)
@@ -1527,7 +1542,7 @@ pub(super) mod tests {
         assert!(stored.chunks_not_shared_with(taken) <= 2);
         assert!(taken.chunks_not_shared_with(stored) <= 2);
         assert_eq!(taken.len(), 10_000);
-        assert!(taken.iter().eq(items.iter()));
+        assert!(taken.iter().eq(items.iter().map(String::as_bytes)));
     }
 
     #[test]

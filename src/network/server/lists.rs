@@ -11,7 +11,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::commands::ListCommand;
-use crate::data::string2ll;
+use crate::data::{string2ll, Element};
 use crate::long_double::{self, TimeoutError};
 use crate::network::args::{arg_str, integer_arg, Args};
 use crate::types::RedisError;
@@ -37,7 +37,7 @@ impl Server {
                     .map(|(key, _)| Cow::Owned(lpop_frame(key)));
                 match popped {
                     Some((key, value)) => {
-                        Value::Array(vec![Value::Bulk(key), Value::Bulk(value)]).into()
+                        Value::Array(vec![Value::Bulk(key), Value::BufBulk(value.to_vec())]).into()
                     }
                     None => Value::NullArray.into(),
                 }
@@ -79,13 +79,18 @@ impl Server {
         let key = args.bulk(0)?;
 
         let values = self.store().lrange(key, start, end)?;
-        Ok(Value::Array(values.into_iter().map(Value::Bulk).collect()))
+        Ok(Value::Array(
+            values
+                .into_iter()
+                .map(|value| Value::BufBulk(value.to_vec()))
+                .collect(),
+        ))
     }
 
     // BLPOP key [key ...] timeout
     /// The element popped, if any, and whether it was served while blocked,
     /// its pop then being sent by the client whose write served it.
-    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<(Option<(String, String)>, bool)> {
+    async fn handle_blpop(&mut self, args: &[Bytes]) -> Result<(Option<(String, Element)>, bool)> {
         // Inside EXEC, as in Redis, it does not wait.
         if self.in_exec {
             return Ok((self.blpop_now(args)?, false));
@@ -142,8 +147,8 @@ trait ListWrites: StoreCommands {
     fn handle_rpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
-        let elements = args.bulks_from(1)?;
-        let count = self.store().rpush(key, &elements)?;
+        // An element may be any bytes, as in Redis.
+        let count = self.store().rpush(key, &args[1..])?;
         Ok(Value::Integer(count))
     }
 
@@ -166,10 +171,17 @@ trait ListWrites: StoreCommands {
         // A list is never empty, so popping nothing means there is no
         // list, unless the count was zero.
         Ok(match count {
-            None => elements.pop().map_or(Value::Null, Value::Bulk),
+            None => elements
+                .pop()
+                .map_or(Value::Null, |element| Value::BufBulk(element.to_vec())),
             Some(0) if self.store().exists(&[key]) > 0 => Value::Array(Vec::new()),
             Some(_) if elements.is_empty() => Value::NullArray,
-            Some(_) => Value::Array(elements.into_iter().map(Value::Bulk).collect()),
+            Some(_) => Value::Array(
+                elements
+                    .into_iter()
+                    .map(|element| Value::BufBulk(element.to_vec()))
+                    .collect(),
+            ),
         })
     }
 
@@ -177,20 +189,19 @@ trait ListWrites: StoreCommands {
     fn handle_lpush(&self, args: &[Bytes]) -> Result<Value> {
         args.min_len(2)?;
         let key = args.bulk(0)?;
-        let elements = args.bulks_from(1)?;
-        let count = self.store().lpush(key, &elements)?;
+        let count = self.store().lpush(key, &args[1..])?;
         Ok(Value::Integer(count))
     }
 
     // BLPOP key [key ...] timeout
     /// `BLPOP` without waiting: pop from the first non-empty list, if any.
-    fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, String)>> {
+    fn blpop_now(&self, args: &[Bytes]) -> Result<Option<(String, Element)>> {
         let (keys, _) = blpop_args(args)?;
         self.pop_first(keys)
     }
 
     /// Pop from the first of `keys` that holds a non-empty list, if any.
-    fn pop_first(&self, keys: Vec<&str>) -> Result<Option<(String, String)>> {
+    fn pop_first(&self, keys: Vec<&str>) -> Result<Option<(String, Element)>> {
         for key in keys {
             if let Some(value) = self.store().lpop(key, 1)?.pop() {
                 return Ok(Some((key.to_owned(), value)));
