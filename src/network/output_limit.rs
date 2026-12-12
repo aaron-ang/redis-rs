@@ -5,6 +5,8 @@ use std::cell::Cell;
 
 use tokio::time::{Duration, Instant};
 
+use super::replication::decide::raised_limit;
+
 /// The limits for one class of client.
 #[derive(Clone, Copy)]
 pub(super) struct OutputLimit {
@@ -24,16 +26,9 @@ impl OutputLimit {
     /// is not dropped for it. A zero limit, which Redis takes as unset, is
     /// left as it is.
     pub const fn at_least(self, floor: usize) -> Self {
-        const fn raise(limit: usize, floor: usize) -> usize {
-            if limit != 0 && limit < floor {
-                floor
-            } else {
-                limit
-            }
-        }
         Self {
-            hard: raise(self.hard, floor),
-            soft: raise(self.soft, floor),
+            hard: raised_limit(self.hard, floor),
+            soft: raised_limit(self.soft, floor),
             soft_time: self.soft_time,
         }
     }

@@ -20,6 +20,8 @@ use super::io_threads::{clock, ClientConn, ConnWriter};
 use super::output_limit::OutputLimit;
 use super::request::Request;
 
+pub mod decide;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 pub enum ReplicaType {
     #[strum(serialize = "master")]
@@ -69,6 +71,14 @@ struct Replica {
     /// on, 0 until it says: how `FAILOVER` names it, as Redis'
     /// `findReplica`.
     addr: (String, u16),
+}
+
+impl Replica {
+    /// Whether it is known by `host`, matched as Redis does, without case,
+    /// and `port`.
+    fn known_by(&self, host: &str, port: i64) -> bool {
+        self.addr.0.eq_ignore_ascii_case(host) && i64::from(self.addr.1) == port
+    }
 }
 
 /// Whether `replica`, with `queued` bytes queued, is past `limit` at
@@ -377,12 +387,9 @@ impl Backlog {
         self.start += self.writes.trim(self.size);
     }
 
-    /// The stream after offset `offset` and its length, if all of it is
-    /// kept.
-    fn after(&self, offset: usize) -> Option<(impl Iterator<Item = Bytes> + '_, usize)> {
-        let skip = offset.checked_sub(self.start)?;
-        let len = self.writes.len.checked_sub(skip)?;
-        Some((self.writes.after(skip), len))
+    /// The offset of the last byte kept.
+    fn end(&self) -> usize {
+        self.start + self.writes.len
     }
 }
 
@@ -601,7 +608,7 @@ impl ReplicationHub {
     /// continuing from the backlog, so it has room under its hard limit
     /// for the writes made while it catches up.
     fn max_join_backlog(&self) -> usize {
-        self.replica_limit.hard / 2
+        decide::max_join_backlog(self.replica_limit.hard)
     }
 
     /// A replica's hard and soft output limits, for tests of how a hub is
@@ -860,11 +867,7 @@ impl ReplicationHub {
     /// its own replicas so they learn the new ID, as Redis does. They may
     /// continue under either.
     pub fn change_replid(&self, replid: &str) {
-        let old = self.replid.replace(replid.to_owned());
-        *self.previous_id.borrow_mut() = Some(PreviousId {
-            id: old,
-            end: self.offset.get(),
-        });
+        self.shift_replid(replid.to_owned());
         self.disconnect_replicas("its leader changed its replication ID");
     }
 
@@ -892,16 +895,20 @@ impl ReplicationHub {
     /// backlog's TTL starts now.
     pub fn become_leader(&self) {
         self.follows_leader.set(false);
-        let old = self.replid.replace(new_replid());
-        *self.previous_id.borrow_mut() = Some(PreviousId {
-            id: old,
-            end: self.offset.get(),
-        });
+        self.shift_replid(new_replid());
         self.disconnect_replicas("it was promoted to leader");
         self.stream_db.set(None);
         if self.backlog.borrow().is_some() {
             self.no_replicas_since.set(Some(Instant::now()));
         }
+    }
+
+    /// Make `replid` the replication ID, keeping the old one valid up to
+    /// the current offset.
+    fn shift_replid(&self, replid: String) {
+        let (id, end) =
+            decide::shift_replid(&mut *self.replid.borrow_mut(), replid, self.offset.get());
+        *self.previous_id.borrow_mut() = Some(PreviousId { id, end });
     }
 
     /// Drop every replica, as Redis' `disconnectSlaves`.
@@ -927,42 +934,38 @@ impl ReplicationHub {
     pub fn partial_sync(&self, replid: &str, psync_offset: i64) -> Option<(usize, ReplicaFeed)> {
         // It has every byte before the one it asks for.
         let has = usize::try_from(psync_offset.checked_sub(1)?).ok()?;
-        let known = *self.replid.borrow() == replid
-            || self
-                .previous_id
+        let known = decide::knows_stream(
+            replid,
+            has,
+            self.replid.borrow().as_str(),
+            self.previous_id
                 .borrow()
                 .as_ref()
-                .is_some_and(|p| p.id == replid && has <= p.end);
+                .map(|p| (p.id.as_str(), p.end)),
+        );
         if !known {
             return None;
         }
         self.expire_backlog();
         let backlog = self.backlog.borrow();
-        let (rest, len) = backlog.as_ref()?.after(has)?;
-        if len > self.max_join_backlog() {
-            return None;
-        }
-        Some(self.register(rest, len))
+        let backlog = backlog.as_ref()?;
+        let len =
+            decide::partial_resync(backlog.start, backlog.end(), has, self.max_join_backlog())?;
+        Some(self.register(backlog.writes.after(has - backlog.start), len))
     }
 
     #[must_use]
     pub fn num_acked(&self, offset: usize) -> usize {
-        self.replicas
-            .borrow()
-            .values()
-            .filter(|replica| replica.online && replica.acked >= offset)
-            .count()
+        let replicas = self.replicas.borrow();
+        decide::num_acked(replicas.values().map(|r| (r.online, r.acked)), offset)
     }
 
     /// How many online replicas reported their AOF fsynced up to `offset`,
     /// in a `FACK`, as Redis' `replicationCountAOFAcksByOffset`.
     #[must_use]
     pub fn num_aof_acked(&self, offset: usize) -> usize {
-        self.replicas
-            .borrow()
-            .values()
-            .filter(|replica| replica.online && replica.aof_acked >= offset)
-            .count()
+        let replicas = self.replicas.borrow();
+        decide::num_acked(replicas.values().map(|r| (r.online, r.aof_acked)), offset)
     }
 
     /// Wait until some replica acknowledges again.
@@ -995,18 +998,17 @@ impl ReplicationHub {
     /// `target`, or else the first, oldest first, of any.
     #[must_use]
     pub fn caught_up(&self, target: Option<(&str, u16)>) -> Option<(String, u16)> {
-        let offset = self.offset.get();
         let replicas = self.replicas.borrow();
-        let replica = if let Some((host, port)) = target {
-            Self::by_addr_in(&replicas, host, i64::from(port))
-        } else {
-            let mut ids: Vec<_> = replicas.keys().copied().collect();
-            ids.sort_unstable();
-            ids.into_iter()
-                .map(|id| &replicas[&id])
-                .find(|replica| replica.acked == offset)
-        }?;
-        (replica.acked == offset).then(|| replica.addr.clone())
+        let mut ids: Vec<_> = replicas.keys().copied().collect();
+        ids.sort_unstable();
+        let oldest_first = ids.into_iter().map(|id| {
+            let replica = &replicas[&id];
+            (replica, replica.acked)
+        });
+        let is_target = target
+            .map(|(host, port)| move |replica: &&Replica| replica.known_by(host, i64::from(port)));
+        decide::caught_up(oldest_first, is_target, self.offset.get())
+            .map(|replica| replica.addr.clone())
     }
 
     fn by_addr(&self, host: &str, port: i64) -> Option<Ref<'_, Replica>> {
@@ -1023,9 +1025,9 @@ impl ReplicationHub {
     ) -> Option<&'a Replica> {
         let mut ids: Vec<_> = replicas.keys().copied().collect();
         ids.sort_unstable();
-        ids.into_iter().map(|id| &replicas[&id]).find(|replica| {
-            replica.addr.0.eq_ignore_ascii_case(host) && i64::from(replica.addr.1) == port
-        })
+        ids.into_iter()
+            .map(|id| &replicas[&id])
+            .find(|replica| replica.known_by(host, port))
     }
 
     /// Whether a snapshot for replicas is being encoded, as Redis' RDB

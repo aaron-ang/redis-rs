@@ -3,8 +3,13 @@
 //! network whose links break, checked by breadth-first search to a bounded
 //! depth.
 //!
-//! Each rule names the function in `src` it mirrors, so the two can be kept
-//! in sync. What the model leaves out, and why:
+//! The decisions that depend only on plain values (whether a replica may
+//! continue, the join cap, `WAIT`'s count, the `FAILOVER` target, when a
+//! `PSYNC` is refused, and how a replication ID changes) are the server's
+//! own, from `redis_rs::replication_decide`, so a change to one is checked
+//! here. The rest is copied by hand from code that does I/O: each such rule
+//! says `mirrors:` and the function in `src` it copies, so the two can be
+//! kept in sync. What the model leaves out, and why:
 //!
 //! - Offsets count stream entries, not bytes. Every entry is one write or a
 //!   `REPLCONF GETACK *`, each one unit long, so offsets compare as the real
@@ -45,6 +50,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
+use redis_rs::replication_decide as decide;
 use stateright::actor::{model_timeout, Actor, ActorModel, Id, LossyNetwork, Network, Out};
 use stateright::{Checker, Expectation, Model};
 
@@ -461,6 +467,10 @@ impl Node {
 
     /// `ReplicationHub::publish`: append to the stream, trim the backlog
     /// (`Backlog::push`), and forward to every replica.
+    ///
+    /// mirrors: `src/network/replication.rs::Backlog::push`. The real
+    /// backlog trims whole chunks of bytes, keeping at least its size, so
+    /// it is not shared; here it keeps exactly `cfg.backlog` entries.
     fn publish(&mut self, cfg: &Config, entry: Entry, o: &mut Out<Role>) {
         self.log.push(entry);
         let at = self.log.len() - 1;
@@ -492,12 +502,12 @@ impl Node {
         by
     }
 
-    /// `ReplicationHub::num_acked`, which counts connections, not nodes.
+    /// `ReplicationHub::num_acked` (or `num_aof_acked`), which counts
+    /// connections, not nodes. Every model replica is online once
+    /// registered.
     fn num_acked(&self, offset: usize, aof: bool) -> usize {
-        self.replicas
-            .iter()
-            .filter(|r| r.acked_offset(aof) >= offset)
-            .count()
+        let acks = self.replicas.iter().map(|r| (true, r.acked_offset(aof)));
+        decide::num_acked(acks, offset)
     }
 
     /// The reference count a `WAIT` reply checks against, worked out per
@@ -536,6 +546,9 @@ impl Node {
     /// each acknowledgement. With `all`, end every `WAIT` (an unblock):
     /// those satisfied count as served, as `ready_check` decides, and the
     /// rest fail.
+    ///
+    /// mirrors: `src/network/server/replication_commands.rs::handle_wait`,
+    /// whose blocking and timeout are I/O; only the count is shared.
     fn serve_waits(&mut self, all: bool, o: &mut Out<Role>) {
         let waits = std::mem::take(&mut self.waits);
         for w in waits {
@@ -552,6 +565,9 @@ impl Node {
 
     /// `role::Role::stop_following`: cancel the follower, closing its
     /// connection.
+    ///
+    /// mirrors: `src/network/role.rs::Role::stop_following`, which cancels
+    /// a task.
     fn stop_following(&mut self, o: &mut Out<Role>) -> bool {
         if self.leader.is_none() {
             return false;
@@ -573,7 +589,8 @@ impl Node {
         true
     }
 
-    /// `role::replicaof`.
+    /// mirrors: `src/network/role.rs::replicaof`, which starts a follower
+    /// task.
     fn replicaof(&mut self, cfg: &Config, target: Id, o: &mut Out<Role>) {
         if self.leader == Some(target) {
             return;
@@ -599,20 +616,27 @@ impl Node {
         }
     }
 
-    /// `role::replicaof_no_one` and `ReplicationHub::become_leader`.
+    /// `role::replicaof_no_one` and `ReplicationHub::become_leader`, with
+    /// its `decide::shift_replid`.
+    ///
+    /// mirrors: `src/network/role.rs::replicaof_no_one`, which stops a
+    /// follower task.
     fn replicaof_no_one(&mut self, me: Id, o: &mut Out<Role>) {
         if !self.stop_following(o) {
             return;
         }
         self.psync_replid = None;
-        let old = self.replid;
-        self.replid = self.new_replid(me);
-        self.prev = Some((old, self.offset()));
+        let (new, offset) = (self.new_replid(me), self.offset());
+        self.prev = Some(decide::shift_replid(&mut self.replid, new, offset));
         self.disconnect_replicas(o);
     }
 
     /// `failover::clear`, which ends the pause: the writes it held run, or
     /// fail with `READONLY` on what is now a replica.
+    ///
+    /// mirrors: `src/network/failover.rs::clear`, as do `abort_failover`
+    /// and `psync_replied` its `abort` and `psync_replied`: they drive tasks
+    /// and the client pause.
     fn clear_failover(&mut self, cfg: &Config, o: &mut Out<Role>) {
         self.failover = Failover::None;
         self.paused = false;
@@ -650,16 +674,16 @@ impl Node {
     /// `ReplicationHub::caught_up`: the target, if it acknowledged the
     /// whole stream, or else the oldest replica that did.
     fn caught_up(&self, to: Option<Id>) -> Option<Id> {
-        let offset = self.offset();
-        let replica = match to {
-            Some(to) => self.replicas.iter().find(|r| r.node == to),
-            None => self.replicas.iter().find(|r| r.acked == offset),
-        }?;
-        (replica.acked == offset).then_some(replica.node)
+        let oldest_first = self.replicas.iter().map(|r| (r.node, r.acked));
+        let is_target = to.map(|to| move |node: &Id| *node == to);
+        decide::caught_up(oldest_first, is_target, self.offset())
     }
 
     /// `failover::update`, short of the timeout, which its own timer
     /// handles. No list effects are pending here, so it is always settled.
+    ///
+    /// mirrors: `src/network/failover.rs::update`, which reads the clock
+    /// and the list effects; the target is `decide::caught_up`.
     fn update_failover(&mut self, cfg: &Config, o: &mut Out<Role>) {
         let Failover::WaitForSync { to } = self.failover else {
             return;
@@ -678,6 +702,9 @@ impl Node {
     /// error and `Follower::run` retries. Unless it timed out, a failure
     /// while `PSYNC` waits for its reply fails the read, so a failover ends
     /// there too (`Follower::psync`).
+    ///
+    /// mirrors: `src/network/follower.rs::Follower::run`, which retries on
+    /// a socket error.
     fn link_failed(&mut self, cfg: &Config, me: Id, cause: Cause, o: &mut Out<Role>) {
         let conn = match self.link {
             Link::Down => return,
@@ -695,7 +722,8 @@ impl Node {
         }
     }
 
-    /// `Follower::ack` and `send_ack`.
+    /// mirrors: `src/network/follower.rs::Follower::ack`, which writes to
+    /// the socket.
     fn ack(&mut self, conn: u8, o: &mut Out<Role>) {
         let (offset, fsynced) = (self.offset(), self.fsynced);
         self.last_ack = Some((offset, fsynced));
@@ -704,6 +732,9 @@ impl Node {
 
     /// A write from `client`: refused on a replica (`READONLY`), and held
     /// while a failover pauses writes.
+    ///
+    /// mirrors: `src/network/clients.rs::Clients::pause_for_failover`,
+    /// which holds the client.
     fn write(&mut self, cfg: &Config, write: u8, client: Id, o: &mut Out<Role>) {
         if self.paused {
             self.held.push((write, client));
@@ -739,7 +770,12 @@ impl Node {
             received: 1,
         };
         if failover {
-            if self.is_leader() || replid != Some(self.replid) || self.failover != Failover::None {
+            let refusal = decide::failover_psync_refusal(
+                self.is_leader(),
+                replid == Some(self.replid),
+                self.failover != Failover::None,
+            );
+            if refusal.is_some() {
                 replica.send(Down::PsyncErr, o);
                 return;
             }
@@ -755,24 +791,22 @@ impl Node {
             }
         }
         // `check_syncable`.
-        if self.failover != Failover::None
-            || (self.leader.is_some() && !matches!(self.link, Link::Up(_)))
-        {
+        let link_down = self.leader.is_some() && !matches!(self.link, Link::Up(_));
+        if decide::sync_refusal(self.failover != Failover::None, link_down).is_some() {
             replica.send(Down::PsyncErr, o);
             return;
         }
-        // `partial_sync` and `Backlog::after`.
+        // `partial_sync`.
         let known = replid.is_some_and(|replid| {
-            replid == self.replid
-                || self
-                    .prev
-                    .is_some_and(|(prev, end)| prev == replid && has <= end)
+            let prev = self.prev.as_ref().map(|(prev, end)| (prev, *end));
+            decide::knows_stream(&replid, has, &self.replid, prev)
         });
         // `max_join_backlog`: a replica further behind than half its hard
         // output limit, which a hub raises to the backlog's size, resyncs
         // in full.
-        let max_join = cfg.hard_limit.max(cfg.backlog) / 2;
-        if known && has >= self.backlog && has <= self.offset() && self.offset() - has <= max_join {
+        let max_join = decide::max_join_backlog(decide::raised_limit(cfg.hard_limit, cfg.backlog));
+        let continues = decide::partial_resync(self.backlog, self.offset(), has, max_join);
+        if known && continues.is_some() {
             replica.send(
                 Down::Continue {
                     replid: self.replid,
@@ -780,7 +814,12 @@ impl Node {
                 },
                 o,
             );
-            for (at, &entry) in self.log.iter().enumerate().skip(has) {
+            // `Backlog::after`: only what the backlog keeps. As
+            // `partial_resync` checked it keeps all of the stream after
+            // `has`, this starts at `has`; were that check wrong, the
+            // stream would skip what the backlog lost, as the server's
+            // could not send it either.
+            for (at, &entry) in self.log.iter().enumerate().skip(has.max(self.backlog)) {
                 replica.send(Down::Stream { at, entry }, o);
             }
             self.replicas.push(replica);
@@ -836,6 +875,8 @@ impl Node {
                 // `adopt`, then the AOF restart, which fsyncs the snapshot,
                 // and `finish_aof_restart`, which sets the ID to continue
                 // under.
+                // mirrors: `src/network/follower.rs::Follower::psync`, which
+                // loads the snapshot from the socket.
                 self.disconnect_replicas(o);
                 self.log = snapshot;
                 self.replid = replid;
@@ -852,11 +893,11 @@ impl Node {
                     self.bad_continue = true;
                 }
                 // `Follower::psync`'s `+CONTINUE replid`.
-                if self.psync_replid != Some(replid) {
+                if decide::continue_changes_replid(self.psync_replid.as_ref(), &replid) {
                     self.continued_new_id = true;
                     // `ReplicationHub::change_replid`.
-                    let old = std::mem::replace(&mut self.replid, replid);
-                    self.prev = Some((old, self.offset()));
+                    let offset = self.offset();
+                    self.prev = Some(decide::shift_replid(&mut self.replid, replid, offset));
                     self.disconnect_replicas(o);
                 }
                 self.psync_replid = Some(replid);
@@ -1532,8 +1573,12 @@ const FAILOVER_ABORT: Config = Config {
     ..BASE
 };
 
-/// `REPLICAOF` moving nodes between leaders, and `REPLICAOF NO ONE`.
+/// `REPLICAOF` moving nodes between leaders, and `REPLICAOF NO ONE`. The
+/// backlog is smaller than the join cap here, as it is in Redis by
+/// default, so the backlog alone decides whether a replica may continue.
 const REPLICAOF: Config = Config {
+    backlog: 1,
+    hard_limit: 4,
     failovers: 0,
     replicaofs: 2,
     writes: 2,

@@ -20,7 +20,7 @@ use super::connection::Connection;
 use super::failover;
 use super::io_threads::clock;
 use super::persistence::Persistence;
-use super::replication::{silence, ReplicationHub};
+use super::replication::{decide, silence, ReplicationHub};
 use super::request::Request;
 use super::role::{LeaderLink, LinkState, Role};
 use super::server::{self, StoreCommands};
@@ -619,7 +619,7 @@ impl Follower {
             // did not. This server's replicas learn the new ID by syncing
             // again, and may continue under either.
             ["+CONTINUE", replid] => {
-                if self.role.psync_replid().as_deref() != Some(replid) {
+                if decide::continue_changes_replid(self.role.psync_replid().as_deref(), replid) {
                     self.hub.change_replid(replid);
                 }
                 self.role.set_psync_replid(Some(replid.to_owned()));

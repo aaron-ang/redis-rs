@@ -12,6 +12,7 @@ use tokio::time::{timeout, Duration};
 use crate::data::string2ll;
 use crate::network::aof::AofWriter;
 use crate::network::args::{integer_arg, Args};
+use crate::network::replication::decide::{self, FailoverPsyncRefusal, SyncRefusal};
 use crate::network::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
 use crate::network::resp::encode_into;
 use crate::network::role;
@@ -40,18 +41,26 @@ impl Server {
                 "Failover request received for replid {}.",
                 String::from_utf8_lossy(&args[0])
             );
-            if self.config.role.is_leader() {
-                bail!("ERR PSYNC FAILOVER can't be sent to a master.");
-            }
-            if !args[0].eq_ignore_ascii_case(self.config.replication.replid().as_bytes()) {
-                bail!("ERR PSYNC FAILOVER replid must match my replid.");
-            }
             // A leader handing over, now a replica sharing the ID, refuses
             // this as `check_syncable` would, but before promoting itself,
             // which would cancel its own handover. Redis promotes first,
             // and is left paused until `FAILOVER ABORT`.
-            if self.config.role.failover.active() {
-                bail!(FAILING_OVER);
+            let is_leader = self.config.role.is_leader();
+            let same_replid = !is_leader
+                && args[0].eq_ignore_ascii_case(self.config.replication.replid().as_bytes());
+            match decide::failover_psync_refusal(
+                is_leader,
+                same_replid,
+                self.config.role.failover.active(),
+            ) {
+                Some(FailoverPsyncRefusal::NotReplica) => {
+                    bail!("ERR PSYNC FAILOVER can't be sent to a master.")
+                }
+                Some(FailoverPsyncRefusal::OtherReplid) => {
+                    bail!("ERR PSYNC FAILOVER replid must match my replid.")
+                }
+                Some(FailoverPsyncRefusal::FailingOver) => bail!(FAILING_OVER),
+                None => {}
             }
             // Checked before the promotion, as `check_syncable` would
             // refuse it after, and the old leader, refused, would lead
@@ -95,14 +104,10 @@ impl Server {
     /// the replies before it are written, if it may not.
     pub(super) fn sync_refusal(&self, psync: &Psync) -> Option<String> {
         // A failover may have started while those were written, which no
-        // replica may sync during.
-        if self.config.role.failover.active() {
-            return Some(FAILING_OVER.to_owned());
-        }
-        // The link may have gone down too, and must be up as the feed
-        // starts.
-        if self.leader_link_down() {
-            return Some(NOMASTERLINK.to_owned());
+        // replica may sync during, or the link may have gone down, and it
+        // must be up as the feed starts.
+        if let Some(refusal) = self.replication_refusal() {
+            return Some(refusal.to_owned());
         }
         // So may the AOF have failed, perhaps flushing the writes pipelined
         // before (see `handle_psync`). Not once a failover promoted this
@@ -119,15 +124,8 @@ impl Server {
     /// Whether a replica may sync from this server now, with `PSYNC` or
     /// `SYNC`.
     fn check_syncable(&self) -> Result<()> {
-        // As in Redis, nor while it fails over.
-        if self.config.role.failover.active() {
-            bail!(FAILING_OVER);
-        }
-        // As in Redis: a replica serves no replica of its own while it has
-        // no synced link to its leader, as what it would send could not
-        // follow from its leader's stream.
-        if self.leader_link_down() {
-            bail!(NOMASTERLINK);
+        if let Some(refusal) = self.replication_refusal() {
+            bail!(refusal);
         }
         // With `appendfsync always`, nothing goes to a replica before the
         // AOF holds it (see `ReplicationHub::run_replica`), so while the
@@ -139,6 +137,19 @@ impl Server {
             bail!(e);
         }
         Ok(())
+    }
+
+    /// The error for a replica that may not sync now as far as
+    /// replication goes, as in Redis: not while this server fails over,
+    /// nor while it follows a leader it has no synced link to, as what it
+    /// would send could not follow from its leader's stream.
+    fn replication_refusal(&self) -> Option<&'static str> {
+        let refusal =
+            decide::sync_refusal(self.config.role.failover.active(), self.leader_link_down())?;
+        Some(match refusal {
+            SyncRefusal::FailingOver => FAILING_OVER,
+            SyncRefusal::NoLeaderLink => NOMASTERLINK,
+        })
     }
 
     // REPLCONF option value [option value ...]
