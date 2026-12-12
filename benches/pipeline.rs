@@ -21,16 +21,13 @@ fn main() {
     divan::main();
 }
 
-/// Commands of each kind in one pipeline.
-const PIPELINE: usize = 100;
-
 /// Bytes in each value.
 const VALUE_LEN: usize = 64;
 
-/// One pipeline of `SET`s then `GET`s of the same keys, written at once,
-/// and its replies read in full.
-#[divan::bench]
-fn set_get(bencher: divan::Bencher) {
+/// One pipeline of `depth` `SET`s then `depth` `GET`s of the same keys,
+/// written at once, and its replies read in full.
+#[divan::bench(args = [1, 10, 100])]
+fn set_get(bencher: divan::Bencher, depth: usize) {
     let dir = tempfile::Builder::new()
         .prefix("redis-rs-codspeed-")
         .tempdir()
@@ -51,7 +48,7 @@ fn set_get(bencher: divan::Bencher) {
     });
 
     let value = "v".repeat(VALUE_LEN);
-    let keys: Vec<String> = (0..PIPELINE).map(|n| format!("key:{n}")).collect();
+    let keys: Vec<String> = (0..depth).map(|n| format!("key:{n}")).collect();
     let mut request = Vec::new();
     for key in &keys {
         request.extend(encode(&["SET", key, &value]));
@@ -60,12 +57,12 @@ fn set_get(bencher: divan::Bencher) {
         request.extend(encode(&["GET", key]));
     }
     let get_reply = format!("${VALUE_LEN}\r\n{value}\r\n");
-    let replies = PIPELINE * ("+OK\r\n".len() + get_reply.len());
+    let replies = depth * ("+OK\r\n".len() + get_reply.len());
 
     // Check the replies once, then only count them.
     local.block_on(&runtime, async {
         client.raw_write(&request).await;
-        let expected = "+OK\r\n".repeat(PIPELINE) + &get_reply.repeat(PIPELINE);
+        let expected = "+OK\r\n".repeat(depth) + &get_reply.repeat(depth);
         assert_eq!(client.read_exact(replies).await, expected.as_bytes());
     });
     bencher.bench_local(|| {

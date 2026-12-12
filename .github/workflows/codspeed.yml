@@ -31,7 +31,7 @@ jobs:
           bins: cargo-codspeed
 
       - name: Build the benchmarks
-        run: cargo codspeed build
+        run: cargo codspeed build -m simulation
 
       # CPU simulation counts instructions and cache misses on a simulated
       # CPU, so results do not depend on the shared runner's load. It leaves
