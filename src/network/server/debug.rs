@@ -15,7 +15,7 @@ use resp::Value;
 
 use crate::data::{dataset_digest, set_packed_threshold, Store, TOO_LONG};
 use crate::network::{aof::write_durably, rewrite, AofReplayer, AofWriter};
-use crate::types::{quotable, Command};
+use crate::types::{quotable, Command, RedisError};
 
 use super::super::args::arg_str;
 use super::StoreCommands;
@@ -85,6 +85,8 @@ const DEBUG_HELP: &[&str] = &[
     "QUICKLIST <key> [<0|1>]",
     "    Show low level info about the quicklist encoding of <key>.",
     "    The optional argument (0 by default) sets the level of detail",
+    "HOTKEYS-SHIFT-START <milliseconds>",
+    "    Move the start of the current HOTKEYS tracking <milliseconds> into the past.",
     "HELP",
     "    Print this help.",
 ];
@@ -278,6 +280,13 @@ impl Server {
         } else if is("change-repl-id") && words == 2 {
             eprintln!("Changing replication IDs after receiving DEBUG change-repl-id");
             self.config.replication.reset_replid();
+            Value::String("OK".into())
+        } else if is("hotkeys-shift-start") && words == 3 {
+            let ms = std::str::from_utf8(&args[1])
+                .ok()
+                .and_then(crate::data::string2ll)
+                .ok_or(RedisError::InvalidInteger)?;
+            self.config.hotkeys.shift_start(ms)?;
             Value::String("OK".into())
         } else {
             bail!(

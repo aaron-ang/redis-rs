@@ -586,6 +586,13 @@ impl ReplicationHub {
         self.backlog_ttl.unwrap_or_default()
     }
 
+    /// Whether the leader keeps a backlog, so its writes count as bytes
+    /// sent to replicas.
+    #[must_use]
+    pub fn has_backlog(&self) -> bool {
+        self.backlog.borrow().is_some()
+    }
+
     /// The state of the backlog, as `INFO` reports it.
     #[must_use]
     pub fn backlog_status(&self) -> BacklogStatus {

@@ -61,6 +61,7 @@ use super::sort::handle_sort;
 
 mod connection_commands;
 mod debug;
+mod hotkeys;
 mod server_commands;
 
 use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
@@ -236,6 +237,7 @@ impl Response {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent flags of one connection.
 pub struct Server {
     config: Config,
     conn: ClientConn,
@@ -286,6 +288,9 @@ pub struct Server {
     /// listening-port` gave, 0 until it does: how `FAILOVER TO` names the
     /// replica this connection becomes.
     replica_addr: (Option<String>, u16),
+    /// The running command passed the checks that would refuse it, as
+    /// Redis' `processCommand` does before `call`: `HOTKEYS` counts it.
+    dispatched: bool,
 }
 
 /// The output waiting for a client, as a subscriber or as a monitor: one
@@ -468,6 +473,7 @@ impl Server {
             replica_id: None,
             monitor: None,
             replica_addr: (None, 0),
+            dispatched: false,
         }
     }
 
@@ -817,6 +823,7 @@ impl Server {
         // Whether it ran, as `tot-cmds` counts it.
         let ran_before = self.ran;
         let mut timing = None;
+        let measure = self.begin_hotkeys(known, request);
         // Replies that what is propagated after them must not hold.
         let is_exec = matches!(command, Ok(Command::Exec));
         let pubsub = matches!(self.mode, ClientMode::Subscribed { .. })
@@ -850,6 +857,9 @@ impl Server {
             Err(e) => Err(self.reject(None, e)),
         };
         let ran = self.ran > ran_before;
+        // The command's own time, as Redis' `c->duration`, without serving
+        // the clients it unblocked or propagating it below.
+        let busy = timing.as_ref().map_or(Duration::ZERO, |timing| timing.busy);
         if let (true, Some(command), Some(timing)) = (ran, known, timing) {
             self.record_call(command, request, &timing);
         }
@@ -872,10 +882,14 @@ impl Server {
                 self.log.logged = false;
             }
         }
-        response.unwrap_or_else(|e| {
+        let response = response.unwrap_or_else(|e| {
             eprintln!("Error processing command: {e}");
             Value::Error(e.to_string()).into()
-        })
+        });
+        if let Some(measure) = measure {
+            self.end_hotkeys(&measure, request, &response, busy);
+        }
+        response
     }
 
     /// Refuse a known command before it runs, as Redis' `rejectCommand`
@@ -1030,6 +1044,7 @@ impl Server {
                 bail!(e);
             }
         }
+        self.dispatched = true;
 
         // As Redis shows a command that blocks once, as it starts to.
         let blocks = command.may_block();
@@ -1078,6 +1093,7 @@ impl Server {
                 }
                 Command::DbSize => self.handle_db_size().into(),
                 Command::Debug => self.handle_debug(args)?,
+                Command::Hotkeys => self.handle_hotkeys(args)?.into(),
                 Command::Del | Command::Unlink => {
                     let reply = self.handle_del(args)?;
                     // As in Redis, a write that changed nothing is not propagated.
@@ -4024,6 +4040,8 @@ struct Log {
     /// While `EXEC` runs, what its commands propagate, sent as one block
     /// when it ends.
     exec: Option<Block>,
+    /// How many bytes this client has sent to replicas, for `HOTKEYS`.
+    published: usize,
 }
 
 impl Log {
@@ -4129,8 +4147,10 @@ impl Log {
             return;
         }
         if config.role.is_leader() {
+            let before = config.replication.offset();
             config.replication.publish_block(&block);
             self.write_offset = config.replication.offset();
+            self.published += self.write_offset - before;
         }
         if let Some(aof) = &config.aof {
             aof.append_block(&block);
@@ -4143,7 +4163,10 @@ impl Log {
     /// the `SELECT` it may need.
     fn send(&mut self, config: &Config, db: usize, frame: &[u8]) -> usize {
         let start = if config.role.is_leader() {
-            config.replication.publish_in(db, frame)
+            let before = config.replication.offset();
+            let start = config.replication.publish_in(db, frame);
+            self.published += config.replication.offset() - before;
+            start
         } else {
             config.replication.offset()
         };

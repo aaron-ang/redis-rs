@@ -53,6 +53,7 @@ pub enum Command {
     GetRange,
     GetSet,
     Hello,
+    Hotkeys,
     Incr,
     IncrBy,
     IncrByFloat,

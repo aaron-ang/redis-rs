@@ -51,6 +51,7 @@ One GET at a time per connection.
 - `COMMAND`: Returns details about all Redis commands.
 - `DEBUG`: The subcommands that clients and test suites use, such as `DIGEST`, `RELOAD`, `LOADAOF`, `OBJECT`, `POPULATE` and `SLEEP`. As in Redis, it is refused unless the server starts with `--enable-debug-command yes`, or `local` for clients on the loopback address.
 - `MODULE`: `LIST` replies with no modules, as redis-rs cannot load Redis modules, and `LOAD`, `LOADEX` and `UNLOAD` fail as in Redis. They are guarded by `--enable-module-command`, as `DEBUG` is.
+- `HOTKEYS`: `START`, `STOP`, `GET` and `RESET` track which keys take the most CPU time or network bytes, as in Redis 8.12. `SLOTS` is refused, as outside cluster mode in Redis.
 
 ## Serialization, Migration and Sorting
 

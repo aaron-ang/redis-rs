@@ -5,7 +5,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Redis' metadata for each `Command`, in declaration order.
 #[rustfmt::skip]
-pub(super) static COMMANDS: [CommandSpec; 122] = [
+pub(super) static COMMANDS: [CommandSpec; 123] = [
     CommandSpec {
         name: "acl",
         arity: -2,
@@ -3582,6 +3582,226 @@ pub(super) static COMMANDS: [CommandSpec; 122] = [
                     ..Arg::NONE
                 },
             ]),
+        },
+    },
+    CommandSpec {
+        name: "hotkeys",
+        arity: -2,
+        flags: &[],
+        first_key: 0,
+        last_key: 0,
+        key_step: 0,
+        acl_categories: &["slow"],
+        tips: &[],
+        key_specs: &[],
+        subcommands: Some(&[
+            CommandSpec {
+                name: "hotkeys|get",
+                arity: 2,
+                flags: &["admin", "noscript"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous"],
+                tips: &[
+                    "nondeterministic_output",
+                    "request_policy:special",
+                    "response_policy:special",
+                ],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Returns lists of top K hotkeys depending on metrics chosen in HOTKEYS START command."),
+                    since: Some("8.6.0"),
+                    group: "server",
+                    complexity: Some("O(K) where K is the number of hotkeys returned."),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "hotkeys|help",
+                arity: 2,
+                flags: &["loading", "stale"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["slow"],
+                tips: &[],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Return helpful text about HOTKEYS command parameters."),
+                    since: Some("8.6.1"),
+                    group: "server",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "hotkeys|reset",
+                arity: 2,
+                flags: &["admin", "noscript"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous"],
+                tips: &["request_policy:special"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Release the resources used for hotkey tracking."),
+                    since: Some("8.6.0"),
+                    group: "server",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+            CommandSpec {
+                name: "hotkeys|start",
+                arity: -2,
+                flags: &["admin", "noscript"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous"],
+                tips: &["request_policy:special"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Starts hotkeys tracking."),
+                    since: Some("8.6.0"),
+                    group: "server",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: Some(&[
+                        Arg {
+                            name: "metrics",
+                            kind: "block",
+                            token: Some("METRICS"),
+                            arguments: Some(&[
+                                Arg {
+                                    name: "count",
+                                    kind: "integer",
+                                    display_text: Some("count"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "cpu",
+                                    kind: "pure-token",
+                                    display_text: Some("cpu"),
+                                    token: Some("CPU"),
+                                    flags: &["optional"],
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "net",
+                                    kind: "pure-token",
+                                    display_text: Some("net"),
+                                    token: Some("NET"),
+                                    flags: &["optional"],
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "k",
+                            kind: "integer",
+                            display_text: Some("k"),
+                            token: Some("COUNT"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "seconds",
+                            kind: "integer",
+                            display_text: Some("seconds"),
+                            token: Some("DURATION"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "ratio",
+                            kind: "integer",
+                            display_text: Some("ratio"),
+                            token: Some("SAMPLE"),
+                            flags: &["optional"],
+                            ..Arg::NONE
+                        },
+                        Arg {
+                            name: "slots",
+                            kind: "block",
+                            token: Some("SLOTS"),
+                            flags: &["optional"],
+                            arguments: Some(&[
+                                Arg {
+                                    name: "count",
+                                    kind: "integer",
+                                    display_text: Some("count"),
+                                    ..Arg::NONE
+                                },
+                                Arg {
+                                    name: "slot",
+                                    kind: "integer",
+                                    display_text: Some("slot"),
+                                    flags: &["multiple"],
+                                    ..Arg::NONE
+                                },
+                            ]),
+                            ..Arg::NONE
+                        },
+                    ]),
+                },
+            },
+            CommandSpec {
+                name: "hotkeys|stop",
+                arity: 2,
+                flags: &["admin", "noscript"],
+                first_key: 0,
+                last_key: 0,
+                key_step: 0,
+                acl_categories: &["admin", "slow", "dangerous"],
+                tips: &["request_policy:special"],
+                key_specs: &[],
+                subcommands: None,
+                docs: Docs {
+                    summary: Some("Stops hotkeys tracking."),
+                    since: Some("8.6.0"),
+                    group: "server",
+                    complexity: Some("O(1)"),
+                    doc_flags: &[],
+                    deprecated_since: None,
+                    replaced_by: None,
+                    history: None,
+                    arguments: None,
+                },
+            },
+        ]),
+        docs: Docs {
+            summary: Some("A container for hotkeys tracking commands."),
+            since: Some("8.6.0"),
+            group: "server",
+            complexity: Some("Depends on subcommand."),
+            doc_flags: &[],
+            deprecated_since: None,
+            replaced_by: None,
+            history: None,
+            arguments: None,
         },
     },
     CommandSpec {
