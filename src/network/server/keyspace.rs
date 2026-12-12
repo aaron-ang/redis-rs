@@ -192,7 +192,7 @@ impl Server {
                 Command::Object
             ));
         };
-        let key = arg_key(key)?;
+        let key = arg_key(key);
         Ok(if is_option(subcommand, b"encoding") {
             store
                 .object_encoding(key)
@@ -481,12 +481,8 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
     args: &[Bytes],
 ) -> Result<bool> {
     match command {
-        // The leader deletes keys it evicts or expires as they are, of
-        // any bytes, so these are not read as key arguments.
         KeyspaceCommand::Del | KeyspaceCommand::Unlink => {
-            args.min_len(1)?;
-            let keys: Vec<&[u8]> = args.iter().map(|key| &key[..]).collect();
-            store.store().del(&keys);
+            store.handle_del(args)?;
         }
         KeyspaceCommand::Restore => {
             handle_restore(store.store(), args, true)?;

@@ -1362,31 +1362,33 @@ impl Acl {
     }
 }
 
-/// Redis' reply to a refused command, as `getAclErrorMessage`: `verbose`,
-/// as `ACL DRYRUN` gives it, names the key or channel.
+/// Redis' reply to a refused command, as `getAclErrorMessage`.
 #[must_use]
-pub(crate) fn denial_message(
-    denial: Denial,
-    user: &str,
-    command: &str,
-    object: &[u8],
-    verbose: bool,
-) -> String {
-    match (denial.reason, verbose) {
-        (Reason::Command, _) => {
+pub(crate) fn denial_message(denial: Denial, user: &str, command: &str) -> String {
+    match denial.reason {
+        Reason::Command => {
             format!("User {user} has no permissions to run the '{command}' command")
         }
-        (Reason::Key, true) => format!(
-            "User {user} has no permissions to access the '{}' key",
-            String::from_utf8_lossy(object)
-        ),
-        (Reason::Key, false) => "No permissions to access a key".to_owned(),
-        (Reason::Channel, true) => format!(
-            "User {user} has no permissions to access the '{}' channel",
-            String::from_utf8_lossy(object)
-        ),
-        (Reason::Channel, false) => "No permissions to access a channel".to_owned(),
+        Reason::Key => "No permissions to access a key".to_owned(),
+        Reason::Channel => "No permissions to access a channel".to_owned(),
     }
+}
+
+/// [`denial_message`] as `ACL DRYRUN` gives it, naming the key or channel
+/// `object`, which may be any bytes.
+#[must_use]
+pub(crate) fn dryrun_message(denial: Denial, user: &str, command: &str, object: &[u8]) -> Vec<u8> {
+    let kind = match denial.reason {
+        Reason::Command => return denial_message(denial, user, command).into_bytes(),
+        Reason::Key => "key",
+        Reason::Channel => "channel",
+    };
+    [
+        format!("User {user} has no permissions to access the '").as_bytes(),
+        object,
+        format!("' {kind}").as_bytes(),
+    ]
+    .concat()
 }
 
 /// Redis' reply to a command `EXEC` runs that the client's rules no longer

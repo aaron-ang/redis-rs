@@ -18,11 +18,9 @@ pub(crate) fn arg_str(arg: &Bytes) -> Result<&str> {
     }
 }
 
-/// A key argument. The keyspace holds any bytes, but a key argument is
-/// still refused unless it is UTF-8, as the commands are yet to be checked
-/// against Redis with other keys.
-pub(crate) fn arg_key(arg: &Bytes) -> Result<&[u8]> {
-    arg_str(arg).map(str::as_bytes)
+/// A key argument, which may be any bytes, as Redis' keys are.
+pub(crate) fn arg_key(arg: &Bytes) -> &[u8] {
+    arg
 }
 
 /// The command's name as Redis quotes it in errors: lowercase, and with
@@ -274,15 +272,16 @@ impl Args for [Bytes] {
     }
 
     fn key(&self, i: usize) -> Result<&[u8]> {
-        arg_key(self.get(i).ok_or(RedisError::InvalidArgument)?)
+        Ok(arg_key(self.get(i).ok_or(RedisError::InvalidArgument)?))
     }
 
     fn keys_from(&self, from: usize) -> Result<Vec<&[u8]>> {
-        self.get(from..)
+        Ok(self
+            .get(from..)
             .ok_or(RedisError::InvalidArgument)?
             .iter()
             .map(arg_key)
-            .collect()
+            .collect::<Vec<_>>())
     }
 }
 
