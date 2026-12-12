@@ -7,7 +7,7 @@ use resp::Value;
 use crate::commands::SortedSetCommand;
 use crate::data::{ZAddCompare, ZAddOnly, ZAddRules};
 use crate::fpconv::d2string;
-use crate::network::args::{arg_str, float_arg, integer_arg, Args};
+use crate::network::args::{arg_str, float_arg, integer_arg, is_option, Args};
 use crate::types::RedisError;
 
 use super::{leading_options, Call, Response, Server, StoreCommands};
@@ -48,21 +48,55 @@ impl Server {
         Ok(Value::Integer(self.store().zcard(args.bulk(0)?)?))
     }
 
-    // ZRANGE key start stop
+    // ZRANGE key start stop [BYSCORE | BYLEX] [REV] [LIMIT offset count]
+    // [WITHSCORES]
+    //
+    // Only ranges by rank are served: `BYSCORE`, `BYLEX` and `REV` are a
+    // syntax error. `LIMIT` needs one of the first two, so it is refused
+    // as Redis refuses it for a range by rank: unless its last count is
+    // -1, Redis' "no limit", which leaves the range as it was.
     fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(3)?;
-        // Parsed before the key is looked up, as in Redis.
+        // The options first, then the indices, then the key, in Redis'
+        // order.
+        let mut withscores = false;
+        let mut count = -1;
+        let mut i = 3;
+        while i < args.len() {
+            let word = &args[i];
+            if is_option(word, b"withscores") {
+                withscores = true;
+            } else if is_option(word, b"limit") && args.len() - i > 2 {
+                integer_arg(&args[i + 1])?;
+                count = integer_arg(&args[i + 2])?;
+                i += 2;
+            } else {
+                bail!(RedisError::SyntaxError);
+            }
+            i += 1;
+        }
+        if count != -1 {
+            bail!(
+                "ERR syntax error, LIMIT is only supported in combination with \
+                 either BYSCORE or BYLEX"
+            );
+        }
         let start = integer_arg(&args[1])?;
         let stop = integer_arg(&args[2])?;
         let key = args.bulk(0)?;
 
-        Ok(Value::Array(
-            self.store()
-                .zrange(key, start, stop)?
+        let members = self.store().zrange(key, start, stop)?;
+        let reply = if withscores {
+            members
                 .into_iter()
-                .map(Value::Bulk)
-                .collect(),
-        ))
+                .flat_map(|(member, score)| [Value::Bulk(member), Value::Bulk(d2string(score))])
+                .collect()
+        } else {
+            members
+                .into_iter()
+                .map(|(member, _)| Value::Bulk(member))
+                .collect()
+        };
+        Ok(Value::Array(reply))
     }
 
     // ZRANK key member
