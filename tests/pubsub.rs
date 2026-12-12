@@ -271,6 +271,34 @@ async fn replies_from_before_a_subscription_it_does_not_read_close_it() {
 }
 
 #[tokio::test]
+async fn a_command_that_may_block_does_not_free_a_subscriber_from_its_limit() {
+    // As Redis 8.12, which closes the client with the replies still
+    // unwritten. `BLPOP` once had the replies before it written, waiting
+    // until the client read them, and the limit was never checked. A
+    // small receive buffer keeps what the kernel holds small.
+    let port = common::start_server(None);
+    let mut setter = Client::connect(port).await;
+    let value = "x".repeat(20 * MIB);
+    assert_eq!(setter.call(&["SET", "p", &value]).await, common::ok());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+    let mut client = Client::from(stream);
+    client
+        .send_many(&[
+            &["GET", "p"],
+            &["GET", "p"],
+            &["SUBSCRIBE", "a"],
+            &["BLPOP", "k", "0"],
+        ])
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (received, _) = client.read_to_close().await;
+    assert!(received.len() < 40 * MIB, "{}", received.len());
+    setter.finish().await;
+}
+
+#[tokio::test]
 async fn a_subscriber_that_reads_is_not_closed() {
     // More than the hard limit in all, read as it arrives.
     const COUNT: usize = 48;
