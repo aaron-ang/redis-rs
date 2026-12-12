@@ -72,6 +72,14 @@ impl Default for Rewrites {
 }
 
 impl Rewrites {
+    /// Count rewrites, and failures in a row, from zero again, as `CONFIG
+    /// RESETSTAT` does with Redis' `stat_aof_rewrites` and
+    /// `stat_aofrw_consecutive_failures`.
+    pub fn reset_stats(&self) {
+        self.count.set(0);
+        self.failures.set(0);
+    }
+
     /// Whether a rewrite started by this module runs.
     fn running(&self) -> bool {
         self.started.get().is_some()

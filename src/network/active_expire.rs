@@ -400,6 +400,16 @@ fn send_del(config: &Config, db: usize, key: &[u8]) {
     }
 }
 
+/// Count expiries from zero again, as `CONFIG RESETSTAT` does.
+pub(crate) fn reset_stats(config: &Config) {
+    let state = &config.active_expire;
+    config.dbs.reset_expired_keys();
+    state.expired.set(0);
+    state.stale_perc.set(0.0);
+    state.time_cap_reached.set(0);
+    state.time_used.set(Duration::ZERO);
+}
+
 /// The expiry fields of `INFO`'s stats section, in the order Redis 8.12
 /// gives them. Fields expire only with their keys here, so the subkey
 /// counts stay 0.

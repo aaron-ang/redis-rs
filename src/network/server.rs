@@ -143,6 +143,25 @@ impl Response {
         }
     }
 
+    /// Whether the command replied with an error, as Redis counts a failed
+    /// call. The replies in an `EXEC`'s count toward their own commands.
+    fn is_error(&self) -> bool {
+        match self {
+            Response::Value(value) => matches!(value, Value::Error(_)),
+            Response::Static(bytes) => bytes.starts_with(b"-"),
+            Response::Many(values) => values.iter().any(|v| matches!(v, Value::Error(_))),
+            Response::Messages(_, reply)
+            | Response::Then(reply, _)
+            | Response::Logged(reply)
+            | Response::Pushed(reply)
+            | Response::In(_, reply) => reply.is_error(),
+            Response::Bulk(_)
+            | Response::Array(_)
+            | Response::Unframed(_)
+            | Response::Replicate(_) => false,
+        }
+    }
+
     /// The length of the reply encoded in `proto`, which counts toward a
     /// subscriber's output limit.
     fn encoded_len(&self, proto: Proto) -> usize {
@@ -1196,7 +1215,8 @@ impl Server {
         // the clients it unblocked or propagating it below.
         let busy = timing.as_ref().map_or(Duration::ZERO, |timing| timing.busy);
         if let (true, Some(command), Some(timing)) = (ran, known, timing) {
-            self.record_call(command, request, &timing);
+            let failed = response.as_ref().map_or(true, Response::is_error);
+            self.record_call(command, request, &timing, failed);
         }
         // As in Redis, blocked clients are served once the command, or the
         // whole transaction, has run, with what their keys hold then.
@@ -1285,24 +1305,40 @@ impl Server {
         if command == Command::Exec {
             self.feed_monitors(command, request);
         }
+        // As Redis' `rejectCommand` counts it, but for an unknown
+        // subcommand, which Redis does not look up.
+        let unknown = matches!(
+            error.downcast_ref::<RedisError>(),
+            Some(RedisError::UnknownSubcommand(..))
+        );
+        // Nor one an `EXEC` refuses, which Redis' `execCommand` refuses
+        // without `rejectCommand`.
+        let spec = running_spec(command, request.args());
+        if !unknown && !self.in_exec && spec.is_implemented() {
+            self.config.commandstats.rejected(spec.name);
+        }
         self.reject(Some(command), error)
     }
 
-    /// Note a command that ran in the latency monitor, its histogram and
-    /// the slow log, as Redis' `call()` does once it returns, or, for a
-    /// command that blocked, once it ends.
     /// Count the running command as run, and start its time.
     fn accept(&mut self) {
         self.ran += 1;
         self.accepted.set(Some(std::time::Instant::now()));
     }
 
-    fn record_call(&self, command: Command, request: &Request, timing: &Timing) {
+    /// Note a command that ran, and whether it `failed`, in its
+    /// `commandstats`, the latency monitor, its histogram and the slow
+    /// log, as Redis' `call()` does once it returns, or, for a command that
+    /// blocked, once it ends.
+    fn record_call(&self, command: Command, request: &Request, timing: &Timing, failed: bool) {
         let args = request.args();
         let spec = running_spec(command, args);
         if !spec.is_implemented() {
             return;
         }
+        self.config
+            .commandstats
+            .called(spec.name, timing.busy, failed);
         let latency = &self.config.latency;
         latency.add_sample_if_needed(latency_event(spec), timing.last);
         latency.record_call(spec.name, timing.busy);
@@ -1321,6 +1357,7 @@ impl Server {
             duration: timing.busy,
             measurable: !timing.blocked,
         });
+        self.config.commandstats.slowlogged(spec.name, timing.busy);
     }
 
     /// Refuse a command that does not exist, or has the wrong number of
@@ -1861,7 +1898,7 @@ async fn timed<F: Future>(
 }
 
 /// The command or subcommand `command` with `args` runs, whose flags hold.
-fn running_spec(command: Command, args: &[Bytes]) -> &'static CommandSpec {
+pub(super) fn running_spec(command: Command, args: &[Bytes]) -> &'static CommandSpec {
     let spec = command.spec();
     args.first()
         .and_then(|name| spec.subcommand(name))
@@ -2042,18 +2079,29 @@ pub(crate) trait StoreCommands {
         Ok(())
     }
 
-    /// Apply a write command from the AOF or the leader, without replying.
-    /// A command that fails is logged and skipped, as Redis ignores the error
-    /// reply, so one bad command stops neither the load nor the link.
-    fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
+    /// Apply a write command from the AOF, without replying, returning
+    /// whether it succeeded. A command that fails is logged and skipped,
+    /// as Redis ignores the error reply, so one bad command does not stop
+    /// the load.
+    fn dispatch_write(&self, command: Command, args: &[Bytes]) -> bool {
         if let Err(e) = self.apply_write(command, args) {
             eprintln!("Skipped {command}: {e}");
+            return false;
+        }
+        true
+    }
+
+    fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
+        if !self.replay_write(command, args)? {
+            bail!("not a write command: {command}");
         }
         Ok(())
     }
 
-    fn apply_write(&self, command: Command, args: &[Bytes]) -> Result<()> {
-        let applied = match command.family() {
+    /// Apply a write command without replying, returning whether it is
+    /// one this server replays.
+    fn replay_write(&self, command: Command, args: &[Bytes]) -> Result<bool> {
+        Ok(match command.family() {
             Family::Connection(command) => connection_commands::replay(self, command, args)?,
             Family::Geo(command) => geo::replay(self, command, args)?,
             Family::Keyspace(command) => keyspace::replay(self, command, args)?,
@@ -2069,11 +2117,7 @@ pub(crate) trait StoreCommands {
                 }
                 None => false,
             },
-        };
-        if !applied {
-            bail!("not a write command: {command}");
-        }
-        Ok(())
+        })
     }
 }
 

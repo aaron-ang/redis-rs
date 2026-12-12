@@ -1868,22 +1868,32 @@ impl AofReplayer {
         }
     }
 
+    /// Apply `commands`, returning how many failed and were skipped, as
+    /// Redis counts the errors replied to its AOF loading client in
+    /// `unexpected_error_replies`.
+    ///
     /// # Errors
     /// Returns an error if any command cannot be dispatched.
-    pub fn replay(&self, commands: &[Request]) -> Result<()> {
+    pub fn replay(&self, commands: &[Request]) -> Result<u64> {
         // Keys do not expire while loading, as in Redis: the file holds a
         // `DEL` for each key that expired live.
         let mode = self.dbs.set_expiry_mode(ExpiryMode::Ignore);
         // Loading drops a transaction cut short, so the ones left are
         // complete and their commands simply run in order.
+        let mut failed = 0;
         let result = commands
             .iter()
             .try_for_each(|cmd| match extract_command(cmd)? {
                 Command::Multi | Command::Exec => Ok(()),
-                command => self.dispatch_write(command, cmd.args()),
+                command => {
+                    if !self.dispatch_write(command, cmd.args()) {
+                        failed += 1;
+                    }
+                    Ok(())
+                }
             });
         self.dbs.set_expiry_mode(mode);
-        result
+        result.map(|()| failed)
     }
 }
 

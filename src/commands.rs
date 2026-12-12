@@ -170,6 +170,7 @@ const IMPLEMENTED_SUBCOMMANDS: &[&str] = &[
     "command|list",
     "config|get",
     "config|help",
+    "config|resetstat",
     "config|set",
     "hotkeys|get",
     "hotkeys|help",
@@ -336,7 +337,7 @@ mod tests {
         assert_eq!(lookup(b"GET").map(|s| s.name), Some("get"));
         assert_eq!(lookup(b"Config|Get").map(|s| s.name), Some("config|get"));
         // Redis has it, but it is not implemented here.
-        assert!(lookup(b"config|resetstat").is_none());
+        assert!(lookup(b"config|rewrite").is_none());
         assert!(lookup(b"get|x").is_none());
         assert!(lookup(b"config|").is_none());
         assert!(lookup(b"|get").is_none());

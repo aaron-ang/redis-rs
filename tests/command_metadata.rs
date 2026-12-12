@@ -107,6 +107,18 @@ async fn command_info_lists_implemented_subcommands() {
             array(vec![]),
         ]),
         array(vec![
+            bulk("config|resetstat"),
+            int(2),
+            statuses(&["admin", "noscript", "loading", "stale"]),
+            int(0),
+            int(0),
+            int(0),
+            statuses(&["@admin", "@slow", "@dangerous"]),
+            bulks(&["request_policy:all_nodes", "response_policy:all_succeeded"]),
+            array(vec![]),
+            array(vec![]),
+        ]),
+        array(vec![
             bulk("config|set"),
             int(-4),
             statuses(&["admin", "noscript", "loading", "stale"]),
@@ -120,19 +132,19 @@ async fn command_info_lists_implemented_subcommands() {
         ]),
     ];
     assert_eq!(
-        c.call(&["COMMAND", "INFO", "config|help", "config|set"])
-            .await,
-        array(others.clone())
-    );
-    assert_eq!(
         c.call(&[
             "COMMAND",
             "INFO",
-            "config",
-            "CONFIG|GET",
-            "config|resetstat"
+            "config|help",
+            "config|resetstat",
+            "config|set"
         ])
         .await,
+        array(others.clone())
+    );
+    assert_eq!(
+        c.call(&["COMMAND", "INFO", "config", "CONFIG|GET", "config|rewrite"])
+            .await,
         array(vec![
             array(vec![
                 bulk("config"),
@@ -225,8 +237,9 @@ async fn command_docs_shows_history_and_nested_arguments() {
     };
     assert_eq!(subcommands[0], bulk("config|get"));
     assert_eq!(subcommands[2], bulk("config|help"));
-    assert_eq!(subcommands[4], bulk("config|set"));
-    assert_eq!(subcommands.len(), 6);
+    assert_eq!(subcommands[4], bulk("config|resetstat"));
+    assert_eq!(subcommands[6], bulk("config|set"));
+    assert_eq!(subcommands.len(), 8);
     c.finish().await;
 }
 
