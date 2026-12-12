@@ -103,16 +103,25 @@ pub(super) fn load<R: Read>(r: R) -> Result<HashMap<Key, Entry>> {
 /// saved for it, if any, to set its eviction clock, as Redis' `rdbLoad`
 /// calls `objectSetLRUOrLFU`.
 pub(super) fn load_dbs<R: Read>(
-    mut r: R,
+    r: R,
     mut stamp: impl FnMut(&Entry, Option<i64>, Option<u8>),
 ) -> Result<(Databases, Option<usize>)> {
+    let mut r = Checksummed { inner: r, crc: 0 };
     let mut header = [0; 9];
     r.read_exact(&mut header)?;
-    ensure!(
-        header.starts_with(MAGIC) && header[MAGIC.len()..].iter().all(u8::is_ascii_digit),
-        "Not an RDB file: {}",
-        String::from_utf8_lossy(&header)
-    );
+    let version = std::str::from_utf8(&header[MAGIC.len()..])
+        .ok()
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<u16>().ok());
+    let Some(version) = version.filter(|_| header.starts_with(MAGIC)) else {
+        let header = String::from_utf8_lossy(&header);
+        bail!(BadHeader(format!("Not an RDB file: {header}")));
+    };
+    if !(1..=RDB_VERSION).contains(&version) {
+        bail!(BadHeader(format!(
+            "Can't handle RDB format version {version}"
+        )));
+    }
 
     let mut dbs = Databases::new();
     let mut db = 0;
@@ -123,8 +132,22 @@ pub(super) fn load_dbs<R: Read>(
     let mut freq = None;
     loop {
         match r.read_u8()? {
-            // The checksum that follows is not verified.
-            EOF => return Ok((dbs, stream_db)),
+            // As Redis, which has written a checksum since version 5, and
+            // writes zero for none.
+            EOF => {
+                if version >= 5 {
+                    let expected = r.crc;
+                    let stored = r.inner.read_u64::<LittleEndian>()?;
+                    if stored != 0 && stored != expected {
+                        eprintln!(
+                            "Wrong RDB checksum expected: ({expected:x}) but got ({stored:x}). \
+                            Aborting now."
+                        );
+                        bail!(Corrupt("RDB CRC error"));
+                    }
+                }
+                return Ok((dbs, stream_db));
+            }
             SELECTDB => db = read_len(&mut r)?,
             RESIZEDB => {
                 read_len(&mut r)?;
@@ -190,6 +213,36 @@ pub(super) fn load_dbs<R: Read>(
                 }
             }
         }
+    }
+}
+
+/// A snapshot that is not RDB, or of a version this server cannot read,
+/// which Redis' `rdbLoad` refuses before it reads any of it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BadHeader(String);
+
+/// A snapshot that is corrupt, rather than cut short, as Redis'
+/// `rdbReportCorruptRDB` reports it: a replica that loads it as it
+/// arrives exits, as Redis does, rather than syncing again. Only a
+/// checksum that does not match is marked so; other malformed data counts
+/// as cut short.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Corrupt(&'static str);
+
+/// Reads from `inner`, keeping the checksum of all it has read, as Redis'
+/// `rdbLoadProgressCallback` does.
+struct Checksummed<R> {
+    inner: R,
+    crc: u64,
+}
+
+impl<R: Read> Read for Checksummed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.crc = crc64::update(self.crc, &buf[..n]);
+        Ok(n)
     }
 }
 
@@ -512,6 +565,41 @@ mod tests {
         let mut out = BTreeMap::new();
         read_stream_node(master, elements, &mut out).unwrap();
         assert!(out.is_empty());
+    }
+
+    /// As Redis' `rdbLoadRio`: from version 5 the checksum is verified,
+    /// unless it is zero, as Redis writes it with `rdbchecksum no`.
+    #[test]
+    fn the_checksum_is_verified_from_version_5() {
+        let rdb = |version: &[u8], crc: u64| {
+            let body = [&b"REDIS"[..], version, &[EOF]].concat();
+            let crc = if crc == 1 { crc64::crc64(&body) } else { crc };
+            [body, crc.to_le_bytes().to_vec()].concat()
+        };
+        assert!(load(&rdb(b"0011", 1)[..]).is_ok());
+        assert!(load(&rdb(b"0011", 0)[..]).is_ok());
+        let e = load(&rdb(b"0011", 2)[..]).err().unwrap();
+        assert_eq!(
+            e.downcast_ref::<Corrupt>().unwrap().to_string(),
+            "RDB CRC error"
+        );
+        assert!(load(&rdb(b"0004", 2)[..]).is_ok());
+        // Cut short, rather than corrupt.
+        let e = load(&rdb(b"0011", 1)[..14]).err().unwrap();
+        assert!(e.downcast_ref::<Corrupt>().is_none());
+    }
+
+    /// As Redis' `rdbLoadRio`, which reads no further.
+    #[test]
+    fn unknown_versions_are_refused() {
+        for (rdb, message) in [
+            (&b"REDIS0000\xff"[..], "Can't handle RDB format version 0"),
+            (b"REDIS0018\xff", "Can't handle RDB format version 18"),
+            (b"NOTREDIS0\xff", "Not an RDB file: NOTREDIS0"),
+        ] {
+            let e = load(rdb).err().unwrap();
+            assert_eq!(e.downcast_ref::<BadHeader>().unwrap().to_string(), message);
+        }
     }
 
     #[test]
