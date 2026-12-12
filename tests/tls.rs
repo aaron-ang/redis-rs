@@ -959,7 +959,7 @@ async fn a_tls_connection_counts_against_maxclients_from_accept() {
 
     // Its handshake not started, it takes the last place, once the server
     // has accepted it.
-    let stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let mut stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let port = tcp.peer_port();
     loop {
@@ -968,9 +968,11 @@ async fn a_tls_connection_counts_against_maxclients_from_accept() {
         if read == b"-ERR max number of clients reached\r\n" {
             break;
         }
-        // Accepted before the TLS connection was: wait until it leaves.
+        // Accepted before the TLS connection was, which may then have
+        // been refused: start again with both gone.
         drop(other);
         wait_for_clients(&mut tcp, 1).await;
+        stalled = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
         assert!(
             Instant::now() < deadline,
             "the TLS connection never counted"
@@ -1019,7 +1021,7 @@ async fn timeout_closes_an_idle_tls_client_and_the_deadline_a_stalled_handshake(
         .expect("the stalled handshake was kept open");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     assert!(
-        stalled_since.elapsed() >= HANDSHAKE_TIMEOUT - Duration::from_millis(100),
+        stalled_since.elapsed() + Duration::from_millis(100) >= HANDSHAKE_TIMEOUT,
         "closed for timeout after {:?}",
         stalled_since.elapsed()
     );

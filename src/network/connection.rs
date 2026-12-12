@@ -394,8 +394,16 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Touching<'_, W> {
         self.write.is_write_vectored()
     }
 
+    /// Noted too once done, as for TLS it writes what the stream held. It
+    /// runs only next to a write, or while the stream holds bytes, so it
+    /// notes no time the socket was idle.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.get_mut().write).poll_flush(cx)
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut *this.write).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = flushed {
+            this.state.touch();
+        }
+        flushed
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
