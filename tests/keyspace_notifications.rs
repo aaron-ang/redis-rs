@@ -645,6 +645,9 @@ async fn a_replica_publishes_the_writes_it_applies() {
             break;
         }
     }
+    // The replica has synced, but may not have applied every `SET warmup`
+    // sent yet, which the watcher would see.
+    assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
     let (_, mut watcher) = notifying(replica_port, &["k"]).await;
     run(
         &mut leader,
