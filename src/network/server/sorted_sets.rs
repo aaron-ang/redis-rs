@@ -7,7 +7,7 @@ use resp::Value;
 use crate::commands::SortedSetCommand;
 use crate::data::{ZAddCompare, ZAddOnly, ZAddRules};
 use crate::fpconv::d2string;
-use crate::network::args::{arg_str, parse_score, Args};
+use crate::network::args::{arg_str, integer_arg, parse_score, Args};
 use crate::types::RedisError;
 
 use super::{leading_options, Call, Response, Server, StoreCommands};
@@ -51,9 +51,10 @@ impl Server {
     // ZRANGE key start stop
     fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(3)?;
+        // Parsed before the key is looked up, as in Redis.
+        let start = integer_arg(&args[1])?;
+        let stop = integer_arg(&args[2])?;
         let key = args.bulk(0)?;
-        let start = args.bulk(1)?.parse::<i64>()?;
-        let stop = args.bulk(2)?.parse::<i64>()?;
 
         Ok(Value::Array(
             self.store()
