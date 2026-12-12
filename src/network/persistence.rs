@@ -548,7 +548,7 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
     // already saw, go to the AOF before its final flush.
     server::propagate_pending(config);
     config.persistence.kill_bgsave();
-    if let Some(aof) = &config.aof {
+    if let Some(aof) = config.aof.writer() {
         // The AOF does not hold the dataset until its restart after a full
         // resync succeeds, as Redis' initial AOF rewrite.
         if aof.restarting() || config.role.aof_stale() {

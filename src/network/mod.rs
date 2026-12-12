@@ -1,5 +1,6 @@
 mod active_expire;
 mod aof;
+mod appendonly;
 pub(crate) mod args;
 mod backup;
 mod block;
@@ -35,6 +36,8 @@ mod sort;
 
 pub use active_expire::ActiveExpire;
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
+pub(crate) use appendonly::set as set_appendonly;
+pub use appendonly::AppendOnly;
 pub use backup::Backup;
 pub use clients::Clients;
 pub use connection::InputLimits;

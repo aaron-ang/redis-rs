@@ -121,7 +121,7 @@ impl Server {
             self.log.write_offset = popped
                 .sent
                 .unwrap_or_else(|| self.config.replication.offset());
-            if let Some(aof) = &self.config.aof {
+            if let Some(aof) = self.config.aof.writer() {
                 // As when it pops at once, the reply needs its pop written,
                 // and is the error if that fails. Written now if it is not
                 // yet, so a later write in this batch that fails does not

@@ -385,7 +385,7 @@ impl Server {
             eprintln!("DEBUG LOADAOF refused: the AOF holds a dataset a full resync replaced");
             bail!(LOADAOF_FAILED);
         }
-        if let Some(aof) = &config.aof {
+        if let Some(aof) = config.aof.writer() {
             // Unlike Redis, the dataset stays while the files on disk lack
             // writes it holds, buffered as the AOF is failing. A restart,
             // whose new files the manifest does not yet name, counts as a

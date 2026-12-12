@@ -21,7 +21,7 @@ fn start_held(dir: &Path, fsync: AppendFsync, hold: Arc<Mutex<()>>) -> u16 {
     let dir = dir.to_owned();
     common::start_server_with_config(move |config| {
         let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
-        config.aof = Some(Rc::new(aof.with_restart_held(hold)));
+        config.aof.set(Some(Rc::new(aof.with_restart_held(hold))));
     })
 }
 
@@ -185,7 +185,7 @@ async fn bgrewriteaof_is_scheduled_while_a_snapshot_encodes() {
         config.replication = Rc::new(ReplicationHub::default().with_encoding_held(encoding));
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
+        config.aof.set(Some(Rc::new(aof)));
     });
     let mut conn = Client::connect(port).await;
     let mut replica = Client::connect(port).await;
@@ -440,7 +440,7 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
     let port = common::start_server_with_config(move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
+        config.aof.set(Some(Rc::new(aof)));
         config.live.set_auto_aof_rewrite_min_size(100);
     });
     let mut conn = Client::connect(port).await;
@@ -610,7 +610,9 @@ fn start_with_both_held(
     common::start_server_with_config(move |config| {
         let (aof, _) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof.with_restart_held(rewrite_hold)));
+        config
+            .aof
+            .set(Some(Rc::new(aof.with_restart_held(rewrite_hold))));
         config.persistence.hold_saves(save_hold);
         config.dir = dir;
     })

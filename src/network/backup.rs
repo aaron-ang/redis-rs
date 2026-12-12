@@ -11,9 +11,9 @@
 //! `BACKUP ABORT` makes it failed; `BACKUP CLEANUP` makes a backup that is
 //! not in progress idle again.
 //!
-//! Unlike Redis, which enables the AOF for a backup taken with
-//! `appendonly no`, this server cannot enable it at runtime, so such a
-//! backup fails as Redis' does when it cannot.
+//! A backup taken with the AOF off turns it on for its own use, as Redis
+//! does, and off again once it is sealed or fails. If the AOF directory
+//! held nothing before, the files it wrote there are removed then too.
 
 use std::{
     cell::{Cell, RefCell},
@@ -29,8 +29,8 @@ use resp::Value;
 use crate::config::Config;
 
 use super::aof::strerror;
-use super::rewrite;
 use super::settings::help_reply;
+use super::{appendonly, rewrite};
 
 /// Where a backup is, as Redis' `BACKUP_STATE_*`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,6 +80,10 @@ pub struct Backup {
     end_time: Cell<u64>,
     /// Seconds a sealed backup is kept, or 0 for ever: `backup-sealed-ttl`.
     sealed_ttl: Cell<u64>,
+    /// Whether the AOF this backup turned on wrote the only files in the
+    /// AOF directory, which go with it, as Redis'
+    /// `backup_can_remove_aof_dir`.
+    owns_aof_dir: Cell<bool>,
 }
 
 /// The lines of `BACKUP HELP`, before those `help_reply` adds.
@@ -110,6 +114,11 @@ fn unix_now() -> u64 {
 /// The backup directory, `backupdirname` in `dir`.
 fn backup_dir(config: &Config) -> PathBuf {
     config.dir.join(&config.backupdirname)
+}
+
+/// The AOF directory, `appenddirname` in `dir`.
+fn aof_dir(config: &Config) -> PathBuf {
+    config.dir.join(&config.appenddirname)
 }
 
 /// Remove every file in `dir`, leaving directories, as Redis'
@@ -207,6 +216,7 @@ impl Backup {
     fn reset(&self) {
         self.error.take();
         self.clear_files();
+        self.owns_aof_dir.set(false);
         self.state.set(State::Idle);
         self.start_time.set(0);
         self.end_time.set(0);
@@ -219,12 +229,35 @@ impl Backup {
         if !self.in_progress() {
             return;
         }
+        // Failed before the AOF stops, so its stop, which fails a backup
+        // in progress, finds none.
         self.state.set(State::Failed);
         self.error.replace(Some(error.to_owned()));
+        self.stop_own_aof(config);
         remove_files_in(&backup_dir(config));
         self.clear_files();
         self.end_time.set(0);
         eprintln!("BACKUP: failed: {error}");
+    }
+
+    /// Turn off the AOF this backup turned on, unless `appendonly` has
+    /// asked for it since, which keeps it, as Redis'
+    /// `backupStopTempAofIfNeeded`, then remove the files it wrote if
+    /// they were the only ones in the AOF directory. A rewrite a
+    /// `BGREWRITEAOF` scheduled while the backup was open stays scheduled.
+    fn stop_own_aof(&self, config: &Config) {
+        if !config.aof.enabled() && config.aof.is_on() {
+            let rewrites = &config.aof_rewrites;
+            let scheduled = rewrites.scheduled();
+            appendonly::stop(config);
+            if scheduled {
+                rewrites.schedule();
+                rewrites.retry_afresh();
+            }
+        }
+        if self.owns_aof_dir.replace(false) && !config.aof.is_on() {
+            remove_files_in(&aof_dir(config));
+        }
     }
 
     /// Note how the rewrite a snapshotting backup waits for ended, as
@@ -238,7 +271,7 @@ impl Backup {
             self.fail(config, &format!("snapshot rewrite failed: {reason}"));
             return;
         }
-        let pinned = config.aof.as_deref().and_then(|aof| {
+        let pinned = config.aof.writer().and_then(|aof| {
             let (dir, base, _) = aof.live_files()?;
             let base = base?;
             link_file(config, dir, &base).then_some(base)
@@ -263,10 +296,15 @@ impl Backup {
         if rewrite::running(config) {
             // With the AOF off, the rewrite running has no incr file that
             // follows its base, so it cannot be the backup's. Nor can one
-            // a replica cancelled after a full resync, which it waits for
-            // before its AOF restarts: Redis kills that rewrite at once,
-            // so it never sees one.
-            if config.aof.is_some() && !config.role.aof_stale() {
+            // cancelled, as a replica's after a full resync, which it waits
+            // for before its AOF restarts, or that of an AOF turned off or
+            // on since: Redis kills such a rewrite at once, so it never
+            // sees one.
+            let own = config
+                .aof
+                .writer()
+                .is_some_and(|aof| aof.rewriting() || aof.restarting());
+            if own && !config.role.aof_stale() {
                 self.start_time.set(unix_now());
                 self.state.set(State::Snapshotting);
             }
@@ -277,13 +315,26 @@ impl Backup {
         if rewrite::in_progress(config) || rewrite::must_wait(config) {
             return true;
         }
-        if config.aof.is_none() {
-            self.fail(config, "failed to temporarily enable AOF for backup");
-            return false;
+        if config.aof.is_on() {
+            if let Err(e) = rewrite::start(config) {
+                eprintln!("BACKUP: cannot start the AOF rewrite: {e:#}");
+                self.fail(config, "failed to start AOF rewrite for backup");
+                return false;
+            }
+        } else {
+            // The files it writes may go with it only if nothing else is
+            // in the directory, nor a rewrite of it waits.
+            self.owns_aof_dir
+                .set(dir_is_empty(&aof_dir(config)) && !config.aof_rewrites.scheduled());
+            if let Err(e) = appendonly::start(config, false) {
+                eprintln!("BACKUP: cannot turn on the AOF: {e:#}");
+                self.fail(config, "failed to temporarily enable AOF for backup");
+                return false;
+            }
         }
-        if let Err(e) = rewrite::start(config) {
-            eprintln!("BACKUP: cannot start the AOF rewrite: {e:#}");
-            self.fail(config, "failed to start AOF rewrite for backup");
+        // As Redis' check that a rewrite child was forked.
+        if !rewrite::running(config) {
+            self.fail(config, "failed to start AOF rewrite child for backup");
             return false;
         }
         self.start_time.set(unix_now());
@@ -345,7 +396,7 @@ impl Backup {
         if self.state.get() != State::Incrementing {
             bail!("ERR No backup ready to seal (must be in the incrementing state)");
         }
-        let Some(aof) = config.aof.as_deref() else {
+        let Some(aof) = config.aof.writer() else {
             self.fail(config, "failed to pin INCR AOF");
             bail!("ERR Can't pin the INCR AOF for the backup");
         };
@@ -388,14 +439,22 @@ impl Backup {
                 bail!("ERR Can't write the backup manifest");
             }
         }
-        // Writes move on to a new incr file, so the pinned one no longer
-        // grows.
-        if let Err(e) = aof.rotate_incr() {
-            eprintln!("BACKUP: can't rotate the AOF: {e:#}");
-            self.fail(config, "failed to rotate live AOF after seal");
-            bail!("ERR Can't rotate the live AOF after sealing the backup");
+        if config.aof.enabled() {
+            // Writes move on to a new incr file, so the pinned one no
+            // longer grows.
+            if let Err(e) = aof.rotate_incr() {
+                eprintln!("BACKUP: can't rotate the AOF: {e:#}");
+                self.fail(config, "failed to rotate live AOF after seal");
+                bail!("ERR Can't rotate the live AOF after sealing the backup");
+            }
+            self.state.set(State::Sealed);
+        } else {
+            // Sealed first, so turning off the AOF it turned on does not
+            // fail it. The pinned files are hard links, so they stay.
+            self.state.set(State::Sealed);
+            drop(aof);
+            self.stop_own_aof(config);
         }
-        self.state.set(State::Sealed);
         self.end_time.set(unix_now());
         println!("BACKUP: sealed backup in {}", backup_dir(config).display());
         Ok(Value::String("OK".into()))

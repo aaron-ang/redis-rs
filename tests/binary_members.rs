@@ -225,8 +225,7 @@ async fn an_aof_replay_keeps_member_bytes() {
     let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
     });

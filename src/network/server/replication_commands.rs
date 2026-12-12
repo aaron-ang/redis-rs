@@ -63,7 +63,7 @@ impl Server {
             // Checked before the promotion, as `check_syncable` would
             // refuse it after, and the old leader, refused, would lead
             // again too. Redis exits on such an AOF error instead.
-            if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+            if let Some(e) = self.aof_always().and_then(|aof| aof.unwritten_error()) {
                 bail!(e);
             }
             // So is the offset, read below.
@@ -117,7 +117,7 @@ impl Server {
             return None;
         }
         self.aof_always()
-            .and_then(AofWriter::unwritten_error)
+            .and_then(|aof| aof.unwritten_error())
             .map(|e| e.to_string())
     }
 
@@ -133,7 +133,7 @@ impl Server {
         // get nothing yet. It is refused, as a replica's handshake `PING`
         // is, rather than have its snapshot encoded and held until the
         // AOF recovers, once per `PSYNC`. Redis exits instead.
-        if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+        if let Some(e) = self.aof_always().and_then(|aof| aof.unwritten_error()) {
             bail!(e);
         }
         Ok(())
@@ -274,14 +274,9 @@ impl Server {
             }
             let client = Rc::clone(&self.client);
             let result = hub
-                .run_replica(
-                    &mut self.conn,
-                    id,
-                    feed,
-                    self.config.aof.as_deref(),
-                    true,
-                    |len| client.replied(len),
-                )
+                .run_replica(&mut self.conn, id, feed, &self.config.aof, true, |len| {
+                    client.replied(len);
+                })
                 .await;
             self.conn.abort();
             return result;
@@ -314,7 +309,7 @@ impl Server {
                 &mut self.conn,
                 id,
                 feed,
-                self.config.aof.as_deref(),
+                &self.config.aof,
                 !psync.legacy,
                 |len| client.replied(len),
             )
@@ -365,7 +360,7 @@ impl Server {
             // write the AOF lacks, as the stream after it must not (see
             // `ReplicationHub::run_replica`). Every write it holds was
             // appended before it was taken.
-            if let Some(aof) = self.config.aof.as_deref() {
+            if let Some(aof) = self.config.aof.writer() {
                 let written = aof.until_written();
                 tokio::pin!(written);
                 loop {
@@ -461,8 +456,9 @@ impl Server {
                  to replicas are just local and are not propagated."
             );
         }
-        let aof = self.config.aof.clone();
-        if num_local == 1 && aof.is_none() {
+        // As Redis checks `appendonly`, not the AOF a `BACKUP` writes.
+        let aof = self.config.aof.writer();
+        if num_local == 1 && !self.config.aof.enabled() {
             bail!("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
         }
         let hub = Rc::clone(&self.config.replication);

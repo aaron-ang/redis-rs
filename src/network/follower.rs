@@ -22,6 +22,7 @@ use super::io_threads::clock;
 use super::persistence::Persistence;
 use super::replication::{decide, silence, ReplicationHub};
 use super::request::Request;
+use super::rewrite;
 use super::role::{LeaderLink, LinkState, Role};
 use super::server::{self, StoreCommands};
 
@@ -57,8 +58,6 @@ pub struct Follower {
     /// offset of the leader's stream applied so far, and passes the stream
     /// on to this server's own replicas, as received (see `process_request`).
     hub: Rc<ReplicationHub>,
-    /// Where the commands from the leader are logged, with `appendonly`.
-    aof: Option<Rc<AofWriter>>,
     /// This server's RDB saves, for a full resync to stop the one under way.
     persistence: Rc<Persistence>,
     /// The leader's open `MULTI` block, queued until its `EXEC`.
@@ -111,7 +110,7 @@ impl Follower {
         // Bytes a follower it replaces could not write begin before the
         // stream this one may continue, where exactly is not known: none
         // is acknowledged until they are written.
-        let owed = config.aof.as_deref().is_some_and(|aof| {
+        let owed = config.aof.writer().is_some_and(|aof| {
             aof.fsync() == AppendFsync::Always && !aof.is_written(aof.appended())
         });
         Self {
@@ -122,7 +121,6 @@ impl Follower {
             link,
             role: Rc::clone(&config.role),
             hub: Rc::clone(&config.replication),
-            aof: config.aof.clone(),
             persistence: Rc::clone(&config.persistence),
             transaction: None,
             exec_log: None,
@@ -168,8 +166,14 @@ impl Follower {
         // A follower cancelled during a restart leaves the restart running.
         // Refused before syncing, so the dataset, this server's replicas and
         // the hub stay as they are rather than move to a snapshot whose AOF
-        // could not be started.
-        if self.aof.as_ref().is_some_and(|aof| aof.restarting()) {
+        // could not be started. The first rewrite of an AOF turned on
+        // while the server runs, a restart too, is no reason to wait: as
+        // Redis kills its rewrite child, a full resync cancels it.
+        let first = |aof: &AofWriter| aof.awaits_base() && rewrite::running(&self.config);
+        if self
+            .aof()
+            .is_some_and(|aof| aof.restarting() && !first(&aof))
+        {
             bail!("An AOF restart from an earlier sync is still in progress");
         }
         // How long the link may go without hearing from the leader, while
@@ -207,12 +211,17 @@ impl Follower {
             // manifest. It stops between keys, so the wait is short. The
             // AOF is stale meanwhile, so no other begins. The leader's
             // stream waits unread, so the snapshot is still the dataset.
-            if let Some(aof) = &self.aof {
+            // So is the first rewrite of an AOF turned on while the
+            // snapshot came, which `dataset_replaced` cancelled, and that of
+            // one turned off since, whose worker would name files in the
+            // same manifest.
+            if let Some(aof) = self.aof() {
                 if aof.cancel_rewrite() {
                     println!("Cancelling the AOF rewrite to restart the AOF after a full resync");
                 }
-                aof.until_rewritten().await;
+                aof.cancel_restart();
             }
+            self.config.aof.until_idle().await;
             match self.begin_aof_restart()? {
                 Some(files) => restart = Some((replid, files)),
                 None => self.role.set_psync_replid(Some(replid)),
@@ -530,7 +539,7 @@ impl Follower {
             .get()
             .unwrap_or_else(|| self.hub.offset());
         // With an AOF, how far it is fsynced, for the leader's `WAITAOF`.
-        let fsynced = self.aof.as_ref().map(|aof| aof.fsynced_offset());
+        let fsynced = self.aof().map(|aof| aof.fsynced_offset());
         tokio::select! {
             sent = send_ack(leader, offset, fsynced) => sent,
             limit = silence(&self.link.heard, || self.hub.timeout()) => {
@@ -549,7 +558,7 @@ impl Follower {
             eprintln!("{name} from the leader discarded: a command in it failed to queue");
             return;
         }
-        self.exec_log = self.aof.is_some().then(Block::default);
+        self.exec_log = self.aof().is_some().then(Block::default);
         for request in &transaction.queued {
             // Queued only once known, so this does not fail.
             if let Ok(command) = server::extract_command(request) {
@@ -560,7 +569,7 @@ impl Follower {
                 self.feed_monitors(command, request);
             }
         }
-        if let (Some(block), Some(aof)) = (self.exec_log.take(), &self.aof) {
+        if let (Some(block), Some(aof)) = (self.exec_log.take(), self.aof()) {
             if block.ops() > 0 {
                 self.note_unwritten();
                 aof.append_block(&block);
@@ -673,7 +682,7 @@ impl Follower {
                 let rdb = leader.read_rdb().await?;
                 // As Redis stops the AOF before it loads the snapshot,
                 // which breaks the incr file a backup follows.
-                if self.aof.is_some() {
+                if self.aof().is_some() {
                     self.config
                         .backup
                         .fail(&self.config, "appendonly is stopped");
@@ -688,8 +697,8 @@ impl Follower {
                 // Until the AOF restarts from the snapshot, it holds the
                 // dataset the snapshot replaced, as Redis'
                 // `AOF_WAIT_REWRITE`, which only a successful load starts.
-                self.role.set_aof_stale(self.aof.is_some());
-                if let Some(aof) = &self.aof {
+                self.role.set_aof_stale(self.aof().is_some());
+                if let Some(aof) = self.aof() {
                     aof.dataset_replaced();
                 }
                 self.hub.adopt(replid, offset);
@@ -718,6 +727,12 @@ impl Follower {
         Ok(None)
     }
 
+    /// Where the commands from the leader are logged: the AOF of now,
+    /// while it is on, which `CONFIG SET appendonly` may change.
+    fn aof(&self) -> Option<Rc<AofWriter>> {
+        self.config.aof.writer()
+    }
+
     /// After a full resync, start the AOF again from the dataset as
     /// loaded: the old AOF holds the dataset the snapshot replaced. The
     /// snapshot is taken, and the new incr file started, before any command from
@@ -736,14 +751,27 @@ impl Follower {
     /// instead exits after ten tries a second apart; retrying keeps the
     /// replica serving reads while, for example, a full disk is cleared.
     fn begin_aof_restart(&self) -> Result<Option<PendingRestart>> {
-        let Some(aof) = self.aof.clone() else {
+        let Some(aof) = self.aof() else {
             return Ok(None);
         };
-        let finished = spawn_aof_restart(aof, self.dbs.snapshot(), Rc::clone(&self.role))?;
+        let finished =
+            spawn_aof_restart(Rc::clone(&aof), self.dbs.snapshot(), Rc::clone(&self.role))?;
         // The bytes owed are dropped, and the offset they began at belongs
         // to the stream the snapshot replaces.
         self.unwritten_from.set(None);
-        Ok(Some(finished))
+        // An AOF turned off meanwhile stops the restart, as Redis'
+        // `stopAppendOnly` kills its rewrite child, but replication goes
+        // on: no AOF, or one turned on since from the dataset of then,
+        // holds the old dataset.
+        let slot = Rc::clone(&self.config.aof);
+        Ok(Some(Box::pin(async move {
+            let written = finished.await;
+            let current = slot.writer().is_some_and(|now| Rc::ptr_eq(&now, &aof));
+            if written.is_err() && !current {
+                return Ok(());
+            }
+            written
+        })))
     }
 
     /// End the AOF restart with what it wrote. Only once it succeeds may a
@@ -763,7 +791,7 @@ impl Follower {
         let db = self.hub.stream_db();
         if let Some(block) = &mut self.exec_log {
             block.push(db, request.raw(), 1);
-        } else if let Some(aof) = &self.aof {
+        } else if let Some(aof) = self.aof() {
             self.note_unwritten();
             aof.append_in(db, request.raw());
         }
@@ -785,10 +813,8 @@ impl Follower {
 
     /// The AOF, if it is fsynced always: the only policy under which
     /// acknowledgements wait for it.
-    fn aof_always(&self) -> Option<&AofWriter> {
-        self.aof
-            .as_deref()
-            .filter(|aof| aof.fsync() == AppendFsync::Always)
+    fn aof_always(&self) -> Option<Rc<AofWriter>> {
+        self.aof().filter(|aof| aof.fsync() == AppendFsync::Always)
     }
 
     /// Write the batch's commands to the AOF, fsynced as `appendfsync`
@@ -807,7 +833,7 @@ impl Follower {
     /// refuses to apply by panicking unless `repl-ignore-disk-write-error`
     /// is set; this replica applies it, as with that option.
     fn flush_aof(&self) {
-        if let Some(aof) = &self.aof {
+        if let Some(aof) = self.aof() {
             // Only with `always` can it fail; with the other policies
             // nothing waits on the AOF, so `unwritten_from` stays unset.
             if aof.flush().is_ok() {
