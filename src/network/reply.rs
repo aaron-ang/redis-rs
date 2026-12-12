@@ -7,6 +7,7 @@
 use std::io::IoSlice;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use resp::Value;
 use smallvec::SmallVec;
 
@@ -100,6 +101,32 @@ impl Reply {
         parts
     }
 
+    /// The bytes of [`Reply::io_slices`] after the first `skip`, to be
+    /// kept: encoded bytes copied, shared values by reference.
+    #[must_use]
+    pub fn chunks_after(&self, mut skip: usize) -> Vec<Bytes> {
+        let mut chunks = Vec::new();
+        let mut keep = |bytes: &[u8], shared: Option<&Arc<[u8]>>| {
+            if skip >= bytes.len() {
+                skip -= bytes.len();
+                return;
+            }
+            chunks.push(match shared {
+                Some(value) => Bytes::from_owner(Arc::clone(value)).slice(skip..),
+                None => Bytes::copy_from_slice(&bytes[skip..]),
+            });
+            skip = 0;
+        };
+        let mut start = 0;
+        for (offset, value) in &self.shared {
+            keep(&self.buf[start..*offset], None);
+            keep(value, Some(value));
+            start = *offset;
+        }
+        keep(&self.buf[start..], None);
+        chunks
+    }
+
     #[must_use]
     pub fn io_slices(&self) -> SmallVec<[IoSlice<'_>; 32]> {
         let mut slices = SmallVec::with_capacity(2 * self.shared.len() + 1);
@@ -155,6 +182,25 @@ mod tests {
 
         reply.clear();
         assert!(reply.is_empty());
+        assert_eq!(Arc::strong_count(&big), 1);
+    }
+
+    #[test]
+    fn chunks_after_keep_the_rest_and_share_large_values() {
+        let mut reply = Reply::default();
+        reply.extend_from_slice(b"+OK\r\n");
+        let big: Arc<[u8]> = Arc::from(vec![b'x'; SHARE_MIN_LEN]);
+        reply.push_bulk_shared(Arc::clone(&big));
+        let whole = wire(&reply);
+        for skip in [0, 3, 5, 12, whole.len() - 2, whole.len()] {
+            let kept: Vec<u8> = reply.chunks_after(skip).concat();
+            assert_eq!(kept, whole[skip..], "skip {skip}");
+        }
+        let chunks = reply.chunks_after(12);
+        reply.clear();
+        // The value is held by reference, not copied.
+        assert_eq!(Arc::strong_count(&big), 2);
+        drop(chunks);
         assert_eq!(Arc::strong_count(&big), 1);
     }
 

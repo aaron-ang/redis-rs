@@ -458,6 +458,22 @@ impl Server {
         }
     }
 
+    /// Write the client's output before it is closed, as Redis does. On
+    /// the I/O-thread path, where `flush` returns at once, dropping the
+    /// connection does.
+    async fn flush_before_close(&mut self) {
+        if let Some(output) = queued_output(&self.mode, self.monitor.as_ref()) {
+            // On the direct path, its limit still closes a subscriber that
+            // does not read.
+            tokio::select! {
+                _ = self.conn.flush() => {}
+                () = output.closed() => self.conn.abort(),
+            }
+        } else {
+            let _ = self.conn.flush().await;
+        }
+    }
+
     fn clear_watches(&mut self) {
         // Taken, not drained, so a set grown large frees its storage: `EXEC`
         // walks the whole of it.
@@ -555,15 +571,14 @@ impl Server {
             // nor earlier writes for the AOF, even with their
             // replies dropped by `CLIENT REPLY`.
             self.release_replies(out);
-            // As at the end of a batch: a subscriber's replies are handed
-            // over without waiting for the socket, and held to its limit,
-            // which Redis checks with them still unwritten. Waiting for a
-            // client that does not read would hold it to no limit.
-            if !self.ready_to_hand_over(true)? {
+            // As at the end of a batch: the replies are handed over without
+            // waiting for the socket, and a subscriber's are held to its
+            // limit, which Redis checks with them still unwritten.
+            if !self.ready_to_hand_over()? {
                 return Ok(false);
             }
             self.client.replied(out.len());
-            self.conn.write_reply(out).await?;
+            self.conn.write_reply(out)?;
             if !self.replies_handed_over(subscribed_before)? {
                 return Ok(false);
             }
@@ -647,12 +662,10 @@ impl Server {
                     Response::Replicate(psync) => {
                         // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
-                        // Waiting for the socket, behind what an earlier
-                        // subscriber owes, as the sync writes past the
-                        // connection's buffer: a client that left
-                        // subscribed mode may still be marked so.
-                        self.conn.state().set_subscribed(false);
-                        self.conn.write_reply(&mut out).await?;
+                        // Waiting for the socket, behind what the client
+                        // owes, as the sync writes past the connection's
+                        // buffer.
+                        self.conn.write_reply_waiting(&mut out).await?;
                         // Handed over, so not charged to a subscription
                         // after a refused sync.
                         self.exec_reply_bytes = 0;
@@ -692,17 +705,15 @@ impl Server {
             self.client.end_batch();
             self.release_replies(&mut out);
             // Before the batch ends, so the next is parsed with the
-            // limits for a client that has authenticated, or not, and its
-            // output waits for the socket if it is subscribed.
+            // limits for a client that has authenticated, or not.
             self.conn.state().set_authenticated(self.authenticated);
-            if !self.ready_to_hand_over(false)? {
+            if !self.ready_to_hand_over()? {
                 return Ok(());
             }
             self.client.replied(out.len());
-            // Handed over without waiting for a subscriber.
-            self.conn.finish_batch(&mut out, &mut requests).await?;
+            self.conn.finish_batch(&mut out, &mut requests)?;
             if self.client.has(flag::CLOSE_AFTER_REPLY) {
-                // Dropping the connection sends what is queued, then closes it.
+                self.flush_before_close().await;
                 return Ok(());
             }
             if !self.replies_handed_over(subscribed_before)? {
@@ -713,18 +724,11 @@ impl Server {
         Ok(())
     }
 
-    /// Before replies are handed to the connection: a subscriber's are
-    /// then not waited for. Return whether the connection stays open, as
-    /// it does not once closed for its output limit while the batch ran,
-    /// as a subscriber in `EXEC` can be: freed, as Redis frees it, without
-    /// the replies. `mid_batch` keeps the connection not waiting for a
-    /// client that left subscribed mode in this batch until it ends, so
-    /// what it owes is still written while it waits.
-    fn ready_to_hand_over(&mut self, mid_batch: bool) -> Result<bool> {
-        let subscribed = matches!(self.mode, ClientMode::Subscribed { .. });
-        if subscribed || !mid_batch {
-            self.conn.state().set_subscribed(subscribed);
-        }
+    /// Before replies are handed to the connection. Return whether the
+    /// connection stays open, as it does not once closed for its output
+    /// limit while the batch ran, as a subscriber in `EXEC` can be: freed,
+    /// as Redis frees it, without the replies.
+    fn ready_to_hand_over(&mut self) -> Result<bool> {
         if queued_output(&self.mode, self.monitor.as_ref()).is_some_and(Output::is_closed) {
             self.forward_messages(&Event::Closed)?;
             return Ok(false);
