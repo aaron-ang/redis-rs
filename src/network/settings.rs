@@ -25,6 +25,7 @@ enum Checked {
     SaveRules(Vec<SaveRule>, fn(&Config, Vec<SaveRule>)),
     Classes(Classes, fn(&Config, Classes)),
     ShutdownFlags(ShutdownFlags, fn(&Config, ShutdownFlags)),
+    Applied(Box<Checked>, fn(&Config) -> Result<(), &'static str>),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -89,9 +90,9 @@ fn config_get(config: &Config, patterns: &[Bytes]) -> Value {
 }
 
 /// As Redis' `configSetCommand`: the first unknown, refused or repeated
-/// setting fails it, then the first value that does not parse, and only
-/// then are all applied, those that may fail first, so one that fails
-/// leaves every other as it was. `in_exec` says it runs inside `EXEC`.
+/// setting fails it, then, as [`set_all`] sets them, the first value
+/// that does not parse, or the first that fails to apply, which leaves
+/// every setting as it was. `in_exec` says it runs inside `EXEC`.
 fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> {
     let (pairs, odd) = pairs.as_chunks::<2>();
     if pairs.is_empty() || !odd.is_empty() {
@@ -118,33 +119,123 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
         }
         settings.push(setting);
     }
+    // Each named as given, but in Redis' case, as Redis names a setting
+    // once its value is checked.
+    let named: Vec<(&Setting, &str)> = settings
+        .iter()
+        .zip(pairs)
+        .map(|(setting, pair)| (*setting, own_name(setting, &pair[0])))
+        .collect();
+    let values: Vec<&[u8]> = pairs.iter().map(|pair| &pair[1][..]).collect();
+    set_all(config, &named, &values, in_exec)?;
+    Ok(Value::String("OK".to_owned()))
+}
+
+/// Set each of `settings`, with the name to give it in an error, to its
+/// value in `values`, as Redis' `configSetCommand` does once it has found
+/// them: every value is checked, then the old ones are kept, then every
+/// value is set, in the order given, then those with something to apply,
+/// the toggles and each [`Set::Applied`], are applied, in the order given
+/// too, so each sees every other value set. One that fails puts every
+/// setting back, as [`restore`] does.
+///
+/// # Errors
+/// Returns Redis' error for the first value that does not parse, or the
+/// first value that fails to apply.
+fn set_all(
+    config: &Config,
+    settings: &[(&Setting, &str)],
+    values: &[&[u8]],
+    in_exec: bool,
+) -> Result<()> {
     let mut checked = Vec::with_capacity(settings.len());
-    for (setting, pair) in settings.iter().zip(pairs) {
-        let fail = |reason: String| set_failed(own_name(setting, &pair[0]), &reason);
-        let value = &pair[1];
+    for (&(setting, name), value) in settings.iter().zip(values) {
+        let fail = |reason: String| set_failed(name, &reason);
         checked.push(check(setting, value, fail)?);
     }
-    for ((value, setting), pair) in checked.iter().zip(&settings).zip(pairs) {
-        if let Checked::Toggle(on, apply) = *value {
-            if let Err(reason) = apply(config, on, in_exec) {
-                bail!(set_failed(own_name(setting, &pair[0]), reason));
+    let old: Vec<String> = settings
+        .iter()
+        .map(|(setting, _)| (setting.get)(config))
+        .collect();
+    for value in &checked {
+        value.set(config);
+    }
+    for (value, &(_, name)) in checked.iter().zip(settings) {
+        if let Err(reason) = value.apply(config, in_exec) {
+            restore(config, settings, &old, in_exec);
+            bail!(set_failed(name, reason));
+        }
+    }
+    // As Redis' `clientsCron` checks every client against new output
+    // limits, idle ones included: only once they hold, so a `CONFIG SET`
+    // that fails disconnects none.
+    if checked
+        .iter()
+        .any(|value| matches!(value, Checked::OutputLimits(_)))
+    {
+        config.pubsub.check_limits();
+    }
+    Ok(())
+}
+
+/// Put each of `settings` back to its value in `old`, as Redis'
+/// `restoreBackupConfig`: every value is set, then the toggles and each
+/// [`Set::Applied`] are applied again, each with its old value, which
+/// undoes one that was applied. What fails is logged, as Redis logs it.
+fn restore(config: &Config, settings: &[(&Setting, &str)], old: &[String], in_exec: bool) {
+    let mut checked = Vec::with_capacity(settings.len());
+    for (&(setting, name), old) in settings.iter().zip(old) {
+        match check(setting, old.as_bytes(), |reason| anyhow::anyhow!(reason)) {
+            Ok(value) => {
+                value.set(config);
+                checked.push((name, value));
             }
+            Err(reason) => eprintln!(
+                "Failed restoring failed CONFIG SET command. Error setting {name} to \
+                 '{old}': {reason}"
+            ),
         }
     }
-    for value in checked {
-        match value {
-            Checked::Integer(n, apply) => apply(config, n),
-            Checked::Bool(on, apply) => apply(config, on),
-            Checked::Enum(i, apply) => apply(config, i),
-            Checked::Unsigned(bytes, apply) => apply(config, bytes),
-            Checked::OutputLimits(limits) => config.set_output_limits(&limits),
-            Checked::SaveRules(rules, apply) => apply(config, rules),
+    for (name, value) in checked {
+        if let Err(reason) = value.apply(config, in_exec) {
+            eprintln!(
+                "Failed applying restored CONFIG SET command. Error applying {name}: {reason}"
+            );
+        }
+    }
+}
+
+impl Checked {
+    /// Set the value, as Redis' `performInterfaceSet`, but for a toggle,
+    /// which [`Checked::apply`] sets as it applies it.
+    fn set(&self, config: &Config) {
+        match self {
+            Checked::Integer(n, apply) => apply(config, *n),
+            Checked::Bool(on, apply) => apply(config, *on),
+            Checked::Enum(i, apply) => apply(config, *i),
+            Checked::Unsigned(bytes, apply) => apply(config, *bytes),
+            Checked::OutputLimits(limits) => config.store_output_limits(limits),
+            Checked::SaveRules(rules, apply) => apply(config, rules.clone()),
             Checked::Toggle(..) => {}
-            Checked::Classes(classes, apply) => apply(config, classes),
-            Checked::ShutdownFlags(flags, apply) => apply(config, flags),
+            Checked::Classes(classes, apply) => apply(config, *classes),
+            Checked::ShutdownFlags(flags, apply) => apply(config, *flags),
+            Checked::Applied(value, _) => value.set(config),
         }
     }
-    Ok(Value::String("OK".to_owned()))
+
+    /// Apply the value, as Redis' `apply` functions, which only a toggle
+    /// and a [`Set::Applied`] have here. A toggle that does not change
+    /// does nothing.
+    ///
+    /// # Errors
+    /// Returns Redis' reason the value cannot be applied.
+    fn apply(&self, config: &Config, in_exec: bool) -> Result<(), &'static str> {
+        match self {
+            Checked::Toggle(on, apply) => apply(config, *on, in_exec),
+            Checked::Applied(_, apply) => apply(config),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The arguments in a value of a setting that takes several, split at
@@ -176,7 +267,15 @@ fn check(
     value: &[u8],
     fail: impl Fn(String) -> anyhow::Error,
 ) -> Result<Checked> {
-    Ok(match setting.set {
+    check_set(setting.set, value, &fail)
+}
+
+/// `value` checked as `set` takes it, as [`check`].
+fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) -> Result<Checked> {
+    Ok(match set {
+        Set::Applied { set, apply } => {
+            Checked::Applied(Box::new(check_set(*set, value, fail)?), apply)
+        }
         Set::Integer { min, max, apply } => {
             let n = std::str::from_utf8(value)
                 .ok()
@@ -418,7 +517,13 @@ mod tests {
         let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
         for setting in settings() {
             let name = setting.names[0];
-            let values = match setting.set {
+            // One applied as it is set, as the value it sets.
+            let set = match setting.set {
+                Set::Applied { set, .. } => *set,
+                set => set,
+            };
+            let values = match set {
+                Set::Applied { .. } => unreachable!("not nested"),
                 Set::Integer { min, max, .. } | Set::Memory { min, max, .. } => {
                     vec![min.to_string(), max.to_string()]
                 }
@@ -472,6 +577,196 @@ mod tests {
                 };
                 assert_eq!(shown(&config, name), pair(name, &value), "{name}");
             }
+        }
+    }
+
+    /// What the toggles and the number of [`rollback_settings`] were
+    /// set to, in order, and their values. Each toggle and apply returns a
+    /// `Result`, as [`Set`] takes them, whether or not it fails.
+    #[allow(clippy::unnecessary_wraps)]
+    mod fake {
+        use std::cell::{Cell, RefCell};
+
+        use crate::config::Config;
+
+        thread_local! {
+            pub(super) static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+            pub(super) static FIRST: Cell<bool> = const { Cell::new(false) };
+            pub(super) static SECOND: Cell<bool> = const { Cell::new(false) };
+            pub(super) static NUMBER: Cell<i64> = const { Cell::new(1) };
+        }
+
+        fn log(entry: String) {
+            LOG.with_borrow_mut(|log| log.push(entry));
+        }
+
+        pub(super) fn first(_: &Config, on: bool, _: bool) -> Result<(), &'static str> {
+            log(format!("first {on}"));
+            FIRST.set(on);
+            Ok(())
+        }
+
+        /// Fails to turn on, as a toggle whose start fails.
+        pub(super) fn second(_: &Config, on: bool, _: bool) -> Result<(), &'static str> {
+            log(format!("second {on}"));
+            if on && !SECOND.get() {
+                return Err("cannot start");
+            }
+            SECOND.set(on);
+            Ok(())
+        }
+
+        pub(super) fn number(_: &Config, n: i64) {
+            log(format!("number {n}"));
+            NUMBER.set(n);
+        }
+
+        pub(super) fn resize(_: &Config) -> Result<(), &'static str> {
+            log(format!("resize {}", NUMBER.get()));
+            Ok(())
+        }
+
+        pub(super) fn yes_no(on: bool) -> String {
+            if on { "yes" } else { "no" }.to_owned()
+        }
+    }
+
+    /// Two toggles, a number, and a number applied once set, apart from
+    /// the table of options.
+    fn rollback_settings() -> [(&'static Setting, &'static str); 4] {
+        static SETTINGS: [Setting; 4] = [
+            Setting {
+                names: &["first"],
+                get: |_| fake::yes_no(fake::FIRST.get()),
+                set: Set::Toggle(fake::first),
+            },
+            Setting {
+                names: &["number"],
+                get: |_| fake::NUMBER.get().to_string(),
+                set: Set::Integer {
+                    min: 0,
+                    max: 9,
+                    apply: fake::number,
+                },
+            },
+            Setting {
+                names: &["second"],
+                get: |_| fake::yes_no(fake::SECOND.get()),
+                set: Set::Toggle(fake::second),
+            },
+            Setting {
+                names: &["size"],
+                get: |_| fake::NUMBER.get().to_string(),
+                set: Set::Applied {
+                    set: &Set::Integer {
+                        min: 0,
+                        max: 9,
+                        apply: fake::number,
+                    },
+                    apply: fake::resize,
+                },
+            },
+        ];
+        [
+            (&SETTINGS[0], "first"),
+            (&SETTINGS[1], "number"),
+            (&SETTINGS[2], "second"),
+            (&SETTINGS[3], "size"),
+        ]
+    }
+
+    /// As Redis' `configSetCommand`: every value is set, then those that
+    /// may fail are applied in the order given, and when one fails, as
+    /// `restoreBackupConfig`, every value is set back and applied again,
+    /// a toggle that had started stopping again.
+    #[test]
+    fn a_failed_apply_puts_back_every_setting() {
+        let dbs = Rc::new(Databases::new(1));
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        let all = rollback_settings();
+        let settings = &all[..3];
+        let values: [&[u8]; 3] = [b"yes", b"5", b"yes"];
+        let error = set_all(&config, settings, &values, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            set_failed("second", "cannot start").to_string()
+        );
+        assert_eq!(
+            fake::LOG.take(),
+            [
+                "number 5",
+                "first true",
+                "second true",
+                // Put back: the values set, then those applied, applied again.
+                "number 1",
+                "first false",
+                "second false",
+            ]
+        );
+        assert!(!fake::FIRST.get());
+        assert!(!fake::SECOND.get());
+        assert_eq!(fake::NUMBER.get(), 1);
+        // None failing, each is set, then applied, once.
+        let values: [&[u8]; 3] = [b"yes", b"7", b"no"];
+        assert!(set_all(&config, settings, &values, false).is_ok());
+        assert_eq!(fake::LOG.take(), ["number 7", "first true", "second false"]);
+    }
+
+    /// A value applied once set, as `repl-backlog-size` resizes the
+    /// backlog, is applied in the order given, so a toggle given before
+    /// it that fails stops it, and applied again once put back.
+    #[test]
+    fn a_value_applied_once_set_is_applied_in_order() {
+        let dbs = Rc::new(Databases::new(1));
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        let [_, _, second, size] = rollback_settings();
+        fake::SECOND.set(false);
+        fake::NUMBER.set(1);
+        let values: [&[u8]; 2] = [b"yes", b"3"];
+        assert!(set_all(&config, &[second, size], &values, false).is_err());
+        assert_eq!(
+            fake::LOG.take(),
+            [
+                "number 3",
+                "second true",
+                // Put back, then applied with the old value.
+                "number 1",
+                "second false",
+                "resize 1",
+            ]
+        );
+        let values: [&[u8]; 2] = [b"4", b"yes"];
+        assert!(set_all(&config, &[size, second], &values, false).is_err());
+        assert_eq!(
+            fake::LOG.take(),
+            [
+                "number 4",
+                "resize 4",
+                "second true",
+                "number 1",
+                "resize 1",
+                "second false",
+            ]
+        );
+    }
+
+    /// What `CONFIG GET` shows of each setting `CONFIG SET` takes back, as
+    /// a failed `CONFIG SET` puts its old values back.
+    #[test]
+    fn every_value_shown_is_one_config_set_takes() {
+        let dbs = Rc::new(Databases::new(1));
+        let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
+        for setting in settings() {
+            if let Set::Refused(_) = setting.set {
+                continue;
+            }
+            let shown = (setting.get)(&config);
+            let fail = |reason: String| set_failed(setting.names[0], &reason);
+            assert!(
+                check(setting, shown.as_bytes(), fail).is_ok(),
+                "{} {shown:?}",
+                setting.names[0]
+            );
         }
     }
 

@@ -270,6 +270,20 @@ async fn appendonly_yes_fails_when_the_aof_cannot_be_written() {
         b"*2\r\n$12\r\nrepl-timeout\r\n$2\r\n60\r\n",
     )
     .await;
+    // A setting given after it is put back too.
+    expect(
+        &mut conn,
+        &["CONFIG", "SET", "appendonly", "yes", "hz", "77"],
+        b"-ERR CONFIG SET failed (possibly related to argument 'appendonly') - \
+          Unable to turn on AOF. Check server logs.\r\n",
+    )
+    .await;
+    expect(
+        &mut conn,
+        &["CONFIG", "GET", "hz"],
+        b"*2\r\n$2\r\nhz\r\n$2\r\n10\r\n",
+    )
+    .await;
     assert_eq!(info_field(&mut conn, "aof_enabled").await.unwrap(), "0");
     assert_eq!(
         info_field(&mut conn, "aof_last_bgrewrite_status")

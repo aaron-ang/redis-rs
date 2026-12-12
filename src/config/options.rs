@@ -78,11 +78,22 @@ pub(crate) enum Set {
     MemoryOrPercent(fn(&Config, i64)),
     /// `yes` or `no`.
     Bool(fn(&Config, bool)),
-    /// `yes` or `no`, which starts or stops something and may fail, so
-    /// it is applied before the others, which then stay as they were, as
-    /// Redis puts them back. `apply` is told whether it runs inside
-    /// `EXEC`, and returns Redis' reason for a failure.
+    /// `yes` or `no`, which starts or stops something and may fail, as a
+    /// setting with one of Redis' `apply` functions: applied after every
+    /// other value of its `CONFIG SET` is set, and applied again with its
+    /// old value when that `CONFIG SET` fails, which must undo it. `apply`
+    /// is told whether it runs inside `EXEC`, does nothing for a value
+    /// that does not change, and returns Redis' reason for a failure.
     Toggle(fn(&Config, bool, bool) -> Result<(), &'static str>),
+    /// A value `set` reads and sets, as Redis' `performInterfaceSet`, then
+    /// `apply` acts on, as one of Redis' `apply` functions: after every
+    /// other value of its `CONFIG SET` is set, in the order given, and
+    /// again, once its old value is set back, when that `CONFIG SET`
+    /// fails. `apply` returns Redis' reason for a failure.
+    Applied {
+        set: &'static Set,
+        apply: fn(&Config) -> Result<(), &'static str>,
+    },
     /// One of `values`, in any case, which `apply` is given the index of.
     Enum {
         values: &'static [&'static str],
@@ -1023,12 +1034,18 @@ static OPTIONS: &[ConfigOption] = &[
         }),
         runtime: Some(Runtime {
             get: |config| config.replication.backlog_size().to_string(),
-            set: Set::Memory {
-                min: 1,
-                max: i64::MAX,
-                apply: |config, size| {
-                    let size = usize::try_from(size).unwrap_or(usize::MAX);
-                    config.replication.set_backlog_size(size);
+            set: Set::Applied {
+                set: &Set::Memory {
+                    min: 1,
+                    max: i64::MAX,
+                    apply: |config, size| {
+                        let size = usize::try_from(size).unwrap_or(usize::MAX);
+                        config.replication.store_backlog_size(size);
+                    },
+                },
+                apply: |config| {
+                    config.replication.resize_backlog();
+                    Ok(())
                 },
             },
         }),
