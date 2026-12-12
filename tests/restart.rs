@@ -147,6 +147,47 @@ fn invalid_save_rules_are_refused() {
     }
 }
 
+/// Shutdown flags Redis refuses keep the server from starting, with
+/// Redis' reason.
+#[test]
+fn refused_shutdown_flags_keep_the_server_from_starting() {
+    for (args, reason) in [
+        (
+            &["--shutdown-on-sigint", "save nosave"][..],
+            "SAVE and NOSAVE",
+        ),
+        (
+            &["--shutdown-on-sigterm", "save", "nosave"],
+            "SAVE and NOSAVE",
+        ),
+        (&["--shutdown-on-sigterm", "bogus"], "must be one of"),
+        (&["--shutdown-on-sigint", ""], "must be one of"),
+    ] {
+        let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
+            .args(["--port", &free_port().to_string()])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A server that accepted the flags would run on, so give up on it.
+        let mut server = Server(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{args:?} accepted");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{args:?}");
+        let mut stderr = String::new();
+        let mut pipe = server.0.stderr.take().unwrap();
+        std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+    }
+}
+
 /// Without `--save`, the default rules make SHUTDOWN save, as in Redis.
 #[tokio::test]
 async fn shutdown_saves_with_the_default_save_rules() {
@@ -947,8 +988,8 @@ fn wait_for_exit(server: &mut Server) -> std::process::ExitStatus {
     }
 }
 
-/// SIGTERM and SIGINT shut the server down as a SHUTDOWN without options
-/// does, as in Redis: saving with the default rules, but not without
+/// By default, SIGTERM and SIGINT shut the server down as a SHUTDOWN
+/// without options does, as in Redis: saving with the default rules, but not without
 /// rules.
 #[tokio::test]
 async fn a_signal_shuts_down_as_shutdown_does() {
@@ -971,6 +1012,122 @@ async fn a_signal_shuts_down_as_shutdown_does() {
             "{name} {args:?}"
         );
     }
+}
+
+/// Each signal shuts down with the flags `shutdown-on-sigterm` or
+/// `shutdown-on-sigint` give it, as in Redis, and only that signal does.
+#[tokio::test]
+async fn a_signal_shuts_down_with_the_flags_set_for_it() {
+    let no_rules = ["--save", ""];
+    for (name, flags, rules, saves) in [
+        (
+            "-TERM",
+            &["--shutdown-on-sigterm", "nosave"][..],
+            &[][..],
+            false,
+        ),
+        (
+            "-INT",
+            &["--shutdown-on-sigint", "save"][..],
+            &no_rules[..],
+            true,
+        ),
+        (
+            "-TERM",
+            &["--shutdown-on-sigint", "nosave"][..],
+            &[][..],
+            true,
+        ),
+        (
+            "-INT",
+            &["--shutdown-on-sigterm", "save"][..],
+            &no_rules[..],
+            false,
+        ),
+        (
+            "-TERM",
+            &["--shutdown-on-sigterm", "save now"][..],
+            &no_rules[..],
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let args = [flags, rules].concat();
+        let (mut server, mut conn) = start_without_aof(dir.path(), &args).await;
+        assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+        signal(&server, name);
+        let (read, _) = conn.read_to_close().await;
+        assert_eq!(String::from_utf8_lossy(&read), "", "{name} {args:?}");
+        assert!(wait_for_exit(&mut server).success(), "{name} {args:?}");
+        assert_eq!(
+            dir.path().join("dump.rdb").exists(),
+            saves,
+            "{name} {args:?}"
+        );
+    }
+}
+
+/// `CONFIG SET` changes the flags of the next signal's shutdown.
+#[tokio::test]
+async fn config_set_changes_the_flags_a_signal_shuts_down_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, mut conn) = start_without_aof(dir.path(), &["--save", ""]).await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    assert_eq!(
+        conn.call(&["CONFIG", "SET", "shutdown-on-sigterm", "save"])
+            .await,
+        ok()
+    );
+    signal(&server, "-TERM");
+    let (read, _) = conn.read_to_close().await;
+    assert_eq!(String::from_utf8_lossy(&read), "");
+    assert!(wait_for_exit(&mut server).success());
+    assert!(dir.path().join("dump.rdb").exists());
+}
+
+/// With `force`, a signal's shutdown exits even though it cannot save, as
+/// `SHUTDOWN FORCE` does.
+#[tokio::test]
+async fn a_forced_signal_shutdown_exits_though_the_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let (mut server, mut conn) = start_without_aof(&data, &["--shutdown-on-sigint", "force"]).await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    std::fs::remove_dir(&data).unwrap();
+    signal(&server, "-INT");
+    let (read, _) = conn.read_to_close().await;
+    assert_eq!(String::from_utf8_lossy(&read), "");
+    assert!(wait_for_exit(&mut server).success());
+}
+
+/// With `now`, a signal's shutdown does not wait for a lagging replica,
+/// as `SHUTDOWN NOW` does not.
+#[tokio::test]
+async fn a_signal_shutdown_set_to_now_does_not_wait_for_replicas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, mut conn) = start_without_aof(
+        dir.path(),
+        &["--shutdown-on-sigterm", "now", "--shutdown-timeout", "60"],
+    )
+    .await;
+    let port = conn.peer_port();
+    // A replica that never acknowledges what it is sent.
+    let mut replica = Client::connect(port).await;
+    replica
+        .send_many(&[
+            &["PING"],
+            &["REPLCONF", "listening-port", "7777"],
+            &["REPLCONF", "capa", "psync2"],
+            &["PSYNC", "?", "-1"],
+        ])
+        .await;
+    replica.read_until(b"FULLRESYNC").await;
+    assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
+    signal(&server, "-TERM");
+    // `wait_for_exit` gives up long before the 60 seconds a wait would take.
+    assert!(wait_for_exit(&mut server).success());
+    assert!(dir.path().join("dump.rdb").exists());
 }
 
 /// A shutdown a signal asked for that cannot save leaves the server

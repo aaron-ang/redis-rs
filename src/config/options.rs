@@ -19,7 +19,7 @@ use crate::config::{
 use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
     memory_or_percent, memory_or_percent_text, memtoull, parse_output_limits, AppendFsync,
-    ClientClass, InputLimits, ReplicationHub,
+    ClientClass, InputLimits, ReplicationHub, ShutdownFlags,
 };
 
 /// One option.
@@ -95,6 +95,9 @@ pub(crate) enum Set {
     /// Keyspace notification classes, as `notify-keyspace-events` names
     /// them (see [`Classes::parse`]).
     Classes(fn(&Config, Classes)),
+    /// The flags of a signal's shutdown, as [`ShutdownFlags::parse`]
+    /// reads them from the value split at each space.
+    ShutdownFlags(fn(&Config, ShutdownFlags)),
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
 }
@@ -197,8 +200,9 @@ impl CliFlag for SaveFlag {
 /// The words in `value`, as Redis' `sdssplitargs` splits a multi-value
 /// option given as one: each ends at a space, tab, CR or LF, and white
 /// space before one, a vertical tab or form feed too, is skipped. Unlike
-/// `sdssplitargs`, quotes and escapes are kept as they are, which no
-/// number needs.
+/// `sdssplitargs`, quotes and escapes are kept as they are, so a quoted
+/// word, which Redis would unquote, is refused: no `save` number or
+/// shutdown flag needs quotes.
 fn split_args(value: &[u8]) -> Vec<&[u8]> {
     value
         .split(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
@@ -211,6 +215,52 @@ fn split_args(value: &[u8]) -> Vec<&[u8]> {
         })
         .filter(|word| !word.is_empty())
         .collect()
+}
+
+/// `--shutdown-on-sigint` or `--shutdown-on-sigterm`, which take the flags
+/// [`ShutdownFlags::parse`] reads, as separate values or as one to split
+/// into words (see [`split_args`]), as Redis takes a directive with several
+/// arguments. Given more than once, the last counts, as in Redis.
+struct ShutdownFlagsFlag {
+    signal: &'static str,
+    apply: fn(&Config, ShutdownFlags),
+}
+
+impl CliFlag for ShutdownFlagsFlag {
+    fn arg(&self, name: &'static str) -> Arg {
+        Arg::new(name)
+            .long(name)
+            .value_name("FLAGS")
+            .help(format!(
+                "The flags a {} shuts down with, as `SHUTDOWN`'s: default (none), save, \
+                nosave, now or force, one or more",
+                self.signal
+            ))
+            .num_args(1..)
+            .action(ArgAction::Append)
+            .value_parser(StringValueParser::new())
+    }
+
+    fn apply(&self, name: &str, matches: &ArgMatches, config: &mut Config) {
+        let Some(occurrences) = matches.get_occurrences::<String>(name) else {
+            return;
+        };
+        for values in occurrences {
+            let values: Vec<&String> = values.collect();
+            let words: Vec<&[u8]> = match values.as_slice() {
+                [one] if !one.is_empty() => split_args(one.as_bytes()),
+                many => many.iter().map(|value| value.as_bytes()).collect(),
+            };
+            match ShutdownFlags::parse(&words) {
+                Ok(flags) => (self.apply)(config, flags),
+                Err(reason) => clap::Error::raw(
+                    ErrorKind::InvalidValue,
+                    format!("invalid value for '--{name}': {reason}\n"),
+                )
+                .exit(),
+            }
+        }
+    }
 }
 
 /// As Redis refuses settings fixed at startup.
@@ -928,6 +978,28 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["shutdown-on-sigint"],
+        flag: Some(&ShutdownFlagsFlag {
+            signal: "SIGINT",
+            apply: |config, flags| config.live.set_shutdown_on_sigint(flags),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.shutdown_on_sigint().names(),
+            set: Set::ShutdownFlags(|config, flags| config.live.set_shutdown_on_sigint(flags)),
+        }),
+    },
+    ConfigOption {
+        names: &["shutdown-on-sigterm"],
+        flag: Some(&ShutdownFlagsFlag {
+            signal: "SIGTERM",
+            apply: |config, flags| config.live.set_shutdown_on_sigterm(flags),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.live.shutdown_on_sigterm().names(),
+            set: Set::ShutdownFlags(|config, flags| config.live.set_shutdown_on_sigterm(flags)),
+        }),
+    },
+    ConfigOption {
         names: &["enable-debug-command"],
         flag: Some(&Flag {
             help: Some(
@@ -1602,6 +1674,8 @@ mod tests {
             ("repl-backlog-ttl", "0", "0"),
             ("replica-ignore-disk-write-errors", "yes", "yes"),
             ("shutdown-timeout", "4", "4"),
+            ("shutdown-on-sigint", "save now", "save now"),
+            ("shutdown-on-sigterm", "NOSAVE", "nosave"),
             ("enable-debug-command", "local", "local"),
             ("enable-module-command", "yes", "yes"),
             ("io-threads", "3", ""),
@@ -1624,6 +1698,17 @@ mod tests {
                 None => assert_eq!(expected, "", "{name} is not a setting"),
             }
         }
+        // Flags given as separate words, or more than once, the last
+        // counting, as Redis takes a directive with several arguments.
+        let config = parsed(&["--shutdown-on-sigint", "force", "save"]);
+        assert_eq!(config.live.shutdown_on_sigint().names(), "save force");
+        let config = parsed(&[
+            "--shutdown-on-sigterm",
+            "save",
+            "--shutdown-on-sigterm",
+            "nosave",
+        ]);
+        assert_eq!(config.live.shutdown_on_sigterm().names(), "nosave");
         let config = parsed(&["--port", "7000", "--replicaof", "h 1", "--io-threads", "3"]);
         assert_eq!(config.port, 7000);
         assert_eq!(config.replicaof.as_deref(), Some("h 1"));
