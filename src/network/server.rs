@@ -47,7 +47,7 @@ use super::lolwut::lolwut;
 use super::memory;
 use super::migrate::handle_migrate;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
-use super::replication::{ReplicationHub, SharedSnapshot};
+use super::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
 use super::reply::Reply;
 use super::request::Request;
 use super::resp::{
@@ -2154,8 +2154,10 @@ impl Server {
     /// Note that this connection is replica `id` of the hub. As Redis
     /// frees a killed replica at once, `CLIENT KILL` unregisters it from
     /// the hub before its task runs, so `WAIT` and `INFO` stop counting it.
-    fn became_replica(&mut self, id: usize) {
+    /// The stream queued for it counts in its `omem`.
+    fn became_replica(&mut self, id: usize, feed: &ReplicaFeed) {
         self.replica_id = Some(id);
+        self.client.set_replica_queued(feed.queued_check());
         let hub = Rc::clone(&self.config.replication);
         // As Redis names a replica that gave no address by its
         // connection's.
@@ -2183,7 +2185,7 @@ impl Server {
             hub.partial_sync(&psync.replid, psync.offset)
         };
         if let Some((id, feed)) = partial {
-            self.became_replica(id);
+            self.became_replica(id, &feed);
             // As Redis replies to a replica that knows PSYNC v2, as ours do.
             let reply = format!("+CONTINUE {}\r\n", hub.replid());
             let (_, mut writer) = self.conn.split();
@@ -2203,7 +2205,7 @@ impl Server {
             return result;
         }
         let (id, feed, snapshot) = hub.full_sync(|| self.config.dbs.snapshot());
-        self.became_replica(id);
+        self.became_replica(id, &feed);
         // The ID the snapshot's offset counts in. Should it change, the hub
         // drops this replica.
         let replid = hub.replid();
