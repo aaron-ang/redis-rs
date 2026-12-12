@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Every master commit gets a full run; a PR's newer push supersedes its
+  # older one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    name: clippy (pedantic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo clippy --all-targets -- -W clippy::pedantic -D warnings
+
+  test:
+    name: test (io-threads ${{ matrix.io-threads }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        io-threads: [1, 4]
+    env:
+      REDIS_RS_TEST_IO_THREADS: ${{ matrix.io-threads }}
+      # tests/differential_fuzz.rs compares replies with this Redis.
+      REDIS_RS_REFERENCE_SERVER: /usr/bin/redis-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the reference Redis 8.12
+        run: |
+          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
+            | sudo tee /etc/apt/sources.list.d/redis.list
+          sudo apt-get update
+          version=$(apt-cache madison redis-server | awk '$3 ~ /^6:8\.12\./ { print $3; exit }')
+          test -n "$version"
+          sudo apt-get install -y --no-install-recommends "redis-server=$version" "redis-tools=$version"
+          redis-server --version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test

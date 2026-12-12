@@ -45,7 +45,8 @@
 //! in seconds. The ignored `deep_*` tests search further; run them with
 //! `cargo test --release --test model_replication -- --ignored`, under a
 //! memory cap, as each holds every state it has seen. `MODEL_DEPTH` sets
-//! the depth of any of them.
+//! the depth of any of them, and `MODEL_DEPTH_<TEST>` (such as
+//! `MODEL_DEPTH_DEEP_MIXED`) that of one test, over `MODEL_DEPTH`.
 
 use std::borrow::Cow;
 use std::time::Instant;
@@ -1519,10 +1520,16 @@ fn model(cfg: Config) -> Sys {
 }
 
 fn check(name: &str, cfg: Config, default_depth: usize) {
-    let depth = std::env::var("MODEL_DEPTH")
-        .ok()
-        .and_then(|d| d.parse().ok())
-        .unwrap_or(default_depth);
+    let depth = [
+        format!("MODEL_DEPTH_{}", name.to_uppercase()),
+        "MODEL_DEPTH".to_owned(),
+    ]
+    .iter()
+    .find_map(|var| std::env::var(var).ok().filter(|d| !d.is_empty()))
+    .map_or(default_depth, |d| {
+        d.parse()
+            .unwrap_or_else(|_| panic!("the depth of {name} must be a number, not {d:?}"))
+    });
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let checker = model(cfg)
