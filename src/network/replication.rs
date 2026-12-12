@@ -35,6 +35,7 @@ const MAX_QUEUED: usize = 256 * 1024 * 1024;
 /// Redis' default `client-output-buffer-limit replica 256mb 64mb 60`. The
 /// limits are checked as the stream grows, and once a second besides, so
 /// an idle stream drops a replica as soon as its soft time runs out.
+/// A hub raises each limit to its `repl-backlog-size` if that is larger.
 const REPLICA_LIMIT: OutputLimit = OutputLimit {
     hard: MAX_QUEUED,
     soft: 64 * 1024 * 1024,
@@ -69,10 +70,16 @@ struct Replica {
     addr: (String, u16),
 }
 
-/// Whether `replica`, with `queued` bytes queued, is past its output
-/// buffer limit at `now`, in which case it is dropped.
-fn over_limit(id: usize, replica: &Replica, queued: usize, now: tokio::time::Instant) -> bool {
-    if !REPLICA_LIMIT.exceeded(queued, &replica.feed.soft_since, now) {
+/// Whether `replica`, with `queued` bytes queued, is past `limit` at
+/// `now`, in which case it is dropped.
+fn over_limit(
+    limit: &OutputLimit,
+    id: usize,
+    replica: &Replica,
+    queued: usize,
+    now: tokio::time::Instant,
+) -> bool {
+    if !limit.exceeded(queued, &replica.feed.soft_since, now) {
         return false;
     }
     eprintln!("Dropping replica {id}: {queued} bytes queued, past its output buffer limit");
@@ -108,6 +115,8 @@ fn new_replid() -> String {
 #[derive(Default)]
 struct FeedState {
     queued: Cell<usize>,
+    /// The replica's soft limit, below which `soft_since` starts over.
+    soft_limit: usize,
     /// When `queued` was first seen at or past the soft limit, since
     /// which it has stayed there.
     soft_since: Cell<Option<tokio::time::Instant>>,
@@ -124,7 +133,7 @@ impl FeedState {
     fn taken(&self, len: usize) {
         let queued = self.queued.get() - len;
         self.queued.set(queued);
-        if queued < REPLICA_LIMIT.soft {
+        if queued < self.soft_limit {
             self.soft_since.set(None);
         }
     }
@@ -440,6 +449,8 @@ pub struct ReplicationHub {
     backlog: RefCell<Option<Backlog>>,
     /// How many bytes the backlog keeps, at least: `repl-backlog-size`.
     backlog_size: usize,
+    /// `REPLICA_LIMIT`, raised to `backlog_size` as Redis raises it.
+    replica_limit: OutputLimit,
     /// How long a leader keeps its backlog with no replicas, or forever if
     /// `None`: `repl-backlog-ttl`.
     backlog_ttl: Option<Duration>,
@@ -495,6 +506,7 @@ impl ReplicationHub {
             offset: Cell::default(),
             backlog: RefCell::default(),
             backlog_size: BACKLOG_SIZE,
+            replica_limit: REPLICA_LIMIT.at_least(BACKLOG_SIZE),
             backlog_ttl: Some(BACKLOG_TTL),
             no_replicas_since: Cell::default(),
             follows_leader: Cell::default(),
@@ -583,6 +595,7 @@ impl ReplicationHub {
     #[must_use]
     pub fn with_backlog(mut self, size: usize, ttl: Duration) -> Self {
         self.backlog_size = size.max(MIN_BACKLOG_SIZE);
+        self.replica_limit = REPLICA_LIMIT.at_least(self.backlog_size);
         self.backlog_ttl = (!ttl.is_zero()).then_some(ttl);
         self
     }
@@ -650,7 +663,15 @@ impl ReplicationHub {
         let now = tokio::time::Instant::now();
         let mut replicas = self.replicas.borrow_mut();
         let before = replicas.len();
-        replicas.retain(|id, replica| !over_limit(*id, replica, replica.feed.queued.get(), now));
+        replicas.retain(|id, replica| {
+            !over_limit(
+                &self.replica_limit,
+                *id,
+                replica,
+                replica.feed.queued.get(),
+                now,
+            )
+        });
         let dropped = replicas.len() < before;
         drop(replicas);
         if dropped {
@@ -731,7 +752,7 @@ impl ReplicationHub {
         let now = tokio::time::Instant::now();
         replicas.retain(|id, replica| {
             let queued = replica.feed.queued.get() + msg.len();
-            if over_limit(*id, replica, queued, now) {
+            if over_limit(&self.replica_limit, *id, replica, queued, now) {
                 return false;
             }
             replica.feed.queued.set(queued);
@@ -1150,6 +1171,7 @@ impl ReplicationHub {
         }
         let state = Rc::new(FeedState {
             queued: Cell::new(len),
+            soft_limit: self.replica_limit.soft,
             ..FeedState::default()
         });
         self.no_replicas_since.set(None);
@@ -1735,6 +1757,31 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         hub.publish(b"y");
         assert_eq!(hub.num_replicas(), 0);
+        drop(feed);
+    }
+
+    /// With a backlog larger than the soft limit, a replica may queue up to
+    /// the backlog's size for as long as it likes, as Redis raises a
+    /// replica's limits to `repl-backlog-size`, so one that continues from
+    /// the backlog is not dropped for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_backlog_raises_the_soft_limit_to_its_size() {
+        const MIB: usize = 1024 * 1024;
+        let hub = ReplicationHub::default().with_backlog(80 * MIB, BACKLOG_TTL);
+        let (_, feed) = hub.register([], 0);
+        let write = vec![b'x'; MIB];
+        for _ in 0..72 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(REPLICA_LIMIT.soft_time + Duration::from_secs(1)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 1, "dropped under the backlog's size");
+        for _ in 0..8 {
+            hub.publish(&write);
+        }
+        tokio::time::advance(REPLICA_LIMIT.soft_time + Duration::from_secs(1)).await;
+        hub.publish(b"y");
+        assert_eq!(hub.num_replicas(), 0, "kept past the backlog's size");
         drop(feed);
     }
 
