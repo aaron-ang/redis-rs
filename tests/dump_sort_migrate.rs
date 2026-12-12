@@ -490,8 +490,9 @@ async fn sort_store_wakes_a_blocked_pop() {
     let mut c = Client::connect(port).await;
     let mut popper = Client::connect(port).await;
     c.call(&["RPUSH", "src", "2", "1"]).await;
+    let id = popper.id().await;
     popper.send(&["BLPOP", "dst", "0"]).await;
-    sleep(Duration::from_millis(50)).await;
+    c.wait_until_blocked(id).await;
     assert_eq!(c.call(&["SORT", "src", "STORE", "dst"]).await, int(2));
     assert_eq!(popper.reply().await, bulks(&["dst", "1"]));
     assert_eq!(c.call(&["LRANGE", "dst", "0", "-1"]).await, bulks(&["2"]));

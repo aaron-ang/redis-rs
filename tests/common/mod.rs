@@ -308,6 +308,12 @@ impl Client {
         self.stream.shutdown().await.unwrap();
     }
 
+    /// The port of the server this connection is to, so a test can open
+    /// another connection to it.
+    pub fn peer_port(&self) -> u16 {
+        self.stream.peer_addr().unwrap().port()
+    }
+
     /// This connection's ID, as `CLIENT ID` gives it.
     pub async fn id(&mut self) -> i64 {
         match self.call(&["CLIENT", "ID"]).await {

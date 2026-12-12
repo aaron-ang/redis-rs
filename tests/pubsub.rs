@@ -505,6 +505,8 @@ async fn a_command_that_may_block_does_not_free_a_subscriber_from_its_limit() {
             &["BLPOP", "k", "0"],
         ])
         .await;
+    // Kept as a sleep: not reading for a while is the test, so the server
+    // must close the client on its own rather than as it drains.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let (received, _) = client.read_to_close().await;
     assert!(received.len() < 40 * MIB, "{}", received.len());

@@ -613,9 +613,12 @@ async fn test_xread_answers_each_stream_argument() {
 /// Block a client in `BLPOP k 0`, followed by `then`, and close it.
 async fn close_while_blocked(port: u16, then: &[&[&str]]) {
     let mut blocked = Client::connect(port).await;
+    let mut observer = Client::connect(port).await;
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "k", "0"]).await;
     blocked.send_many(then).await;
-    sleep(Duration::from_millis(200)).await;
+    observer.wait_until_blocked(id).await;
+    observer.finish().await;
     drop(blocked);
     // Long enough for the server to see the close.
     sleep(Duration::from_millis(200)).await;
@@ -651,8 +654,11 @@ async fn test_blpop_behind_an_unread_reply_of_a_closed_client_takes_nothing() {
     blocked
         .send_many(&[&["GET", "big"], &["BLPOP", "k", "0"]])
         .await;
+    // Kept as a sleep: the `BLPOP` waits behind a reply that cannot be
+    // written, so it may never show as blocked.
     sleep(Duration::from_millis(200)).await;
     blocked.shutdown_write().await;
+    // Long enough for the server to see the close.
     sleep(Duration::from_millis(200)).await;
     push_then_pop(port).await;
 }
@@ -702,11 +708,17 @@ async fn test_blpop_of_a_client_that_sends_garbage_and_closes_takes_nothing() {
     let port = common::start_server(None);
     // A malformed request after the blocked one must not hide the close.
     let mut blocked = Client::connect(port).await;
+    let mut observer = Client::connect(port).await;
+    let id = blocked.id().await;
     blocked.send(&["BLPOP", "k", "0"]).await;
-    sleep(Duration::from_millis(200)).await;
+    observer.wait_until_blocked(id).await;
+    observer.finish().await;
     blocked.raw_write(b"*x\r\n").await;
+    // Long enough for the server to read the malformed request, which
+    // shows no sign of it while the client stays blocked.
     sleep(Duration::from_millis(200)).await;
     drop(blocked);
+    // Long enough for the server to see the close.
     sleep(Duration::from_millis(200)).await;
     push_then_pop(port).await;
 }
