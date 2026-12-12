@@ -312,6 +312,11 @@ impl Server {
                 bail!("ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.");
             }
         }
+        // As Redis: the dataset reloaded is not the one the backup's incr
+        // file follows.
+        self.config
+            .backup
+            .fail(&self.config, "debug reload executed");
         let dbs = &self.config.dbs;
         let path = self.config.dir.join(&self.config.dbfilename);
         if save {
@@ -352,6 +357,8 @@ impl Server {
     /// dataset, and load the AOF files back from disk, as Redis does.
     fn debug_loadaof(&self) -> Result<Value> {
         let config = &self.config;
+        // As Redis, before anything else, even when the load is refused.
+        config.backup.fail(config, "debug loadaof executed");
         // Unlike Redis, which renames a rewrite's files on its main thread,
         // a rewrite here names and removes files on another thread, so the
         // files read could vanish midway, after the dataset was emptied.

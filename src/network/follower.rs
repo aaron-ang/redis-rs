@@ -590,6 +590,13 @@ impl Follower {
                 self.role.set_psync_replid(None);
                 self.link.state.set(LinkState::Sync);
                 let rdb = leader.read_rdb().await?;
+                // As Redis stops the AOF before it loads the snapshot,
+                // which breaks the incr file a backup follows.
+                if self.aof.is_some() {
+                    self.config
+                        .backup
+                        .fail(&self.config, "appendonly is stopped");
+                }
                 // As Redis' `readSyncBulkPayload`: a save under way would
                 // replace the file with the dataset about to go.
                 self.persistence.kill_bgsave();

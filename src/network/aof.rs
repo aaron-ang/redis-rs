@@ -601,6 +601,36 @@ impl AofWriter {
         if self.restarting.get() || self.rewriting.get() {
             bail!("an AOF rewrite is already in progress");
         }
+        self.sync_for_rotation()?;
+        let old = files.manifest.borrow().clone();
+        let seq = old.seq + 1;
+        let rewritten = Manifest::rewritten(&files.name, seq, true);
+        let old_paths = old.paths(&files.dir);
+        check_unnamed(&rewritten, &files.dir, &old_paths)?;
+        self.name_new_incr(files, old, seq)?;
+        self.rewriting.set(true);
+        self.rewrite_cancelled.store(false, Ordering::Relaxed);
+        // With `appendfsync no`, the fsync above may have moved the offset.
+        self.fsynced.notify_waiters();
+        Ok(AofRestart {
+            snapshot,
+            dir: files.dir.clone(),
+            name: files.name.clone(),
+            manifest: rewritten,
+            old: old_paths,
+            hold: self.restart_hold.clone(),
+            cancelled: Arc::clone(&self.rewrite_cancelled),
+        })
+    }
+
+    /// Write and fsync every byte appended so far to the incr file written
+    /// now, before writes move on to a new one, so the files the manifest
+    /// names already hold them all.
+    ///
+    /// # Errors
+    /// Returns an error if the bytes cannot be written or fsynced, or the
+    /// AOF holds a dataset a full resync replaced.
+    fn sync_for_rotation(&self) -> Result<()> {
         // Everything appended so far must be in the old files, which stay
         // named, before the new incr file claims the offset as fsynced. It
         // fails while an earlier restart's rename is not durable, too, so
@@ -615,22 +645,29 @@ impl AofWriter {
         if self.fsync != AppendFsync::Always {
             self.file.borrow_mut().sync_data()?;
             // Counted at once, so a `WAITAOF` already waiting sees it even
-            // if the rotation below fails.
+            // if the rotation that follows fails.
             self.sync
                 .borrow()
                 .fsynced
                 .fetch_max(self.offset(), Ordering::AcqRel);
             self.fsynced.notify_waiters();
         }
-        let old = files.manifest.borrow().clone();
-        let seq = old.seq + 1;
-        let rewritten = Manifest::rewritten(&files.name, seq, true);
-        let old_paths = old.paths(&files.dir);
-        check_unnamed(&rewritten, &files.dir, &old_paths)?;
-        let mut kept = old.clone();
+        Ok(())
+    }
+
+    /// Create the incr file of sequence number `seq`, name it durably in
+    /// the manifest after every file `old`, the manifest of now, names,
+    /// and write to it from now on, as Redis' `openNewIncrAofForAppend`.
+    ///
+    /// # Errors
+    /// Returns an error, with writes still going to the old incr file, if
+    /// the new file cannot be created and named durably.
+    fn name_new_incr(&self, files: &AofFiles, old: Manifest, seq: u64) -> Result<()> {
+        let incr_name = incr_file(&files.name, seq).name;
+        let mut kept = old;
         kept.incrs.push(incr_file(&files.name, seq));
         kept.seq = seq;
-        let incr = self.create_incr(files, &incr_file(&files.name, seq).name)?;
+        let incr = self.create_incr(files, &incr_name)?;
         // The new file's name is durable before the manifest names it, so
         // a crash never leaves a manifest naming a missing file.
         sync_dir(&files.dir)?;
@@ -646,19 +683,80 @@ impl AofWriter {
         files.manifest.replace(kept);
         sync_dir(&files.dir)?;
         self.switch_to(incr);
-        self.rewriting.set(true);
-        self.rewrite_cancelled.store(false, Ordering::Relaxed);
-        // With `appendfsync no`, the fsync above may have moved the offset.
+        Ok(())
+    }
+
+    /// Move writes on to a new incr file, which the manifest names after
+    /// the files it names now, as `BACKUP SEAL` does in Redis so that the
+    /// incr file it pinned stops growing. Every byte appended so far is
+    /// written and fsynced to the old file first.
+    ///
+    /// # Errors
+    /// Returns an error, with writes still going to the old incr file, if
+    /// a restart or rewrite is in progress, if the AOF cannot be written
+    /// now, or if the new incr file cannot be created and named durably.
+    /// Also fails for a writer made by [`with_sink`](Self::with_sink).
+    pub(crate) fn rotate_incr(&self) -> Result<()> {
+        let Some(files) = &self.files else {
+            bail!("this AOF writes no files, so it has no incr file to rotate");
+        };
+        if self.restarting.get() || self.rewriting.get() {
+            bail!("an AOF rewrite is in progress");
+        }
+        self.sync_for_rotation()?;
+        let old = files.manifest.borrow().clone();
+        let seq = old.seq + 1;
+        let path = files.dir.join(incr_file(&files.name, seq).name);
+        if old.paths(&files.dir).contains(&path) {
+            bail!(
+                "the AOF manifest already names {}, which the new incr file would take",
+                path.display()
+            );
+        }
+        self.name_new_incr(files, old, seq)?;
         self.fsynced.notify_waiters();
-        Ok(AofRestart {
-            snapshot,
-            dir: files.dir.clone(),
-            name: files.name.clone(),
-            manifest: rewritten,
-            old: old_paths,
-            hold: self.restart_hold.clone(),
-            cancelled: Arc::clone(&self.rewrite_cancelled),
-        })
+        Ok(())
+    }
+
+    /// The directory of the AOF files, the base the manifest names, if
+    /// any, and its incr files in order, for `BACKUP` to pin them. `None`
+    /// for a writer made by [`with_sink`](Self::with_sink).
+    pub(crate) fn live_files(&self) -> Option<(&Path, Option<String>, Vec<String>)> {
+        let files = self.files.as_ref()?;
+        let manifest = files.manifest.borrow();
+        let base = manifest.base.as_ref().map(|base| base.name.clone());
+        let incrs = manifest
+            .incrs
+            .iter()
+            .map(|incr| incr.name.clone())
+            .collect();
+        Some((&files.dir, base, incrs))
+    }
+
+    /// Write to `dir` a manifest naming only the base and the last incr
+    /// file the live manifest names, as Redis' `backupWriteManifest`
+    /// describes a backup: no history file, and no earlier incr file.
+    /// The manifest is renamed into place and the directory fsynced.
+    /// Return the manifest's name.
+    ///
+    /// # Errors
+    /// Returns an error if the writer has no files, or the manifest cannot
+    /// be written.
+    pub(crate) fn write_backup_manifest(&self, dir: &Path) -> Result<String> {
+        let Some(files) = &self.files else {
+            bail!("this AOF writes no files, so it has no manifest");
+        };
+        let live = files.manifest.borrow();
+        let manifest = Manifest {
+            base: live.base.clone(),
+            history: Vec::new(),
+            incrs: live.incrs.last().cloned().into_iter().collect(),
+            seq: live.seq,
+        };
+        let name = format!("{}.manifest", files.name);
+        write_durably(dir, &name, manifest.encode().as_bytes())?;
+        sync_dir(dir)?;
+        Ok(name)
     }
 
     /// Create the incr file `name` and its fsync thread, which counts it
@@ -1363,7 +1461,7 @@ fn write_from(file: &mut dyn AofSink, buf: &[u8]) -> (usize, io::Result<()>) {
 
 /// The error's description without Rust's ` (os error N)` suffix, as
 /// Redis' `strerror` reports it.
-fn strerror(e: &io::Error) -> String {
+pub(super) fn strerror(e: &io::Error) -> String {
     let message = e.to_string();
     match message.rfind(" (os error ") {
         Some(end) if e.raw_os_error().is_some() => message[..end].to_string(),

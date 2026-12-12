@@ -1,6 +1,6 @@
 //! The commands of Redis' `server` group: those that save and stop it,
 //! and report on it, such as `SAVE`, `BGSAVE`, `LASTSAVE`, `SHUTDOWN`,
-//! `TIME`, `ROLE` and `INFO`. Those for replication are in
+//! `TIME`, `ROLE`, `INFO` and `BACKUP`, whose state is in `backup.rs`. Those for replication are in
 //! `replication_commands.rs`, `DEBUG` in `debug.rs`, `HOTKEYS` in
 //! `hotkeys.rs` and `MONITOR` in `monitor.rs`.
 
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::commands::ServerCommand;
 use crate::network::args::{arg_str, is_option, Args};
+use crate::network::backup::backup_command;
 use crate::network::clients::Blocked;
 use crate::network::command::handle_command;
 use crate::network::failover::failover_command;
@@ -188,6 +189,7 @@ impl Server {
         let args = call.args;
         Ok(match command {
             ServerCommand::Acl => self.handle_acl(args)?.into(),
+            ServerCommand::Backup => backup_command(&self.config, args, self.in_exec)?.into(),
             ServerCommand::BgSave => self.handle_bgsave(args)?.into(),
             ServerCommand::BgRewriteAof => {
                 Value::String(rewrite::bgrewriteaof(&self.config, self.in_exec)?.into()).into()
