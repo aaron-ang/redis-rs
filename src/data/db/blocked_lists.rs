@@ -13,7 +13,7 @@ use tokio::{
 
 use crate::data::list::{Element, ListRecord};
 
-use super::{Key, Store};
+use super::{Key, Store, Value};
 use crate::data::notify::Classes;
 use crate::data::store_access::Event;
 
@@ -114,6 +114,12 @@ pub trait BlockedClient {
 
     /// The waiter has been handed an element.
     fn served(&self) {}
+
+    /// The waiter's command is refused as it would run again, as Redis
+    /// refuses the write of a woken `BLPOP` on a replica turned read only
+    /// (see [`Store::refuse_blocked_lists`]): its wait is to end with that
+    /// error.
+    fn refuse(&self) {}
 }
 
 impl<F: Fn() -> bool> BlockedClient for F {
@@ -265,6 +271,42 @@ impl Store {
             }
         });
         self.serve_blocked_streams();
+    }
+
+    /// Refuse, rather than serve, the `BLPOP`s blocked on keys pushed to
+    /// since the last call, as a replica turned read only does: Redis runs
+    /// a woken `BLPOP` again, which its replica refuses as a write. Each
+    /// waiter on a ready key that holds a list, expired or not, is told so
+    /// (see [`BlockedClient::refuse`]), unless it is past its deadline or
+    /// its client is gone, as for [`Store::serve_list`]. A key counts
+    /// even if it has expired, as Redis finds it for its master client,
+    /// whose command made it ready. The elements stay.
+    pub fn refuse_blocked_lists(&self) {
+        let ready = std::mem::take(&mut *self.ready_lists.borrow_mut());
+        self.ready_set.borrow_mut().clear();
+        for key in ready {
+            let holds_list = self
+                .entries
+                .borrow()
+                .get(&key)
+                .is_some_and(|entry| matches!(entry.value, Value::List(_)));
+            if !holds_list {
+                continue;
+            }
+            let waiters: Vec<_> = self
+                .list_waiters
+                .borrow()
+                .get(&key)
+                .map_or_else(Vec::new, |queue| queue.iter().cloned().collect());
+            for waiter in waiters {
+                let late = waiter
+                    .deadline
+                    .is_some_and(|deadline| deadline <= Instant::now());
+                if !late && !waiter.client.gone() {
+                    waiter.client.refuse();
+                }
+            }
+        }
     }
 
     /// Give the elements of `key` to the `BLPOP`s waiting on it, oldest

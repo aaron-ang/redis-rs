@@ -1562,7 +1562,8 @@ impl Drop for Server {
 /// Send what earlier work left to propagate, such as an element a
 /// cancelled `BLPOP` put back while its client yields (see
 /// [`Server::propagate_returns`]), before a snapshot that holds it is
-/// taken, as for an AOF rewrite.
+/// taken, as for an AOF rewrite, or the pops a replica made for its
+/// clients' `BLPOP`s once its leader's command pushed to their lists.
 pub(super) fn propagate_pending(config: &Config) {
     Log::default().propagate(config, None);
 }
@@ -2233,6 +2234,10 @@ impl BlockedClient for Waiter {
     fn served(&self) {
         self.client.served();
     }
+
+    fn refuse(&self) {
+        self.client.unblock(Unblock::ReadOnly);
+    }
 }
 
 /// How a blocking command's wait ended.
@@ -2248,7 +2253,8 @@ impl<T> Waited<T> {
     ///
     /// # Errors
     /// `UNBLOCKED`, if `CLIENT UNBLOCK` ended it with an error, or the
-    /// server became a replica.
+    /// server became a replica; `READONLY`, if a replica turned read only
+    /// refused it as it woke.
     fn done(self) -> Result<Option<T>> {
         match self {
             Waited::Done(done) => Ok(Some(done)),
@@ -2260,6 +2266,7 @@ impl<T> Waited<T> {
                 "UNBLOCKED force unblock from blocking operation, instance state changed \
                  (master -> replica?)"
             ),
+            Waited::Unblocked(Unblock::ReadOnly) => bail!(RedisError::ReadOnlyReplica),
         }
     }
 }
