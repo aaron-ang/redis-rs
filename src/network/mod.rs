@@ -1,5 +1,6 @@
 mod aof;
 pub(crate) mod args;
+mod backup;
 mod block;
 mod clients;
 mod command;
@@ -29,6 +30,7 @@ mod slowlog;
 mod sort;
 
 pub use aof::{AofReplayer, AofSink, AofWriter, AppendFsync};
+pub use backup::Backup;
 pub use clients::Clients;
 pub use connection::InputLimits;
 pub use hotkeys::HotKeys;

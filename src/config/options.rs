@@ -256,6 +256,46 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["backupdirname"],
+        flag: Some(&Flag {
+            help: Some(
+                "The directory in `dir` that `BACKUP` pins its files in: a directory \
+                name, not a path, as Redis' `backupdirname`",
+            ),
+            default: None,
+            parser: || parse_backupdirname,
+            apply: |config, name| config.backupdirname = name,
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.backupdirname.clone(),
+            set: Set::Refused(IMMUTABLE),
+        }),
+    },
+    ConfigOption {
+        names: &["backup-sealed-ttl"],
+        flag: Some(&Flag {
+            help: Some(
+                "Seconds a sealed backup is kept before it is cleaned up, or 0 to keep \
+                it until `BACKUP CLEANUP`, as Redis' `backup-sealed-ttl`",
+            ),
+            default: None,
+            parser: || value_parser!(u64).range(0..=i64::MAX.unsigned_abs()),
+            apply: |config, secs| config.backup.set_sealed_ttl(secs),
+        }),
+        runtime: Some(Runtime {
+            get: |config| config.backup.sealed_ttl().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i64::MAX,
+                apply: |config, secs| {
+                    config
+                        .backup
+                        .set_sealed_ttl(u64::try_from(secs).unwrap_or_default());
+                },
+            },
+        }),
+    },
+    ConfigOption {
         names: &["databases"],
         flag: Some(&Flag {
             help: Some("Number of databases, as Redis' `databases`: from 1 to 2147483647"),
@@ -628,6 +668,18 @@ fn parse_dbfilename(s: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
+/// Take a `backupdirname` only as a directory name, as Redis'
+/// `isValidBackupdirname`: `BACKUP` removes every file in it.
+fn parse_backupdirname(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Err("backupdirname can't be empty".into());
+    }
+    if s.contains(['/', '\\']) {
+        return Err("backupdirname can't be a path, just a dirname".into());
+    }
+    Ok(s.to_owned())
+}
+
 /// Parse a database count, from 1 up to `i32::MAX` as Redis accepts.
 fn parse_databases(s: &str) -> Result<usize, String> {
     s.parse::<i32>()
@@ -857,6 +909,8 @@ mod tests {
             ("appendfsync", "always", "always"),
             ("auto-aof-rewrite-percentage", "55", "55"),
             ("auto-aof-rewrite-min-size", "1mb", "1048576"),
+            ("backupdirname", "bd", "bd"),
+            ("backup-sealed-ttl", "60", "60"),
             ("databases", "5", "5"),
             ("proto-max-bulk-len", "2mb", "2097152"),
             ("client-query-buffer-limit", "3M", "3000000"),

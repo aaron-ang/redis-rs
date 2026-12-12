@@ -6,7 +6,7 @@ use ahash::RandomState;
 
 use crate::data::Databases;
 use crate::network::{
-    AofWriter, Clients, HotKeys, InputLimits, Latency, Persistence, PubSub, ReplicationHub,
+    AofWriter, Backup, Clients, HotKeys, InputLimits, Latency, Persistence, PubSub, ReplicationHub,
     Rewrites, Role, Shutdown, SlowLog,
 };
 
@@ -14,6 +14,8 @@ pub(crate) const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
 const DEFAULT_APPENDFILENAME: &str = "appendonly.aof";
 const DEFAULT_APPENDFSYNC: &str = "everysec";
+/// Redis' default `backupdirname`.
+const DEFAULT_BACKUPDIRNAME: &str = "backupdir";
 /// Redis' default `auto-aof-rewrite-percentage`.
 pub const DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE: u32 = 100;
 /// Redis' default `auto-aof-rewrite-min-size`: 64 MiB.
@@ -131,6 +133,11 @@ pub struct Config {
     pub appenddirname: String,
     pub appendfilename: String,
     pub appendfsync: String,
+    /// The directory in `dir` that `BACKUP` pins its files in, as Redis'
+    /// `backupdirname`.
+    pub backupdirname: String,
+    /// The `BACKUP` in progress or last made.
+    pub backup: Rc<Backup>,
     /// The leader to follow from startup, as `<host> <port>`.
     pub replicaof: Option<String>,
     /// Whether the server is a leader or a replica now, which `REPLICAOF`
@@ -202,6 +209,8 @@ impl Config {
             appendfsync: aof
                 .appendfsync
                 .unwrap_or_else(|| DEFAULT_APPENDFSYNC.to_string()),
+            backupdirname: DEFAULT_BACKUPDIRNAME.to_string(),
+            backup: Rc::default(),
             dbs,
             replicaof,
             role: Rc::default(),
