@@ -3,6 +3,7 @@
 //! read too.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::network::{AppendFsync, ClientClass, InputLimits, OutputLimit};
@@ -27,6 +28,10 @@ pub struct Live {
     /// `client-output-buffer-limit`, for each class in
     /// [`ClientClass::ALL`]'s order.
     output_limits: [OutputLimitCell; 3],
+    /// `save`: when the cron starts a `BGSAVE`, and whether `SHUTDOWN` and
+    /// `FLUSHALL` save. With no rules, the cron never saves, and neither
+    /// `SHUTDOWN` nor `FLUSHALL` saves unless told to.
+    save_rules: Mutex<Vec<SaveRule>>,
 }
 
 /// One class's output limits, each read on its own: a check that runs
@@ -47,6 +52,109 @@ impl OutputLimitCell {
     }
 }
 
+/// A `save` rule, as Redis' `saveparam`: save once `changes` writes are
+/// unsaved and the last save is more than `seconds` old.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveRule {
+    pub seconds: i64,
+    /// An `int`, as in Redis, which keeps the low 32 bits of a larger
+    /// value given.
+    pub changes: i32,
+}
+
+/// Redis' default `save`: `3600 1 300 100 60 10000`.
+const DEFAULT_SAVE_RULES: [SaveRule; 3] = [
+    SaveRule {
+        seconds: 3600,
+        changes: 1,
+    },
+    SaveRule {
+        seconds: 300,
+        changes: 100,
+    },
+    SaveRule {
+        seconds: 60,
+        changes: 10000,
+    },
+];
+
+/// The rules `words` give, as Redis' `setConfigSaveOption` reads them: a
+/// single empty word for none, or pairs of seconds, at least 1, and
+/// changes, at least 0, each a whole `strtoll` number. `None` if they are
+/// not, which Redis reports as "Invalid save parameters".
+#[must_use]
+pub fn parse_save_rules(words: &[&[u8]]) -> Option<Vec<SaveRule>> {
+    if let [word] = words {
+        if word.is_empty() {
+            return Some(Vec::new());
+        }
+    }
+    let (pairs, odd) = words.as_chunks::<2>();
+    if !odd.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|[seconds, changes]| {
+            let seconds = strtoll_whole(seconds).filter(|&n| n >= 1)?;
+            let changes = strtoll_whole(changes).filter(|&n| n >= 0)?;
+            // Truncated to an `int`, as Redis stores it.
+            #[allow(clippy::cast_possible_truncation)]
+            let changes = changes as i32;
+            Some(SaveRule { seconds, changes })
+        })
+        .collect()
+}
+
+/// `rules` as `CONFIG GET save` shows them, as Redis'
+/// `getConfigSaveOption`: each rule's seconds and changes, all separated
+/// by spaces.
+#[must_use]
+pub fn save_rules_text(rules: &[SaveRule]) -> String {
+    rules
+        .iter()
+        .map(|rule| format!("{} {}", rule.seconds, rule.changes))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `word` as C's `strtoll` reads it in base 10, if it reads all of it up
+/// to any NUL, as Redis checks with `eptr[0] == '\0'`: leading white
+/// space and a sign are allowed, and a value out of range saturates. An
+/// empty word reads as 0, as `strtoll` leaves the end pointer at its NUL.
+fn strtoll_whole(word: &[u8]) -> Option<i64> {
+    let word = word.split(|&b| b == 0).next().unwrap_or_default();
+    if word.is_empty() {
+        return Some(0);
+    }
+    let start = word
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    match &word[start..] {
+        [b'-', digits @ ..] => parse_digits(digits, true),
+        [b'+', digits @ ..] | digits => parse_digits(digits, false),
+    }
+}
+
+/// `digits`, all of them ASCII digits and at least one, negated if
+/// `negative`, saturating as `strtoll` does.
+fn parse_digits(digits: &[u8], negative: bool) -> Option<i64> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for &d in digits {
+        let d = i64::from(d - b'0');
+        n = if negative {
+            n.checked_mul(10).and_then(|n| n.checked_sub(d))
+        } else {
+            n.checked_mul(10).and_then(|n| n.checked_add(d))
+        }
+        .unwrap_or(if negative { i64::MIN } else { i64::MAX });
+    }
+    Some(n)
+}
+
 /// Redis' default `auto-aof-rewrite-percentage`.
 const DEFAULT_AUTO_AOF_REWRITE_PERCENTAGE: u32 = 100;
 /// Redis' default `auto-aof-rewrite-min-size`: 64 MiB.
@@ -64,6 +172,7 @@ impl Default for Live {
             auto_aof_rewrite_min_size: AtomicU64::new(DEFAULT_AUTO_AOF_REWRITE_MIN_SIZE),
             output_limits: ClientClass::ALL
                 .map(|class| OutputLimitCell::new(class.default_limit())),
+            save_rules: Mutex::new(DEFAULT_SAVE_RULES.to_vec()),
         }
     }
 }
@@ -155,5 +264,89 @@ impl Live {
         cell.soft.store(limit.soft, Ordering::Relaxed);
         cell.soft_seconds
             .store(limit.soft_time.as_secs(), Ordering::Relaxed);
+    }
+    /// `save`.
+    #[must_use]
+    pub fn save_rules(&self) -> Vec<SaveRule> {
+        self.save_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Set `save`, which the cron's next check reads.
+    pub fn set_save_rules(&self, rules: Vec<SaveRule>) {
+        *self
+            .save_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
+    }
+
+    /// Whether any `save` rule is set: Redis' `saveparamslen > 0`.
+    #[must_use]
+    pub fn saves(&self) -> bool {
+        !self
+            .save_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(words: &[&str]) -> Option<String> {
+        let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
+        parse_save_rules(&words).map(|rules| save_rules_text(&rules))
+    }
+
+    #[test]
+    fn the_default_save_rules_are_redis_defaults() {
+        assert_eq!(
+            save_rules_text(&Live::default().save_rules()),
+            "3600 1 300 100 60 10000"
+        );
+    }
+
+    /// As Redis' `setConfigSaveOption` reads them, with `strtoll`.
+    #[test]
+    fn save_rules_read_as_redis_reads_them() {
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&[""], Some("")),
+            (&[], Some("")),
+            (&["10", "1"], Some("10 1")),
+            (&["1", "2", "3", "4"], Some("1 2 3 4")),
+            (&["+5", "+6"], Some("5 6")),
+            (&["\t5", " 6"], Some("5 6")),
+            (&["1", "-0"], Some("1 0")),
+            // An empty word reads as 0, which only changes may be.
+            (&["10", ""], Some("10 0")),
+            (&["", "1"], None),
+            // Up to a NUL, as C reads it.
+            (&["5", "1\0x"], Some("5 1")),
+            // Changes are an `int`; seconds saturate.
+            (&["1", "4294967295"], Some("1 -1")),
+            (&["1", "4294967296"], Some("1 0")),
+            (
+                &["99999999999999999999", "1"],
+                Some("9223372036854775807 1"),
+            ),
+            (&["10"], None),
+            (&["1", "2", "3"], None),
+            (&["0", "1"], None),
+            (&["-1", "1"], None),
+            (&["1", "-1"], None),
+            (&["5", "1x"], None),
+            (&["5", "1 "], None),
+            (&["1", "1.5"], None),
+            (&["1", "0x10"], None),
+            (&["1", "-"], None),
+            (&["1", " "], None),
+        ];
+        for &(words, expected) in cases {
+            assert_eq!(parsed(words).as_deref(), expected, "{words:?}");
+        }
     }
 }

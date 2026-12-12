@@ -11,7 +11,7 @@ use crate::network::{
     Maxmemory, OutputLimit, Persistence, PubSub, ReplicationHub, Rewrites, Role, Shutdown, SlowLog,
 };
 
-pub use live::Live;
+pub use live::{parse_save_rules, save_rules_text, Live, SaveRule};
 
 pub(crate) const DEFAULT_DBFILE: &str = "dump.rdb";
 const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";

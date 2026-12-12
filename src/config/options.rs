@@ -10,9 +10,12 @@ use std::{ffi::OsString, rc::Rc, str::FromStr, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use clap::builder::{PathBufValueParser, StringValueParser, TypedValueParser};
+use clap::error::ErrorKind;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 
-use crate::config::{AofOptions, Config, ProtectedAction};
+use crate::config::{
+    parse_save_rules, save_rules_text, AofOptions, Config, ProtectedAction, SaveRule,
+};
 use crate::data::{idmp, Databases, Policy};
 use crate::network::{
     memtoull, parse_output_limits, AppendFsync, ClientClass, InputLimits, ReplicationHub,
@@ -76,6 +79,9 @@ pub(crate) enum Set {
     /// `client-output-buffer-limit`'s groups of a class and its limits,
     /// as [`parse_output_limits`] reads them.
     OutputLimits,
+    /// `save`'s rules, as Redis' `setConfigSaveOption` reads them from
+    /// the value split at each space.
+    SaveRules(fn(&Config, Vec<SaveRule>)),
     /// Refused, for Redis' reason, or because it is not settable here yet.
     Refused(&'static str),
 }
@@ -122,6 +128,76 @@ where
             (self.apply)(config, value.clone());
         }
     }
+}
+
+/// `--save`, which takes any number of values, as Redis' `save` does, and
+/// may be given more than once.
+struct SaveFlag;
+
+impl CliFlag for SaveFlag {
+    fn arg(&self, name: &'static str) -> Arg {
+        Arg::new(name)
+            .long(name)
+            .value_names(["SECONDS", "CHANGES"])
+            .help(
+                "Start a `BGSAVE` once CHANGES writes are unsaved and the last save is \
+                more than SECONDS old, for each pair, as Redis' `save`; with no pairs, \
+                or \"\", never",
+            )
+            .num_args(0..)
+            .allow_negative_numbers(true)
+            .action(ArgAction::Append)
+            .value_parser(StringValueParser::new())
+    }
+
+    /// As Redis reads `save` directives from its command line: one value
+    /// is split into words (see [`split_args`]), the first directive
+    /// replaces the default rules and each later one adds to them, but
+    /// for `""`, or no value at all, which removes every rule.
+    fn apply(&self, name: &str, matches: &ArgMatches, config: &mut Config) {
+        let Some(directives) = matches.get_occurrences::<String>(name) else {
+            return;
+        };
+        let mut rules = config.live.save_rules();
+        for (i, directive) in directives.enumerate() {
+            let values: Vec<&String> = directive.collect();
+            let words: Vec<&[u8]> = match values.as_slice() {
+                [] => vec![b""],
+                [value] if !value.is_empty() => split_args(value.as_bytes()),
+                values => values.iter().map(|value| value.as_bytes()).collect(),
+            };
+            let Some(new) = parse_save_rules(&words) else {
+                command()
+                    .error(ErrorKind::ValueValidation, "Invalid save parameters")
+                    .exit();
+            };
+            // Only `""` removes the rules the earlier directives added.
+            if i == 0 || words == [b""] {
+                rules.clear();
+            }
+            rules.extend(new);
+        }
+        config.live.set_save_rules(rules);
+    }
+}
+
+/// The words in `value`, as Redis' `sdssplitargs` splits a multi-value
+/// option given as one: each ends at a space, tab, CR or LF, and white
+/// space before one, a vertical tab or form feed too, is skipped. Unlike
+/// `sdssplitargs`, quotes and escapes are kept as they are, which no
+/// number needs.
+fn split_args(value: &[u8]) -> Vec<&[u8]> {
+    value
+        .split(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        .map(|word| {
+            let start = word
+                .iter()
+                .position(|b| !matches!(b, 0x0b | 0x0c))
+                .unwrap_or(word.len());
+            &word[start..]
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 /// As Redis refuses settings fixed at startup.
@@ -251,6 +327,14 @@ static OPTIONS: &[ConfigOption] = &[
         runtime: Some(Runtime {
             get: |config| config.dbfilename.clone(),
             set: Set::Refused(PROTECTED),
+        }),
+    },
+    ConfigOption {
+        names: &["save"],
+        flag: Some(&SaveFlag),
+        runtime: Some(Runtime {
+            get: |config| save_rules_text(&config.live.save_rules()),
+            set: Set::SaveRules(|config, rules| config.live.set_save_rules(rules)),
         }),
     },
     ConfigOption {
@@ -1285,6 +1369,7 @@ mod tests {
             ("replicaof", "127.0.0.1 7001", ""),
             ("dir", "/var/data", "/var/data"),
             ("dbfilename", "x.rdb", "x.rdb"),
+            ("save", "100 5", "100 5"),
             ("appendonly", "YES", "yes"),
             ("appenddirname", "ad", "ad"),
             ("appendfilename", "af.aof", "af.aof"),

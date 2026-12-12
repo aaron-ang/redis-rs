@@ -9,6 +9,8 @@ Options:
 
       --dbfilename <DBFILENAME>
           The RDB file's name in `dir`: a file name, not a path, as Redis' `dbfilename`
+      --save [<SECONDS> <CHANGES>...]
+          Start a `BGSAVE` once CHANGES writes are unsaved and the last save is more than SECONDS old, for each pair, as Redis' `save`; with no pairs, or "", never
       --appendonly <APPENDONLY>
 
       --appenddirname <APPENDDIRNAME>

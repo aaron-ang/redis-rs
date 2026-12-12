@@ -933,7 +933,7 @@ impl StoreCommands for Follower {
     }
 
     fn flushed_all(&self) {
-        self.persistence.kill_bgsave();
+        self.persistence.flushed_all(&self.config);
     }
 
     /// The database the leader's stream is in.

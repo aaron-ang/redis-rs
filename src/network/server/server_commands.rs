@@ -201,9 +201,7 @@ impl Server {
             }
             ServerCommand::FlushAll => {
                 let reply = self.handle_flushall(args)?;
-                // As in Redis, a save under way would not hold the
-                // dataset now.
-                self.config.persistence.kill_bgsave();
+                self.config.persistence.flushed_all(&self.config);
                 reply.into()
             }
             ServerCommand::FlushDb => self.handle_flushdb(args)?.into(),

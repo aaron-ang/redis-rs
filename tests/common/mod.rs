@@ -248,6 +248,10 @@ fn start_thread(
                 dbs,
                 leader_port.map(|p| format!("127.0.0.1 {p}")),
             );
+            // No `save` rules, as `--save ""`, so a `SHUTDOWN` or
+            // `FLUSHALL` writes no RDB file in the working directory
+            // unless a test sets one.
+            config.live.set_save_rules(Vec::new());
             setup(&mut config);
             start_following(&config).unwrap();
             let run = async {

@@ -333,7 +333,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     );
     // As Redis' serverCron at its default `hz`: the databases' key clock
     // ticks, eviction catches up with a lowered `maxmemory`, and a
-    // scheduled `BGSAVE` starts once it can.
+    // `BGSAVE` a `save` rule asks for, or one scheduled, starts once it
+    // can.
     let cron = config.clone();
     let _cron = AbortOnDrop(
         tokio::task::spawn_local(async move {
@@ -342,7 +343,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 ticks.tick().await;
                 cron.dbs.db(0).update_lru_clock();
                 maxmemory::cron(&cron);
-                Rc::clone(&cron.persistence).start_scheduled(&cron);
+                let persistence = Rc::clone(&cron.persistence);
+                persistence.start_automatic(&cron);
+                persistence.start_scheduled(&cron);
             }
         })
         .abort_handle(),
@@ -1506,8 +1509,9 @@ pub(crate) trait StoreCommands {
     fn select(&self, db: usize);
 
     /// After a `FLUSHALL` applied from the leader's stream, as Redis'
-    /// `flushAllDataAndResetRDB`, stop a save under way. Nothing to do
-    /// by default, as while the AOF loads.
+    /// `flushAllDataAndResetRDB`, stop a save under way and save if a
+    /// `save` rule is set. Nothing to do by default, as while the AOF
+    /// loads.
     fn flushed_all(&self) {}
 
     /// The database commands run in.

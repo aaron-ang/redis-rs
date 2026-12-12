@@ -6,7 +6,7 @@ use bytes::Bytes;
 use resp::Value;
 
 use crate::config::options::{lookup, settings, Set, Setting};
-use crate::config::Config;
+use crate::config::{parse_save_rules, Config, SaveRule};
 use crate::data::string2ll;
 use crate::network::{parse_output_limits, ClientClass, OutputLimit};
 use crate::pattern::string_match;
@@ -21,6 +21,7 @@ enum Checked {
     Unsigned(u64, fn(&Config, u64)),
     Enum(usize, fn(&Config, usize)),
     OutputLimits(Vec<(ClientClass, OutputLimit)>),
+    SaveRules(Vec<SaveRule>, fn(&Config, Vec<SaveRule>)),
 }
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
@@ -163,17 +164,14 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
                 };
                 Checked::Enum(i, apply)
             }
-            Set::OutputLimits => {
-                // Split at each space, as Redis splits a value with several
-                // arguments, so two spaces in a row make an empty one.
-                let args: Vec<&[u8]> = if value.is_empty() {
-                    Vec::new()
-                } else {
-                    value.split(|&b| b == b' ').collect()
-                };
-                Checked::OutputLimits(
-                    parse_output_limits(&args).map_err(|reason| fail(reason.to_owned()))?,
-                )
+            Set::OutputLimits => Checked::OutputLimits(
+                parse_output_limits(&split_at_spaces(value))
+                    .map_err(|reason| fail(reason.to_owned()))?,
+            ),
+            Set::SaveRules(apply) => {
+                let rules = parse_save_rules(&split_at_spaces(value))
+                    .ok_or_else(|| fail("Invalid save parameters".to_owned()))?;
+                Checked::SaveRules(rules, apply)
             }
             Set::Refused(_) => unreachable!("refused above"),
         });
@@ -185,9 +183,21 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
             Checked::Enum(i, apply) => apply(config, i),
             Checked::Unsigned(bytes, apply) => apply(config, bytes),
             Checked::OutputLimits(limits) => config.set_output_limits(&limits),
+            Checked::SaveRules(rules, apply) => apply(config, rules),
         }
     }
     Ok(Value::String("OK".to_owned()))
+}
+
+/// The arguments in a value of a setting that takes several, split at
+/// each space as Redis' `sdssplitlen` splits it: an empty value is none,
+/// and two spaces in a row make an empty one.
+fn split_at_spaces(value: &[u8]) -> Vec<&[u8]> {
+    if value.is_empty() {
+        Vec::new()
+    } else {
+        value.split(|&b| b == b' ').collect()
+    }
 }
 
 /// `n`, if it is in `min..=max`, or Redis' reason it is not.
@@ -320,6 +330,7 @@ mod tests {
                     "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60"
                         .to_owned(),
                 ],
+                Set::SaveRules(_) => vec![String::new(), "3600 1 300 100 60 10000".to_owned()],
                 Set::Refused(reason) => {
                     let before = shown(&config, name);
                     // A value it does not have, so a wrongly applied one shows.
