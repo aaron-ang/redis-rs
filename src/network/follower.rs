@@ -237,6 +237,9 @@ impl Follower {
         heard.store(clock(), Ordering::Relaxed);
         leader.split().0.track_reads(Arc::clone(&heard));
         let resynced = tokio::select! {
+            // What arrived is read before the deadline is checked, as in
+            // the stream below.
+            biased;
             synced = self.connect_to_leader(&mut leader) => synced?,
             limit = silence(&heard, limit) => {
                 bail!("Timed out syncing with the leader: nothing received for {limit:?}");
