@@ -286,7 +286,9 @@ impl Drop for AbortOnDrop {
 /// [`tokio::task::LocalSet`], on the runtime from [`command_runtime`](super::command_runtime).
 ///
 /// # Errors
-/// Returns an error if the I/O threads cannot start or accepting fails.
+/// Returns an error if the I/O threads cannot start or accepting fails, or
+/// the reason the server panicked (see
+/// [`Shutdown::panic`](super::persistence::Shutdown::panic)).
 // A list of independent background tasks, then the accept loop.
 #[allow(clippy::too_many_lines)]
 pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize) -> Result<()> {
@@ -389,8 +391,13 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     loop {
         let (stream, addr) = tokio::select! {
             accepted = listener.accept() => accepted?,
-            // A `SHUTDOWN` succeeded: the server is done.
-            () = shutdown.exited() => return Ok(()),
+            // A `SHUTDOWN` succeeded, or the server panicked: it is done.
+            () = shutdown.exited() => {
+                return match shutdown.panicked() {
+                    Some(reason) => Err(anyhow::anyhow!(reason)),
+                    None => Ok(()),
+                };
+            }
         };
         println!("Accepted new connection from {addr}");
         let peer = Peer {

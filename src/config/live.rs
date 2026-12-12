@@ -2,7 +2,7 @@
 //! clone of the [`Config`](super::Config) shares, and the I/O threads
 //! read too.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -35,6 +35,10 @@ pub struct Live {
     save_rules: Mutex<Vec<SaveRule>>,
     /// `notify-keyspace-events`, as [`Classes::bits`] gives it.
     notify_keyspace_events: AtomicU32,
+    /// `replica-ignore-disk-write-errors`: whether a replica applies its
+    /// leader's writes while it cannot write them to disk, rather than
+    /// exit, as Redis' `serverPanic`.
+    replica_ignore_disk_write_errors: AtomicBool,
 }
 
 /// One class's output limits, each read on its own: a check that runs
@@ -177,6 +181,7 @@ impl Default for Live {
                 .map(|class| OutputLimitCell::new(class.default_limit())),
             save_rules: Mutex::new(DEFAULT_SAVE_RULES.to_vec()),
             notify_keyspace_events: AtomicU32::new(Classes::NONE.bits()),
+            replica_ignore_disk_write_errors: AtomicBool::new(false),
         }
     }
 }
@@ -280,6 +285,20 @@ impl Live {
     pub fn set_notify_keyspace_events(&self, classes: Classes) {
         self.notify_keyspace_events
             .store(classes.bits(), Ordering::Relaxed);
+    }
+
+    /// `replica-ignore-disk-write-errors`.
+    #[must_use]
+    pub fn replica_ignore_disk_write_errors(&self) -> bool {
+        self.replica_ignore_disk_write_errors
+            .load(Ordering::Relaxed)
+    }
+
+    /// Set `replica-ignore-disk-write-errors`, which the leader's next
+    /// write reads.
+    pub fn set_replica_ignore_disk_write_errors(&self, on: bool) {
+        self.replica_ignore_disk_write_errors
+            .store(on, Ordering::Relaxed);
     }
 
     /// `save`.

@@ -398,6 +398,9 @@ pub struct Shutdown {
     /// Whether the server is to exit.
     exiting: Cell<bool>,
     exit: Notify,
+    /// Why the server is to exit at once, as Redis' `serverPanic` ends
+    /// it, if it is.
+    panicked: Cell<Option<&'static str>>,
 }
 
 impl Default for Shutdown {
@@ -410,6 +413,7 @@ impl Default for Shutdown {
             aborted: Notify::default(),
             exiting: Cell::default(),
             exit: Notify::default(),
+            panicked: Cell::new(None),
         }
     }
 }
@@ -528,6 +532,21 @@ impl Shutdown {
         config.role.stop_following();
         self.exiting.set(true);
         self.exit.notify_waiters();
+    }
+
+    /// Exit at once, as Redis' `serverPanic` ends the server, for
+    /// `reason`: nothing is saved, and `serve` returns it as its error, so
+    /// the process exits with a failure.
+    pub fn panic(&self, config: &Config, reason: &'static str) {
+        eprintln!("Guru Meditation: {reason}");
+        self.panicked.set(Some(reason));
+        self.exit(config);
+    }
+
+    /// Why the server exits at once, if it does: see [`panic`](Self::panic).
+    #[must_use]
+    pub fn panicked(&self) -> Option<&'static str> {
+        self.panicked.get()
     }
 
     /// Complete once a `SHUTDOWN` has succeeded and the server is to exit.
