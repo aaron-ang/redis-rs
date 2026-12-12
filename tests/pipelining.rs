@@ -686,9 +686,11 @@ async fn test_blpop_of_a_client_that_sends_much_and_closes_takes_nothing() {
         .write_all(&encode(&["BLPOP", "k", "0"]))
         .await
         .unwrap();
-    // More than the server reads ahead of a blocked command, so a close
-    // behind it cannot be seen; the server drops the client instead, as
-    // Redis does past its query buffer limit.
+    // More than the server reads ahead of the requests it runs. It reads
+    // a blocked client on past that, up to its query buffer limit, as
+    // Redis does, so the close behind these bytes is still seen. With I/O
+    // threads one request is parsed ahead whole, so this covers only the
+    // direct path; `input_limits` covers both.
     let value = "x".repeat(17 * 1024 * 1024);
     let write = tokio::spawn(async move {
         let _ = writer.write_all(&encode(&["SET", "big", &value])).await;

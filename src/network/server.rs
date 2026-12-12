@@ -1862,6 +1862,9 @@ async fn unless_closed<T>(
             None => std::future::pending().await,
         }
     };
+    // Read on past the read-ahead limit while it waits, as Redis reads a
+    // blocked client up to its query buffer limit.
+    conn.set_waiting(true);
     let waited = tokio::select! {
         // A close seen first wins over a wake-up, so a client that closes
         // while blocked takes nothing. A pending `CLIENT UNBLOCK` wins over
@@ -1878,6 +1881,7 @@ async fn unless_closed<T>(
         reason = unblocked => Ok(Waited::Unblocked(reason)),
         done = &mut wait => Ok(Waited::Done(done)),
     };
+    conn.set_waiting(false);
     if let Some(client) = client {
         client.set_blocked(None);
     }
