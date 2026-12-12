@@ -1113,6 +1113,22 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["acllog-max-len"],
+        flag: None,
+        runtime: Some(Runtime {
+            get: |config| config.acl.log_max_len().to_string(),
+            set: Set::Integer {
+                min: 0,
+                max: i64::MAX,
+                apply: |config, len| {
+                    config
+                        .acl
+                        .set_log_max_len(usize::try_from(len).unwrap_or(usize::MAX));
+                },
+            },
+        }),
+    },
+    ConfigOption {
         names: &["latency-tracking"],
         flag: None,
         runtime: Some(Runtime {

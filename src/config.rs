@@ -1,10 +1,9 @@
 mod live;
 pub(crate) mod options;
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
-use ahash::RandomState;
-
+use crate::acl::Acl;
 use crate::data::Databases;
 use crate::network::{
     ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, HotKeys, Latency,
@@ -18,51 +17,6 @@ const DEFAULT_APPENDDIRNAME: &str = "appendonlydir";
 const DEFAULT_APPENDFILENAME: &str = "appendonly.aof";
 /// Redis' default `backupdirname`.
 const DEFAULT_BACKUPDIRNAME: &str = "backupdir";
-
-/// Flag names by index; index i uses bit (1 << i). Index 0 reserved (empty).
-const FLAG_NAMES: &[&str] = &["", "nopass"];
-
-#[derive(Clone, Copy, Default)]
-pub struct AclFlags(u8);
-
-impl AclFlags {
-    pub fn nopass() -> Self {
-        let i = FLAG_NAMES.iter().position(|&n| n == "nopass").unwrap();
-        AclFlags(1 << i)
-    }
-
-    #[must_use]
-    pub fn contains(self, name: &str) -> bool {
-        FLAG_NAMES
-            .iter()
-            .position(|&n| n == name)
-            .is_some_and(|i| self.0 & (1 << i) != 0)
-    }
-
-    pub fn set(&mut self, name: &str, on: bool) {
-        if let Some(i) = FLAG_NAMES.iter().position(|&n| n == name) {
-            let bit = 1 << i;
-            if on {
-                self.0 |= bit;
-            } else {
-                self.0 &= !bit;
-            }
-        }
-    }
-
-    pub fn names(self) -> impl Iterator<Item = &'static str> {
-        let bits = self.0;
-        (1..FLAG_NAMES.len())
-            .filter(move |&i| bits & (1 << i) != 0)
-            .map(|i| FLAG_NAMES[i])
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct AclUser {
-    pub flags: AclFlags,
-    pub passwords: Vec<String>,
-}
 
 /// Who may run a protected command, as Redis' `enable-debug-command` and
 /// `enable-module-command` say.
@@ -154,7 +108,8 @@ pub struct Config {
     pub pubsub: Rc<PubSub>,
     /// The connected clients, and the client pause.
     pub clients: Rc<Clients>,
-    pub acl_users: Rc<RefCell<HashMap<String, AclUser, RandomState>>>,
+    /// The ACL users, and the ACL log.
+    pub(crate) acl: Rc<Acl>,
     /// Whether the AOF is on, and its writer, which `CONFIG SET
     /// appendonly` and `BACKUP` change while the server runs.
     pub aof: Rc<AppendOnly>,
@@ -197,14 +152,6 @@ impl Config {
         dbs: Rc<Databases>,
         replicaof: Option<String>,
     ) -> Self {
-        let mut acl_users = HashMap::default();
-        acl_users.insert(
-            "default".to_string(),
-            AclUser {
-                flags: AclFlags::nopass(),
-                passwords: vec![],
-            },
-        );
         let appendonly = AppendOnly::default();
         appendonly.set_enabled(aof.appendonly.unwrap_or(false));
         let live = Live::default();
@@ -233,7 +180,7 @@ impl Config {
             replication: Rc::default(),
             pubsub: Rc::new(PubSub::new(Arc::clone(&live))),
             clients: Rc::default(),
-            acl_users: Rc::new(RefCell::new(acl_users)),
+            acl: Rc::default(),
             aof: Rc::new(appendonly),
             aof_rewrites: Rc::default(),
             live,

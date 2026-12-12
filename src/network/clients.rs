@@ -11,6 +11,7 @@ use std::{
 use tokio::{sync::Notify, time::Instant};
 
 use super::OutputLimit;
+use crate::acl::UserRef;
 use crate::data::{Databases, ExpiryMode};
 
 /// The Redis release whose replies this server gives, as `HELLO` reports.
@@ -163,7 +164,9 @@ pub struct Client {
     blocked: Cell<Option<Blocked>>,
     /// Set when a watched key changes, as Redis' `CLIENT_DIRTY_CAS`.
     pub dirty: Rc<Cell<bool>>,
-    subscriptions: Cell<usize>,
+    /// The channels it is subscribed to, which ACL rules are checked
+    /// against when they change.
+    channels: RefCell<Vec<Vec<u8>>>,
     /// The commands queued in `MULTI`, while in it.
     multi: Cell<usize>,
     multi_mem: Cell<usize>,
@@ -182,6 +185,9 @@ pub struct Client {
     /// The full name of the last command looked up, as `client|list`.
     last_command: Cell<Option<&'static str>>,
     tracking: RefCell<Tracking>,
+    /// The ACL user the client runs as, which a new client is given once
+    /// registered, and `AUTH` changes. A leader link has none.
+    user: RefCell<Option<UserRef>>,
     net_in: Cell<u64>,
     net_out: Cell<u64>,
     commands: Cell<u64>,
@@ -334,9 +340,42 @@ impl Client {
         self.argv_mem.set(0);
     }
 
-    pub fn set_subscriptions(&self, n: usize) {
-        self.subscriptions.set(n);
-        self.set_flag(flag::PUBSUB, n > 0);
+    /// The ACL user the client runs as, if any.
+    #[must_use]
+    pub(crate) fn user(&self) -> Option<UserRef> {
+        self.user.borrow().clone()
+    }
+
+    pub(crate) fn set_user(&self, user: Option<UserRef>) {
+        *self.user.borrow_mut() = user;
+    }
+
+    /// The name of the ACL user the client runs as, as `CLIENT LIST`
+    /// shows it.
+    #[must_use]
+    pub fn user_name(&self) -> String {
+        // The leader's link runs as no user, as Redis' master client,
+        // whose user is `NULL`.
+        if self.has(flag::MASTER) {
+            return "(superuser)".to_owned();
+        }
+        self.user
+            .borrow()
+            .as_ref()
+            .map_or_else(|| "default".to_owned(), |user| user.borrow().name.clone())
+    }
+
+    /// Subscribed to `channels`, or to none.
+    pub fn set_channels(&self, channels: &[Vec<u8>]) {
+        if *self.channels.borrow() != channels {
+            *self.channels.borrow_mut() = channels.to_vec();
+        }
+        self.set_flag(flag::PUBSUB, !channels.is_empty());
+    }
+
+    /// The channels it is subscribed to.
+    pub fn channels(&self) -> Vec<Vec<u8>> {
+        self.channels.borrow().clone()
     }
 
     /// In `MULTI` with `queued` commands of `bytes` bytes, or not.
@@ -604,13 +643,7 @@ impl Client {
         let events = if omem > 0 { "rw" } else { "r" };
         let redir = if tracking.on { tracking.redirect } else { -1 };
         let idle = self.last_interaction.get().elapsed().as_secs();
-        // The leader's link runs as no user, as Redis' master client,
-        // whose user is `NULL`.
-        let user = if flags & flag::MASTER != 0 {
-            "(superuser)"
-        } else {
-            "default"
-        };
+        let user = self.user_name();
         let peer = self.peer.borrow();
         let mut line = String::with_capacity(400);
         let _ = write!(
@@ -630,7 +663,7 @@ impl Client {
             self.name.borrow().as_deref().unwrap_or(""),
             self.age_secs(),
             self.db.get(),
-            self.subscriptions.get(),
+            self.channels.borrow().len(),
             self.watched.get(),
             self.last_command.get().unwrap_or("NULL"),
             self.lib_name.borrow().as_deref().unwrap_or(""),
@@ -872,7 +905,7 @@ impl Clients {
             db: Cell::new(0),
             blocked: Cell::new(None),
             dirty: Rc::default(),
-            subscriptions: Cell::new(0),
+            channels: RefCell::default(),
             multi: Cell::new(0),
             multi_mem: Cell::new(0),
             watched: Cell::new(0),
@@ -882,6 +915,7 @@ impl Clients {
             output_soft_since: Cell::new(None),
             last_command: Cell::new(None),
             tracking: RefCell::default(),
+            user: RefCell::new(None),
             net_in: Cell::new(0),
             net_out: Cell::new(0),
             commands: Cell::new(0),
@@ -1302,7 +1336,7 @@ mod tests {
         client.set_flag(flag::NO_TOUCH, true);
         client.set_flag(flag::NO_EVICT, true);
         client.set_multi(Some((2, 10)));
-        client.set_subscriptions(1);
+        client.set_channels(&[b"news".to_vec()]);
         client.set_blocked(Some(Blocked::Paused));
         assert!(client.info_line().contains(" flags=Pxbe"));
         assert!(client.info_line().contains(" multi=2 "));

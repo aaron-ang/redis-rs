@@ -6,7 +6,6 @@ use std::{rc::Rc, time::SystemTime};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use resp::Value;
-use sha2::{Digest, Sha256};
 use tokio::time::{Duration, Instant};
 
 use super::{
@@ -15,7 +14,7 @@ use super::{
 };
 use crate::commands::ConnectionCommand;
 use crate::data::string2ll;
-use crate::network::args::{arg_str, check_arity, is_option, Args};
+use crate::network::args::{check_arity, is_option, Args};
 use crate::network::clients::{
     self, flag, valid_attr, Blocked, Client, ClientType, Tracking, Unblock, REDIS_VERSION,
 };
@@ -267,7 +266,7 @@ impl Server {
                 filter.laddr = Some(value);
             } else if is_option(option, b"user") {
                 let known = std::str::from_utf8(value)
-                    .is_ok_and(|user| self.config.acl_users.borrow().contains_key(user));
+                    .is_ok_and(|user| self.config.acl.user(user).is_some());
                 if !known {
                     bail!("ERR No such user '{}'", error_text(value))
                 }
@@ -378,7 +377,7 @@ impl Server {
     // HELLO [protover [AUTH username password] [SETNAME clientname]]
     /// As Redis' `helloCommand`, for RESP2 only: until RESP3 is spoken
     /// here, version 3 is refused as Redis refuses a version it lacks.
-    fn handle_hello(&mut self, args: &[Bytes]) -> Result<Value> {
+    fn handle_hello(&mut self, typed: &[u8], args: &[Bytes]) -> Result<Value> {
         let mut options = args;
         if let Some((version, rest)) = args.split_first() {
             let version = parse_ll(version)
@@ -405,8 +404,9 @@ impl Server {
             }
         }
         if let Some((username, password)) = auth {
-            self.authenticate(&String::from_utf8_lossy(username), password)?;
+            self.authenticate(typed, username, password)?;
         }
+        // As Redis' `helloCommand`, which checks the flag, not `authRequired`.
         if !self.authenticated {
             bail!(
                 "NOAUTH HELLO must be called with the client already authenticated, otherwise \
@@ -456,7 +456,8 @@ impl Server {
         self.stop_monitoring();
         self.conn.set_queued(0);
         self.clear_watches();
-        self.authenticated = self.default_authenticated();
+        self.authenticated = !self.config.acl.auth_required();
+        client.set_user(Some(self.config.acl.default_user()));
         client.set_name("");
         self.reply_mode.off = false;
         self.reply_mode.skip_next = false;
@@ -469,18 +470,8 @@ impl Server {
         }
     }
 
-    /// Whether a new client starts authenticated, as Redis'
-    /// `clientSetDefaultAuth`: if the default user needs no password.
-    fn default_authenticated(&self) -> bool {
-        self.config
-            .acl_users
-            .borrow()
-            .get("default")
-            .is_some_and(|user| user.flags.contains("nopass"))
-    }
-
     /// Close the connection once the replies so far are sent.
-    fn close_after_reply(&self) {
+    pub(super) fn close_after_reply(&self) {
         self.client.set_flag(flag::CLOSE_AFTER_REPLY, true);
     }
 
@@ -510,7 +501,10 @@ impl Server {
         }
         let refused = check_arity(command, args).is_err()
             || self.check_protected(command, args).is_err()
-            || (!self.authenticated && !command.spec().has_flag("no_auth"))
+            || (!self.authenticated
+                && self.config.acl.auth_required()
+                && !command.spec().has_flag("no_auth"))
+            || self.acl_denies(command, request)
             || (matches!(self.mode, ClientMode::Subscribed { .. })
                 && !allowed_when_subscribed(command));
         if refused {
@@ -523,10 +517,10 @@ impl Server {
     }
 
     /// The channels the client is subscribed to.
-    pub(super) fn subscriptions(&self) -> usize {
+    pub(super) fn subscriptions(&self) -> &[Vec<u8>] {
         match &self.mode {
-            ClientMode::Subscribed { subscriber } => subscriber.channels().len(),
-            _ => 0,
+            ClientMode::Subscribed { subscriber } => subscriber.channels(),
+            _ => &[],
         }
     }
 
@@ -535,7 +529,7 @@ impl Server {
     pub(super) fn after_command(&mut self, command: Option<Command>) {
         let client = &self.client;
         client.end_command(std::mem::take(&mut self.ran));
-        client.set_subscriptions(self.subscriptions());
+        client.set_channels(self.subscriptions());
         let multi = match &self.mode {
             ClientMode::Transaction {
                 queued_commands,
@@ -626,10 +620,10 @@ impl Server {
     ) -> Result<Response> {
         let args = call.args;
         Ok(match command {
-            ConnectionCommand::Auth => self.handle_auth(args)?.into(),
+            ConnectionCommand::Auth => self.handle_auth(call.request.name(), args)?.into(),
             ConnectionCommand::Client => self.handle_client(args)?,
             ConnectionCommand::Echo => handle_echo(args)?.into(),
-            ConnectionCommand::Hello => self.handle_hello(args)?.into(),
+            ConnectionCommand::Hello => self.handle_hello(call.request.name(), args)?.into(),
             ConnectionCommand::Ping => self.handle_ping(args)?.into(),
             ConnectionCommand::Quit => {
                 // As Redis' `quitCommand`: the reply goes, then the
@@ -646,47 +640,20 @@ impl Server {
     }
 
     // AUTH [username] password
-    fn handle_auth(&mut self, args: &[Bytes]) -> Result<Value> {
+    fn handle_auth(&mut self, name: &[u8], args: &[Bytes]) -> Result<Value> {
         let (username, password) = match args {
-            [password] => ("default", password),
-            [username, password] => (arg_str(username)?, password),
+            [password] => (&b"default"[..], password),
+            [username, password] => (&username[..], password),
             _ => bail!(RedisError::SyntaxError),
         };
-        if args.len() == 1
-            && self
-                .config
-                .acl_users
-                .borrow()
-                .get(username)
-                .is_some_and(|user| user.flags.contains("nopass"))
-        {
+        if args.len() == 1 && self.config.acl.default_user().borrow().nopass() {
             bail!(
                 "ERR AUTH <password> called without any password configured for the \
                  default user. Are you sure your configuration is correct?"
             )
         }
-        self.authenticate(username, password)?;
+        self.authenticate(name, username, password)?;
         Ok(Value::String("OK".into()))
-    }
-
-    /// Authenticate as `username`, as Redis' `ACLAuthenticateUser`.
-    ///
-    /// # Errors
-    /// `WRONGPASS` if the user does not exist or the password is wrong.
-    pub(super) fn authenticate(&mut self, username: &str, password: &[u8]) -> Result<()> {
-        let users = self.config.acl_users.borrow();
-        let password_ok = users.get(username).is_some_and(|user| {
-            user.flags.contains("nopass") || {
-                // Compared as bytes: Redis passwords need not be UTF-8.
-                let hash = format!("{:x}", Sha256::digest(password));
-                user.passwords.iter().any(|p| p == &hash)
-            }
-        });
-        if !password_ok {
-            bail!("WRONGPASS invalid username-password pair or user is disabled.")
-        }
-        self.authenticated = true;
-        Ok(())
     }
 
     // PING [message]
@@ -778,7 +745,7 @@ impl KillFilter<'_> {
             && self.id.is_none_or(|id| id == client.id)
             && self
                 .user
-                .is_none_or(|user| user == b"default" && !client.has(flag::MASTER))
+                .is_none_or(|user| user == client.user_name().as_bytes())
             && self.max_age.is_none_or(|age| client.age_secs() >= age)
     }
 }

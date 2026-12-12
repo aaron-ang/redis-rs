@@ -130,8 +130,18 @@ impl Arg {
 /// in the table, so their arity is checked before their handler refuses
 /// them, but `COMMAND` does not show them.
 const IMPLEMENTED_SUBCOMMANDS: &[&str] = &[
+    "acl|cat",
+    "acl|deluser",
+    "acl|dryrun",
+    "acl|genpass",
     "acl|getuser",
+    "acl|help",
+    "acl|list",
+    "acl|load",
+    "acl|log",
+    "acl|save",
     "acl|setuser",
+    "acl|users",
     "acl|whoami",
     "client|caching",
     "client|getname",
@@ -227,6 +237,13 @@ impl CommandSpec {
     pub fn has_flag(&self, flag: &str) -> bool {
         self.flags.contains(&flag)
     }
+}
+
+/// Every command and subcommand Redis has, but for those of modules, with
+/// its ACL categories, sorted by name: what ACL rules and `ACL CAT` know,
+/// as some name commands this server lacks.
+pub(crate) fn acl_commands() -> &'static [(&'static str, &'static [&'static str])] {
+    &table::ACL_COMMANDS
 }
 
 /// The command or implemented subcommand named as `COMMAND INFO` takes

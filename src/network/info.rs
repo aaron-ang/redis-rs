@@ -274,6 +274,10 @@ fn stats(config: &Config, info: &mut Info) {
     active_expire::info(config, info);
     maxmemory::info_stats(config, info);
     info.field("pubsub_channels", config.pubsub.channels());
+    // Redis' come after fields this server does not track.
+    for (name, count) in config.acl.info_fields() {
+        info.field(name, count);
+    }
 }
 
 /// The progress of the snapshot a replica receives, as Redis reports it
