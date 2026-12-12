@@ -3125,13 +3125,22 @@ const TRANSFER_FIELDS: [&str; 5] = [
 /// attempts again.
 #[tokio::test]
 async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
-    // A port nothing listens on yet, so the first attempts fail.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A leader that drops each connection at once, so the first attempts
+    // fail. It holds its port until it stands in for the real one, so no
+    // other socket can take it meanwhile.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let refusing = tokio::spawn(async move {
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                // Cancelling an accept leaves its connection queued.
+                accepted = listener.accept() => drop(accepted.unwrap()),
+                _ = &mut stopped => return listener,
+            }
+        }
+    });
     let replica_port = common::start_server(Some(port));
     let mut replica = Client::connect(replica_port).await;
     let mut expected = LINK_FIELDS.to_vec();
@@ -3152,7 +3161,8 @@ async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
     // No link has gone down, as none has synced.
     assert_eq!(value(&fields, "master_link_down_since_seconds"), "-1");
 
-    let leader = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    stop.send(()).unwrap();
+    let leader = refusing.await.unwrap();
     let mut conn = Client::from(leader.accept().await.unwrap().0);
     conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n")
         .await;
