@@ -88,10 +88,10 @@ The Redis graph uses the `redis-server` on `PATH`. Packaged builds are usually s
 
 ## CodSpeed microbenchmarks
 
-The `*.rs` files here are [divan](https://github.com/nvzqz/divan) benchmarks of the server's in-process work: request parsing, reply encoding, `d2string`, keyspace commands, LZF, RDB save and load, and one pipeline of `SET`s and `GET`s over a Unix socket to a server started as the integration tests start it. They build against [`codspeed-divan-compat`](https://codspeed.io/docs/benchmarks/rust/divan), which acts as plain divan under `cargo bench`. On every push to `master` and every pull request, `.github/workflows/codspeed.yml` runs them in CodSpeed's CPU simulation mode, which counts instructions rather than time and leaves out system calls.
+The `*.rs` files here are [divan](https://github.com/nvzqz/divan) benchmarks of the server's in-process work: request parsing, reply encoding, `d2string`, keyspace commands, LZF, RDB save and load, and pipelines of 1, 10 and 100 `SET`s then `GET`s over a Unix socket to a server started as the integration tests start it. They build against [`codspeed-divan-compat`](https://codspeed.io/docs/benchmarks/rust/divan), which acts as plain divan under `cargo bench`. On every push to `master` and every pull request, `.github/workflows/codspeed.yml` runs them in CodSpeed's CPU simulation mode, which counts instructions rather than time and leaves out system calls.
 
 ```bash
 cargo bench --bench '*'                       # Run them with divan's timer
 cargo install cargo-codspeed --locked         # Once
-cargo codspeed build && cargo codspeed run    # Check them as CI builds them
+cargo codspeed build -m simulation && cargo codspeed run    # Check them as CI builds them
 ```

@@ -19,8 +19,6 @@ pub use network::{
     Request, Role, Server,
 };
 
-/// Internals the CodSpeed benchmarks in `benches/` measure, which are not
-/// otherwise public. Not a stable API.
 #[doc(hidden)]
 pub mod bench {
     pub use crate::data::{lzf_compress, lzf_decompress};
