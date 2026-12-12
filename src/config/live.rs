@@ -59,7 +59,16 @@ pub struct Live {
     shutdown_on_sigterm: AtomicU8,
     /// `repl-diskless-load`, as [`DisklessLoad::ALL`] numbers it.
     repl_diskless_load: AtomicU8,
+    /// `maxclients`: how many clients may be connected at once, past which
+    /// a connection is refused.
+    maxclients: AtomicU32,
+    /// `timeout`: seconds a normal client may be idle before it is closed,
+    /// or 0 for ever.
+    timeout: AtomicU32,
 }
+
+/// Redis' default `maxclients`.
+pub const DEFAULT_MAXCLIENTS: u32 = 10_000;
 
 /// `repl-diskless-load`: how a replica loads the snapshot of a full sync,
 /// as Redis' `REPL_DISKLESS_LOAD_*`.
@@ -250,6 +259,8 @@ impl Default for Live {
             shutdown_on_sigint: AtomicU8::new(0),
             shutdown_on_sigterm: AtomicU8::new(0),
             repl_diskless_load: AtomicU8::new(DisklessLoad::Disabled as u8),
+            maxclients: AtomicU32::new(DEFAULT_MAXCLIENTS),
+            timeout: AtomicU32::new(0),
         }
     }
 }
@@ -402,6 +413,29 @@ impl Live {
     #[must_use]
     pub fn replica_priority(&self) -> u32 {
         self.replica_priority.load(Ordering::Relaxed)
+    }
+
+    /// `maxclients`.
+    #[must_use]
+    pub fn maxclients(&self) -> u32 {
+        self.maxclients.load(Ordering::Relaxed)
+    }
+
+    /// Set `maxclients`, as it is: see [`crate::network::update_maxclients`]
+    /// for what the open files limit allows.
+    pub fn set_maxclients(&self, maxclients: u32) {
+        self.maxclients.store(maxclients, Ordering::Relaxed);
+    }
+
+    /// `timeout`, in seconds.
+    #[must_use]
+    pub fn timeout(&self) -> u32 {
+        self.timeout.load(Ordering::Relaxed)
+    }
+
+    /// Set `timeout`, which the cron's next check reads.
+    pub fn set_timeout(&self, seconds: u32) {
+        self.timeout.store(seconds, Ordering::Relaxed);
     }
 
     /// Set `replica-priority`.

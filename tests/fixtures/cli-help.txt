@@ -77,6 +77,10 @@ Options:
           Output a client of a class (normal, replica or pubsub) may have waiting: closed at the hard limit, or past the soft one for longer than the seconds, such as `pubsub 32mb 8mb 60`
       --client-query-buffer-limit <CLIENT_QUERY_BUFFER_LIMIT>
           Most bytes a client may have buffered unparsed or queued in MULTI before it is disconnected, such as `1gb`
+      --maxclients <MAXCLIENTS>
+          Most clients connected at once, past which a connection is refused, as Redis' `maxclients`: from 1, lowered at startup to what the open files limit allows [default: 10000]
+      --timeout <TIMEOUT>
+          Seconds a client may be idle before it is closed, or 0 for ever, as Redis' `timeout`. Replicas, the link to a leader, and blocked and subscribed clients are never closed for it
       --repl-diskless-load <REPL_DISKLESS_LOAD>
           How a replica loads the snapshot of a full sync, as Redis' `repl-diskless-load`: `disabled` (the default) writes it to the RDB file first, `on-empty-db`, `swapdb` or `flushdb`
       --tracking-table-max-keys <TRACKING_TABLE_MAX_KEYS>

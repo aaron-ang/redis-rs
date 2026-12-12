@@ -33,6 +33,7 @@ use super::clients::{flag, Blocked, Client, Peer, Unblock};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
 use super::latency::Latency;
+use super::maxclients;
 use super::maxmemory::{self, Evicted};
 use super::memory;
 use super::output_limit::ClientClass;
@@ -379,6 +380,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 maxmemory::cron(&cron);
                 cron.clients
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
+                cron.clients.close_idle(cron.live.timeout());
                 cron.clients.evict(cron.maxmemory.limit());
                 // What keys expired or were evicted reach `BCAST` clients.
                 cron.tracker.before_sleep();
@@ -416,6 +418,9 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     let _ping_replicas = AbortOnDrop(
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
     );
+    // As Redis' `initServer`, before it listens: the open files limit is
+    // raised for `maxclients`, which is lowered to what it allows.
+    maxclients::at_startup(&config)?;
     // Bound before the first client is accepted, as Redis listens on
     // every socket before it serves any, TLS before the Unix socket, so a
     // TLS that does not start leaves no socket file behind.
@@ -527,6 +532,10 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 return Ok(());
             }
         };
+        // Before anything else is done with it, as Redis admits it.
+        if !maxclients::admit(&config, Some(&stream)) {
+            continue;
+        }
         serve_client(&config, threads.as_ref().as_ref(), stream, peer);
     }
 }
@@ -555,9 +564,10 @@ fn serve_client(config: &Config, threads: Option<&IoThreads>, stream: Stream, pe
             state,
         ))),
     };
-    let config = config.clone();
+    // Registered now, so the next connection accepted counts it.
+    let mut server = Server::new(config.clone(), conn, peer);
     tokio::task::spawn_local(async move {
-        if let Err(e) = Server::new(config, conn, peer).handle_conn().await {
+        if let Err(e) = server.handle_conn().await {
             eprintln!("Error handling connection: {e:?}");
         }
     });

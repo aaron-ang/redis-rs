@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{sync::Notify, time::Instant};
@@ -298,6 +299,21 @@ impl Client {
     #[must_use]
     pub fn age_secs(&self) -> u64 {
         self.created.elapsed().as_secs()
+    }
+
+    /// Whole seconds since the client last sent or was sent something, as
+    /// Redis counts them for `timeout`: between the second of `now` and
+    /// that of the last interaction, as Redis keeps both in whole seconds.
+    #[must_use]
+    pub fn idle_whole_secs(&self, now: SystemTime) -> u64 {
+        let then = now
+            .checked_sub(self.last_interaction.get().elapsed())
+            .unwrap_or(UNIX_EPOCH);
+        let secs = |time: SystemTime| {
+            time.duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs())
+        };
+        secs(now).saturating_sub(secs(then))
     }
 
     /// The client sent or was sent something now, as Redis'
@@ -850,6 +866,8 @@ pub struct Clients {
     eviction_setting: Cell<i64>,
     /// The clients evicted for `maxmemory-clients`: `evicted_clients`.
     evicted: Cell<u64>,
+    /// The connections refused past `maxclients`: `rejected_connections`.
+    rejected: Cell<u64>,
 }
 
 /// The least `maxmemory-clients` is taken as, as Redis keeps a limit too
@@ -987,6 +1005,42 @@ impl Clients {
     #[must_use]
     pub fn evicted(&self) -> u64 {
         self.evicted.get()
+    }
+
+    /// A connection was refused past `maxclients`.
+    pub fn count_rejected(&self) {
+        self.rejected.set(self.rejected.get() + 1);
+    }
+
+    /// The connections refused past `maxclients`, as Redis'
+    /// `rejected_connections`.
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected.get()
+    }
+
+    /// Close each normal client idle for more than `timeout` seconds, as
+    /// Redis' `clientsCronHandleTimeout`, unless `timeout` is 0. Replicas
+    /// and monitors, the link to a leader, and blocked and subscribed
+    /// clients are never closed for it: a blocked one is held to its own
+    /// timeout.
+    pub fn close_idle(&self, timeout: u32) {
+        if timeout == 0 {
+            return;
+        }
+        let now = SystemTime::now();
+        for client in self.all() {
+            let exempt = matches!(
+                client.client_type(),
+                ClientType::Replica | ClientType::Master
+            ) || client.has(flag::MONITOR)
+                || client.blocked().is_some()
+                || client.has(flag::PUBSUB);
+            if !exempt && !client.is_killed() && client.idle_whole_secs(now) > u64::from(timeout) {
+                println!("Closing idle client");
+                client.kill();
+            }
+        }
     }
 
     /// Evict clients, largest first, while the normal and pubsub clients
