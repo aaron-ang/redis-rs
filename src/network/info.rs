@@ -355,17 +355,25 @@ fn replication(config: &Config, info: &mut Info) {
         if link.state.get() == LinkState::Sync {
             transfer(&link, info);
         }
+        // Read once, so the total below counts the same seconds.
+        let down_for = link.down_for();
         if link.up.get() {
             info.field("master_link_up_since_seconds", link.up_for().unwrap_or(-1));
             // The link runs on the command thread, as `CLIENT LIST`
             // shows with its `io-thread=0`.
             info.field("master_client_io_thread", 0);
         } else {
-            info.field(
-                "master_link_down_since_seconds",
-                link.down_for().unwrap_or(-1),
-            );
+            info.field("master_link_down_since_seconds", down_for.unwrap_or(-1));
         }
+        // As Redis' `total_disconnect_time_sec`: the disconnections ended,
+        // and the current one since the synced link went down.
+        let disconnected = link.disconnected_before() + down_for.unwrap_or(0);
+        info.field("total_disconnect_time_sec", disconnected);
+        // What Sentinel reads to choose a replica to promote.
+        let live = &config.live;
+        info.field("slave_priority", live.replica_priority());
+        info.field("slave_read_only", u8::from(live.replica_read_only()));
+        info.field("replica_announced", u8::from(live.replica_announced()));
     }
     info.field("connected_slaves", hub.num_replicas());
     info.field("master_failover_state", role.failover.state());
