@@ -81,9 +81,10 @@ async fn copy_reaches_another_database() {
     assert_eq!(other.call(&["EXEC"]).await, Value::NullArray);
 
     // A reader blocked in database 1 is served by a list copied there.
+    let other_id = other.id().await;
     other.send(&["BLPOP", "l", "0"]).await;
     assert_eq!(c.call(&["RPUSH", "l", "a"]).await, int(1));
-    sleep(Duration::from_millis(50)).await;
+    c.wait_until_blocked(other_id).await;
     assert_eq!(c.call(&["COPY", "l", "l", "DB", "1"]).await, int(1));
     assert_eq!(other.reply().await, array(vec![bulk("l"), bulk("a")]));
     assert_eq!(c.call(&["LLEN", "l"]).await, int(1));
@@ -225,9 +226,10 @@ async fn a_list_moved_or_copied_serves_a_blocked_blpop() {
     let mut c = Client::connect(port).await;
     for command in [&["RENAME", "src", "dst"][..], &["COPY", "src", "dst"]] {
         let mut blocked = Client::connect(port).await;
+        let id = blocked.id().await;
         blocked.send(&["BLPOP", "dst", "0"]).await;
         assert_eq!(c.call(&["RPUSH", "src", "a", "b"]).await, int(2));
-        sleep(Duration::from_millis(50)).await;
+        c.wait_until_blocked(id).await;
         assert_ne!(c.call(command).await, int(0));
         assert_eq!(blocked.reply().await, array(vec![bulk("dst"), bulk("a")]));
         assert_eq!(
@@ -245,11 +247,12 @@ async fn a_stream_moved_or_copied_serves_a_blocked_xread() {
     let mut c = Client::connect(port).await;
     for command in [&["RENAME", "src", "dst"][..], &["COPY", "src", "dst"]] {
         let mut blocked = Client::connect(port).await;
+        let id = blocked.id().await;
         blocked
             .send(&["XREAD", "BLOCK", "0", "STREAMS", "dst", "$"])
             .await;
         assert_eq!(c.call(&["XADD", "src", "1-1", "f", "v"]).await, bulk("1-1"));
-        sleep(Duration::from_millis(50)).await;
+        c.wait_until_blocked(id).await;
         assert_ne!(c.call(command).await, int(0));
         let entry = array(vec![bulk("1-1"), array(vec![bulk("f"), bulk("v")])]);
         assert_eq!(
