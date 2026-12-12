@@ -32,6 +32,8 @@ jobs:
         with:
           channel: stable
           cache-target: release
+          # Save the cache only on the default branch; other refs restore it.
+          cache-base: ${{ github.event.repository.default_branch }}
           bins: cargo-codspeed
 
       - name: Build the benchmarks
