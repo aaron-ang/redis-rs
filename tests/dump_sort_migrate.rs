@@ -851,3 +851,52 @@ async fn restore_counts_its_changes_as_redis_does() {
     }
     c.finish().await;
 }
+
+/// As in Redis, `MIGRATE` holds every client until the target replies, so
+/// a write sent meanwhile runs after the source key is deleted and keeps
+/// its value, rather than being deleted with the key the target took.
+#[tokio::test]
+async fn a_write_during_migrate_runs_after_it_and_keeps_its_value() {
+    let port = common::start_server(None);
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "k", "old"]).await, ok());
+
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port().to_string();
+    let (got_tx, got) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let fake = tokio::spawn(async move {
+        let (conn, _) = target.accept().await.unwrap();
+        let mut conn = Client::from(conn);
+        conn.read_until(b"RESTORE").await;
+        got_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        // For the `SELECT` a new connection sends first, then `RESTORE`.
+        conn.raw_write(b"+OK\r\n+OK\r\n").await;
+        conn
+    });
+
+    c.send(&["MIGRATE", "127.0.0.1", &target_port, "k", "0", "5000"])
+        .await;
+    // Also fails, rather than hangs, if MIGRATE never reaches the target.
+    tokio::time::timeout(Duration::from_secs(5), got)
+        .await
+        .expect("MIGRATE sends RESTORE to the target")
+        .unwrap();
+    // Sent while the target has not replied.
+    let mut writer = Client::connect(port).await;
+    writer.send(&["SET", "k", "new"]).await;
+    let mut deleter = Client::connect(port).await;
+    deleter.send(&["SET", "gone", "1"]).await;
+    deleter.send(&["DEL", "gone"]).await;
+    sleep(Duration::from_millis(200)).await;
+    assert!(writer.try_read().is_err(), "SET ran during MIGRATE");
+
+    release.send(()).unwrap();
+    assert_eq!(c.reply().await, ok());
+    assert_eq!(writer.reply().await, ok());
+    assert_eq!(deleter.replies(2).await, vec![ok(), int(1)]);
+    assert_eq!(c.call(&["GET", "k"]).await, bulk("new"));
+    drop(fake.await.unwrap());
+    c.finish().await;
+}
