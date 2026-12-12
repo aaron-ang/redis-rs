@@ -502,15 +502,14 @@ async fn a_client_that_unsubscribes_and_syncs_gets_its_output_first() {
 
 #[tokio::test]
 async fn a_paused_subscriber_that_sends_too_much_is_closed_though_it_owes_output() {
-    // As before it was written to while it waits: a full read-ahead
-    // buffer still closes it, though its output waits for it to read.
-    // Only the direct socket path: with I/O threads the connection is
-    // not closed, before this change too.
+    // As Redis 8.12: passing its query buffer limit closes it, though its
+    // output waits for it to read. The limit takes the `PUBLISH` below,
+    // and is far below what the server reads ahead of other requests.
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if std::env::var("REDIS_RS_TEST_IO_THREADS").is_ok_and(|n| n != "1") {
-        return;
-    }
-    let port = common::start_server(None);
+    let port = common::start_server_with_input_limits(redis_rs::InputLimits {
+        query_buffer: 8 * MIB,
+        ..redis_rs::InputLimits::default()
+    });
     let mut admin = Client::connect(port).await;
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
