@@ -26,14 +26,18 @@ pub struct Peer {
     pub laddr: String,
     /// The socket's file descriptor, or -1 if it has none.
     pub fd: i32,
+    /// Whether the client connected on the Unix socket, as Redis'
+    /// `CLIENT_UNIX_SOCKET`.
+    pub unix: bool,
 }
 
 impl Peer {
-    /// Whether the client connected over the loopback address, as Redis'
-    /// `islocalClient` decides who `local` lets run a protected command.
+    /// Whether the client connected on the Unix socket or over the
+    /// loopback address, as Redis' `islocalClient` decides who `local`
+    /// lets run a protected command.
     #[must_use]
     pub fn is_local(&self) -> bool {
-        self.addr.starts_with("127.") || self.addr.starts_with("[::1]:")
+        self.unix || self.addr.starts_with("127.") || self.addr.starts_with("[::1]:")
     }
 }
 
@@ -572,6 +576,7 @@ impl Client {
             (tracking.on && tracking.bcast, 'B'),
             (self.watched.get() > 0 && self.dirty.get(), 'd'),
             (flags & flag::CLOSE_AFTER_REPLY != 0, 'c'),
+            (self.peer.borrow().unix, 'U'),
             (flags & flag::NO_EVICT != 0, 'e'),
             (flags & flag::NO_TOUCH != 0, 'T'),
         ] {
@@ -1108,6 +1113,7 @@ mod tests {
             addr: "127.0.0.1:5000".into(),
             laddr: "127.0.0.1:6379".into(),
             fd: 8,
+            unix: false,
         }
     }
 
@@ -1200,6 +1206,29 @@ mod tests {
         assert!(client.info_line().contains(" flags=Pxbe"));
         assert!(client.info_line().contains(" multi=2 "));
         assert_eq!(client.client_type(), ClientType::PubSub);
+    }
+
+    /// As Redis 8.12 shows a client on the Unix socket: `U` after `c`
+    /// and before `e` and `T`, and it is local.
+    #[test]
+    fn a_unix_socket_client_shows_as_u() {
+        let clients = clients();
+        let peer = Peer {
+            addr: "/tmp/redis.sock:0".into(),
+            laddr: "/tmp/redis.sock:0".into(),
+            fd: 8,
+            unix: true,
+        };
+        assert!(peer.is_local());
+        let client = clients.register(peer, 0, Box::new(|| 0));
+        assert!(client
+            .info_line()
+            .contains(" addr=/tmp/redis.sock:0 laddr=/tmp/redis.sock:0 fd=8 "));
+        assert!(client.info_line().contains(" flags=U "));
+        client.set_multi(Some((0, 0)));
+        client.set_flag(flag::NO_EVICT, true);
+        client.set_flag(flag::NO_TOUCH, true);
+        assert!(client.info_line().contains(" flags=xUeT "));
     }
 
     #[test]

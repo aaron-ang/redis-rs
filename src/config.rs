@@ -125,6 +125,12 @@ pub struct AofOptions {
 #[derive(Clone)]
 pub struct Config {
     pub port: u16,
+    /// The Unix socket to accept clients on too, as Redis'
+    /// `unixsocket`, relative to `dir` unless absolute; empty for none.
+    pub unixsocket: String,
+    /// The permissions the Unix socket is given, as Redis'
+    /// `unixsocketperm`; 0 leaves them as the umask makes them.
+    pub unixsocketperm: u32,
     pub dir: PathBuf,
     pub dbfilename: String,
     pub appenddirname: String,
@@ -208,6 +214,8 @@ impl Config {
         let live = Arc::new(live);
         Config {
             port,
+            unixsocket: String::new(),
+            unixsocketperm: 0,
             dir: dir.unwrap_or_else(default_dir),
             dbfilename: dbfilename.unwrap_or_else(|| DEFAULT_DBFILE.to_string()),
             appenddirname: aof

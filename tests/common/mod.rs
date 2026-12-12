@@ -8,8 +8,10 @@ use std::{
     io::BufReader,
     net::TcpListener as StdTcpListener,
     path::PathBuf,
+    pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -17,8 +19,8 @@ pub mod binary;
 
 pub use resp::Value;
 use tokio::{
-    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream, UnixStream},
     sync::{oneshot, Notify, Semaphore},
     task::LocalSet,
     time::{timeout_at, Instant},
@@ -332,7 +334,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection that sends commands and reads one complete reply at a time,
 /// or exact bytes for tests about the wire format.
 pub struct Client {
-    stream: TcpStream,
+    stream: Socket,
     /// Bytes read but not yet returned.
     buf: Vec<u8>,
 }
@@ -340,7 +342,16 @@ pub struct Client {
 impl From<TcpStream> for Client {
     fn from(stream: TcpStream) -> Self {
         Self {
-            stream,
+            stream: Socket::Tcp(stream),
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl From<UnixStream> for Client {
+    fn from(stream: UnixStream) -> Self {
+        Self {
+            stream: Socket::Unix(stream),
             buf: Vec::new(),
         }
     }
@@ -384,7 +395,10 @@ impl Client {
     /// The port of the server this connection is to, so a test can open
     /// another connection to it.
     pub fn peer_port(&self) -> u16 {
-        self.stream.peer_addr().unwrap().port()
+        match &self.stream {
+            Socket::Tcp(stream) => stream.peer_addr().unwrap().port(),
+            Socket::Unix(_) => panic!("a Unix socket has no port"),
+        }
     }
 
     /// This connection's ID, as `CLIENT ID` gives it.
@@ -497,7 +511,10 @@ impl Client {
     pub fn try_read(&mut self) -> std::io::Result<usize> {
         if self.buf.is_empty() {
             self.buf.reserve(16 * 1024);
-            self.stream.try_read_buf(&mut self.buf)
+            match &self.stream {
+                Socket::Tcp(stream) => stream.try_read_buf(&mut self.buf),
+                Socket::Unix(stream) => stream.try_read_buf(&mut self.buf),
+            }
         } else {
             Ok(self.buf.len())
         }
@@ -550,6 +567,52 @@ impl Client {
             .unwrap_or_else(|_| panic!("timed out with {:?}", String::from_utf8_lossy(&self.buf)))
             .unwrap();
         assert_ne!(n, 0, "closed with {:?}", String::from_utf8_lossy(&self.buf));
+    }
+}
+
+/// A [`Client`]'s socket: TCP, or the server's Unix socket.
+enum Socket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl AsyncRead for Socket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Socket::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Socket::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Socket::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Socket::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Socket::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Socket::Unix(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Socket::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Socket::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        }
     }
 }
 

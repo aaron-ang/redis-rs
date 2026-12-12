@@ -3,6 +3,10 @@ Usage: redis-rs [OPTIONS]
 Options:
       --port <PORT>
           [default: 6379]
+      --unixsocket <UNIXSOCKET>
+          A Unix socket to accept clients on too, relative to `dir` unless absolute, as Redis' `unixsocket`; empty for none
+      --unixsocketperm <UNIXSOCKETPERM>
+          The Unix socket's permissions, in octal, as Redis' `unixsocketperm`: from 0, which leaves them as the umask makes them, to 777
       --replicaof <REPLICAOF>
 
       --dir <DIR>

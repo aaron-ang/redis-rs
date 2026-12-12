@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use resp::Value;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, UnixStream},
     time::{Duration, Instant},
 };
 
@@ -42,6 +42,7 @@ use super::resp::{encoded_len, header_len, ParseError};
 use super::rewrite;
 use super::role;
 use super::slowlog::Logged;
+use super::socket::{Stream, UnixSocket};
 
 mod connection_commands;
 mod debug;
@@ -387,30 +388,61 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     let _ping_replicas = AbortOnDrop(
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
     );
+    // Bound before the first client is accepted, as Redis listens on
+    // every socket before it serves any.
+    let unix = UnixSocket::bind(&config)?;
     let shutdown = Rc::clone(&config.shutdown);
     loop {
-        let (stream, addr) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+        let (stream, peer): (Stream, Peer) = tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, addr) = accepted?;
+                let peer = Peer {
+                    addr: addr.to_string(),
+                    laddr: stream
+                        .local_addr()
+                        .map_or_else(|_| String::new(), |a| a.to_string()),
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
+                    unix: false,
+                };
+                // Like Redis: a reply must not wait for the ACK of the
+                // previous one.
+                if let Err(e) = stream.set_nodelay(true) {
+                    eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
+                }
+                (stream.into(), peer)
+            }
+            accepted = accept_unix(unix.as_ref()) => {
+                // As Redis, which logs a failed accept and goes on.
+                let (stream, addr) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        eprintln!("Accepting client connection: {e}");
+                        continue;
+                    }
+                };
+                let peer = Peer {
+                    addr: addr.to_owned(),
+                    laddr: addr.to_owned(),
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
+                    unix: true,
+                };
+                (stream.into(), peer)
+            }
             // A `SHUTDOWN` succeeded, or the server panicked: it is done.
             () = shutdown.exited() => {
-                return match shutdown.panicked() {
-                    Some(reason) => Err(anyhow::anyhow!(reason)),
-                    None => Ok(()),
-                };
+                if let Some(reason) = shutdown.panicked() {
+                    return Err(anyhow::anyhow!(reason));
+                }
+                // As Redis removes it once it shuts down, though not when
+                // it crashes.
+                if let Some(unix) = &unix {
+                    unix.remove();
+                }
+                return Ok(());
             }
         };
+        let addr = &peer.addr;
         println!("Accepted new connection from {addr}");
-        let peer = Peer {
-            addr: addr.to_string(),
-            laddr: stream
-                .local_addr()
-                .map_or_else(|_| String::new(), |a| a.to_string()),
-            fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
-        };
-        // Like Redis: a reply must not wait for the ACK of the previous one.
-        if let Err(e) = stream.set_nodelay(true) {
-            eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
-        }
         // As Redis' `clientSetDefaultAuth`: a client starts authenticated
         // if the default user needs no password. Set before the socket is
         // read, which an I/O thread may start at once.
@@ -440,6 +472,14 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 eprintln!("Error handling connection: {e:?}");
             }
         });
+    }
+}
+
+/// The next client on the Unix socket, if there is one; otherwise never.
+async fn accept_unix(unix: Option<&UnixSocket>) -> std::io::Result<(UnixStream, &str)> {
+    match unix {
+        Some(unix) => unix.accept().await,
+        None => std::future::pending().await,
     }
 }
 
