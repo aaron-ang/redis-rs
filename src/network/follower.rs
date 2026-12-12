@@ -434,12 +434,10 @@ impl Follower {
         let mut runs = None;
         match (command, &mut self.transaction) {
             // The acknowledged offset excludes the GETACK itself, as in
-            // Redis, and the open block, which is not applied yet. Passed
-            // on, it has this server's replicas acknowledge to it. Inside
-            // a block it is answered at once, where Redis would queue it
-            // and answer at `EXEC`. The offset is the same either way, and
-            // leaders send none inside a block.
-            (Ok(Command::ReplConf), _) => {
+            // Redis. Passed on, it has this server's replicas acknowledge
+            // to it. Inside a block it is queued, as Redis queues it, and
+            // answered at `EXEC` (see `exec`).
+            (Ok(Command::ReplConf), None) => {
                 self.ack(leader).await?;
                 self.count_commands(1);
             }
@@ -450,14 +448,31 @@ impl Follower {
             (Ok(command @ (Command::Exec | Command::Discard)), Some(_)) => {
                 let mut transaction = self.transaction.take().expect("matched Some");
                 transaction.bytes.extend_from_slice(request.raw());
+                let mut getacks = 0;
                 let woke = command == Command::Exec && {
-                    self.exec(&transaction, &name);
+                    getacks = self.exec(&transaction, &name);
                     self.dbs.end_leader_command()
                 };
+                // A GETACK in the block acknowledges no further than its
+                // `MULTI`, as Redis' master client's applied offset stays
+                // there until the block ends, and as its fsynced offset
+                // does, which `beforeSleep` moves past the block only
+                // after `EXEC`.
+                let open = self.hub.offset();
                 self.ran(command, request);
                 // Without yielding since the block was applied, as below.
                 self.hub.publish(&transaction.bytes);
                 self.serve_woken_readers(woke).await;
+                if getacks > 0 {
+                    // Taken once the block is passed on, so the AOF's
+                    // fsynced offset, which its flush here records, covers
+                    // the block for the ACKs after these.
+                    let (offset, fsynced) = self.acked();
+                    let (offset, fsynced) = (offset.min(open), fsynced.map(|f| f.min(open)));
+                    for _ in 0..getacks {
+                        self.send_ack(leader, offset, fsynced).await?;
+                    }
+                }
                 return Ok(());
             }
             // Errors that Redis replies to without marking the block.
@@ -601,6 +616,13 @@ impl Follower {
     /// one either. With the other policies, the applied offset goes out
     /// regardless, as a Redis replica's does, without waiting on the disk.
     async fn ack(&self, leader: &mut Connection) -> Result<()> {
+        let (offset, fsynced) = self.acked();
+        self.send_ack(leader, offset, fsynced).await
+    }
+
+    /// The offset to acknowledge, and with an AOF how far it is fsynced,
+    /// as `ack` sends them.
+    fn acked(&self) -> (usize, Option<usize>) {
         if self.aof_always().is_some() {
             self.flush_aof();
         }
@@ -610,7 +632,23 @@ impl Follower {
             .unwrap_or_else(|| self.hub.offset());
         // With an AOF, how far it is fsynced, for the leader's `WAITAOF`.
         let fsynced = self.aof().map(|aof| aof.fsynced_offset());
+        (offset, fsynced)
+    }
+
+    /// Send an ACK, giving up once the leader has sent nothing for the
+    /// replication timeout. A send the socket takes at once wins over the
+    /// timeout, even after a stall that left the last bytes heard older
+    /// than it: what the leader sent meanwhile may still be unread, and
+    /// is read before the timeout is checked again, as a Redis replica
+    /// buffers its ACK and reads before its cron checks the timeout.
+    async fn send_ack(
+        &self,
+        leader: &mut Connection,
+        offset: usize,
+        fsynced: Option<usize>,
+    ) -> Result<()> {
         tokio::select! {
+            biased;
             sent = send_ack(leader, offset, fsynced) => sent,
             limit = silence(&self.link.heard, || self.hub.timeout()) => {
                 bail!("Leader timed out: nothing received for {limit:?}");
@@ -623,15 +661,26 @@ impl Follower {
     /// `server::Log::end_exec`): more than one write inside `MULTI` and
     /// `EXEC`, so a crash cannot leave part of the block in the file, a
     /// single write alone, and nothing when none applied.
-    fn exec(&mut self, transaction: &Transaction, name: &str) {
+    ///
+    /// Return how many `REPLCONF`s it held, each answered as a `GETACK`,
+    /// as `process_request` answers one outside a block, once the block is
+    /// passed on. None are for a discarded block, which Redis never runs.
+    fn exec(&mut self, transaction: &Transaction, name: &str) -> usize {
         if transaction.aborted {
             eprintln!("{name} from the leader discarded: a command in it failed to queue");
-            return;
+            return 0;
         }
         self.exec_log = self.aof().is_some().then(Block::default);
+        let mut getacks = 0;
         for request in &transaction.queued {
             // Queued only once known, so this does not fail.
             if let Ok(command) = server::extract_command(request) {
+                if command == Command::ReplConf {
+                    // Counted as run here, as Redis runs it inside `EXEC`.
+                    self.ran(command, request);
+                    getacks += 1;
+                    continue;
+                }
                 if let Err(e) = self.apply(command, request) {
                     let name = String::from_utf8_lossy(request.name());
                     eprintln!("Error applying {name} from the leader: {e}");
@@ -645,6 +694,7 @@ impl Follower {
                 aof.append_block(&block);
             }
         }
+        getacks
     }
 
     /// Pass on, up to offset `to`, the bytes the parser skipped: empty
