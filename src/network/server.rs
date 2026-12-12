@@ -293,7 +293,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     };
     // The AOF reaches the offsets of the stream, for `WAITAOF` and `FACK`.
     // Set before any task runs, so no write goes untracked.
-    if let Some(aof) = &config.aof {
+    if let Some(aof) = config.aof.writer() {
         let hub = Rc::clone(&config.replication);
         aof.track_offset(move || hub.offset());
     }
@@ -301,20 +301,24 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     // written again, even if no command comes to retry them. Stopped when
     // this returns or is dropped, so it writes nothing for a server gone.
     // So does a promoted replica's AOF restart that failed.
-    let _aof_retry = config.aof.clone().map(|aof| {
+    // It runs with the AOF off too, which `CONFIG SET appendonly` may turn
+    // on.
+    let _aof_retry = {
         let config = config.clone();
         AbortOnDrop(
             tokio::task::spawn_local(async move {
                 let mut ticks = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     ticks.tick().await;
-                    let _ = aof.check();
+                    if let Some(aof) = config.aof.writer() {
+                        let _ = aof.check();
+                    }
                     role::restart_stale_aof(&config);
                 }
             })
             .abort_handle(),
         )
-    });
+    };
     // As Redis' serverCron at its default `hz`: AOF rewrites that were
     // scheduled, or that the AOF's growth calls for, start.
     let _aof_rewrite = AbortOnDrop(rewrite::spawn_cron(config.clone()));
@@ -553,7 +557,7 @@ impl Server {
     /// run. Replies before a blocking command are sent before it runs.
     async fn settle_hang_up(&mut self) {
         self.propagate_returns().await;
-        if let Some(aof) = &self.config.aof {
+        if let Some(aof) = self.config.aof.writer() {
             // An element it put back, already visible to other clients,
             // must not wait for a later write to be logged. Nobody is left
             // to hear of a failure.
@@ -689,7 +693,7 @@ impl Server {
                         // appended between them and the sync, and so also
                         // when they refuse the `PSYNC`.
                         self.log.propagate(&self.config, None);
-                        if let Some(aof) = &self.config.aof {
+                        if let Some(aof) = self.config.aof.writer() {
                             // Visible to other clients, they must not wait
                             // for a later write. A failure is seen below.
                             let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
@@ -810,7 +814,8 @@ impl Server {
     fn release_replies(&mut self, out: &mut Reply) {
         // Paid once: after an error reply, later batches do not retry it.
         let owed = std::mem::take(&mut self.log.aof_owed);
-        let aof = self.config.aof.as_deref();
+        let aof = self.config.aof.writer();
+        let aof = aof.as_deref();
         let aof_error = aof.and_then(|aof| aof.flush_to(owed).err());
         let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
         for (response, mark) in self.held.drain(..) {
@@ -1069,7 +1074,7 @@ impl Server {
         self.accept();
         let aof_read = self.aof_always().is_some() && spec.has_flag("readonly");
         if aof_read {
-            if let Some(e) = self.aof_always().and_then(AofWriter::unwritten_error) {
+            if let Some(e) = self.aof_always().and_then(|aof| aof.unwritten_error()) {
                 bail!(e);
             }
         }
@@ -1143,10 +1148,10 @@ impl Server {
 
     /// The AOF, if it is fsynced always: the only policy under which reads
     /// and the replicas' streams wait for it.
-    fn aof_always(&self) -> Option<&AofWriter> {
+    fn aof_always(&self) -> Option<Rc<AofWriter>> {
         self.config
             .aof
-            .as_deref()
+            .writer()
             .filter(|aof| aof.fsync() == AppendFsync::Always)
     }
 
@@ -1156,7 +1161,7 @@ impl Server {
     /// entry an earlier write appended, perhaps in this same batch, and
     /// for reads with `appendfsync always` (see `process`).
     fn await_logged_writes(&mut self) {
-        if let Some(aof) = &self.config.aof {
+        if let Some(aof) = self.config.aof.writer() {
             self.log.aof_owed = self.log.aof_owed.max(aof.appended());
             self.log.logged = true;
         }
@@ -1241,7 +1246,7 @@ impl Server {
         // A transaction that writes is discarded so even if it was queued
         // before the AOF failed or the server became a replica.
         let writes = command.is_write() || (command == Command::Exec && self.queued_writes());
-        if let Some(aof) = &self.config.aof {
+        if let Some(aof) = self.config.aof.writer() {
             if (writes || command == Command::Ping) && !self.in_exec {
                 aof.check()?;
             }
@@ -1716,7 +1721,7 @@ impl Log {
                 .effects
                 .iter()
                 .any(|effect| matches!(effect, ListEffect::Returned { .. }));
-            self.logged |= (!expired.is_empty() || returned) && config.aof.is_some();
+            self.logged |= (!expired.is_empty() || returned) && config.aof.is_on();
             if let Some(block) = &mut self.exec {
                 // Blocked clients are served once `EXEC` ends, as in Redis,
                 // so their pops follow the block rather than join it.
@@ -1740,14 +1745,14 @@ impl Log {
                     self.write_offset = start + dels_end;
                 }
             }
-            if config.aof.is_some() {
+            if config.aof.is_on() {
                 lists.logged_at(self.aof_owed);
             }
         }
         let Some((db, frame)) = write else {
             return;
         };
-        self.logged |= config.aof.is_some();
+        self.logged |= config.aof.is_on();
         if let Some(block) = &mut self.exec {
             block.push(db, frame, 1);
             return;
@@ -1786,7 +1791,7 @@ impl Log {
             self.write_offset = config.replication.offset();
             self.published += self.write_offset - before;
         }
-        if let Some(aof) = &config.aof {
+        if let Some(aof) = config.aof.writer() {
             aof.append_block(&block);
             self.aof_owed = aof.appended();
         }
@@ -1804,7 +1809,7 @@ impl Log {
         } else {
             config.replication.offset()
         };
-        if let Some(aof) = &config.aof {
+        if let Some(aof) = config.aof.writer() {
             aof.append_in(db, frame);
             self.aof_owed = aof.appended();
         }
@@ -1821,7 +1826,7 @@ impl Log {
         if self.exec.is_some() {
             return;
         }
-        if let Some(aof) = &config.aof {
+        if let Some(aof) = config.aof.writer() {
             if self.logged && aof.flush_to(self.aof_owed).is_ok() {
                 self.logged = false;
             }
@@ -1837,7 +1842,7 @@ impl Log {
     fn before_wait<'a>(&'a mut self, config: &'a Config) -> impl FnMut() -> Result<()> + 'a {
         move || {
             self.propagate(config, None);
-            if let Some(aof) = &config.aof {
+            if let Some(aof) = config.aof.writer() {
                 let owed = std::mem::take(&mut self.aof_owed);
                 if aof.flush_to(owed).is_err() {
                     self.aof_owed = owed;

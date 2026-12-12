@@ -19,6 +19,7 @@ enum Checked {
     Integer(i64, fn(&Config, i64)),
     Bool(bool, fn(&Config, bool)),
     Unsigned(u64, fn(&Config, u64)),
+    Toggle(bool, fn(&Config, bool, bool) -> Result<(), &'static str>),
     Enum(usize, fn(&Config, usize)),
     OutputLimits(Vec<(ClientClass, OutputLimit)>),
     SaveRules(Vec<SaveRule>, fn(&Config, Vec<SaveRule>)),
@@ -26,11 +27,11 @@ enum Checked {
 
 // CONFIG GET parameter [parameter ...] | CONFIG SET parameter value
 //     [parameter value ...] | CONFIG HELP
-pub(super) fn handle_config(config: &Config, args: &[Bytes]) -> Result<Value> {
+pub(super) fn handle_config(config: &Config, args: &[Bytes], in_exec: bool) -> Result<Value> {
     let subcommand = args.bulk(0)?;
     match subcommand.to_ascii_lowercase().as_str() {
         "get" => Ok(config_get(config, &args[1..])),
-        "set" => config_set(config, &args[1..]),
+        "set" => config_set(config, &args[1..], in_exec),
         "help" => Ok(help()),
         _ => bail!(
             "ERR Unsupported CONFIG subcommand: {}",
@@ -87,8 +88,9 @@ fn config_get(config: &Config, patterns: &[Bytes]) -> Value {
 
 /// As Redis' `configSetCommand`: the first unknown, refused or repeated
 /// setting fails it, then the first value that does not parse, and only
-/// then are all applied.
-fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
+/// then are all applied, those that may fail first, so one that fails
+/// leaves every other as it was. `in_exec` says it runs inside `EXEC`.
+fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> {
     let (pairs, odd) = pairs.as_chunks::<2>();
     if pairs.is_empty() || !odd.is_empty() {
         bail!("ERR wrong number of arguments for 'config|set' command");
@@ -137,16 +139,8 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
                 let n = n as i64;
                 Checked::Integer(within(n, min, max).map_err(fail)?, apply)
             }
-            Set::Bool(apply) => {
-                let on = if value.eq_ignore_ascii_case(b"yes") {
-                    true
-                } else if value.eq_ignore_ascii_case(b"no") {
-                    false
-                } else {
-                    bail!(fail("argument must be 'yes' or 'no'".to_owned()));
-                };
-                Checked::Bool(on, apply)
-            }
+            Set::Bool(apply) => Checked::Bool(yes_no(value).map_err(fail)?, apply),
+            Set::Toggle(apply) => Checked::Toggle(yes_no(value).map_err(fail)?, apply),
             Set::UnsignedMemory(apply) => {
                 let bytes = memtoull(value)
                     .ok_or_else(|| fail("argument must be a memory value".to_owned()))?;
@@ -176,6 +170,13 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
             Set::Refused(_) => unreachable!("refused above"),
         });
     }
+    for (value, setting) in checked.iter().zip(&settings) {
+        if let Checked::Toggle(on, apply) = *value {
+            if let Err(reason) = apply(config, on, in_exec) {
+                bail!(set_failed(setting.names[0], reason));
+            }
+        }
+    }
     for value in checked {
         match value {
             Checked::Integer(n, apply) => apply(config, n),
@@ -184,6 +185,7 @@ fn config_set(config: &Config, pairs: &[Bytes]) -> Result<Value> {
             Checked::Unsigned(bytes, apply) => apply(config, bytes),
             Checked::OutputLimits(limits) => config.set_output_limits(&limits),
             Checked::SaveRules(rules, apply) => apply(config, rules),
+            Checked::Toggle(..) => {}
         }
     }
     Ok(Value::String("OK".to_owned()))
@@ -197,6 +199,17 @@ fn split_at_spaces(value: &[u8]) -> Vec<&[u8]> {
         Vec::new()
     } else {
         value.split(|&b| b == b' ').collect()
+    }
+}
+
+/// `yes` or `no`, in any case, or Redis' reason it is neither.
+fn yes_no(value: &[u8]) -> Result<bool, String> {
+    if value.eq_ignore_ascii_case(b"yes") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case(b"no") {
+        Ok(false)
+    } else {
+        Err("argument must be 'yes' or 'no'".to_owned())
     }
 }
 
@@ -295,7 +308,7 @@ mod tests {
             .iter()
             .map(|arg| Bytes::from(arg.to_string()))
             .collect();
-        handle_config(config, &args)
+        handle_config(config, &args, false)
     }
 
     fn shown(config: &Config, name: &str) -> Value {
@@ -324,6 +337,9 @@ mod tests {
                 }
                 Set::Bool(_) => vec!["no".to_owned(), "yes".to_owned()],
                 Set::UnsignedMemory(_) => vec![u64::MAX.to_string(), "0".to_owned()],
+                // Only the value it has: turning the AOF on needs a server's
+                // runtime and directory, which the integration tests have.
+                Set::Toggle(_) => vec![(setting.get)(&config)],
                 Set::Enum { values, .. } => values.iter().map(|&v| v.to_owned()).collect(),
                 Set::OutputLimits => vec![
                     "normal 1 2 3 slave 4 5 6 pubsub 7 8 9".to_owned(),

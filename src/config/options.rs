@@ -71,6 +71,11 @@ pub(crate) enum Set {
     UnsignedMemory(fn(&Config, u64)),
     /// `yes` or `no`.
     Bool(fn(&Config, bool)),
+    /// `yes` or `no`, which starts or stops something and may fail, so
+    /// it is applied before the others, which then stay as they were, as
+    /// Redis puts them back. `apply` is told whether it runs inside
+    /// `EXEC`, and returns Redis' reason for a failure.
+    Toggle(fn(&Config, bool, bool) -> Result<(), &'static str>),
     /// One of `values`, in any case, which `apply` is given the index of.
     Enum {
         values: &'static [&'static str],
@@ -343,11 +348,11 @@ static OPTIONS: &[ConfigOption] = &[
             help: None,
             default: None,
             parser: || parse_yes_no,
-            apply: |config, on| config.appendonly = on,
+            apply: |config, on| config.aof.set_enabled(on),
         }),
         runtime: Some(Runtime {
-            get: |config| yes_no(config.appendonly),
-            set: Set::Refused(NOT_SETTABLE),
+            get: |config| yes_no(config.aof.enabled()),
+            set: Set::Toggle(crate::network::set_appendonly),
         }),
     },
     ConfigOption {
@@ -392,7 +397,7 @@ static OPTIONS: &[ConfigOption] = &[
                 apply: |config, i| {
                     let policy = AppendFsync::ALL[i];
                     config.live.set_appendfsync(policy);
-                    if let Some(aof) = &config.aof {
+                    if let Some(aof) = config.aof.writer() {
                         aof.set_fsync(policy);
                     }
                 },
@@ -1045,7 +1050,7 @@ impl Config {
     pub fn from_args(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> Result<Self> {
         let matches = command().get_matches_from(args);
         let config = Self::from_matches(&matches);
-        if !config.appendonly {
+        if !config.aof.enabled() {
             let path = config.dir.join(&config.dbfilename);
             config.dbs.load_file(&path, config.replicaof.is_none())?;
         }

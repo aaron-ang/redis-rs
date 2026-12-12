@@ -324,8 +324,7 @@ async fn loadaof_reloads_the_aof_files() {
     let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
     });
@@ -352,8 +351,7 @@ async fn loadaof_reloads_a_rewritten_aof() {
     let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
     });
@@ -401,8 +399,7 @@ async fn loadaof_is_refused_while_a_rewrite_runs() {
     let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof.with_restart_held(gate)));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof.with_restart_held(gate))));
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
     });
@@ -436,8 +433,7 @@ async fn loadaof_after_a_write_in_a_transaction_is_refused() {
     let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
     });
@@ -735,8 +731,7 @@ async fn a_loadaof_in_a_transaction_serves_blocked_clients_after_it() {
     let port = common::start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
-        config.aof = Some(Rc::new(aof));
-        config.appendonly = true;
+        config.aof.set(Some(Rc::new(aof)));
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
     });

@@ -41,7 +41,7 @@ pub fn start_server(leader_port: Option<u16>) -> u16 {
 /// Start a leader whose AOF is the writer `aof` makes on the server's
 /// thread, which the writer cannot leave.
 pub fn start_server_with_aof(aof: impl FnOnce() -> AofWriter + Send + 'static) -> u16 {
-    start(None, |config| config.aof = Some(Rc::new(aof())))
+    start(None, |config| config.aof.set(Some(Rc::new(aof()))))
 }
 
 /// Start a leader, letting `setup` change its config on the server's
@@ -103,7 +103,7 @@ pub fn start_replica_with_aof_restart_held(
     start(Some(leader_port), move |config| {
         let (aof, _) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::Always).unwrap();
-        config.aof = Some(Rc::new(aof.with_restart_held(hold)));
+        config.aof.set(Some(Rc::new(aof.with_restart_held(hold))));
     })
 }
 
@@ -117,7 +117,7 @@ pub fn start_server_with_aof_dir(
 ) -> u16 {
     start(leader_port, move |config| {
         let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
-        config.aof = Some(Rc::new(aof));
+        config.aof.set(Some(Rc::new(aof)));
     })
 }
 
@@ -132,7 +132,9 @@ pub fn start_replica_with_aof_sink(
 ) -> u16 {
     start(Some(leader_port), move |config| {
         let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
-        config.aof = Some(Rc::new(aof.with_restart_sink(move |_| sink())));
+        config
+            .aof
+            .set(Some(Rc::new(aof.with_restart_sink(move |_| sink()))));
     })
 }
 

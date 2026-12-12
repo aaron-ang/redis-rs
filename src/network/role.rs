@@ -236,7 +236,7 @@ pub fn replicaof_no_one(config: &Config) {
 /// found them.
 pub(super) fn restart_stale_aof(config: &Config) {
     let role = &config.role;
-    let Some(aof) = &config.aof else {
+    let Some(aof) = config.aof.writer() else {
         return;
     };
     // A rewrite running ends first: its worker would replace the
@@ -250,7 +250,7 @@ pub(super) fn restart_stale_aof(config: &Config) {
         return;
     }
     let snapshot = config.dbs.snapshot();
-    if let Err(e) = spawn_aof_restart(Rc::clone(aof), snapshot, Rc::clone(role)) {
+    if let Err(e) = spawn_aof_restart(aof, snapshot, Rc::clone(role)) {
         eprintln!("{e:?}; retrying");
     }
 }
