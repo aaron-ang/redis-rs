@@ -803,6 +803,22 @@ static OPTIONS: &[ConfigOption] = &[
         }),
     },
     ConfigOption {
+        names: &["replica-ignore-disk-write-errors"],
+        flag: Some(&Flag {
+            help: Some(
+                "Whether a replica applies its leader's writes while it cannot write \
+                them to its AOF, rather than exit as it does by default",
+            ),
+            default: None,
+            parser: || parse_yes_no,
+            apply: |config, on| config.live.set_replica_ignore_disk_write_errors(on),
+        }),
+        runtime: Some(Runtime {
+            get: |config| yes_no(config.live.replica_ignore_disk_write_errors()),
+            set: Set::Bool(|config, on| config.live.set_replica_ignore_disk_write_errors(on)),
+        }),
+    },
+    ConfigOption {
         names: &["shutdown-timeout"],
         flag: Some(&Flag {
             help: Some(
@@ -1426,6 +1442,7 @@ mod tests {
             // Less than 16 KiB counts as 16 KiB.
             ("repl-backlog-size", "1k", "16384"),
             ("repl-backlog-ttl", "0", "0"),
+            ("replica-ignore-disk-write-errors", "yes", "yes"),
             ("shutdown-timeout", "4", "4"),
             ("enable-debug-command", "local", "local"),
             ("enable-module-command", "yes", "yes"),

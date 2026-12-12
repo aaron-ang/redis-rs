@@ -41,6 +41,18 @@ const PING_RETRY: time::Duration = time::Duration::from_secs(1);
 /// fails or closes, as Redis' replication cron reconnects every second.
 const RECONNECT_DELAY: time::Duration = time::Duration::from_secs(1);
 
+/// How often, at most, a replica that applies its leader's writes while
+/// it cannot write them to disk says so, as Redis' `processCommand`.
+const DISK_ERROR_LOG_INTERVAL: time::Duration = time::Duration::from_secs(10);
+
+thread_local! {
+    /// When the replica last said it applies a write it cannot write to
+    /// disk (see `Follower::check_disk`): for the server, whose commands
+    /// all run on this thread, rather than for one follower, as Redis
+    /// keeps it in a static that outlives each link.
+    static DISK_ERROR_LOGGED: Cell<Option<time::Instant>> = const { Cell::new(None) };
+}
+
 pub struct Follower {
     port: u16,
     /// Leader host and port, from `replicaof`.
@@ -333,12 +345,23 @@ impl Follower {
                             argv_mem,
                             consumed - request.offset(),
                         );
+                        result = self.check_disk(request);
+                        if result.is_err() {
+                            break;
+                        }
                         // As Redis postpones its master client like any
                         // other: what the leader sent after waits too, and
                         // nothing of it is applied, passed on or
                         // acknowledged until the pause ends.
                         if let Some(may_replicate) = self.held(request) {
                             result = self.wait_for_pause(leader, restart, &mut ack, may_replicate).await;
+                            if result.is_err() {
+                                break;
+                            }
+                            // Checked again, as Redis runs a postponed
+                            // client's command through `processCommand`
+                            // anew.
+                            result = self.check_disk(request);
                             if result.is_err() {
                                 break;
                             }
@@ -530,6 +553,50 @@ impl Follower {
         } else {
             None
         }
+    }
+
+    /// As Redis' `processCommand` checks `writeCommandsDeniedByDiskError`
+    /// for its master client: a write from the leader, or an `EXEC` of a
+    /// block that writes, while the AOF cannot be written, ends the
+    /// server, as Redis' `serverPanic`, with nothing applied, unless
+    /// `replica-ignore-disk-write-errors` is set. With it, the write is
+    /// applied, as a `PING` always is, and the replica says so, at most
+    /// once every ten seconds. Checked once no other check refuses the
+    /// request, and before a pause holds it or a block queues it, as in
+    /// Redis. The AOF is written again first, as for a client's write
+    /// (see `Server::check_writable`).
+    fn check_disk(&self, request: &Request) -> Result<()> {
+        let Ok(command) = server::extract_command(request) else {
+            return Ok(());
+        };
+        if self.refusal(command, request).is_some() {
+            return Ok(());
+        }
+        let writes = command.is_write()
+            || (command == Command::Exec
+                && self.transaction.as_ref().is_some_and(|transaction| {
+                    transaction
+                        .queued
+                        .iter()
+                        .any(|queued| server::extract_command(queued).is_ok_and(Command::is_write))
+                }));
+        if !writes && command != Command::Ping {
+            return Ok(());
+        }
+        if self.aof().is_none_or(|aof| aof.check().is_ok()) {
+            return Ok(());
+        }
+        if writes && !self.config.live.replica_ignore_disk_write_errors() {
+            const PANIC: &str = "Replica was unable to write command to disk.";
+            self.config.shutdown.panic(&self.config, PANIC);
+            bail!(PANIC);
+        }
+        let logged = DISK_ERROR_LOGGED.get();
+        if logged.is_none_or(|at| at.elapsed() > DISK_ERROR_LOG_INTERVAL) {
+            DISK_ERROR_LOGGED.set(Some(time::Instant::now()));
+            eprintln!("Replica is applying a command even though it is unable to write to disk.");
+        }
+        Ok(())
     }
 
     /// Whether a pause holds `request`, and if so whether it may write: a
@@ -969,10 +1036,10 @@ impl Follower {
     /// stop before the unwritten commands (see `ack`), and replies to this
     /// server's clients' `readonly` commands wait for the bytes and are
     /// `MISCONF` while they cannot be written (see `Server::process`).
-    /// With the other policies, a failed write holds nothing up. A Redis
-    /// replica carries on too, until the leader's next write, which it
-    /// refuses to apply by panicking unless `repl-ignore-disk-write-error`
-    /// is set; this replica applies it, as with that option.
+    /// With the other policies, a failed write holds nothing up. As in
+    /// Redis, the leader's next write, if the AOF still cannot be written,
+    /// ends the server, unless `replica-ignore-disk-write-errors` is set
+    /// (see `check_disk`).
     fn flush_aof(&self) {
         if let Some(aof) = self.aof() {
             // Only with `always` can it fail; with the other policies
