@@ -20,22 +20,18 @@ use tokio::{
 };
 
 use crate::commands::{
-    CommandSpec, Family, KeyspaceCommand, ListCommand, PubSubCommand, ServerCommand,
-    SortedSetCommand, StreamCommand, TransactionsCommand,
+    CommandSpec, Family, KeyspaceCommand, ListCommand, PubSubCommand, ServerCommand, StreamCommand,
+    TransactionsCommand,
 };
 use crate::config::Config;
 use crate::data::{
     idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, BlockedClient, Databases, IdmpArg,
     ListEffect, Store, StreamEntryId, StreamReady, StreamValue, Trimmed, XAdded, XReadLimits,
-    ZAddCompare, ZAddOnly, ZAddRules,
 };
-use crate::fpconv::d2string;
 use crate::types::{quotable, Command, QuotedArgs, RedisError, XReadBlockType};
 
 use super::aof::{AofWriter, AppendFsync};
-use super::args::{
-    arg_str, check_arity, integer_arg, is_option, name_arity_error, parse_score, Args,
-};
+use super::args::{arg_str, check_arity, integer_arg, is_option, name_arity_error, Args};
 use super::block::Block;
 use super::clients::{flag, Blocked, Client, Peer, Unblock};
 use super::command::handle_command;
@@ -64,6 +60,7 @@ mod debug;
 mod geo;
 mod hotkeys;
 mod server_commands;
+mod sorted_sets;
 
 use connection_commands::{allowed_when_subscribed, full_name, no_reply, ReplyMode};
 
@@ -1369,35 +1366,6 @@ impl Server {
                 Response::Static(b"+OK\r\n")
             }
             ServerCommand::Time => self.handle_time().into(),
-        })
-    }
-
-    /// Run a command of Redis' `sorted-set` group.
-    fn sorted_set_command(
-        &mut self,
-        command: SortedSetCommand,
-        call: &mut Call<'_>,
-    ) -> Result<Response> {
-        let args = call.args;
-        Ok(match command {
-            SortedSetCommand::ZAdd => {
-                let (reply, changed) = self.handle_zadd(args)?;
-                if !changed {
-                    call.propagate = None;
-                }
-                reply.into()
-            }
-            SortedSetCommand::ZCard => self.handle_zcard(args)?.into(),
-            SortedSetCommand::ZRange => self.handle_zrange(args)?.into(),
-            SortedSetCommand::ZRank => self.handle_zrank(args)?.into(),
-            SortedSetCommand::ZRem => {
-                let reply = self.handle_zrem(args)?;
-                if matches!(reply, Value::Integer(0)) {
-                    call.propagate = None;
-                }
-                reply.into()
-            }
-            SortedSetCommand::ZScore => self.handle_zscore(args)?.into(),
         })
     }
 
@@ -2836,46 +2804,6 @@ impl Server {
             Ok(Value::Array(values))
         }
     }
-
-    // ZCARD key
-    fn handle_zcard(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(1)?;
-        Ok(Value::Integer(self.store().zcard(args.bulk(0)?)?))
-    }
-
-    // ZRANGE key start stop
-    fn handle_zrange(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(3)?;
-        let key = args.bulk(0)?;
-        let start = args.bulk(1)?.parse::<i64>()?;
-        let stop = args.bulk(2)?.parse::<i64>()?;
-
-        Ok(Value::Array(
-            self.store()
-                .zrange(key, start, stop)?
-                .into_iter()
-                .map(Value::Bulk)
-                .collect(),
-        ))
-    }
-
-    // ZRANK key member
-    fn handle_zrank(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(2)?;
-        match self.store().zrank(args.bulk(0)?, args.bulk(1)?)? {
-            Some(rank) => Ok(Value::Integer(rank)),
-            None => Ok(Value::Null),
-        }
-    }
-
-    // ZSCORE key member
-    fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
-        args.exact_len(2)?;
-        match self.store().zscore(args.bulk(0)?, args.bulk(1)?)? {
-            Some(score) => Ok(Value::Bulk(d2string(score))),
-            None => Ok(Value::Null),
-        }
-    }
 }
 
 impl Drop for Server {
@@ -2986,18 +2914,6 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&str>, f64)> {
         .map(arg_str)
         .collect::<Result<_>>()?;
     Ok((keys, timeout))
-}
-
-/// The members `ZADD` or `GEOADD` may touch under NX or XX, which the
-/// caller has checked are not both given.
-fn zadd_only(nx: bool, xx: bool) -> ZAddOnly {
-    if nx {
-        ZAddOnly::New
-    } else if xx {
-        ZAddOnly::Existing
-    } else {
-        ZAddOnly::Any
-    }
 }
 
 /// The command `name` with `args` as received, but for the argument at
@@ -3643,65 +3559,6 @@ pub(crate) trait StoreCommands {
         Ok(None)
     }
 
-    // ZADD key [NX | XX] [GT | LT] [CH] [INCR] score member [score member ...]
-    //
-    // The reply, and whether a member was added or its score changed.
-    fn handle_zadd(&self, args: &[Bytes]) -> Result<(Value, bool)> {
-        let key = args.bulk(0)?;
-        let ([nx, xx, gt, lt, ch, incr], first) =
-            leading_options(args, 1, ["nx", "xx", "gt", "lt", "ch", "incr"]);
-        // Checked in Redis' order: the pairs, the options, then the scores.
-        let pairs = &args[first..];
-        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
-            bail!(RedisError::SyntaxError)
-        }
-        if nx && xx {
-            bail!("ERR XX and NX options at the same time are not compatible")
-        }
-        if (gt || lt) && nx || gt && lt {
-            bail!("ERR GT, LT, and/or NX options at the same time are not compatible")
-        }
-        if incr && pairs.len() > 2 {
-            bail!("ERR INCR option supports a single increment-element pair")
-        }
-        // Parse every pair first, so bad input changes nothing.
-        let members = pairs
-            .chunks(2)
-            .map(|pair| Ok((parse_score(&pair[0])?, arg_str(&pair[1])?)))
-            .collect::<Result<Vec<_>>>()?;
-        let rules = ZAddRules {
-            only: zadd_only(nx, xx),
-            compare: if gt {
-                ZAddCompare::Greater
-            } else if lt {
-                ZAddCompare::Less
-            } else {
-                ZAddCompare::Any
-            },
-            incr,
-        };
-        let done = self.store().zadd_with(key, &members, rules)?;
-        let reply = if incr {
-            // Null when the options skipped the member.
-            done.score
-                .map_or(Value::Null, |score| Value::Bulk(d2string(score)))
-        } else if ch {
-            Value::Integer(done.added + done.updated)
-        } else {
-            Value::Integer(done.added)
-        };
-        Ok((reply, done.added + done.updated > 0))
-    }
-
-    // ZREM key member [member ...]
-    fn handle_zrem(&self, args: &[Bytes]) -> Result<Value> {
-        args.min_len(2)?;
-        let key = args.bulk(0)?;
-        let members = args.bulks_from(1)?;
-        let removed = self.store().zrem(key, &members)?;
-        Ok(Value::Integer(removed))
-    }
-
     /// Apply a write command from the AOF or the leader, without replying.
     /// A command that fails is logged and skipped, as Redis ignores the error
     /// reply, so one bad command stops neither the load nor the link.
@@ -3720,7 +3577,7 @@ pub(crate) trait StoreCommands {
             Family::List(command) => replay_list(self, command, args)?,
             Family::PubSub(_) | Family::Transactions(_) => false,
             Family::Server(command) => replay_server(self, command, args)?,
-            Family::SortedSet(command) => replay_sorted_set(self, command, args)?,
+            Family::SortedSet(command) => sorted_sets::replay(self, command, args)?,
             Family::Stream(command) => replay_stream(self, command, args)?,
             Family::String(_) => match strings::replay_string_write(self.store(), command, args) {
                 Some(result) => result.map(|()| true)?,
@@ -3827,25 +3684,6 @@ fn replay_server<S: StoreCommands + ?Sized>(
             store.handle_flushdb(args)?;
         }
         ServerCommand::SwapDb => store.handle_swapdb(args)?,
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-/// Apply a write of Redis' `sorted-set` group from the AOF or the leader:
-/// `false` for a command of the group that is not a write.
-fn replay_sorted_set<S: StoreCommands + ?Sized>(
-    store: &S,
-    command: SortedSetCommand,
-    args: &[Bytes],
-) -> Result<bool> {
-    match command {
-        SortedSetCommand::ZAdd => {
-            store.handle_zadd(args)?;
-        }
-        SortedSetCommand::ZRem => {
-            store.handle_zrem(args)?;
-        }
         _ => return Ok(false),
     }
     Ok(true)

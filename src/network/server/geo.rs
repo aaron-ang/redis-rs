@@ -14,7 +14,8 @@ use crate::network::args::{arg_str, parse_score, Args};
 use crate::network::resp::{encode_bulk_bytes, encode_header};
 use crate::types::RedisError;
 
-use super::{leading_options, zadd_only, Call, Response, Server, StoreCommands};
+use super::sorted_sets::zadd_only;
+use super::{leading_options, Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `geo` group.
