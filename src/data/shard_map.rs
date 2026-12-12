@@ -85,10 +85,10 @@ impl<K: Clone, V: Clone> Default for ShardMap<K, V> {
 
 impl<K, V> ShardMap<K, V>
 where
-    K: Borrow<str> + Hash + Eq + Clone,
+    K: Hash + Eq + Clone,
     V: Clone,
 {
-    fn hash(&self, key: &str) -> u64 {
+    fn hash<Q: Hash + ?Sized>(&self, key: &Q) -> u64 {
         self.hasher.hash_one(key)
     }
 
@@ -117,11 +117,19 @@ where
         shard_in(&mut self.groups, i)
     }
 
-    pub fn get(&self, key: &str) -> Option<&V> {
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.get_key_value(key).map(|(_, value)| value)
     }
 
-    pub fn get_key_value(&self, key: &str) -> Option<(&K, &V)> {
+    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let hash = self.hash(key);
         self.shard(self.shard_of(hash))
             .find(hash, |(k, _)| k.borrow() == key)
@@ -130,7 +138,11 @@ where
 
     /// The value at `key`, for writing, after copying its shard and group
     /// if a clone shares them and the key is there.
-    pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let hash = self.hash(key);
         let i = self.shard_of(hash);
         // Found before the shard is copied, at a place a copy keeps.
@@ -144,7 +156,11 @@ where
     /// for writing, after copying the shard and its group if a clone
     /// shares them. A copy of a table keeps each entry in its bucket; if
     /// one ever did not, the key is looked up again.
-    fn found_mut(&mut self, i: usize, at: usize, hash: u64, key: &str) -> &mut V {
+    fn found_mut<Q>(&mut self, i: usize, at: usize, hash: u64, key: &Q) -> &mut V
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let shard = self.shard_mut(i);
         let kept = shard.get_bucket(at).is_some_and(|(k, _)| k.borrow() == key);
         let found = if kept {
@@ -158,9 +174,10 @@ where
     /// The value at `key`, for writing, inserting `make()` first if the
     /// key is absent, and whether it did. Copies the key's shard and group
     /// if a clone shares them, either way.
-    pub fn get_or_insert_with(&mut self, key: &str, make: impl FnOnce() -> V) -> (&mut V, bool)
+    pub fn get_or_insert_with<Q>(&mut self, key: &Q, make: impl FnOnce() -> V) -> (&mut V, bool)
     where
-        K: for<'a> From<&'a str>,
+        K: Borrow<Q> + for<'a> From<&'a Q>,
+        Q: Hash + Eq + ?Sized,
     {
         let hash = self.hash(key);
         let eq = |(k, _): &(K, V)| k.borrow() == key;
@@ -179,7 +196,11 @@ where
         (value, true)
     }
 
-    pub fn contains_key(&self, key: &str) -> bool {
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.get_key_value(key).is_some()
     }
 
@@ -220,14 +241,14 @@ where
     /// Inserts `value` under `key`. A key already present keeps its
     /// original pointer.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let hash = self.hash(key.borrow());
+        let hash = self.hash(&key);
         let i = self.shard_of(hash);
         let shard = shard_in(&mut self.groups, i);
-        if let Some((_, slot)) = shard.find_mut(hash, |(k, _)| k.borrow() == key.borrow()) {
+        if let Some((_, slot)) = shard.find_mut(hash, |(k, _)| *k == key) {
             return Some(std::mem::replace(slot, value));
         }
         let hasher = &self.hasher;
-        shard.insert_unique(hash, (key, value), |(k, _)| hasher.hash_one(k.borrow()));
+        shard.insert_unique(hash, (key, value), |(k, _)| hasher.hash_one(k));
         self.added();
         None
     }
@@ -238,7 +259,7 @@ where
         let i = self.shard_of(hash);
         let hasher = &self.hasher;
         shard_in(&mut self.groups, i)
-            .insert_unique(hash, (key, value), |(k, _)| hasher.hash_one(k.borrow()));
+            .insert_unique(hash, (key, value), |(k, _)| hasher.hash_one(k));
         self.added();
     }
 
@@ -250,11 +271,19 @@ where
         }
     }
 
-    pub fn remove(&mut self, key: &str) -> Option<V> {
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.remove_entry(key).map(|(_, value)| value)
     }
 
-    pub fn remove_entry(&mut self, key: &str) -> Option<(K, V)> {
+    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let hash = self.hash(key);
         let i = self.shard_of(hash);
         let eq = |(k, _): &(K, V)| k.borrow() == key;
@@ -276,7 +305,7 @@ where
         let n = self.shards;
         let high = (n + 1).next_power_of_two();
         let hasher = self.hasher.clone();
-        let hash = |(k, _): &(K, V)| hasher.hash_one(k.borrow());
+        let hash = |(k, _): &(K, V)| hasher.hash_one(k);
         let mut moved = Shard::new();
         for entry in self
             .shard_mut(n - high / 2)
@@ -304,7 +333,7 @@ where
         self.shards -= 1;
         let into = n - 1 - n.next_power_of_two() / 2;
         let hasher = self.hasher.clone();
-        let hash = |(k, _): &(K, V)| hasher.hash_one(k.borrow());
+        let hash = |(k, _): &(K, V)| hasher.hash_one(k);
         let shard = self.shard_mut(into);
         for entry in Arc::unwrap_or_clone(last) {
             shard.insert_unique(hash(&entry), entry, hash);
@@ -354,7 +383,7 @@ where
             let (i, end) = self.shard_at(at);
             found.clear();
             found.extend(self.shard(i).iter().filter_map(|(key, value)| {
-                let order = scan_order(self.hash(key.borrow()));
+                let order = scan_order(self.hash(key));
                 (order >= at).then_some((order, key, value))
             }));
             found.sort_unstable_by_key(|&(order, ..)| order);
@@ -383,7 +412,7 @@ where
 
 impl<K, V> FromIterator<(K, V)> for ShardMap<K, V>
 where
-    K: Borrow<str> + Hash + Eq + Clone,
+    K: Hash + Eq + Clone,
     V: Clone,
 {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
@@ -410,14 +439,15 @@ impl<K: Clone + 'static, V: Clone + 'static> IntoIterator for ShardMap<K, V> {
     }
 }
 
-impl<K, V> std::ops::Index<&str> for ShardMap<K, V>
+impl<K, V, Q> std::ops::Index<&Q> for ShardMap<K, V>
 where
-    K: Borrow<str> + Hash + Eq + Clone,
+    K: Borrow<Q> + Hash + Eq + Clone,
+    Q: Hash + Eq + ?Sized,
     V: Clone,
 {
     type Output = V;
 
-    fn index(&self, key: &str) -> &V {
+    fn index(&self, key: &Q) -> &V {
         self.get(key).expect("no entry found for key")
     }
 }
@@ -425,7 +455,7 @@ where
 #[cfg(test)]
 impl<K, V> ShardMap<K, V>
 where
-    K: Borrow<str> + Hash + Eq + Clone,
+    K: Hash + Eq + Clone,
     V: Clone,
 {
     fn all_shards(&self) -> impl Iterator<Item = &Arc<Shard<K, V>>> {
@@ -490,15 +520,23 @@ mod tests {
                     model.insert(key, step)
                 );
             } else {
-                assert_eq!(map.remove_entry(&key).map(|(_, v)| v), model.remove(&key));
+                assert_eq!(
+                    map.remove_entry(key.as_str()).map(|(_, v)| v),
+                    model.remove(&key)
+                );
             }
             if step % 5_000 == 0 {
                 check(&map);
-                assert!(model.iter().all(|(key, value)| map.get(key) == Some(value)));
+                assert!(model
+                    .iter()
+                    .all(|(key, value)| map.get(key.as_str()) == Some(value)));
             }
         }
         for key in model.keys().cloned().collect::<Vec<_>>() {
-            assert_eq!(map.remove_entry(&key).map(|(_, v)| v), model.remove(&key));
+            assert_eq!(
+                map.remove_entry(key.as_str()).map(|(_, v)| v),
+                model.remove(&key)
+            );
         }
         check(&map);
         assert_eq!(map.shards, 1);
@@ -593,7 +631,7 @@ mod tests {
                 if step < 30_000 {
                     map.insert(format!("tmp{step}").into(), step);
                 } else if step < 60_000 {
-                    map.remove(&format!("tmp{}", step - 30_000));
+                    map.remove(format!("tmp{}", step - 30_000).as_str());
                 }
                 step += 1;
             }

@@ -397,7 +397,7 @@ impl Store {
         {
             let mut entries = self.entries.borrow_mut();
             if !replace {
-                if let Some(key) = loaded.keys().find(|key| entries.contains_key(key)) {
+                if let Some(key) = loaded.keys().find(|key| entries.contains_key(key.as_str())) {
                     bail!("duplicate key '{key}' in database {}", self.index);
                 }
             }
@@ -719,7 +719,7 @@ impl Store {
         let mut removed = 0;
         for key in keys {
             self.list_changed(key);
-            let entry = self.entries.borrow_mut().remove(key);
+            let entry = self.entries.borrow_mut().remove(*key);
             if let Some(entry) = entry {
                 // An expired key's watches are touched once, by
                 // `expired_dropped`, so a watch taken after it expired sees
@@ -1109,10 +1109,10 @@ pub(super) mod tests {
         assert_eq!(store.type_("e"), "none");
         assert!(empty.get());
 
-        store.zadd("z", &[(1.0, "m")]).unwrap();
-        assert_eq!(store.zrem("z", &["other"]).unwrap(), 0);
+        store.zadd("z", &[(1.0, &b"m"[..])]).unwrap();
+        assert_eq!(store.zrem("z", &[&b"other"[..]]).unwrap(), 0);
         assert_eq!(store.type_("z"), "zset");
-        assert_eq!(store.zrem("z", &["m"]).unwrap(), 1);
+        assert_eq!(store.zrem("z", &[&b"m"[..]]).unwrap(), 1);
         assert_eq!(store.type_("z"), "none");
         assert_eq!(store.db_size(), 0);
     }
@@ -1243,12 +1243,12 @@ pub(super) mod tests {
     fn hide_mode_writes_leave_an_expired_key() {
         let store = Store::default();
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
-        store.zadd("z", &[(1.0, "m")]).unwrap();
+        store.zadd("z", &[(1.0, &b"m"[..])]).unwrap();
         store.entries.borrow_mut().get_mut("z").unwrap().expiry =
             Entry::new(Value::List(Arc::default()), past).expiry;
 
         store.set_expiry_mode(ExpiryMode::Hide);
-        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        assert_eq!(store.zrem("z", &[&b"m"[..]]).unwrap(), 0);
         store.set_expiry_mode(ExpiryMode::Ignore);
         assert_eq!(store.zcard("z").unwrap(), 1);
     }
@@ -1414,7 +1414,7 @@ pub(super) mod tests {
                 let value = match &entry.value {
                     Value::String(s) => String::from_utf8_lossy(s).into_owned(),
                     Value::List(list) => format!("{list:?}"),
-                    Value::SortedSet(set) => format!("{:?}", set.range(0, -1)),
+                    Value::SortedSet(set) => format!("{:?}", set.entries().collect::<Vec<_>>()),
                     Value::Stream(stream) => format!(
                         "{:?}",
                         stream
@@ -1435,7 +1435,9 @@ pub(super) mod tests {
         let store = Store::default();
         store.set("s", Arc::from(&b"1"[..]), None);
         store.rpush("l", &["a", "b"]).unwrap();
-        store.zadd("z", &[(1.0, "m"), (2.0, "n")]).unwrap();
+        store
+            .zadd("z", &[(1.0, &b"m"[..]), (2.0, &b"n"[..])])
+            .unwrap();
         store
             .add_stream_entry("x", "1-1", vec![("f".into(), "v".into())])
             .unwrap();
@@ -1448,8 +1450,8 @@ pub(super) mod tests {
         store.incr_by("s", 1).unwrap();
         store.rpush("l", &["c"]).unwrap();
         store.lpop("l", 1).unwrap();
-        store.zadd("z", &[(3.0, "m")]).unwrap();
-        store.zrem("z", &["n"]).unwrap();
+        store.zadd("z", &[(3.0, &b"m"[..])]).unwrap();
+        store.zrem("z", &[&b"n"[..]]).unwrap();
         store
             .add_stream_entry("x", "2-1", vec![("f".into(), "w".into())])
             .unwrap();
@@ -1461,7 +1463,10 @@ pub(super) mod tests {
 
         // The store itself has every write.
         assert_eq!(store.lrange("l", 0, -1).unwrap(), ["b", "c"]);
-        assert_eq!(store.zrange("z", 0, -1).unwrap(), [("m".to_owned(), 3.0)]);
+        assert_eq!(
+            store.zrange("z", 0, -1).unwrap(),
+            [(Arc::from(&b"m"[..]), 3.0)]
+        );
         assert!(store.with_string("s", |v| **v.unwrap() == *b"2").unwrap());
         assert_eq!(store.db_size(), 5);
     }
@@ -1507,20 +1512,22 @@ pub(super) mod tests {
     fn a_write_to_a_shared_set_leaves_the_snapshot_as_it_was() {
         let store = Store::default();
         let members: Vec<String> = (0..10_000).map(|i| format!("m{i}")).collect();
-        let scored: Vec<(f64, &str)> = (0..)
+        let scored: Vec<(f64, &[u8])> = (0..)
             .map(f64::from)
-            .zip(members.iter().map(String::as_str))
+            .zip(members.iter().map(String::as_bytes))
             .collect();
         store.zadd("z", &scored).unwrap();
         let snapshot = store.snapshot();
-        store.zadd("z", &[(-1.0, "m5000"), (0.5, "new")]).unwrap();
-        store.zrem("z", &["m0"]).unwrap();
+        store
+            .zadd("z", &[(-1.0, &b"m5000"[..]), (0.5, &b"new"[..])])
+            .unwrap();
+        store.zrem("z", &[&b"m0"[..]]).unwrap();
         assert_eq!(
             store.zrange("z", 0, 2).unwrap(),
             [
-                ("m5000".to_owned(), -1.0),
-                ("new".to_owned(), 0.5),
-                ("m1".to_owned(), 1.0)
+                (Arc::from(&b"m5000"[..]), -1.0),
+                (Arc::from(&b"new"[..]), 0.5),
+                (Arc::from(&b"m1"[..]), 1.0),
             ]
         );
         let entries = store.entries.borrow();
@@ -1528,21 +1535,21 @@ pub(super) mod tests {
             panic!("z is not a sorted set")
         };
         assert_eq!(taken.len(), 10_000);
-        assert_eq!(taken.rank("m5000"), Some(5000));
-        assert_eq!(taken.score("new"), None);
+        assert_eq!(taken.rank(b"m5000"), Some(5000));
+        assert_eq!(taken.score(b"new"), None);
         assert!(taken
             .entries()
             .map(|(m, _)| m)
-            .eq(members.iter().map(String::as_str)));
+            .eq(members.iter().map(String::as_bytes)));
         assert!(matches!(&entries["z"].value, Value::SortedSet(s) if s.len() == 10_000));
     }
 
     #[test]
     fn removing_nothing_does_not_copy_a_shared_set() {
         let store = Store::default();
-        store.zadd("z", &[(1.0, "m")]).unwrap();
+        store.zadd("z", &[(1.0, &b"m"[..])]).unwrap();
         let snapshot = store.snapshot();
-        assert_eq!(store.zrem("z", &["absent"]).unwrap(), 0);
+        assert_eq!(store.zrem("z", &[&b"absent"[..]]).unwrap(), 0);
         let entries = store.entries.borrow();
         let (Value::SortedSet(stored), Value::SortedSet(taken)) =
             (&entries["z"].value, &snapshot.dbs[0].1[0].1.value)
@@ -1619,7 +1626,10 @@ pub(super) mod tests {
         let items: Vec<String> = (0..1_000_000).map(|i| format!("item{i}")).collect();
         let refs: Vec<&str> = items.iter().map(String::as_str).collect();
         store.rpush("list", &refs).unwrap();
-        let members: Vec<(f64, &str)> = (0..).map(f64::from).zip(refs.iter().copied()).collect();
+        let members: Vec<(f64, &[u8])> = (0..)
+            .map(f64::from)
+            .zip(refs.iter().map(|r| r.as_bytes()))
+            .collect();
         store.zadd("zset", &members).unwrap();
         for i in 1..=1_000_000 {
             let fields = vec![("field".into(), "value".to_owned())];
@@ -1635,7 +1645,7 @@ pub(super) mod tests {
         store.rpush("list", &["x"]).unwrap();
         eprintln!("first write to a shared list: {:?}", start.elapsed());
         let start = Instant::now();
-        store.zadd("zset", &[(0.5, "x")]).unwrap();
+        store.zadd("zset", &[(0.5, &b"x"[..])]).unwrap();
         eprintln!("first write to a shared sorted set: {:?}", start.elapsed());
         let start = Instant::now();
         store

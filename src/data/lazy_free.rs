@@ -174,7 +174,7 @@ mod tests {
         let mut set = SortedSetRecord::new();
         let mut stream = StreamRecord::new();
         for i in 0..=LAZYFREE_THRESHOLD {
-            set.add(&i.to_string(), 0.0);
+            set.add(i.to_string().as_bytes(), 0.0);
             stream.xadd("*", vec![("f".into(), "v".into())]).unwrap();
         }
         for value in [

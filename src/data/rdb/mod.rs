@@ -261,7 +261,7 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
         TYPE_ZSET | TYPE_ZSET_2 => {
             let mut set = SortedSetRecord::new();
             for _ in 0..read_len(r)? {
-                let member = read_utf8(r)?;
+                let member = read_bytes(r)?;
                 let score = if value_type == TYPE_ZSET {
                     read_text_double(r)?
                 } else {
@@ -302,7 +302,7 @@ fn sorted_set(elements: Vec<Element>) -> Result<SortedSetRecord> {
         let score = score.to_f64()?;
         ensure!(!score.is_nan(), "Zset with NAN score detected");
         ensure!(
-            set.add(&member.into_utf8()?, score),
+            set.add(&member.into_bytes(), score),
             "Duplicate zset fields detected"
         );
     }
@@ -610,12 +610,12 @@ mod tests {
 
         let zsmall = sorted_set(&entries, "zsmall"); // Listpack.
         assert_eq!(zsmall.range(0, -1), ["c", "a", "b"]);
-        assert_eq!(zsmall.score("a"), Some(1.5));
+        assert_eq!(zsmall.score(b"a"), Some(1.5));
         let zbig = sorted_set(&entries, "zbig"); // Skiplist, binary scores.
         assert_eq!(zbig.len(), 203);
-        assert_eq!(zbig.score("top"), Some(f64::INFINITY));
-        assert_eq!(zbig.score("bottom"), Some(f64::NEG_INFINITY));
-        assert_eq!(zbig.score("frac"), Some(0.125));
+        assert_eq!(zbig.score(b"top"), Some(f64::INFINITY));
+        assert_eq!(zbig.score(b"bottom"), Some(f64::NEG_INFINITY));
+        assert_eq!(zbig.score(b"frac"), Some(0.125));
 
         // Several nodes, a deleted entry, and entries with their own fields.
         let s2 = stream(&entries, "s2");

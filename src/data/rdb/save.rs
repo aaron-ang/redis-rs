@@ -225,7 +225,7 @@ fn write_list(w: &mut impl Write, list: &ListRecord) -> Result<()> {
 fn write_sorted_set(w: &mut impl Write, set: &SortedSetRecord) -> Result<()> {
     write_len(w, usize::try_from(set.len())?)?;
     for (member, score) in set.entries() {
-        write_string(w, member.as_bytes())?;
+        write_string(w, member)?;
         w.write_all(&score.to_le_bytes())?;
     }
     Ok(())
@@ -713,8 +713,8 @@ mod tests {
         let expiry = Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123));
         let long = "x".repeat(5000);
         let mut set = SortedSetRecord::new();
-        set.add("a", 1.5);
-        set.add("inf", f64::INFINITY);
+        set.add(b"a", 1.5);
+        set.add(b"inf", f64::INFINITY);
         let mut stream = StreamRecord::new();
         // Enough entries for several nodes; a later millisecond restarts
         // the sequence, and some entries have their own field names.
@@ -769,8 +769,8 @@ mod tests {
         let Value::SortedSet(z) = &loaded["z"].value else {
             panic!("z is not a sorted set")
         };
-        assert_eq!(z.score("a"), Some(1.5));
-        assert_eq!(z.score("inf"), Some(f64::INFINITY));
+        assert_eq!(z.score(b"a"), Some(1.5));
+        assert_eq!(z.score(b"inf"), Some(f64::INFINITY));
         let Value::Stream(x) = &loaded["x"].value else {
             panic!("x is not a stream")
         };
