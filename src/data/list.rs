@@ -95,8 +95,8 @@ pub(super) fn as_integer(text: &[u8]) -> Option<i64> {
 /// The bytes `element` takes in a listpack, as Redis' `lpInsert` encodes
 /// it: as an integer if it reads as one, else as a string, then the
 /// length of the two, backwards.
-pub(super) fn listpack_entry_size(element: &str) -> usize {
-    match as_integer(element.as_bytes()) {
+pub(super) fn listpack_entry_size(element: &[u8]) -> usize {
+    match as_integer(element) {
         Some(n) => listpack_int_size(n),
         None => with_backlen(match element.len() {
             len @ 0..64 => 1 + len,
@@ -162,7 +162,7 @@ struct Node {
 impl Node {
     fn packed(element: &str) -> Self {
         Node {
-            bytes: LISTPACK_OVERHEAD + listpack_entry_size(element),
+            bytes: LISTPACK_OVERHEAD + listpack_entry_size(element.as_bytes()),
             count: 1,
             plain: false,
         }
@@ -181,7 +181,7 @@ impl Encoding {
     /// `quicklistPushHead` and `quicklistPushTail` do.
     fn push(&mut self, element: &str, front: bool) {
         match self {
-            Encoding::Listpack(bytes) => *bytes += listpack_entry_size(element),
+            Encoding::Listpack(bytes) => *bytes += listpack_entry_size(element.as_bytes()),
             Encoding::Quicklist(nodes) => {
                 if is_large(element.len()) {
                     let node = Node {
@@ -203,7 +203,7 @@ impl Encoding {
                 };
                 match end {
                     Some(node) if node.takes(element) => {
-                        node.bytes += listpack_entry_size(element);
+                        node.bytes += listpack_entry_size(element.as_bytes());
                         node.count += 1;
                     }
                     _ if front => nodes.push_front(Node::packed(element)),
@@ -217,14 +217,14 @@ impl Encoding {
     /// Redis' `listTypeTryConversion` does for a list shrinking.
     fn pop_front(&mut self, element: &str) {
         match self {
-            Encoding::Listpack(bytes) => *bytes -= listpack_entry_size(element),
+            Encoding::Listpack(bytes) => *bytes -= listpack_entry_size(element.as_bytes()),
             Encoding::Quicklist(nodes) => {
                 if let Some(node) = nodes.front_mut() {
                     node.count -= 1;
                     if node.count == 0 {
                         nodes.pop_front();
                     } else {
-                        node.bytes -= listpack_entry_size(element);
+                        node.bytes -= listpack_entry_size(element.as_bytes());
                     }
                 }
                 self.try_listpack(LISTPACK_MAX / 2);
@@ -345,7 +345,7 @@ impl ListRecord {
                 LISTPACK_OVERHEAD
                     + elements
                         .iter()
-                        .map(|e| listpack_entry_size(e))
+                        .map(|e| listpack_entry_size(e.as_bytes()))
                         .sum::<usize>()
             },
             count: elements.len(),
@@ -801,10 +801,10 @@ mod tests {
         for text in ["", "-0", "01", "+1", " 1", "1 ", "-", "9223372036854775808"] {
             assert_eq!(as_integer(text.as_bytes()), None, "{text:?}");
         }
-        assert_eq!(listpack_entry_size("127"), 2);
-        assert_eq!(listpack_entry_size("128"), 3);
-        assert_eq!(listpack_entry_size(&"a".repeat(63)), 65);
-        assert_eq!(listpack_entry_size(&"a".repeat(64)), 67);
+        assert_eq!(listpack_entry_size(b"127"), 2);
+        assert_eq!(listpack_entry_size(b"128"), 3);
+        assert_eq!(listpack_entry_size("a".repeat(63).as_bytes()), 65);
+        assert_eq!(listpack_entry_size("a".repeat(64).as_bytes()), 67);
     }
 
     #[test]

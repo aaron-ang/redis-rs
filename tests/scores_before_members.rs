@@ -1,6 +1,6 @@
 //! ZADD and GEOADD read every score or coordinate before any member, as
-//! Redis does, so a bad score in a later pair is reported before a member
-//! this server cannot store. The replies are the bytes Redis 8.12 sent.
+//! Redis does, so a bad score in a later pair is reported, and nothing
+//! changes. The replies are the bytes Redis 8.12 sent.
 
 mod common;
 

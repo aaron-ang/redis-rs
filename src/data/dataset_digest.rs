@@ -57,7 +57,7 @@ pub(super) fn mix_value(digest: &mut Sha, entry: &Entry) {
         Value::SortedSet(set) => {
             for (member, score) in set.entries() {
                 let mut element = Sha::default();
-                mix(&mut element, member.as_bytes());
+                mix(&mut element, member);
                 mix(&mut element, fpconv_dtoa(score).as_bytes());
                 xor(digest, &element);
             }

@@ -10,7 +10,7 @@ use crate::commands::GeoCommand;
 use crate::data::ZAddRules;
 use crate::fpconv::{d2string, fixed4};
 use crate::geo::{encode, is_valid_coordinate};
-use crate::network::args::{arg_str, float_arg, string2d, Args};
+use crate::network::args::{float_arg, string2d, Args};
 use crate::network::resp::{encode_bulk_bytes, encode_header};
 use crate::types::RedisError;
 
@@ -46,9 +46,7 @@ impl Server {
             [unit] => unit_in_meters(unit)?,
             _ => bail!(RedisError::SyntaxError),
         };
-        let distance = self
-            .store()
-            .geodist(args.bulk(0)?, args.bulk(1)?, args.bulk(2)?)?;
+        let distance = self.store().geodist(args.bulk(0)?, &args[1], &args[2])?;
         match distance {
             Some(d) => Ok(Value::Bulk(fixed4(d / meters_per_unit))),
             None => Ok(Value::Null),
@@ -58,7 +56,7 @@ impl Server {
     // GEOPOS key [member [member ...]]
     fn handle_geopos(&self, args: &[Bytes]) -> Result<Value> {
         let key = args.bulk(0)?;
-        let members = args.bulks_from(1)?;
+        let members: Vec<&[u8]> = args[1..].iter().map(|member| &member[..]).collect();
         let positions = self.store().geopos(key, &members)?;
 
         let result = positions
@@ -85,7 +83,12 @@ impl Server {
         let results = self
             .store()
             .geosearch(key, || geosearch_query(name, &args[1..]))?;
-        Ok(Value::Array(results.into_iter().map(Value::Bulk).collect()))
+        Ok(Value::Array(
+            results
+                .into_iter()
+                .map(|member| Value::BufBulk(member.to_vec()))
+                .collect(),
+        ))
     }
 }
 
@@ -161,22 +164,16 @@ trait GeoWrites: StoreCommands {
             bail!(RedisError::SyntaxError)
         }
 
-        // Every coordinate before any member, as Redis reads the
-        // coordinates before it looks at the members.
-        let mut codes = Vec::with_capacity(triples.len() / 3);
+        // A member may be any bytes, as in Redis.
+        let mut hashes = Vec::with_capacity(triples.len() / 3);
         for chunk in triples.chunks(3) {
             let longitude = float_arg(&chunk[0])?;
             let latitude = float_arg(&chunk[1])?;
             if !is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
-            codes.push(encode(latitude, longitude));
+            hashes.push((encode(latitude, longitude), &chunk[2][..]));
         }
-        let hashes = codes
-            .into_iter()
-            .zip(triples.chunks(3))
-            .map(|(hash, chunk)| Ok((hash, arg_str(&chunk[2])?)))
-            .collect::<Result<Vec<_>>>()?;
         let entries: Vec<_> = hashes
             .iter()
             .map(|&(hash, member)| (hash as f64, member))
@@ -211,7 +208,7 @@ trait GeoWrites: StoreCommands {
             let mut digits = itoa::Buffer::new();
             for &(hash, member) in &hashes {
                 encode_bulk_bytes(digits.format(hash).as_bytes(), &mut frame);
-                encode_bulk_bytes(member.as_bytes(), &mut frame);
+                encode_bulk_bytes(member, &mut frame);
             }
             frame
         });

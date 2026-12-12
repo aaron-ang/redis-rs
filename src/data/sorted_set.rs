@@ -18,27 +18,15 @@ use crate::fpconv::d2string;
 use crate::geo::{decode_score, get_distance, search_boxes};
 use crate::types::RedisError;
 
+/// Ordered by score, then by member as Redis' `sdscmp` orders them: byte
+/// by byte as `memcmp`, then the shorter first. Ranges by member compare
+/// members the same way, so the btree search can rely on this order.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Entry {
     score: OrderedFloat<f64>,
-    /// Shared with the member map, so neither index copies its bytes.
-    member: Arc<str>,
-}
-
-impl Entry {
-    /// The member's bytes, as a range by member compares them.
-    fn lex(&self) -> &[u8] {
-        self.member.as_bytes()
-    }
-}
-
-/// Two members, or a member and a bound, compared as Redis' `sdscmp`:
-/// byte by byte as `memcmp`, then the shorter first. Every comparison of
-/// a range by member goes through here. The btree search also relies on
-/// `Entry`'s derived order ranking members the same way, so a change to
-/// one must change the other.
-fn lex_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    a.cmp(b)
+    /// Shared with the member map, so neither index copies its bytes,
+    /// which may be any bytes, as in Redis.
+    member: Arc<[u8]>,
 }
 
 /// A score interval, as Redis' `zslParseRange` reads one: each end is
@@ -92,7 +80,7 @@ impl LexBound {
         match self {
             LexBound::Min => std::cmp::Ordering::Greater,
             LexBound::Max => std::cmp::Ordering::Less,
-            LexBound::Closed(bound) | LexBound::Open(bound) => lex_cmp(value, bound),
+            LexBound::Closed(bound) | LexBound::Open(bound) => value.cmp(bound),
         }
     }
 }
@@ -134,7 +122,7 @@ impl LexRange {
             (
                 LexBound::Closed(min) | LexBound::Open(min),
                 LexBound::Closed(max) | LexBound::Open(max),
-            ) => lex_cmp(min, max),
+            ) => min.cmp(max),
         };
         cmp.is_gt() || (cmp.is_eq() && (self.min.open() || self.max.open()))
     }
@@ -254,7 +242,7 @@ enum Positions<'a> {
 #[derive(Clone, Default)]
 pub struct SortedSetRecord {
     by_score: RankTree<Entry>,
-    by_member: ShardMap<Arc<str>, OrderedFloat<f64>>,
+    by_member: ShardMap<Arc<[u8]>, OrderedFloat<f64>>,
     /// Whether Redis would have converted this set from a listpack to its
     /// B+ tree encoding by now, for `OBJECT ENCODING`. As in Redis, a set
     /// never converts back.
@@ -287,7 +275,7 @@ impl SortedSetRecord {
                 + entries
                     .map(|entry| {
                         listpack_entry_size(&entry.member)
-                            + listpack_entry_size(&d2string(entry.score.0))
+                            + listpack_entry_size(d2string(entry.score.0).as_bytes())
                     })
                     .sum::<usize>();
         }
@@ -317,7 +305,7 @@ impl SortedSetRecord {
         i64::try_from(self.by_score.len()).unwrap_or(i64::MAX)
     }
 
-    pub fn add(&mut self, member: &str, score: f64) -> bool {
+    pub fn add(&mut self, member: &[u8], score: f64) -> bool {
         let score = OrderedFloat(score);
         let (member, old) = match self.by_member.get_key_value(member) {
             Some((_, &old)) if old == score => return false,
@@ -348,7 +336,7 @@ impl SortedSetRecord {
     #[allow(clippy::float_cmp)]
     pub fn add_with(
         &mut self,
-        member: &str,
+        member: &[u8],
         score: f64,
         rules: ZAddRules,
     ) -> Result<ZAddOutcome, NanScore> {
@@ -381,7 +369,7 @@ impl SortedSetRecord {
         }
     }
 
-    pub fn remove(&mut self, members: &[&str]) -> i64 {
+    pub fn remove(&mut self, members: &[&[u8]]) -> i64 {
         members
             .iter()
             .filter_map(|&member| {
@@ -395,7 +383,7 @@ impl SortedSetRecord {
     }
 
     /// The members in order, borrowed.
-    pub fn members(&self) -> impl Iterator<Item = &str> {
+    pub fn members(&self) -> impl Iterator<Item = &[u8]> {
         self.by_score.iter_from(0).map(|e| &*e.member)
     }
 
@@ -409,13 +397,13 @@ impl SortedSetRecord {
             limit: -1,
         })
         .into_iter()
-        .map(|(member, _)| member)
+        .map(|(member, _)| String::from_utf8_lossy(&member).into_owned())
         .collect()
     }
 
     /// The members `query` selects, with their scores, in the order Redis'
     /// `zrangeGenericCommand` replies with them.
-    pub fn query(&self, query: &RangeQuery) -> Vec<(String, f64)> {
+    pub fn query(&self, query: &RangeQuery) -> Vec<(Arc<[u8]>, f64)> {
         let len = self.by_score.len();
         let positions = match &query.by {
             RangeBy::Rank(start, stop) => self.rank_positions(*start, *stop, query.rev),
@@ -433,7 +421,7 @@ impl SortedSetRecord {
             self.by_score
                 .iter_from(start)
                 .take(count)
-                .map(|e| (String::from(&*e.member), e.score.into_inner()))
+                .map(|e| (Arc::clone(&e.member), e.score.into_inner()))
         };
         match positions {
             Positions::None => Vec::new(),
@@ -462,10 +450,10 @@ impl SortedSetRecord {
                     let Some(entry) = self.by_score.iter_from(i).next() else {
                         break;
                     };
-                    if !keep(entry.lex()) {
+                    if !keep(&entry.member) {
                         break;
                     }
-                    members.push((String::from(&*entry.member), entry.score.into_inner()));
+                    members.push((Arc::clone(&entry.member), entry.score.into_inner()));
                     // A negative limit sets none, as Redis' count never
                     // reaches zero from below.
                     if limit > 0 {
@@ -529,7 +517,7 @@ impl SortedSetRecord {
     /// `zzlLastInLexRange` find it. The members need not be in member
     /// order, as when their scores differ, so the walk is followed as is.
     fn listpack_lex_positions<'a>(&self, range: &'a LexRange, query: &RangeQuery) -> Positions<'a> {
-        let members: Vec<&[u8]> = self.by_score.iter_from(0).map(Entry::lex).collect();
+        let members: Vec<&[u8]> = self.by_score.iter_from(0).map(|e| &*e.member).collect();
         let (Some(first), Some(last)) = (members.first(), members.last()) else {
             return Positions::None;
         };
@@ -573,14 +561,14 @@ impl SortedSetRecord {
                 let at = self.by_score.count_below(|e| {
                     e.score
                         .cmp(&score)
-                        .then_with(|| lex_cmp(e.lex(), member))
+                        .then_with(|| (*e.member).cmp(member))
                         .is_lt()
                 });
                 let equal = self
                     .by_score
                     .iter_from(at)
                     .next()
-                    .is_some_and(|e| lex_cmp(e.lex(), member).is_eq());
+                    .is_some_and(|e| *e.member == **member);
                 let open = bound.open();
                 if rev {
                     if !equal || open {
@@ -625,7 +613,7 @@ impl SortedSetRecord {
         Positions::Walk { start, range }
     }
 
-    pub fn rank(&self, member: &str) -> Option<i64> {
+    pub fn rank(&self, member: &[u8]) -> Option<i64> {
         let score = *self.by_member.get(member)?;
         let rank = self
             .by_score
@@ -633,12 +621,12 @@ impl SortedSetRecord {
         i64::try_from(rank).ok()
     }
 
-    pub fn score(&self, member: &str) -> Option<f64> {
+    pub fn score(&self, member: &[u8]) -> Option<f64> {
         self.by_member.get(member).map(|s| s.into_inner())
     }
 
     /// The members and their scores, in score order.
-    pub fn entries(&self) -> impl Iterator<Item = (&str, f64)> {
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], f64)> {
         self.by_score
             .iter_from(0)
             .map(|e| (&*e.member, e.score.into_inner()))
@@ -648,7 +636,7 @@ impl SortedSetRecord {
 impl Store {
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zadd(&self, key: &str, members: &[(f64, &str)]) -> Result<i64> {
+    pub fn zadd(&self, key: &str, members: &[(f64, &[u8])]) -> Result<i64> {
         Ok(self.zadd_with(key, members, ZAddRules::default())?.added)
     }
 
@@ -661,7 +649,7 @@ impl Store {
     pub fn zadd_with(
         &self,
         key: &str,
-        members: &[(f64, &str)],
+        members: &[(f64, &[u8])],
         rules: ZAddRules,
     ) -> Result<ZAdded> {
         // Checked before any change: then only a NaN from INCR fails
@@ -722,7 +710,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<(String, f64)>> {
+    pub fn zrange(&self, key: &str, start: i64, end: i64) -> Result<Vec<(Arc<[u8]>, f64)>> {
         self.zrange_by(
             key,
             &RangeQuery {
@@ -739,7 +727,7 @@ impl Store {
     ///
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrange_by(&self, key: &str, query: &RangeQuery) -> Result<Vec<(String, f64)>> {
+    pub fn zrange_by(&self, key: &str, query: &RangeQuery) -> Result<Vec<(Arc<[u8]>, f64)>> {
         let Some(entry) = self.live(key) else {
             return Ok(Vec::new());
         };
@@ -751,7 +739,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrank(&self, key: &str, member: &str) -> Result<Option<i64>> {
+    pub fn zrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>> {
         let Some(entry) = self.live(key) else {
             return Ok(None);
         };
@@ -763,7 +751,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zrem(&self, key: &str, members: &[&str]) -> Result<i64> {
+    pub fn zrem(&self, key: &str, members: &[&[u8]]) -> Result<i64> {
         // Removing nothing must not copy a set that a snapshot shares.
         if let Some(db::Entry {
             value: Value::SortedSet(set),
@@ -783,7 +771,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn zscore(&self, key: &str, member: &str) -> Result<Option<f64>> {
+    pub fn zscore(&self, key: &str, member: &[u8]) -> Result<Option<f64>> {
         let Some(entry) = self.live(key) else {
             return Ok(None);
         };
@@ -795,7 +783,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn geodist(&self, key: &str, member1: &str, member2: &str) -> Result<Option<f64>> {
+    pub fn geodist(&self, key: &str, member1: &[u8], member2: &[u8]) -> Result<Option<f64>> {
         let (score1, score2) = {
             let Some(entry) = self.live(key) else {
                 return Ok(None);
@@ -818,7 +806,7 @@ impl Store {
 
     /// # Errors
     /// Returns `WrongType` if the key holds a non-sorted-set value.
-    pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
+    pub fn geopos(&self, key: &str, members: &[&[u8]]) -> Result<Vec<Option<(f64, f64)>>> {
         let Some(entry) = self.live(key) else {
             return Ok(vec![None; members.len()]);
         };
@@ -852,7 +840,7 @@ impl Store {
         &self,
         key: &str,
         query: impl FnOnce() -> Result<(f64, f64, f64)>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<Arc<[u8]>>> {
         let entry = self.live(key);
         let sorted_set = match entry.as_deref().map(|entry| &entry.value) {
             None => None,
@@ -876,7 +864,7 @@ impl Store {
                 }
                 let (lat, lon) = decode_score(score);
                 if get_distance(longitude, latitude, lon, lat) <= radius {
-                    results.push(String::from(&*entry.member));
+                    results.push(Arc::clone(&entry.member));
                 }
             }
         }
@@ -895,9 +883,9 @@ mod tests {
     #[test]
     fn test_range() {
         let mut sorted_set = SortedSetRecord::new();
-        sorted_set.add("a", 1.0);
-        sorted_set.add("b", 2.0);
-        sorted_set.add("c", 3.0);
+        sorted_set.add(b"a", 1.0);
+        sorted_set.add(b"b", 2.0);
+        sorted_set.add(b"c", 3.0);
 
         assert_eq!(sorted_set.range(0, 0), vec!["a"]);
         assert_eq!(sorted_set.range(0, 1), vec!["a", "b"]);
@@ -916,9 +904,9 @@ mod tests {
     #[test]
     fn test_negative_indices() {
         let mut sorted_set = SortedSetRecord::new();
-        sorted_set.add("a", 1.0);
-        sorted_set.add("b", 2.0);
-        sorted_set.add("c", 3.0);
+        sorted_set.add(b"a", 1.0);
+        sorted_set.add(b"b", 2.0);
+        sorted_set.add(b"c", 3.0);
 
         assert_eq!(sorted_set.range(-2, -1), vec!["b", "c"]);
         assert_eq!(sorted_set.range(0, -2), vec!["a", "b"]);
@@ -935,7 +923,7 @@ mod tests {
         set.by_score
             .iter_from(start)
             .take(end.saturating_sub(start))
-            .map(|e| String::from(&*e.member))
+            .map(|e| String::from_utf8_lossy(&e.member).into_owned())
             .collect()
     }
 
@@ -972,9 +960,15 @@ mod tests {
             let member = format!("m{}", next(8_000));
             let score = f64::from(next(500)) / 4.0;
             if next(3) == 0 {
-                assert_eq!(set.remove(&[&member]) == 1, remove(&mut model, &member));
+                assert_eq!(
+                    set.remove(&[member.as_bytes()]) == 1,
+                    remove(&mut model, &member)
+                );
             } else {
-                assert_eq!(set.add(&member, score), add(&mut model, &member, score));
+                assert_eq!(
+                    set.add(member.as_bytes(), score),
+                    add(&mut model, &member, score)
+                );
             }
             assert_eq!(usize::try_from(set.len()).unwrap(), model.0.len());
             if step % 2_000 != 0 {
@@ -984,12 +978,15 @@ mod tests {
             let ordered: Vec<String> = model.0.iter().map(|(_, m)| m.clone()).collect();
             assert!(set
                 .entries()
-                .eq(model.0.iter().map(|(s, m)| (m.as_str(), s.into_inner()))));
+                .eq(model.0.iter().map(|(s, m)| (m.as_bytes(), s.into_inner()))));
             for (rank, member) in ordered.iter().enumerate().step_by(53) {
-                assert_eq!(set.rank(member), Some(i64::try_from(rank).unwrap()));
-                assert_eq!(set.score(member), model.1.get(member).copied());
+                assert_eq!(
+                    set.rank(member.as_bytes()),
+                    Some(i64::try_from(rank).unwrap())
+                );
+                assert_eq!(set.score(member.as_bytes()), model.1.get(member).copied());
             }
-            assert_eq!(set.rank("absent"), None);
+            assert_eq!(set.rank(b"absent"), None);
             let len = i64::try_from(ordered.len()).unwrap();
             for _ in 0..20 {
                 let start = i64::from(next(9_000)) - 4_500;
@@ -1021,22 +1018,22 @@ mod tests {
     fn a_write_to_a_shared_set_copies_a_path() {
         let mut set = SortedSetRecord::new();
         for i in 0..100_000 {
-            set.add(&format!("m{i}"), f64::from(i));
+            set.add(format!("m{i}").as_bytes(), f64::from(i));
         }
         let shared = set.clone();
-        set.add("new", 0.5);
-        set.add("m10", -1.0);
-        set.remove(&["m20"]);
+        set.add(b"new", 0.5);
+        set.add(b"m10", -1.0);
+        set.remove(&[&b"m20"[..]]);
         // Three writes to the tree and three to the map, each copying a
         // path or a shard and its group, with room for rebalancing.
         assert!(set.by_score.nodes_not_shared_with(&shared.by_score) <= 12 * set.by_score.depth());
         assert!(set.by_member.parts_not_shared_with(&shared.by_member) <= 9);
         assert_eq!(shared.len(), 100_000);
-        assert_eq!(shared.rank("m10"), Some(10));
-        assert_eq!(shared.score("m20"), Some(20.0));
-        assert_eq!(shared.score("new"), None);
-        assert_eq!(set.rank("m10"), Some(0));
-        assert_eq!(set.score("m20"), None);
+        assert_eq!(shared.rank(b"m10"), Some(10));
+        assert_eq!(shared.score(b"m20"), Some(20.0));
+        assert_eq!(shared.score(b"new"), None);
+        assert_eq!(set.rank(b"m10"), Some(0));
+        assert_eq!(set.score(b"m20"), None);
         assert_eq!(set.range(0, 2), ["m10", "m0", "new"]);
     }
 
@@ -1044,7 +1041,7 @@ mod tests {
     fn zadd(set: &mut SortedSetRecord, members: &[String]) {
         set.before_zadd(members.len(), members[0].len());
         for (score, member) in (0..).map(f64::from).zip(members) {
-            set.add(member, score);
+            set.add(member.as_bytes(), score);
         }
     }
 
@@ -1057,7 +1054,7 @@ mod tests {
         assert_eq!(set.encoding(), "listpack");
         zadd(&mut set, &["m200".to_owned()]);
         assert_eq!(set.encoding(), "btree");
-        set.remove(&["m200", "m1", "m2"]);
+        set.remove(&[&b"m200"[..], &b"m1"[..], &b"m2"[..]]);
         assert_eq!(set.encoding(), "btree");
 
         let long = |n: usize| "m".repeat(n);
@@ -1077,7 +1074,7 @@ mod tests {
     #[test]
     fn zrem_on_a_missing_key_does_not_create_it() {
         let store = Store::default();
-        assert_eq!(store.zrem("z", &["m"]).unwrap(), 0);
+        assert_eq!(store.zrem("z", &[&b"m"[..]]).unwrap(), 0);
         assert_eq!(store.type_("z"), "none");
     }
 
@@ -1085,29 +1082,35 @@ mod tests {
     fn a_failed_zadd_changes_nothing() {
         let store = Store::default();
         store
-            .zadd("z", &[(1.0, "a"), (f64::INFINITY, "b")])
+            .zadd("z", &[(1.0, &b"a"[..]), (f64::INFINITY, &b"b"[..])])
             .unwrap();
         let incr = ZAddRules {
             incr: true,
             ..ZAddRules::default()
         };
         let err = store
-            .zadd_with("z", &[(1.0, "a"), (f64::NEG_INFINITY, "b")], incr)
+            .zadd_with(
+                "z",
+                &[(1.0, &b"a"[..]), (f64::NEG_INFINITY, &b"b"[..])],
+                incr,
+            )
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "ERR INCR option supports a single increment-element pair"
         );
         let err = store
-            .zadd_with("z", &[(f64::NEG_INFINITY, "b")], incr)
+            .zadd_with("z", &[(f64::NEG_INFINITY, &b"b"[..])], incr)
             .unwrap_err();
         assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
         // A NaN given as a score is refused before the members before it
         // are added.
-        let err = store.zadd("z", &[(2.0, "a"), (f64::NAN, "b")]).unwrap_err();
+        let err = store
+            .zadd("z", &[(2.0, &b"a"[..]), (f64::NAN, &b"b"[..])])
+            .unwrap_err();
         assert_eq!(err.to_string(), "ERR resulting score is not a number (NaN)");
-        assert_eq!(store.zscore("z", "a").unwrap(), Some(1.0));
-        assert_eq!(store.zscore("z", "b").unwrap(), Some(f64::INFINITY));
+        assert_eq!(store.zscore("z", b"a").unwrap(), Some(1.0));
+        assert_eq!(store.zscore("z", b"b").unwrap(), Some(f64::INFINITY));
     }
 
     /// Prints what sorted set commands cost with no snapshot holding the
@@ -1134,22 +1137,22 @@ mod tests {
         let store = Store::default();
         time("ZADD of a new member", N, || {
             for (member, &score) in members.iter().zip(&scores) {
-                store.zadd("z", &[(score, member)]).unwrap();
+                store.zadd("z", &[(score, member.as_bytes())]).unwrap();
             }
         });
         time("ZADD that changes a score", N, || {
             for member in &members {
-                store.zadd("z", &[(next(), member)]).unwrap();
+                store.zadd("z", &[(next(), member.as_bytes())]).unwrap();
             }
         });
         time("ZSCORE", N, || {
             for member in &members {
-                store.zscore("z", member).unwrap();
+                store.zscore("z", member.as_bytes()).unwrap();
             }
         });
         time("ZRANK", N, || {
             for member in &members {
-                store.zrank("z", member).unwrap();
+                store.zrank("z", member.as_bytes()).unwrap();
             }
         });
         time("ZRANGE of 100 members", N / 10, || {
@@ -1164,7 +1167,7 @@ mod tests {
         });
         time("ZREM until empty", N, || {
             for member in &members {
-                store.zrem("z", &[member]).unwrap();
+                store.zrem("z", &[member.as_bytes()]).unwrap();
             }
         });
     }

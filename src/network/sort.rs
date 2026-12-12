@@ -66,7 +66,7 @@ fn c_str(s: &[u8]) -> &[u8] {
 /// What a pattern found for an element.
 enum Found<'a> {
     /// The element itself, for the pattern `#`.
-    Element(&'a str),
+    Element(&'a [u8]),
     /// The string at the key the pattern named.
     Stored(Arc<[u8]>),
 }
@@ -74,7 +74,7 @@ enum Found<'a> {
 impl Found<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
-            Found::Element(element) => element.as_bytes(),
+            Found::Element(element) => element,
             Found::Stored(value) => value,
         }
     }
@@ -86,7 +86,7 @@ impl Found<'_> {
 /// A `->field` after the `*` reads a hash field; as the store holds no
 /// hashes yet, the key is looked up, which drops it if it has expired, but
 /// nothing is found.
-fn lookup<'a>(store: &Store, pattern: &[u8], element: &'a str) -> Option<Found<'a>> {
+fn lookup<'a>(store: &Store, pattern: &[u8], element: &'a [u8]) -> Option<Found<'a>> {
     let spat = c_str(pattern);
     if spat == b"#" {
         return Some(Found::Element(element));
@@ -101,7 +101,7 @@ fn lookup<'a>(store: &Store, pattern: &[u8], element: &'a str) -> Option<Found<'
     let postfix_end = field.unwrap_or(pattern.len());
     let mut key = Vec::with_capacity(pattern.len() + element.len());
     key.extend_from_slice(&pattern[..star]);
-    key.extend_from_slice(element.as_bytes());
+    key.extend_from_slice(element);
     key.extend_from_slice(&pattern[star + 1..postfix_end]);
     // The store's keys are UTF-8, so no other key exists.
     let key = std::str::from_utf8(&key).ok()?;
@@ -133,7 +133,7 @@ enum Weight<'a> {
 fn weights<'a>(
     store: &Store,
     options: &SortOptions,
-    elements: &[&'a str],
+    elements: &[&'a [u8]],
 ) -> Result<Vec<Weight<'a>>> {
     let mut conversion_error = false;
     let weights = elements
@@ -153,7 +153,7 @@ fn weights<'a>(
                     None => Weight::Element,
                 };
             }
-            let bytes = found.as_ref().map_or(element.as_bytes(), Found::bytes);
+            let bytes = found.as_ref().map_or(*element, Found::bytes);
             Weight::Score(string2d(bytes).unwrap_or_else(|| {
                 conversion_error = true;
                 0.0
@@ -194,12 +194,12 @@ fn limit_range(limit: Option<(i64, i64)>, len: usize) -> std::ops::Range<usize> 
 /// elements' bytes, and `DESC` reverses the whole order. `ALPHA` compares
 /// bytes; Redis does too with `STORE`, but otherwise uses `strcoll`, which
 /// orders the same only in the C locale.
-fn sort<'a>(store: &Store, options: &SortOptions, elements: &[&'a str]) -> Result<Vec<&'a str>> {
+fn sort<'a>(store: &Store, options: &SortOptions, elements: &[&'a [u8]]) -> Result<Vec<&'a [u8]>> {
     let range = limit_range(options.limit, elements.len());
     let weights = weights(store, options, elements)?;
     let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by(|&a, &b| {
-        let by_element = || elements[a].as_bytes().cmp(elements[b].as_bytes());
+        let by_element = || elements[a].cmp(elements[b]);
         let cmp = match (&weights[a], &weights[b]) {
             (Weight::Score(x), Weight::Score(y)) => x
                 .partial_cmp(y)
@@ -257,7 +257,7 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
         let mut reply = Vec::with_capacity(elements.len() * options.gets.len().max(1));
         for element in &elements {
             if options.gets.is_empty() {
-                reply.push(Value::Bulk((*element).to_owned()));
+                reply.push(Value::BufBulk(element.to_vec()));
             }
             for get in &options.gets {
                 reply.push(match lookup(store, get, element) {
@@ -273,14 +273,20 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
     };
 
     let stored = if options.gets.is_empty() {
-        elements.iter().map(|&element| element.to_owned()).collect()
+        elements
+            .iter()
+            .map(|&element| match std::str::from_utf8(element) {
+                Ok(element) => Ok(element.to_owned()),
+                // Lists hold UTF-8 strings only.
+                Err(_) => bail!("ERR SORT STORE value is not valid UTF-8"),
+            })
+            .collect::<Result<_>>()?
     } else {
         let mut stored = Vec::with_capacity(elements.len() * options.gets.len());
         for element in &elements {
             for get in &options.gets {
                 let value = match lookup(store, get, element) {
-                    Some(Found::Element(element)) => element.to_owned(),
-                    Some(Found::Stored(value)) => match std::str::from_utf8(&value) {
+                    Some(found) => match std::str::from_utf8(found.bytes()) {
                         Ok(value) => value.to_owned(),
                         // Lists hold UTF-8 strings only.
                         Err(_) => bail!("ERR SORT STORE value is not valid UTF-8"),
@@ -322,7 +328,7 @@ mod tests {
         let store = dbs.db(0);
         let value: Arc<[u8]> = Arc::from(&b"a weight of many bytes"[..]);
         store.set("w_x", Arc::clone(&value), None);
-        let elements = ["x", "y"];
+        let elements: [&[u8]; 2] = [b"x", b"y"];
         let options = SortOptions {
             alpha: true,
             by: Some(b"w_*"),
@@ -346,7 +352,7 @@ mod tests {
         let store = dbs.db(0);
         store.rpush("l", &["3", "1", "2"]).unwrap();
         store
-            .zadd("z", &[(3.0, "c"), (1.0, "a"), (2.0, "b")])
+            .zadd("z", &[(3.0, &b"c"[..]), (1.0, b"a"), (2.0, b"b")])
             .unwrap();
         // The greatest element: "3" is first in the list, "c" last in the
         // sorted set.
@@ -367,7 +373,7 @@ mod tests {
             assert!(std::ptr::eq(sorted[0], stored), "{key}");
             if let SortSource::List(list) = &source {
                 let stored = list.iter().next().unwrap();
-                assert!(std::ptr::eq(sorted[0], stored.as_str()));
+                assert!(std::ptr::eq(sorted[0], stored.as_bytes()));
             }
         }
     }
