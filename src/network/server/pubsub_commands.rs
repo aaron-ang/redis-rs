@@ -50,10 +50,16 @@ impl Server {
             // The replies this `EXEC` gathered so far, and the messages an
             // earlier subscription in it let in, still wait to go out, so
             // they count toward this one's limit. A monitor's output,
-            // shared, counts them already.
-            if self.monitor.is_none() {
-                subscriber.hold(self.exec_reply_bytes + self.exec_messages.len());
-            }
+            // shared, counts those of an earlier subscription already, but
+            // not the replies made while not subscribed.
+            let earlier = if self.monitor.is_none() {
+                self.exec_reply_bytes + self.exec_messages.len()
+            } else {
+                0
+            };
+            subscriber.hold(earlier + self.exec_unheld);
+            // Held now, so charged as those made while subscribed are.
+            self.exec_reply_bytes += std::mem::take(&mut self.exec_unheld);
             self.mode = ClientMode::Subscribed { subscriber };
         }
         let ClientMode::Subscribed { subscriber } = &mut self.mode else {
