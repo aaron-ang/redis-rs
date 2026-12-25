@@ -12,6 +12,11 @@ cd "$SCRIPT_DIR/.."
 source "${SCRIPT_DIR}/common.sh"
 
 cleanup() {
+    # Stop perf first, or the graph shows the server freeing its data as it exits.
+    if [[ "${OS}" == "Linux" && -n "${FLAME_PID}" ]]; then
+        kill -INT -- "-${FLAME_PID}" 2>/dev/null || true
+        while pgrep -g "${FLAME_PID}" -x perf >/dev/null; do sleep 0.1; done
+    fi
     stop_server
     if [[ -n "${FLAME_PID}" ]] && kill -0 "${FLAME_PID}" 2>/dev/null; then
         echo "Waiting for flamegraph to complete (PID: $FLAME_PID)..."
@@ -24,6 +29,11 @@ trap cleanup INT TERM EXIT
 
 require cargo redis-cli redis-server memtier_benchmark flamegraph
 
+if [[ "${OS}" == "Linux" && "$(cat /proc/sys/kernel/kptr_restrict)" != 0 ]]; then
+    echo "The kernel hides its symbols, so its frames would be [unknown]. Run: sudo sysctl kernel.kptr_restrict=0"
+    exit 1
+fi
+
 run_benchmark() {
     local prefix=$1
     echo "Running benchmark for $prefix..."
@@ -31,6 +41,9 @@ run_benchmark() {
         --key-maximum="${KEY_MAX}" \
         --ratio=0:1 \
         --data-size=1024 \
+        --pipeline="${PIPELINE}" \
+        --clients="${CLIENTS}" \
+        --threads="${THREADS}" \
         --distinct-client-seed \
         --test-time "${TEST_TIME}"
 }
@@ -42,7 +55,7 @@ start_flamegraph() {
     local args=(-p "${REDIS_PID}" -o "${output}" --title "${title}" --deterministic)
     if [[ "${OS}" == "Linux" ]]; then
         # setsid keeps perf out of the terminal's process group so Ctrl-C reaches only this script.
-        setsid flamegraph "${args[@]}" -c "record -g --all-user" &
+        setsid flamegraph "${args[@]}" -c "record -g" &
     else
         flamegraph "${args[@]}" &
     fi

@@ -72,9 +72,9 @@ Example: benchmark only redis-rs with `TARGETS=rs ./benches/macro/benchmark.sh`.
 ./benches/macro/flamegraph.sh
 ```
 
-Both servers run with their defaults: commands and I/O on one thread, no pipelining.
+Both servers run with their defaults: commands and I/O on one thread. Clients send `GET`s in pipelines of 10, as in the throughput benchmark. Without pipelining (`PIPELINE=1`), system calls take most of the time and hide the servers' own work.
 
-On Linux this samples with `perf`. If `perf` is not allowed, lower `kernel.perf_event_paranoid` (e.g. `sudo sysctl kernel.perf_event_paranoid=1`). On macOS, `flamegraph` uses DTrace and needs `sudo`.
+On Linux this samples with `perf`. If `perf` is not allowed, lower `kernel.perf_event_paranoid` (e.g. `sudo sysctl kernel.perf_event_paranoid=1`). The graphs include kernel time, so the script also needs `sudo sysctl kernel.kptr_restrict=0` to name kernel functions; set it back to `1` afterwards. On macOS, `flamegraph` uses DTrace and needs `sudo`.
 
 The Redis graph uses the `redis-server` on `PATH`. Packaged builds are usually stripped, which leaves most frames unnamed; put a source build (`make` in the Redis tree keeps symbols) first on `PATH` to get function names.
 
