@@ -369,6 +369,11 @@ impl Databases {
         }
     }
 
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.shared.pending.borrow().is_empty()
+    }
+
     /// The databases that may have something pending, in the order they
     /// were first listed.
     fn pending(&self) -> Vec<usize> {
@@ -405,6 +410,9 @@ impl Databases {
     /// [`Store::take_list_effects`]).
     #[must_use]
     pub fn take_list_effects(&self) -> Vec<(usize, ListEffects)> {
+        if self.shared.pending.borrow().is_empty() {
+            return Vec::new();
+        }
         let pending = std::mem::take(&mut *self.shared.pending.borrow_mut());
         let mut taken = Vec::new();
         let mut kept = Vec::new();

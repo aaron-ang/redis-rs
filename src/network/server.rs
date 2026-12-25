@@ -1,14 +1,5 @@
 use std::{
-    borrow::Cow,
-    cell::Cell,
-    collections::HashSet,
-    future::{self, Future},
-    pin::pin,
-    rc::Rc,
-    str::FromStr,
-    sync::Arc,
-    task::Poll,
-    time::SystemTime,
+    borrow::Cow, cell::Cell, collections::HashSet, pin::pin, rc::Rc, sync::Arc, time::SystemTime,
 };
 
 use anyhow::{bail, Context, Result};
@@ -22,22 +13,19 @@ use tokio_rustls::TlsStream;
 use crate::clock::Ticks;
 use crate::commands::{CommandSpec, Family};
 use crate::config::{Config, Live};
-use crate::data::{
-    self, idmp, BlockedClient, Classes, Databases, ExpiryMode, Key, ListEffect, Store,
-};
+use crate::data::{self, idmp, Classes, Databases, Key, ListEffect, Store};
 use crate::types::{self, Command, QuotedArgs, RedisError};
 
 use super::active_expire::{self, Cycle};
 use super::aof::{AofWriter, AppendFsync};
 use super::args::{self, Args};
 use super::block::Block;
-use super::clients::{self, flag, Blocked, Client, Peer, Unblock};
+use super::clients::{self, flag, Client, Peer};
 use super::connection::{ClientState, Connection};
 use super::io_threads::{ClientConn, IoThreads};
-use super::latency::Latency;
 use super::loading::Loading;
 use super::maxclients;
-use super::maxmemory::{self, Evicted};
+use super::maxmemory;
 use super::memory;
 use super::net_stats::NetClass;
 use super::output_limit::ClientClass;
@@ -46,11 +34,11 @@ use super::reply::Reply;
 use super::request::Request;
 use super::resp::{self, ParseError, Proto, Value};
 use super::rewrite;
-use super::role::{self, Role};
-use super::slowlog::Logged;
+use super::role;
 use super::socket::{Stream, UnixSocket};
 
 mod acl;
+mod batch;
 mod connection_commands;
 mod debug;
 mod geo;
@@ -60,11 +48,13 @@ mod lists;
 mod monitor;
 mod pubsub_commands;
 mod replication_commands;
+mod run;
 mod server_commands;
 mod sorted_sets;
 mod streams;
 mod strings;
 mod transactions;
+mod waiting;
 
 use connection_commands::ReplyMode;
 pub(super) use connection_commands::{full_name, may_replicate};
@@ -126,6 +116,8 @@ struct Call<'a> {
     /// the request as received, unless the handler changes it; for any
     /// other command, nothing.
     propagate: Option<Cow<'a, [u8]>>,
+    /// A read under `appendfsync always`, whose reply waits for the AOF.
+    aof_read: bool,
 }
 
 impl From<Value> for Response {
@@ -304,6 +296,7 @@ pub struct Server {
     /// When the running command passed the checks made before it runs,
     /// so its time counts from then, as Redis times only `c->cmd->proc`.
     accepted: Rc<Cell<Option<Ticks>>>,
+    ended: Ticks,
     /// The connection is to close without another reply: the client closed
     /// it while a command waited, or it queued more than the query buffer
     /// limit in `MULTI`.
@@ -771,6 +764,7 @@ impl Server {
             unheld_reply_bytes: 0,
             ran: 0,
             accepted: Rc::default(),
+            ended: Ticks::now(),
             hung_up: false,
             client,
             reply_mode: ReplyMode::default(),
@@ -993,20 +987,25 @@ impl Server {
 
             if requests.len() > 1 {
                 self.store()
-                    .prefetch_strings(requests.iter().filter_map(string_key));
+                    .prefetch_strings(requests.iter().filter_map(batch::string_key));
             }
             // A client that subscribes in this batch had its earlier
             // replies added before it was a subscriber.
             let subscribed_before = self.subscriber.is_some();
             let mut out = std::mem::take(&mut self.response_buf);
-            let mut unrun: usize = requests.iter().map(Request::wire_len).sum();
-            for request in &requests {
+            let batch_end = requests.last().map_or(0, Request::end);
+            let mut rest = &requests[..];
+            loop {
+                let ran = self.run_data_commands(rest);
+                let Some((request, after)) = rest[ran..].split_first() else {
+                    break;
+                };
+                rest = after;
                 let command = extract_command(request);
                 let known = command.as_ref().ok().copied();
-                self.start_request(known, request, unrun);
-                unrun -= request.wire_len();
+                self.start_request(known, request, batch_end - request.offset());
                 // Counted against the query buffer limit if it waits.
-                self.conn.set_unrun(unrun);
+                self.conn.set_unrun(batch_end - request.end());
                 if !self
                     .wait_to_run(known, request, &mut out, subscribed_before)
                     .await?
@@ -1014,7 +1013,13 @@ impl Server {
                     return Ok(());
                 }
                 self.log.logged = false;
-                let response = self.execute(command, request).await;
+                let response = match command {
+                    // Pinned, as awaiting it by value copies its large state.
+                    Ok(command) if command.may_wait() => {
+                        pin!(self.run_waiting(command, request)).await
+                    }
+                    command => self.run(command, request, None),
+                };
                 self.after_command(known);
                 if self.killed_while_loading(known) {
                     return Ok(());
@@ -1232,458 +1237,6 @@ impl Server {
         }
     }
 
-    /// Run one command, turning a failure into an error reply.
-    async fn execute(&mut self, command: Result<Command>, request: &Request) -> Response {
-        let args = request.args();
-        let known = command.as_ref().ok().copied();
-        // The latency monitor's event, for a command that runs.
-        let event = known
-            .map(|command| running_spec(command, args))
-            .filter(|spec| spec.is_implemented())
-            .map(latency_event);
-        let latency = Rc::clone(&self.config.latency);
-        let accepted = Rc::clone(&self.accepted);
-        // Whether it ran, as `tot-cmds` counts it.
-        let ran_before = self.ran;
-        // As Redis' `call()` starts counting errors anew.
-        self.late_error.set(false);
-        let mut timing = None;
-        // Invalidations for this client that go before its reply.
-        let mut before = Vec::new();
-        let measure = self.begin_hotkeys(known, request);
-        // Replies that what is propagated after them must not hold.
-        let is_exec = matches!(command, Ok(Command::Exec));
-        // A RESP3 subscriber may run any command, so its writes append.
-        // `RESET` appends nothing, and its reply carries the messages.
-        let pubsub = (self.subscriber.is_some() && self.client.proto() == Proto::Resp2)
-            || matches!(
-                command,
-                Ok(Command::Subscribe | Command::Unsubscribe | Command::Reset)
-            );
-        let response = match command {
-            Ok(command) => match args::check_arity(command, args)
-                .and_then(|()| self.check_protected(command, args))
-            {
-                // The transaction's time holds for the commands in it.
-                Ok(()) if self.in_exec => {
-                    let replica = self.replica_write(command, args);
-                    let (result, run) = timed(
-                        self.process(command, request),
-                        replica.as_ref(),
-                        &latency,
-                        &accepted,
-                        event,
-                    )
-                    .await;
-                    timing = Some(run);
-                    result.map_err(|e| args::name_arity_error(e, command, args))
-                }
-                Ok(()) => {
-                    // Every database shares the command's time, so any
-                    // one sets it, even for a command that selects another.
-                    let replica = self.replica_write(command, args);
-                    let dbs = Rc::clone(&self.config.dbs);
-                    let tracker = Rc::clone(&self.config.tracker);
-                    let id = self.client.id;
-                    let ((result, run), first) = at_command_time(
-                        dbs.db(0),
-                        command.may_block(),
-                        (&tracker, id),
-                        timed(
-                            self.process(command, request),
-                            replica.as_ref(),
-                            &latency,
-                            &accepted,
-                            event,
-                        ),
-                    )
-                    .await;
-                    before = first;
-                    timing = Some(run);
-                    result.map_err(|e| args::name_arity_error(e, command, args))
-                }
-                Err(e) => Err(self.refuse(command, request, e)),
-            },
-            Err(e) => Err(self.reject(None, e)),
-        };
-        self.refuse_on_wake(known, args, &response, ran_before);
-        let ran = self.ran > ran_before;
-        // The error `DEBUG ERROR` replies is none, as Redis sends it raw.
-        let raw_error = ran
-            && known == Some(Command::Debug)
-            && args.len() == 2
-            && args
-                .first()
-                .is_some_and(|arg| arg.eq_ignore_ascii_case(b"error"));
-        // The command's own time, as Redis' `c->duration`, without serving
-        // the clients it unblocked or propagating it below.
-        let busy = timing.as_ref().map_or(Duration::ZERO, |timing| timing.busy);
-        if let (true, Some(command), Some(timing)) = (ran, known, timing) {
-            let late = self.late_error.take();
-            let failed = (response.as_ref().map_or(true, Response::is_error) && !raw_error) || late;
-            self.record_call(command, request, &timing, failed);
-        }
-        // As in Redis, blocked clients are served once the command, or the
-        // whole transaction, has run, with what their keys hold then.
-        if !self.in_exec {
-            self.serve_blocked_lists();
-            let logged = self.log.logged;
-            self.propagate(None);
-            if is_exec {
-                // An `EXEC` reply holds its commands' replies, each marked
-                // on its own, and waits on the block if one is. What
-                // follows the block, such as an element a `BLPOP` that
-                // ended put back, must not turn them all into the error.
-                self.log.logged = logged;
-            } else if pubsub {
-                // A subscribed client's reply carries the messages queued
-                // for it, and nothing it runs there appends: another
-                // client's put-back that it sent must not drop them.
-                self.log.logged = false;
-            }
-        }
-        let response = response.unwrap_or_else(|e| Value::Error(e.to_string()).into());
-        // Even if `CLIENT REPLY` drops it, as Redis counts it.
-        for error in response.errors().into_iter().filter(|_| !raw_error) {
-            self.config.commandstats.error_replied(error);
-        }
-        if let Some(measure) = measure {
-            self.end_hotkeys(&measure, request, &response, busy);
-        }
-        self.after_invalidations(before, response)
-    }
-
-    /// As Redis runs a command that a write woke again, and so refuses one
-    /// woken on a replica that has turned read only since it blocked: not
-    /// run, but refused, given `response` and what `self.ran` was as the
-    /// command started.
-    fn refuse_on_wake(
-        &mut self,
-        known: Option<Command>,
-        args: &[Bytes],
-        response: &Result<Response>,
-        ran_before: usize,
-    ) {
-        let Some(command) = known.filter(|command| command.may_block()) else {
-            return;
-        };
-        let read_only = matches!(
-            response,
-            Err(e) if matches!(e.downcast_ref(), Some(RedisError::ReadOnlyReplica))
-        );
-        if read_only && self.ran > ran_before {
-            self.ran = ran_before;
-            // Nor measured, as a refused command is not.
-            self.dispatched = false;
-            let spec = running_spec(command, args);
-            if spec.is_implemented() {
-                self.config.commandstats.rejected(spec.name);
-            }
-        }
-    }
-
-    /// `response`, after `before`, the invalidations of keys its command
-    /// flushed or found expired, which Redis sends as they happen, so
-    /// before the reply; but those of an `EXEC` go after its whole reply,
-    /// as Redis sends them once the transaction ends.
-    fn after_invalidations(&self, before: Vec<u8>, response: Response) -> Response {
-        if before.is_empty() {
-            return response;
-        }
-        match response {
-            Response::Replicate(_) => {
-                if let Some(output) = self.client.output().as_ref() {
-                    output.push(Bytes::from(before));
-                }
-                response
-            }
-            response if response.is_array() => Response::Then(Box::new(response), before),
-            response => Response::Messages(before, Box::new(response)),
-        }
-    }
-
-    /// Remember the keys a read of a tracking client names, as Redis'
-    /// `trackingRememberKeys`: not in `BCAST` mode, and in `OPTIN` or
-    /// `OPTOUT` mode only as `CLIENT CACHING` said.
-    fn remember_tracked_keys(&self, command: Command, request: &Request) {
-        {
-            let tracking = self.client.tracking();
-            let caching = tracking.caching;
-            if !tracking.on
-                || tracking.bcast
-                || (tracking.optin && !caching)
-                || (tracking.optout && caching)
-            {
-                return;
-            }
-        }
-        let argv = request.argv();
-        let positions = super::command::key_positions(command, argv);
-        self.config.tracker.remember(
-            self.client.id,
-            positions
-                .iter()
-                .filter_map(|&at| argv.get(at))
-                .map(|key| &key[..]),
-        );
-    }
-
-    /// Refuse a known command before it runs, as Redis' `rejectCommand`
-    /// does, and show a refused `EXEC` to the monitors, as its
-    /// `execCommandAbort` does.
-    fn refuse(
-        &mut self,
-        command: Command,
-        request: &Request,
-        error: anyhow::Error,
-    ) -> anyhow::Error {
-        if command == Command::Exec {
-            self.feed_monitors(command, request);
-        }
-        // As Redis' `rejectCommand` counts it, but for an unknown
-        // subcommand, which Redis does not look up.
-        let unknown = matches!(
-            error.downcast_ref::<RedisError>(),
-            Some(RedisError::UnknownSubcommand(..))
-        );
-        // Nor one an `EXEC` refuses, which Redis' `execCommand` refuses
-        // without `rejectCommand`.
-        let spec = running_spec(command, request.args());
-        if !unknown && !self.in_exec && spec.is_implemented() {
-            self.config.commandstats.rejected(spec.name);
-        }
-        self.reject(Some(command), error)
-    }
-
-    /// Count the running command as run, and start its time.
-    fn accept(&mut self) {
-        self.ran += 1;
-        self.accepted.set(Some(Ticks::now()));
-    }
-
-    /// Note a command that ran, and whether it `failed`, in its
-    /// `commandstats`, the latency monitor, its histogram and the slow
-    /// log, as Redis' `call()` does once it returns, or, for a command that
-    /// blocked, once it ends.
-    fn record_call(&self, command: Command, request: &Request, timing: &Timing, failed: bool) {
-        let args = request.args();
-        let spec = running_spec(command, args);
-        if !spec.is_implemented() {
-            return;
-        }
-        self.config
-            .commandstats
-            .called(spec.name, timing.busy, failed);
-        let latency = &self.config.latency;
-        latency.add_sample_if_needed(latency_event(spec), timing.last);
-        latency.record_call(spec.name, timing.busy);
-        let slowlog = &self.config.slowlog;
-        if spec.has_flag("skip_slowlog") || !slowlog.would_log(timing.busy) {
-            return;
-        }
-        let words: Vec<&[u8]> = std::iter::once(request.name())
-            .chain(args.iter().map(|arg| &arg[..]))
-            .collect();
-        slowlog.push(&Logged {
-            words: &words,
-            redacted: &monitor::redacted(command, args),
-            peer: &self.client.peer().addr,
-            client_name: self.client.name(),
-            duration: timing.busy,
-            measurable: !timing.blocked,
-        });
-        self.config.commandstats.slowlogged(spec.name, timing.busy);
-    }
-
-    /// Refuse a command that does not exist, or has the wrong number of
-    /// arguments, as Redis' `rejectCommand` does: an open transaction is
-    /// marked to fail at EXEC, and a malformed EXEC discards it.
-    fn reject(&mut self, command: Option<Command>, error: anyhow::Error) -> anyhow::Error {
-        if let ClientMode::Transaction { aborted, .. } = &mut self.mode {
-            *aborted = true;
-        }
-        if command == Some(Command::Exec) {
-            // As Redis' `discardTransaction`: a subscribed client stays so.
-            if matches!(self.mode, ClientMode::Transaction { .. }) {
-                self.mode = ClientMode::Normal;
-                self.conn.set_queued(0);
-            }
-            self.clear_watches();
-            let reason = error.to_string();
-            let reason = reason.strip_prefix("ERR ").unwrap_or(&reason);
-            return anyhow::anyhow!("EXECABORT Transaction discarded because of: {reason}");
-        }
-        error
-    }
-
-    /// # Errors
-    /// Returns a `RedisError` for invalid commands, auth failures, or command-specific errors.
-    async fn process(&mut self, command: Command, request: &Request) -> Result<Response> {
-        let args = request.args();
-
-        // `AUTH`, `HELLO`, `QUIT` and `RESET`, as Redis flags them.
-        if !self.authenticated
-            && self.config.acl.auth_required()
-            && !command.spec().has_flag("no_auth")
-        {
-            let error = anyhow::anyhow!("NOAUTH Authentication required.");
-            return Err(self.refuse(command, request, error));
-        }
-
-        // `PSYNC`, `SAVE`, `SHUTDOWN` and `SYNC`, as Redis flags them: refused, which marks
-        // the transaction to fail.
-        if matches!(self.mode, ClientMode::Transaction { .. })
-            && command.spec().has_flag("no_multi")
-        {
-            let error = anyhow::anyhow!("ERR Command not allowed inside a transaction");
-            return Err(self.refuse(command, request, error));
-        }
-
-        // As Redis' `ACLCheckAllPerm`, in `processCommand` or, for the
-        // commands an `EXEC` runs, its `execCommand`, as rules may have
-        // changed since they were queued.
-        if let Some(error) = self.acl_refusal(command, request) {
-            return Err(self.refuse(command, request, error));
-        }
-
-        // As Redis' `processCommand`, keys are evicted before any command
-        // when over `maxmemory`, and one that may grow the dataset is
-        // refused if not enough could be, queued or not. Those an `EXEC`
-        // runs were judged with it.
-        // None while a dataset loads, as Redis' `isSafeToPerformEvictions`.
-        if !self.in_exec
-            && self.config.maxmemory.limit() != 0
-            && !self.config.loading.active()
-            && maxmemory::perform_evictions(&self.config) == Evicted::Fail
-            && self.denies_oom(command, args)
-        {
-            let error = anyhow::anyhow!("OOM command not allowed when used memory > 'maxmemory'.");
-            return Err(self.refuse(command, request, error));
-        }
-
-        // As Redis refuses a write for the disk or on a read-only replica
-        // before it checks the client's mode, and an `EXEC` so for the
-        // commands it queued.
-        if let Err(error) = self.writable(command, args) {
-            return Err(self.refuse(command, request, error));
-        }
-
-        // As Redis checks only what a client sends: a command `EXEC` runs
-        // after a `SUBSCRIBE` in it still runs.
-        if !self.in_exec && self.refused_when_subscribed(command) {
-            let name = full_name(Some(command), args).unwrap_or(command.spec().name);
-            let error = RedisError::CommandWithoutSubscribe(name).into();
-            return Err(self.refuse(command, request, error));
-        }
-
-        if self.refused_to_monitor(command, args) {
-            let error = anyhow::anyhow!("ERR Replica can't interact with the keyspace");
-            return Err(self.refuse(command, request, error));
-        }
-
-        // As Redis' `processCommand`, while a dataset loads, a command
-        // flagged neither `loading` nor, while it loads asynchronously,
-        // `no_async_loading` is refused, and an `EXEC` so for the
-        // commands it queued. Those an `EXEC` runs were judged with it.
-        if !self.in_exec && self.refused_while_loading(command, args) {
-            return Err(self.refuse(command, request, RedisError::Loading.into()));
-        }
-
-        // As in Redis, `QUIT` and `RESET` run at once inside `MULTI`.
-        if matches!(self.mode, ClientMode::Transaction { .. })
-            && !matches!(command, Command::Quit | Command::Reset)
-        {
-            // Monitors see the commands that run, not those queued.
-            let runs = matches!(
-                command,
-                Command::Exec | Command::Discard | Command::Multi | Command::Watch
-            );
-            let response = self.process_transaction(command, request).await;
-            if runs {
-                self.feed_monitors(command, request);
-            }
-            return response;
-        }
-
-        // With `appendfsync always`, a read is refused while the AOF is
-        // failing with frames it holds back, without retrying it: reads do
-        // no AOF I/O while it fails.
-        // A container command reads as its subcommand does: `OBJECT
-        // ENCODING` is a read, `OBJECT HELP` is not.
-        let spec = command.spec();
-        let spec = args
-            .first()
-            .and_then(|name| spec.subcommand(name))
-            .unwrap_or(spec);
-        // Past every check Redis makes before a command runs, so counted:
-        // the read refusal below is this server's own, and Redis counts
-        // each command an `EXEC` runs.
-        self.accept();
-        let aof_read = self.aof_always().is_some() && spec.has_flag("readonly");
-        if aof_read {
-            if let Some(e) = self.aof_always().and_then(|aof| aof.unwritten_error()) {
-                bail!(e);
-            }
-        }
-        self.dispatched = true;
-
-        // As Redis shows a command that blocks once, as it starts to.
-        let blocks = command.may_block();
-        if blocks {
-            self.feed_monitors(command, request);
-        }
-
-        let mut call = Call {
-            command,
-            request,
-            args,
-            propagate: command
-                .writes(args)
-                .then(|| Cow::Borrowed(&request.raw()[..])),
-        };
-        // Run the command, keeping its error until expired keys it dropped
-        // are propagated: they must reach replicas even if it failed.
-        let response = self.dispatch(&mut call).await;
-        // As Redis' `call`, whether the read failed or not.
-        if self.client.tracking().on && spec.has_flag("readonly") {
-            self.remember_tracked_keys(command, request);
-        }
-        // Whether it failed or not, with the database it left selected.
-        if !blocks {
-            self.feed_monitors(command, request);
-        }
-
-        self.propagate(call.propagate.as_deref().filter(|_| response.is_ok()));
-        // With `appendfsync always`, what writes appended, this client's
-        // or another's, or on a replica the leader's, must be written before
-        // a read's reply shows it, as Redis writes `aof_buf` before any
-        // reply, and exits if it cannot. Here the reply is `MISCONF`
-        // instead, while the bytes stay buffered and retried.
-        if aof_read {
-            self.await_logged_writes();
-        }
-        response
-    }
-
-    /// Run the command in its family's module, as Redis groups it. A
-    /// new command is added there, and to the generated table. A new Redis
-    /// group adds its module, an arm here and in `replay_write`, and its enum
-    /// to the `commands` exports and their family test.
-    async fn dispatch(&mut self, call: &mut Call<'_>) -> Result<Response> {
-        match call.command.family() {
-            Family::Connection(command) => self.connection_command(command, call),
-            Family::Geo(command) => self.geo_command(command, call),
-            Family::Keyspace(command) => self.keyspace_command(command, call).await,
-            Family::List(command) => self.list_command(command, call).await,
-            Family::PubSub(command) => self.pubsub_command(command, call),
-            Family::Server(command) => self.server_command(command, call).await,
-            Family::SortedSet(command) => self.sorted_set_command(command, call),
-            Family::Stream(command) => self.stream_command(command, call).await,
-            Family::String(command) => self.string_command(command, call),
-            Family::Transactions(command) => self.transactions_command(command, call),
-        }
-    }
-
     /// Key counts are a read: with `appendfsync always`, refused as reads
     /// are while the AOF holds back writes, which they would show, and held,
     /// as reads are, until the writes appended so far land.
@@ -1710,7 +1263,7 @@ impl Server {
     /// be the error if writing them fails, as if this command wrote. For
     /// the reply of a duplicate `XADD`, which appends nothing but names an
     /// entry an earlier write appended, perhaps in this same batch, and
-    /// for reads with `appendfsync always` (see `process`).
+    /// for reads with `appendfsync always` (see `start_call`).
     fn await_logged_writes(&mut self) {
         if let Some(aof) = self.config.aof.writer() {
             self.log.aof_owed = self.log.aof_owed.max(aof.appended());
@@ -1721,7 +1274,7 @@ impl Server {
     /// See [`Log::propagate`]. A client that has hung up leaves what is
     /// left to [`propagate_returns`](Self::propagate_returns).
     fn propagate(&mut self, frame: Option<&[u8]>) {
-        if self.hung_up && frame.is_none() {
+        if frame.is_none() && (self.hung_up || !self.config.dbs.has_pending()) {
             return;
         }
         let db = self.db_index();
@@ -1745,17 +1298,6 @@ impl Server {
             tokio::task::yield_now().await;
         }
         self.log.propagate(&self.config, None);
-    }
-
-    /// What [`ReplicaWrite`] needs, if `command` with `args` writes: the
-    /// server may be a replica by the time it runs, as after a pause.
-    fn replica_write(&self, command: Command, args: &[Bytes]) -> Option<Replica> {
-        let config = &self.config;
-        command.writes(args).then(|| Replica {
-            role: Rc::clone(&config.role),
-            live: Arc::clone(&config.live),
-            dbs: Rc::clone(&config.dbs),
-        })
     }
 
     /// Whether the commands an `EXEC` would run write, as Redis judges an
@@ -1885,8 +1427,7 @@ pub(super) fn propagate_pending(config: &Config) {
 /// # Errors
 /// Returns `UnknownCommand` if the name is not a supported command.
 pub fn extract_command(request: &Request) -> Result<Command> {
-    let name = std::str::from_utf8(request.name()).ok();
-    if let Some(command) = name.and_then(|name| Command::from_str(name).ok()) {
+    if let Some(command) = request.command() {
         return Ok(command);
     }
     let quoted = QuotedArgs(
@@ -1902,174 +1443,15 @@ pub fn extract_command(request: &Request) -> Result<Command> {
     ))
 }
 
-fn string_key(request: &Request) -> Option<&[u8]> {
-    matches!(request.command()?, Command::Get | Command::Set)
-        .then(|| request.args().first().map(|key| &key[..]))
-        .flatten()
-}
-
-/// Run `command`, a command's future, at one time, as Redis runs each
-/// command at its `commandTimeSnapshot`: the store's time is set while it
-/// is polled, and restored when it yields, so other clients run at their
-/// own. A command that blocks, if `rerun`, takes a new time each time it
-/// wakes, as Redis takes one each time it runs a blocked command again;
-/// any other keeps the time it began at, as an `EXEC` does for the
-/// commands in it.
-///
-/// It also runs as client `id`'s for `tracker` (see
-/// [`Tracker::enter`](super::Tracker::enter)) whenever it is polled, and
-/// returns, with its output, the invalidations for that client that go
-/// before its reply.
-async fn at_command_time<F: Future>(
-    store: &Store,
-    rerun: bool,
-    (tracker, id): (&super::Tracker, u64),
-    command: F,
-) -> (F::Output, Vec<u8>) {
-    let mut command = pin!(command);
-    let mut began = None;
-    let mut before = Vec::new();
-    let output = future::poll_fn(|cx| {
-        let time = match began {
-            Some(time) if !rerun => time,
-            _ => Store::clock_ms(),
-        };
-        began = Some(time);
-        let _restore = RestoreTime(store, store.set_command_time(Some(time)));
-        let _current = tracker.enter(id, &mut before);
-        command.as_mut().poll(cx)
-    })
-    .await;
-    (output, before)
-}
-
-/// The parts of the server's config that [`ReplicaWrite`] reads each time
-/// a client's write is polled, as the role or `replica-read-only` may
-/// change while it waits.
-struct Replica {
-    role: Rc<Role>,
-    live: Arc<Live>,
-    dbs: Rc<Databases>,
-}
-
-/// A writable replica's client write, while it is polled, run as Redis
-/// runs a write on a replica with `replica-read-only no`: an expired key
-/// it finds is dropped, its `DEL` going to the AOF alone, as Redis'
-/// lookups for a write force the deletion there, and a key it gives an
-/// expiry is tracked for the replica to expire (see
-/// [`Databases::expire_replica_keys`]). Puts the expiry mode and the
-/// tracking back when dropped, as the command yields, so other clients'
-/// reads still leave expired keys to the leader. A read that the write
-/// makes drops an expired key too, where Redis' would leave it.
-struct ReplicaWrite<'a> {
-    dbs: &'a Databases,
-    tracking: bool,
-}
-
-impl<'a> ReplicaWrite<'a> {
-    /// Begin, on a writable replica whose clients' reads hide expired
-    /// keys, or return `None`.
-    fn begin(replica: &'a Replica) -> Option<Self> {
-        let dbs = &*replica.dbs;
-        let writable_replica = !replica.role.is_leader() && !replica.live.replica_read_only();
-        if !writable_replica || dbs.expiry_mode() != ExpiryMode::Hide {
-            return None;
-        }
-        dbs.set_expiry_mode(ExpiryMode::Drop);
-        let tracking = dbs.track_replica_keys(true);
-        Some(Self { dbs, tracking })
-    }
-}
-
-impl Drop for ReplicaWrite<'_> {
-    fn drop(&mut self) {
-        if self.dbs.expiry_mode() == ExpiryMode::Drop {
-            self.dbs.set_expiry_mode(ExpiryMode::Hide);
-        }
-        self.dbs.track_replica_keys(self.tracking);
-    }
-}
-
-/// How long a command ran, as Redis times it in `call()`: only while it
-/// runs, not while it waits.
-struct Timing {
-    /// The time spent running, summed over every time it was polled.
-    busy: Duration,
-    /// How long it ran the last time it was polled, when it ended.
-    last: Duration,
-    /// Whether it waited, as for a blocked command.
-    blocked: bool,
-}
-
-/// Run `command`, timing it, and as a [`ReplicaWrite`] each time it is
-/// polled on a writable replica if it is a write, for which the caller
-/// gives `replica`. A run that marks `accepted` counts only from then,
-/// not the checks before it. Each run that ends waiting is noted in the
-/// latency monitor at once as `event`, as Redis' `call()` notes every run
-/// of a command, including one that blocks again after it wakes.
-async fn timed<F: Future>(
-    command: F,
-    replica: Option<&Replica>,
-    latency: &Latency,
-    accepted: &Cell<Option<Ticks>>,
-    event: Option<&'static str>,
-) -> (F::Output, Timing) {
-    let mut command = pin!(command);
-    let mut timing = Timing {
-        busy: Duration::ZERO,
-        last: Duration::ZERO,
-        blocked: false,
-    };
-    let output = future::poll_fn(|cx| {
-        // An enclosing `EXEC`'s mark is set aside while a command in it runs.
-        let outer = accepted.take();
-        // The first run counts from `accepted`, which saves a clock read.
-        let woke = timing.blocked.then(Ticks::now);
-        let write = replica.and_then(ReplicaWrite::begin);
-        let poll = command.as_mut().poll(cx);
-        drop(write);
-        let mine = accepted.replace(outer);
-        // The later of the two: `None` is less than any time.
-        let spent = mine.max(woke).map_or(Duration::ZERO, Ticks::elapsed);
-        timing.busy += spent;
-        timing.last = spent;
-        if poll.is_pending() {
-            if let Some(event) = event {
-                latency.add_sample_if_needed(event, spent);
-            }
-            timing.blocked = true;
-        }
-        poll
-    })
-    .await;
-    (output, timing)
-}
-
 /// The command or subcommand `command` with `args` runs, whose flags hold.
 pub(super) fn running_spec(command: Command, args: &[Bytes]) -> &'static CommandSpec {
     let spec = command.spec();
+    if spec.subcommands.is_none() {
+        return spec;
+    }
     args.first()
         .and_then(|name| spec.subcommand(name))
         .unwrap_or(spec)
-}
-
-/// The latency monitor's event for a command, as Redis' `call()` names it.
-fn latency_event(spec: &CommandSpec) -> &'static str {
-    if spec.has_flag("fast") {
-        "fast-command"
-    } else {
-        "command"
-    }
-}
-
-/// Puts the store's time back when dropped, so a command that panics does
-/// not leave its time set for whatever runs next.
-struct RestoreTime<'a>(&'a Store, Option<std::num::NonZeroU64>);
-
-impl Drop for RestoreTime<'_> {
-    fn drop(&mut self) {
-        self.0.set_command_time(self.1);
-    }
 }
 
 /// Propagate the eviction of `key` from database `db`, as Redis'
@@ -2405,7 +1787,7 @@ impl Log {
             // a key gone must not be told so while the AOF may never hold
             // the `DEL`. Elements put back count too, whichever client
             // sends them, except after an `EXEC` or for a subscribed client
-            // (see `Server::execute`). Redis exits instead, so it sends no
+            // (see `Server::conclude`). Redis exits instead, so it sends no
             // reply at all. Pops for blocked clients are left to their own
             // replies (see `Server::handle_blpop`).
             let returned = lists
@@ -2548,59 +1930,6 @@ impl Log {
     }
 }
 
-/// The client of a blocked `BLPOP`. One the I/O thread already knows is
-/// gone, that `CLIENT KILL` closed, or that `CLIENT UNBLOCK` ended, is not
-/// served.
-struct Waiter {
-    gone: Box<dyn Fn() -> bool>,
-    client: Rc<Client>,
-}
-
-impl BlockedClient for Waiter {
-    fn gone(&self) -> bool {
-        (self.gone)() || self.client.is_killed() || !self.client.may_serve()
-    }
-
-    fn served(&self) {
-        self.client.served();
-    }
-
-    fn refuse(&self) {
-        self.client.unblock(Unblock::ReadOnly);
-    }
-}
-
-/// How a blocking command's wait ended.
-enum Waited<T> {
-    Done(T),
-    /// `CLIENT UNBLOCK` ended it.
-    Unblocked(Unblock),
-}
-
-impl<T> Waited<T> {
-    /// What the wait gave, or `None` if `CLIENT UNBLOCK` ended it as if
-    /// its timeout passed.
-    ///
-    /// # Errors
-    /// `UNBLOCKED`, if `CLIENT UNBLOCK` ended it with an error, or the
-    /// server became a replica; `READONLY`, if a replica turned read only
-    /// refused it as it woke.
-    fn done(self) -> Result<Option<T>> {
-        match self {
-            Waited::Done(done) => Ok(Some(done)),
-            Waited::Unblocked(Unblock::Timeout) => Ok(None),
-            Waited::Unblocked(Unblock::Error) => {
-                bail!("UNBLOCKED client unblocked via CLIENT UNBLOCK")
-            }
-            Waited::Unblocked(Unblock::RoleChange) => bail!(
-                "UNBLOCKED force unblock from blocking operation, instance state changed \
-                 (master -> replica?)"
-            ),
-            Waited::Unblocked(Unblock::ReadOnly) => bail!(RedisError::ReadOnlyReplica),
-        }
-    }
-}
-
 /// Hand the messages waiting in `output` to `conn`, which writes them
 /// without waiting, unless `event` closes it, as passing its output limit
 /// does. Return whether the connection stays open.
@@ -2628,106 +1957,6 @@ fn forward(
     // As Redis frees the client, without writing what is queued.
     conn.abort();
     Ok(false)
-}
-
-/// Run `wait` unless the client closes `conn` while it blocks. Then the
-/// wait is dropped, with the registrations it holds, `hung_up` is set and
-/// this fails, as Redis unblocks a client whose socket closes. With
-/// `client`, the client shows as blocked while it waits, and `CLIENT
-/// UNBLOCK` may end the wait, which is then dropped too.
-///
-/// With `output`, a monitor's or a subscriber's, what it is sent goes out
-/// as it comes while the client blocks, as Redis adds it to the client's
-/// output: first the monitor line of the command that blocks, fed as it
-/// began to, so before its reply, as Redis' `call` feeds it once the
-/// command has blocked. Closed for its output limit meanwhile, or found
-/// gone by a write, the client is freed as one that hung up.
-async fn unless_closed<T>(
-    conn: &mut ClientConn,
-    hung_up: &mut bool,
-    client: Option<&Client>,
-    output: Option<&Output>,
-    wait: impl Future<Output = T>,
-) -> Result<Waited<T>> {
-    let mut wait = pin!(wait);
-    // A command that need not block, such as `XREAD` without `BLOCK` or
-    // `BLPOP` on a non-empty list, completes even for a client that has
-    // closed its side. Its reply may then be lost, as in Redis, which also
-    // runs a request before it finds that the socket is gone.
-    if let Poll::Ready(done) = future::poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
-        // Drops a ready check the wait set.
-        if let Some(client) = client {
-            client.set_blocked(None);
-        }
-        return Ok(Waited::Done(done));
-    }
-    if let Some(client) = client {
-        client.set_blocked(Some(Blocked::Command));
-    }
-    // Closed for its output limit, or gone once written to, the client
-    // is settled as one that hung up.
-    let freed = || anyhow::anyhow!("Client closed while it blocked");
-    let forwarded = |conn: &mut ClientConn, output: &Output, event: &Event| {
-        matches!(forward(conn, client, output, event), Ok(true))
-    };
-    if let Some(output) = output {
-        if !forwarded(conn, output, &Event::Ready) {
-            if let Some(client) = client {
-                client.set_blocked(None);
-            }
-            *hung_up = true;
-            return Err(freed());
-        }
-    }
-    let unblocked = async {
-        match client {
-            Some(client) => client.unblocked().await,
-            None => std::future::pending().await,
-        }
-    };
-    let mut unblocked = pin!(unblocked);
-    // Read on past the read-ahead limit while it waits, as Redis reads a
-    // blocked client up to its query buffer limit.
-    conn.set_waiting(true);
-    let waited = loop {
-        let sent = async {
-            match output {
-                Some(output) => output.next().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            // A close seen first wins over a wake-up, so a client that
-            // closes while blocked takes nothing. A pending `CLIENT
-            // UNBLOCK` wins over a result: one run once the wait had its
-            // result left the client to take it and set no reason (see
-            // `Client::unblock`), so a reason means the result came after
-            // it. A `BLPOP` unblocked first is never served. A timeout not
-            // yet seen loses too, as Redis handles timeouts between event
-            // loop runs, after the commands of the last. What the client is
-            // sent meanwhile goes first, as Redis adds it to the output
-            // before the reply.
-            biased;
-            () = conn.closed() => {
-                *hung_up = true;
-                break Err(anyhow::anyhow!("Client closed the connection"));
-            }
-            event = sent => {
-                let output = output.expect("sent only with an output");
-                if !forwarded(conn, output, &event) {
-                    *hung_up = true;
-                    break Err(freed());
-                }
-            }
-            reason = &mut unblocked => break Ok(Waited::Unblocked(reason)),
-            done = &mut wait => break Ok(Waited::Done(done)),
-        }
-    };
-    conn.set_waiting(false);
-    if let Some(client) = client {
-        client.set_blocked(None);
-    }
-    waited
 }
 
 #[cfg(test)]

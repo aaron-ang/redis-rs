@@ -7,7 +7,6 @@
 //! held runs it: a replica waits for its leader's `DEL`s.
 
 use std::cell::Cell;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use tokio::task::AbortHandle;
@@ -62,10 +61,6 @@ pub struct ActiveExpire {
     timelimit_exit: Cell<bool>,
     /// When the last fast cycle began.
     last_fast_cycle: Cell<Option<Instant>>,
-    /// `EXEC`s running, which the cycle waits for: their writes reach
-    /// replicas and the AOF as one block once they end, so a `DEL` sent
-    /// in between would land before writes made earlier.
-    execs: Cell<usize>,
     /// The running estimate of the share of keys with an expiry that have
     /// expired, as Redis' `stat_expired_stale_perc`.
     stale_perc: Cell<f64>,
@@ -87,22 +82,11 @@ impl Default for ActiveExpire {
             current_db: Cell::new(0),
             timelimit_exit: Cell::new(false),
             last_fast_cycle: Cell::new(None),
-            execs: Cell::new(0),
             stale_perc: Cell::new(0.0),
             time_cap_reached: Cell::new(0),
             time_used: Cell::new(Duration::ZERO),
             expired: Cell::new(0),
         }
-    }
-}
-
-/// Holds the cycle off while an `EXEC` runs; see
-/// [`ActiveExpire::hold_for_exec`].
-pub struct ExecHold(Rc<ActiveExpire>);
-
-impl Drop for ExecHold {
-    fn drop(&mut self) {
-        self.0.execs.set(self.0.execs.get() - 1);
     }
 }
 
@@ -163,14 +147,6 @@ impl ActiveExpire {
     pub fn period(&self) -> Duration {
         Duration::from_secs(1) / self.hz()
     }
-
-    /// Hold the cycle off until the returned guard drops, while an `EXEC`
-    /// runs, which may yield between its commands.
-    #[must_use]
-    pub fn hold_for_exec(self: &Rc<Self>) -> ExecHold {
-        self.execs.set(self.execs.get() + 1);
-        ExecHold(Rc::clone(self))
-    }
 }
 
 /// Run a cycle of `kind`, as Redis' `activeExpireCycle`, if this server
@@ -203,7 +179,7 @@ pub fn run(config: &Config, kind: Cycle) {
         return;
     }
     let dbs = &config.dbs;
-    if dbs.expiry_mode() != ExpiryMode::Drop || state.execs.get() > 0 || !dbs.list_effects_taken() {
+    if dbs.expiry_mode() != ExpiryMode::Drop || !dbs.list_effects_taken() {
         return;
     }
     if kind == Cycle::Fast {
@@ -361,7 +337,6 @@ fn expire_replica_keys(config: &Config) {
     let dbs = &config.dbs;
     if dbs.replica_keys_tracked() == 0
         || dbs.expiry_mode() != ExpiryMode::Hide
-        || state.execs.get() > 0
         || !dbs.list_effects_taken()
     {
         return;

@@ -17,10 +17,10 @@ use crate::network::replication::decide::{self, FailoverPsyncRefusal, SyncRefusa
 use crate::network::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
 use crate::network::resp::Value;
 use crate::network::role;
-use crate::network::server;
 use crate::types::{Command, RedisError, XReadBlockType};
 
 use super::connection_commands;
+use super::waiting;
 use super::{Response, Server};
 
 impl Server {
@@ -460,7 +460,7 @@ impl Server {
         // Unblocked, it replies as when its timeout passes.
         // A monitor's line for it goes out before its reply once it blocks.
         let output = self.output.as_ref();
-        server::unless_closed(
+        waiting::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),
@@ -558,7 +558,7 @@ impl Server {
         // Unblocked, it replies as when its timeout passes.
         // A monitor's line for it goes out before its reply once it blocks.
         let output = self.output.as_ref();
-        server::unless_closed(
+        waiting::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),

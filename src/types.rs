@@ -70,6 +70,13 @@ impl Command {
         // not flag it `blocking`.
         self.is_blocking() || self == Command::Shutdown
     }
+
+    /// Whether other clients may run before the command ends. `DEBUG` serves
+    /// them while it loads a dataset.
+    #[must_use]
+    pub fn may_wait(self) -> bool {
+        self.may_block() || self == Command::Debug
+    }
 }
 
 /// The arguments an unknown command is quoted with, formatted as Redis

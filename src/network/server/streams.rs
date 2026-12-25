@@ -13,14 +13,13 @@ use crate::data::{
 use crate::network::args::{self, Args};
 use crate::network::clients::Client;
 use crate::network::resp::{self, Proto, Value};
-use crate::network::server;
 use crate::types::{Command, RedisError, XReadBlockType};
 
-use super::{Call, Response, Server, StoreCommands};
+use super::{waiting, Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `stream` group.
-    pub(super) async fn stream_command(
+    pub(super) fn stream_command(
         &mut self,
         command: StreamCommand,
         call: &mut Call<'_>,
@@ -47,7 +46,7 @@ impl Server {
             }
             StreamCommand::XLen => self.handle_xlen(args)?.into(),
             StreamCommand::XRange => self.handle_xrange(args, false)?.into(),
-            StreamCommand::XRead => self.handle_xread(args).await?.into(),
+            StreamCommand::XRead => waiting::without_waiting(self.handle_xread(args))?.into(),
             StreamCommand::XRevRange => self.handle_xrange(args, true)?.into(),
         })
     }
@@ -84,7 +83,7 @@ impl Server {
 
     // XREAD [COUNT count] [MAXCOUNT maxcount] [MAXSIZE maxsize]
     //       [BLOCK milliseconds] STREAMS key [key ...] id [id ...]
-    async fn handle_xread(&mut self, args: &[Bytes]) -> Result<Value> {
+    pub(super) async fn handle_xread(&mut self, args: &[Bytes]) -> Result<Value> {
         args.min_len(3)?;
 
         let mut args_iter = args.iter();
@@ -186,7 +185,7 @@ impl Server {
         );
         // A RESP3 subscriber gets its messages while it waits.
         let output = self.output.as_ref();
-        let entries = server::unless_closed(
+        let entries = waiting::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),

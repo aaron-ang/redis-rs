@@ -381,6 +381,11 @@ impl Client {
         self.qbuf.set(qbuf);
     }
 
+    pub fn ran_commands(&self, name: &'static str, ran: usize) {
+        self.last_command.set(Some(name));
+        self.count_commands(ran);
+    }
+
     /// The request is done, having run `ran` commands: none if it was
     /// refused or queued, one otherwise. The commands an `EXEC` runs are
     /// counted as each ends, with `count_commands`.

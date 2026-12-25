@@ -272,6 +272,12 @@ fn to_free(config: &Config) -> Option<u64> {
     (used > limit).then(|| used - limit)
 }
 
+/// Whether [`perform_evictions`] would do nothing.
+pub(crate) fn is_settled(config: &Config) -> bool {
+    config.maxmemory.limit() == 0
+        || (config.maxmemory.exceeded_since.get().is_none() && to_free(config).is_none())
+}
+
 /// Whether this server evicts at all now, as Redis'
 /// `isSafeToPerformEvictions`: a replica leaves it to its leader unless
 /// `replica-ignore-maxmemory` is off, and none evicts while clients are
