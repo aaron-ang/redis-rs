@@ -11,20 +11,17 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use smallvec::SmallVec;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::config::Live;
 
 use super::io_threads;
 use super::net_stats::{AtomicNetClass, NetClass, NetCounts};
+use super::read_buffer::{self, READ_BUFFER_SIZE};
 use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
 use super::resp::{self, Proto, Value};
 use super::socket::{self, Stream};
-
-/// Initial and minimum free space for a read buffer. Matches Redis'
-/// `PROTO_IOBUF_LEN`.
-const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 /// Unparsed bytes read ahead of the requests being run, beyond which
 /// `read_ahead` stops reading, so a client that pipelines faster than its
@@ -529,7 +526,7 @@ impl Connection {
         Connection {
             stream,
             input: Input {
-                buffer: BytesMut::with_capacity(READ_BUFFER_SIZE),
+                buffer: BytesMut::new(),
                 parser,
                 skipped: 0,
                 heard: None,
@@ -930,10 +927,7 @@ impl Input {
     /// buffer limit, as Redis checks after each read.
     async fn fill(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
         self.check_limit()?;
-        // Reclaims consumed space at the front before growing, once the
-        // previous batch's requests (which share that memory) are dropped.
-        self.buffer.reserve(READ_BUFFER_SIZE);
-        let mut read = match stream.read_buf(&mut self.buffer).await {
+        let mut read = match read_buffer::fill(stream, &mut self.buffer).await {
             // A TLS peer that closes without a `close_notify`, as most do,
             // has closed as any other.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,

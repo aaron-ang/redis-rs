@@ -26,6 +26,7 @@ mod net_stats;
 mod output_limit;
 mod persistence;
 mod pubsub;
+mod read_buffer;
 mod replication;
 pub(crate) mod reply;
 pub(crate) mod request;
