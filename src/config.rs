@@ -8,9 +8,9 @@ use anyhow::{anyhow, bail, Result};
 use crate::acl::{self, Acl, ConfiguredUser, User};
 use crate::data::Databases;
 use crate::network::{
-    ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, CommandStats, HotKeys,
-    Latency, Loading, Maxmemory, NetStats, OutputLimit, Persistence, PubSub, ReplicationHub,
-    Rewrites, Role, Shutdown, SlowLog, Tls, Tracker,
+    self, ActiveExpire, AppendFsync, AppendOnly, Backup, ClientClass, Clients, CommandStats,
+    HotKeys, Latency, Loading, Maxmemory, NetStats, OutputLimit, Persistence, PubSub,
+    ReplicationHub, Rewrites, Role, Shutdown, SlowLog, Tls, Tracker,
 };
 
 pub use live::{parse_save_rules, save_rules_text, DisklessLoad, Live, SaveRule};
@@ -220,7 +220,7 @@ impl Config {
             hotkeys: Rc::default(),
             io_threads: 1,
             started: Instant::now(),
-            run_id: crate::network::random_hex_id().into(),
+            run_id: network::random_hex_id().into(),
             maxmemory: Rc::default(),
             tls: Rc::default(),
             loading: Rc::default(),
@@ -268,7 +268,7 @@ impl Config {
             format!(
                 "Error loading ACLs, opening file '{}': {}",
                 self.aclfile,
-                crate::network::strerror(&e)
+                network::strerror(&e)
             )
         })?;
         acl::parse_acl_file(&text, &self.aclfile)

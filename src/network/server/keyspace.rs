@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 
 use crate::commands::KeyspaceCommand;
-use crate::data::bytes_until_nul;
+use crate::data::{self, bytes_until_nul};
 use crate::network::args::{arg_key, is_option, Args};
 use crate::network::dump::{handle_dump, handle_restore, Propagate};
 use crate::network::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
@@ -248,7 +248,7 @@ impl Server {
                 Some(value) if is_option(option, b"count") => {
                     let n = std::str::from_utf8(value)
                         .ok()
-                        .and_then(crate::data::string2ll)
+                        .and_then(data::string2ll)
                         .ok_or(RedisError::InvalidInteger)?;
                     count = usize::try_from(n)
                         .ok()
@@ -327,7 +327,7 @@ trait KeyspaceWrites: StoreCommands {
                 [option, n] if is_option(option, b"count") => {
                     let n = std::str::from_utf8(n)
                         .ok()
-                        .and_then(crate::data::string2ll)
+                        .and_then(data::string2ll)
                         .ok_or(RedisError::InvalidInteger)?;
                     if n < 1 {
                         bail!(
@@ -462,7 +462,7 @@ fn object_help() -> Value {
 fn parse_cursor(arg: &[u8]) -> Option<u64> {
     // As C strings, which Redis parses, end at a NUL.
     let text = std::str::from_utf8(bytes_until_nul(arg)).ok()?;
-    if let Some(n) = crate::data::string2ll(text) {
+    if let Some(n) = data::string2ll(text) {
         return u64::try_from(n).ok();
     }
     let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);

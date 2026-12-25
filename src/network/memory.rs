@@ -19,6 +19,7 @@ use super::{
 };
 use crate::network::resp::Value;
 use crate::{
+    alloc,
     config::Config,
     data::Store,
     fpconv::d2string,
@@ -80,7 +81,7 @@ impl Allocator {
                 raw::read::<usize>(name.as_bytes()).unwrap_or(0),
             )
         };
-        let used = crate::alloc::used_memory().unwrap_or(allocated);
+        let used = alloc::used_memory().unwrap_or(allocated);
         PEAK.fetch_max(used, Ordering::Relaxed);
         Self {
             used,

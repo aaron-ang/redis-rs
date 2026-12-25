@@ -19,6 +19,7 @@ use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{futures::Notified, Notify};
 
+use crate::alloc;
 use crate::data::{Databases, ExpiryMode, Snapshot};
 use crate::types::{Command, RedisError};
 
@@ -1432,7 +1433,7 @@ impl AofRestart {
     /// then still names the old ones.
     pub(crate) fn run(self) -> Result<RestartedAof> {
         // Left out of `maxmemory`, as Redis' child is.
-        crate::alloc::uncounted(|| self.write_files())
+        alloc::uncounted(|| self.write_files())
     }
 
     fn write_files(self) -> Result<RestartedAof> {

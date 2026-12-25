@@ -12,6 +12,7 @@ use strum::Display;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
+use crate::alloc;
 use crate::data::{string2ll, Snapshot};
 
 use super::appendonly::AppendOnly;
@@ -209,8 +210,8 @@ impl SharedSnapshot {
         let flag = Arc::clone(&cancelled);
         tokio::task::spawn_blocking(move || {
             // Left out of `maxmemory`, as the snapshot Redis' child makes.
-            let rdb = crate::alloc::uncounted(|| encode(&flag))
-                .map(crate::alloc::exempt)
+            let rdb = alloc::uncounted(|| encode(&flag))
+                .map(alloc::exempt)
                 .map_err(|e| Arc::from(format!("{e:#}")));
             sender.send_replace(Some(rdb));
         });

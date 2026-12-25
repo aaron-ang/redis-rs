@@ -58,7 +58,7 @@ impl Server {
         }
         // An AOF rewrite, or a replica's AOF restart, stands for Redis' AOF
         // child.
-        if crate::network::rewrite::in_progress(&self.config) || self.in_exec {
+        if rewrite::in_progress(&self.config) || self.in_exec {
             if schedule || self.in_exec {
                 persistence.schedule();
                 return Ok(Value::String("Background saving scheduled".into()));

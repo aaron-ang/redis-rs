@@ -144,11 +144,13 @@ impl Databases {
 
 #[cfg(test)]
 mod tests {
+    use crate::data::idmp;
+
     use super::*;
 
     /// Unix milliseconds `ms` from now.
     fn in_ms(ms: i64) -> i64 {
-        i64::try_from(crate::data::idmp::now_ms()).unwrap() + ms
+        i64::try_from(idmp::now_ms()).unwrap() + ms
     }
 
     #[test]
@@ -182,7 +184,7 @@ mod tests {
         dbs.track_replica_keys(false);
 
         let mut dropped = Vec::new();
-        let count = dbs.expire_replica_keys(crate::data::idmp::now_ms(), |db, key| {
+        let count = dbs.expire_replica_keys(idmp::now_ms(), |db, key| {
             dropped.push((db, key.to_vec()));
         });
         dropped.sort();

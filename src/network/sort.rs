@@ -319,6 +319,8 @@ pub(super) fn handle_sort(store: &Store, args: &[Bytes], readonly: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use crate::data::Databases;
+
     use super::*;
 
     /// `ALPHA` weights `BY` finds are the store's strings, shared rather
@@ -326,7 +328,7 @@ mod tests {
     /// allocation, so loading them costs no copy of each.
     #[test]
     fn alpha_by_weights_share_the_stored_strings() {
-        let dbs = crate::data::Databases::default();
+        let dbs = Databases::default();
         let store = dbs.db(0);
         let value: Arc<[u8]> = Arc::from(&b"a weight of many bytes"[..]);
         store.set(b"w_x", Arc::clone(&value), None);
@@ -350,7 +352,7 @@ mod tests {
     /// the reply copies those.
     #[test]
     fn sorting_borrows_the_stored_elements() {
-        let dbs = crate::data::Databases::default();
+        let dbs = Databases::default();
         let store = dbs.db(0);
         store.rpush(b"l", &["3", "1", "2"]).unwrap();
         store

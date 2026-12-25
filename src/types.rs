@@ -9,6 +9,7 @@ use anyhow::Result;
 use thiserror::Error;
 
 use crate::commands::{self, CommandSpec};
+use crate::data;
 
 /// Generated with Redis' metadata, in `commands/table.rs`.
 pub use crate::commands::Command;
@@ -269,7 +270,7 @@ impl FromStr for XReadBlockType {
         // range.
         static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
         // Read as Redis reads a timeout in milliseconds.
-        let ms = crate::data::string2ll(s).ok_or(RedisError::TimeoutNotInteger)?;
+        let ms = data::string2ll(s).ok_or(RedisError::TimeoutNotInteger)?;
         let now = i64::try_from(EPOCH.elapsed().as_millis())
             .unwrap_or(i64::MAX)
             .saturating_add(1);
