@@ -1,22 +1,20 @@
 //! Clients on `tls-port`, and the `tls-*` settings, as Redis 8.12 accepts
 //! and applies them.
 
-use crate::common;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::binary::free_port;
-use common::{array, bulk, err, ok, start_server_with_config, Client, Value};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ProtocolVersion, RootCertStore, SupportedProtocolVersion};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
 use tokio_rustls::TlsConnector;
+
+use crate::common::*;
 
 /// Certificates for a test, in files: a CA, a server certificate and a
 /// client one it signed, and a client certificate no CA signed.
@@ -91,7 +89,7 @@ async fn start_tls_with(
         // pick-then-bind race the binary harness had, so another process can take the TLS port
         // first. Fix: bind the TLS listener on port 0, or retry with another port.
         // The TCP port is bound by now, so this is another.
-        let tls_port = free_port();
+        let tls_port = binary::free_port();
         tx.send(tls_port).unwrap();
         let mut tls = config.tls.settings_mut();
         tls.port = tls_port;
@@ -180,7 +178,7 @@ async fn tls(certs: &Certs, port: u16, offer: &Offer<'_>) -> Client {
         match try_tls(certs, port, offer).await {
             Ok(client) => return client,
             Err(e) if Instant::now() > deadline => panic!("no TLS on {port}: {e}"),
-            Err(_) => sleep(Duration::from_millis(10)).await,
+            Err(_) => time::sleep(Duration::from_millis(10)).await,
         }
     }
 }
@@ -191,11 +189,7 @@ async fn served(certs: &Certs, port: u16, offer: &Offer<'_>) -> bool {
     let Ok(mut client) = try_tls(certs, port, offer).await else {
         return false;
     };
-    if client
-        .try_raw_write(&common::encode(&["PING"]))
-        .await
-        .is_err()
-    {
+    if client.try_raw_write(&encode(&["PING"])).await.is_err() {
         return false;
     }
     client.read_up_to(7, Duration::from_secs(5)).await == b"+PONG\r\n"
@@ -249,7 +243,7 @@ async fn a_tls_client_is_served_as_others_are() {
     let big = "x".repeat(8 << 20);
     assert_eq!(tcp.call(&["SET", "big", &big]).await, ok());
     c.send(&["GET", "big"]).await;
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(c.reply().await, bulk(&big));
     let list = tcp.call(&["CLIENT", "LIST"]).await;
     let Value::Bulk(list) = list else {
@@ -407,8 +401,8 @@ async fn tls_auth_clients_decides_whether_a_certificate_is_needed() {
 #[tokio::test]
 async fn config_set_tls_port_binds_and_closes_the_listener() {
     let certs = Certs::new();
-    let mut tcp = Client::connect(common::start_server(None)).await;
-    let tls_port = free_port();
+    let mut tcp = Client::connect(start_server(None)).await;
+    let tls_port = binary::free_port();
     let port = tls_port.to_string();
     assert_eq!(get(&mut tcp, "tls-port").await, pair("tls-port", "0"));
     // No change, so nothing to build.
@@ -616,7 +610,7 @@ async fn a_tls_setting_is_put_back_when_a_later_setting_fails() {
         ..WITH_CERT
     };
     tls(&certs, tls_port, &tls12).await;
-    let other_port = free_port().to_string();
+    let other_port = binary::free_port().to_string();
     for args in [
         ["tls-protocols", "TLSv1.3", "appendonly", "yes"],
         ["tls-port", &other_port, "appendonly", "yes"],
@@ -825,7 +819,7 @@ async fn tls_protocols_and_ciphersuites_limit_the_handshake() {
 async fn the_binary_serves_tls_as_its_flags_say() {
     let certs = Certs::new();
     let dir = tempfile::tempdir().unwrap();
-    let tls_port = free_port();
+    let tls_port = binary::free_port();
     let port = tls_port.to_string();
     let (cert, key, ca) = (
         certs.file("server.crt"),
@@ -835,7 +829,7 @@ async fn the_binary_serves_tls_as_its_flags_say() {
     // The CA under a hash link's name, as OpenSSL looks it up.
     let ca_dir = tempfile::tempdir().unwrap();
     std::fs::copy(&ca, ca_dir.path().join("0a1b2c3d.0")).unwrap();
-    let (_server, mut tcp) = common::binary::start_without_aof(
+    let (_server, mut tcp) = binary::start_without_aof(
         dir.path(),
         &[
             "--tls-port",
@@ -868,7 +862,7 @@ async fn the_binary_serves_tls_as_its_flags_say() {
     let big = "x".repeat(8 << 20);
     assert_eq!(c.call(&["SET", "big", &big]).await, ok());
     c.send(&["GET", "big"]).await;
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(c.reply().await, bulk(&big));
     let info = tcp.call(&["INFO", "server"]).await;
     let Value::Bulk(info) = info else {
@@ -896,9 +890,9 @@ async fn the_binary_serves_tls_as_its_flags_say() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_redis-rs"))
         .args([
             "--port",
-            &free_port().to_string(),
+            &binary::free_port().to_string(),
             "--tls-port",
-            &free_port().to_string(),
+            &binary::free_port().to_string(),
         ])
         .args(["--tls-cert-file", &cert, "--tls-key-file", &key])
         .arg("--dir")
@@ -931,7 +925,7 @@ async fn wait_for_clients(c: &mut Client, count: usize) {
             return;
         }
         assert!(Instant::now() < deadline, "never {count} clients: {list}");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -1000,7 +994,7 @@ async fn a_tls_connection_counts_against_maxclients_from_accept() {
             Instant::now() < deadline,
             "the stalled handshake kept its place"
         );
-        sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1079,7 +1073,7 @@ async fn a_tls_client_is_idle_from_its_accept() {
     drop(tls(&certs, tls_port, &WITH_CERT).await);
     wait_for_clients(&mut tcp, 1).await;
     let socket = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
-    sleep(Duration::from_secs(5)).await;
+    time::sleep(Duration::from_secs(5)).await;
     let mut c = try_tls_over(&certs, socket, &WITH_CERT).await.unwrap();
     // Until the server has the client, so the close below is the
     // registered client's, not the handshake's.
@@ -1101,7 +1095,7 @@ async fn listening(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
         assert!(Instant::now() < deadline, "nothing on {port}");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -1122,7 +1116,7 @@ async fn wait_for_info(c: &mut Client, field: &str, value: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while info_field(c, field).await.as_deref() != Some(value) {
         assert!(Instant::now() < deadline, "{field} never {value}");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1140,7 +1134,7 @@ async fn start_tls_replica(
         certs.file("server.key"),
         certs.file("ca.crt"),
     );
-    let port = common::start_server_with(Some(leader_tls_port), move |config| {
+    let port = start_server_with(Some(leader_tls_port), move |config| {
         let mut tls = config.tls.settings_mut();
         tls.cert_file = Some(cert);
         tls.key_file = Some(key);
@@ -1171,7 +1165,7 @@ async fn a_replica_syncs_from_its_leader_over_tls() {
         .await;
     tls(&certs, leader_tls_port, &WITH_CERT).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
-    let replica_tls_port = free_port();
+    let replica_tls_port = binary::free_port();
     let mut replica = start_tls_replica(&certs, leader_tls_port, true, move |config| {
         config.tls.settings_mut().port = replica_tls_port;
     })
@@ -1184,7 +1178,7 @@ async fn a_replica_syncs_from_its_leader_over_tls() {
             Instant::now() < deadline,
             "the write never reached the replica"
         );
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(replica.call(&["GET", "before"]).await, bulk("1"));
     let role = leader.call(&["ROLE"]).await;
@@ -1220,7 +1214,7 @@ async fn a_replica_syncs_over_tls_from_a_leader_named_by_host() {
             Instant::now() < deadline,
             "the write never reached the replica"
         );
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     wait_for_info(&mut replica, "master_link_status", "up").await;
 }
@@ -1242,7 +1236,7 @@ async fn a_replica_syncs_only_from_a_leader_its_ca_signed() {
     tls(&certs, leader_tls_port, &DEFAULT).await;
     let mut refused = start_tls_replica(&certs, stranger_port, true, |_| {}).await;
     let mut plain = start_tls_replica(&certs, leader_tls_port, false, |_| {}).await;
-    sleep(Duration::from_secs(1)).await;
+    time::sleep(Duration::from_secs(1)).await;
     for replica in [&mut refused, &mut plain] {
         assert_eq!(
             info_field(replica, "master_link_status").await.as_deref(),
@@ -1258,7 +1252,7 @@ async fn a_replica_syncs_only_from_a_leader_its_ca_signed() {
 #[tokio::test]
 async fn tls_replication_and_tls_cluster_build_the_context() {
     let certs = Certs::new();
-    let mut tcp = Client::connect(common::start_server(None)).await;
+    let mut tcp = Client::connect(start_server(None)).await;
     // So only these two ask for a CA.
     assert_eq!(
         tcp.call(&["CONFIG", "SET", "tls-auth-clients", "no"]).await,
@@ -1369,7 +1363,7 @@ async fn migrate_goes_over_tls_while_tls_cluster_is_on() {
         ok()
     );
     assert_eq!(target.call(&["GET", "k"]).await, bulk("v"));
-    assert_eq!(source.call(&["EXISTS", "k"]).await, common::int(0));
+    assert_eq!(source.call(&["EXISTS", "k"]).await, int(0));
 }
 
 /// MIGRATE's TLS handshake ends within its timeout as a whole, as a

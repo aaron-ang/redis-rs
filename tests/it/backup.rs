@@ -1,8 +1,6 @@
 //! `BACKUP`, as Redis 8.12 pins a base, an incr file and a manifest of
 //! the multi-part AOF in `backupdirname`.
 
-use crate::common;
-
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,9 +8,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{bulk, Client, Value};
 use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 const STARTED: &[u8] = b"+Background append only file rewriting started\r\n";
 const SCHEDULED: &[u8] = b"+Background append only file rewriting scheduled\r\n";
@@ -34,7 +33,7 @@ fn start_with(
     setup: impl FnOnce(&mut redis_rs::Config) + Send + 'static,
 ) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with(leader, move |config| {
+    start_server_with(leader, move |config| {
         let (aof, _) = AofWriter::setup(
             &dir,
             "appendonlydir",
@@ -81,7 +80,7 @@ async fn wait_for_state(conn: &mut Client, state: &str) {
         if status(conn).await.0 == state {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the backup never became {state}");
 }
@@ -298,7 +297,7 @@ async fn a_sealed_backup_pins_the_base_incr_and_manifest() {
         {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "2");
     assert!(!dir
@@ -408,15 +407,15 @@ async fn abort_fails_the_backup_and_removes_its_files() {
 /// breaks the incr file the backup follows.
 #[tokio::test]
 async fn a_full_resync_fails_a_replica_backup() {
-    let first = common::start_server(None);
-    let second = common::start_server(None);
+    let first = start_server(None);
+    let second = start_server(None);
     let dir = tempfile::tempdir().unwrap();
     let mut replica = Client::connect(start_with(dir.path(), Some(first), None, |_| {})).await;
     for _ in 0..500 {
         if info_field(&mut replica, "master_link_status").await == "up" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         info_field(&mut replica, "master_link_status").await,
@@ -447,14 +446,14 @@ async fn automatic_rewrites_wait_for_the_backup() {
         expect(&mut conn, &["SET", &format!("k{i}"), &"x".repeat(100)], OK).await;
     }
     // Long enough for several cron runs.
-    sleep(Duration::from_millis(500)).await;
+    time::sleep(Duration::from_millis(500)).await;
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "1");
     expect(&mut conn, &["BACKUP", "SEAL"], OK).await;
     for _ in 0..500 {
         if info_field(&mut conn, "aof_rewrites").await == "2" {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("no automatic rewrite after the seal");
 }
@@ -502,7 +501,7 @@ async fn start_refuses_a_backup_directory_that_is_not_empty() {
 /// Start a leader in `dir` with the AOF off.
 fn start_without_aof(dir: &Path) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with_config(move |config| config.dir = dir)
+    start_server_with_config(move |config| config.dir = dir)
 }
 
 /// The value of `field` in `INFO`, if it is there.
@@ -524,7 +523,7 @@ async fn restore_from(from: &Path, to: &Path) -> Client {
     for name in files(from) {
         fs::copy(from.join(&name), aof_dir.join(&name)).unwrap();
     }
-    Client::connect(common::start_server_from_aof(PathBuf::from(to))).await
+    Client::connect(start_server_from_aof(PathBuf::from(to))).await
 }
 
 /// With `appendonly no`, a backup turns the AOF on for itself, as Redis
@@ -734,7 +733,7 @@ async fn a_sealed_backup_loads_after_a_restart() {
         )
         .unwrap();
     }
-    let port = common::start_server_from_aof(PathBuf::from(restored.path()));
+    let port = start_server_from_aof(PathBuf::from(restored.path()));
     let mut loaded = Client::connect(port).await;
     assert_eq!(loaded.call(&["GET", "before"]).await, bulk("1"));
     expect(&mut loaded, &["SELECT", "2"], OK).await;

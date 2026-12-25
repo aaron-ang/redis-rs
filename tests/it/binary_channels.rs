@@ -1,9 +1,7 @@
 //! Pub/sub channels and messages may be any bytes, as in Redis. The
 //! replies are the bytes Redis 8.12 sent for the same commands.
 
-use crate::common;
-
-use common::Client;
+use crate::common::*;
 
 /// A RESP request of `parts`, which may hold bytes that are not UTF-8.
 fn request(parts: &[&[u8]]) -> Vec<u8> {
@@ -24,7 +22,7 @@ async fn check(c: &mut Client, parts: &[&[u8]], expected: &[u8]) {
 
 #[tokio::test]
 async fn channels_and_messages_may_be_any_bytes() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut sub = Client::connect(port).await;
     let mut publisher = Client::connect(port).await;
     // Each name, NULs and all, is its own channel, and one named twice is
@@ -67,7 +65,7 @@ async fn channels_and_messages_may_be_any_bytes() {
 
 #[tokio::test]
 async fn unsubscribe_without_a_subscription_names_channels_of_any_bytes() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     check(
         &mut c,
         &[b"UNSUBSCRIBE", b"\xff", b"a"],

@@ -1,12 +1,11 @@
 //! Connection commands: `CLIENT`, `HELLO`, `RESET` and `QUIT`, with the
 //! replies Redis gives.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// A field of a `CLIENT INFO` or `CLIENT LIST` line.
 fn field(line: &str, name: &str) -> String {
@@ -42,20 +41,20 @@ async fn until_blocked(observer: &mut Client, id: &str) {
         if field(&line, "flags").contains('b') {
             return;
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     panic!("client {id} never blocked");
 }
 
 /// Check that no reply has arrived within a short wait.
 async fn no_reply_yet(client: &mut Client) {
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     assert!(client.try_read().is_err(), "a reply arrived");
 }
 
 #[tokio::test]
 async fn ids_names_and_info_lines() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut a = Client::connect(port).await;
     let mut b = Client::connect(port).await;
     let (a_id, b_id) = (id(&mut a).await, id(&mut b).await);
@@ -135,13 +134,13 @@ async fn ids_names_and_info_lines() {
         if list.lines().count() == 1 {
             break;
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 #[tokio::test]
 async fn subscribers_and_transactions_show_in_their_fields() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut sub = Client::connect(port).await;
     sub.call(&["SUBSCRIBE", "a", "b"]).await;
     sub.reply().await;
@@ -174,7 +173,7 @@ async fn tot_cmds_counts_only_commands_that_ran() {
     // As Redis 8.12 counts in `call`: neither a command refused before it
     // runs nor one queued in `MULTI`, but each that `EXEC` runs. Each
     // check also counts the `CLIENT INFO` of the one before.
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(tot_cmds(&mut c).await, 0);
     let _ = c.call(&["NOSUCH"]).await;
@@ -233,7 +232,7 @@ async fn tot_cmds_counts_only_commands_that_ran() {
 
 #[tokio::test]
 async fn each_command_in_exec_counts_as_it_ends() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     c.send_many(&[
         &["MULTI"],
@@ -256,7 +255,7 @@ async fn each_command_in_exec_counts_as_it_ends() {
 
 #[tokio::test]
 async fn kill_frees_another_client_and_closes_itself_after_the_reply() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut killer = Client::connect(port).await;
     let mut by_id = Client::connect(port).await;
     let mut by_addr = Client::connect(port).await;
@@ -330,7 +329,7 @@ async fn id_of(client: &mut Client) -> String {
 
 #[tokio::test]
 async fn a_write_pause_holds_writes_until_unpaused() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
@@ -359,7 +358,7 @@ async fn a_write_pause_holds_writes_until_unpaused() {
 
 #[tokio::test]
 async fn an_all_pause_holds_every_command_and_ends_by_itself() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
     // The pause starts before its reply is sent, so it surely still
@@ -369,7 +368,7 @@ async fn an_all_pause_holds_every_command_and_ends_by_itself() {
     let start = tokio::time::Instant::now();
     assert_eq!(admin.call(&["CLIENT", "PAUSE", "1000"]).await, ok());
     reader.send(&["GET", "k"]).await;
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     let held = reader.try_read().is_err();
     assert!(
         held || start.elapsed() >= Duration::from_secs(1),
@@ -393,13 +392,13 @@ async fn an_all_pause_holds_every_command_and_ends_by_itself() {
 
 #[tokio::test]
 async fn a_pause_keeps_expired_keys_but_hides_them() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "v", "PX", "100"]).await, ok());
     assert_eq!(c.call(&["SELECT", "1"]).await, ok());
     assert_eq!(c.call(&["SET", "k", "v", "PX", "100"]).await, ok());
     assert_eq!(c.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await, ok());
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     // As in Redis, no key is deleted while writes are paused, in any
     // database.
     for db in ["0", "1"] {
@@ -420,7 +419,7 @@ async fn a_pause_keeps_expired_keys_but_hides_them() {
 /// and `RESET` goes back to database 0.
 #[tokio::test]
 async fn select_shows_in_client_fields_and_reset_returns_to_db_0() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "zero"]).await, ok());
     assert_eq!(c.call(&["SELECT", "3"]).await, ok());
@@ -436,7 +435,7 @@ async fn select_shows_in_client_fields_and_reset_returns_to_db_0() {
 
 #[tokio::test]
 async fn reply_off_and_skip_drop_replies() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     c.send_many(&[
         &["CLIENT", "REPLY", "SKIP"],
@@ -459,7 +458,7 @@ async fn reply_off_and_skip_drop_replies() {
 
 #[tokio::test]
 async fn unblock_ends_a_blocking_wait_with_a_timeout_or_an_error() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let mut blocked = Client::connect(port).await;
     let blocked_id = id_of(&mut blocked).await;
@@ -529,7 +528,7 @@ async fn unblock_ends_a_blocking_wait_with_a_timeout_or_an_error() {
 
 #[tokio::test]
 async fn hello_replies_with_the_server_map_for_protocol_two() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let id = id(&mut c).await;
     let expected = array(vec![
@@ -571,7 +570,7 @@ async fn hello_replies_with_the_server_map_for_protocol_two() {
 
 #[tokio::test]
 async fn hello_authenticates() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin.call(&["ACL", "SETUSER", "default", ">secret"]).await,
@@ -601,7 +600,7 @@ async fn hello_authenticates() {
 
 #[tokio::test]
 async fn reset_leaves_a_transaction_and_subscriptions() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["CLIENT", "SETNAME", "n"]).await, ok());
     assert_eq!(c.call(&["CLIENT", "NO-EVICT", "on"]).await, ok());
@@ -622,7 +621,7 @@ async fn reset_leaves_a_transaction_and_subscriptions() {
 
 #[tokio::test]
 async fn quit_closes_after_its_reply_even_in_a_transaction() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     c.send_many(&[&["QUIT"], &["SET", "k", "v"]]).await;
     assert_eq!(c.read_to_close().await.0, b"+OK\r\n");
@@ -638,7 +637,7 @@ async fn quit_closes_after_its_reply_even_in_a_transaction() {
 
 #[tokio::test]
 async fn tracking_replies_as_redis_without_invalidations() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let off = array(vec![
         bulk("flags"),
@@ -686,7 +685,7 @@ async fn tracking_replies_as_redis_without_invalidations() {
 
 #[tokio::test]
 async fn client_errors_match_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&["CLIENT", "foo"]).await,
@@ -717,7 +716,7 @@ async fn client_errors_match_redis() {
 /// client during the push, the client is no longer blocked by then.
 #[tokio::test]
 async fn unblock_after_a_push_served_the_client_finds_it_not_blocked() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut blocked = Client::connect(port).await;
     let blocked_id = id_of(&mut blocked).await;
     let mut c = Client::connect(port).await;
@@ -749,7 +748,7 @@ async fn unblock_after_a_push_served_the_client_finds_it_not_blocked() {
 /// that wakes it, the order of the two in one batch decides the outcome.
 #[tokio::test]
 async fn unblock_and_an_xadd_in_one_batch_keep_their_order() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut blocked = Client::connect(port).await;
     let blocked_id = id_of(&mut blocked).await;
     let mut c = Client::connect(port).await;
@@ -806,7 +805,7 @@ async fn unblock_and_an_xadd_in_one_batch_keep_their_order() {
 
 #[tokio::test]
 async fn pause_and_unblock_refuse_extra_arguments() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&["CLIENT", "Pause", "10", "WRITE", "x"]).await,
@@ -823,7 +822,7 @@ async fn pause_and_unblock_refuse_extra_arguments() {
 /// pushes, still arrive with replies turned off, as do messages.
 #[tokio::test]
 async fn reply_off_keeps_subscription_confirmations_and_messages() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     c.send_many(&[&["CLIENT", "REPLY", "OFF"], &["PING"], &["SUBSCRIBE", "ch"]])
         .await;
@@ -850,14 +849,14 @@ async fn reply_off_keeps_subscription_confirmations_and_messages() {
 /// expired keys for writes even then.
 #[tokio::test]
 async fn a_del_of_an_expired_key_during_a_pause_reaches_replicas() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     for attempt in 0.. {
         assert!(attempt < 100, "replica never synced");
         assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         if replica.call(&["GET", "warmup"]).await != Value::Null {
             break;
         }
@@ -868,9 +867,9 @@ async fn a_del_of_an_expired_key_during_a_pause_reaches_replicas() {
         if replica.call(&["DBSIZE"]).await == int(2) {
             break;
         }
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
-    sleep(Duration::from_millis(600)).await;
+    time::sleep(Duration::from_millis(600)).await;
     assert_eq!(leader.call(&["MULTI"]).await, ok());
     leader.call(&["CLIENT", "PAUSE", "10000", "WRITE"]).await;
     leader.call(&["DEL", "k"]).await;
@@ -882,7 +881,7 @@ async fn a_del_of_an_expired_key_during_a_pause_reaches_replicas() {
         if replica.call(&["DBSIZE"]).await == int(1) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -890,8 +889,8 @@ async fn a_del_of_an_expired_key_during_a_pause_reaches_replicas() {
 /// `CLIENT KILL` no longer counts it.
 #[tokio::test]
 async fn a_killed_replica_is_not_counted_by_a_wait_after_the_kill() {
-    let leader_port = common::start_server(None);
-    let _replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let _replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     for attempt in 0.. {
         assert!(attempt < 100, "replica never acknowledged");

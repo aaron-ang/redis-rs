@@ -2,12 +2,11 @@
 //! 8.12 takes and shows, and the `__keyspace@<db>__:<key>` and
 //! `__keyevent@<db>__:<event>` messages its commands publish, in its order.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{array, bulk, err, int, ok, Client, Value};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// Every event a command here publishes.
 const EVENTS: &[&str] = &[
@@ -134,7 +133,7 @@ fn config_get(value: &str) -> Value {
 
 #[tokio::test]
 async fn the_classes_are_read_and_shown_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["CONFIG", "GET", "notify-keyspace-events"]).await,
         config_get("")
@@ -174,7 +173,7 @@ async fn the_classes_are_read_and_shown_as_redis_does() {
 
 #[tokio::test]
 async fn only_the_classes_and_channels_turned_on_are_published() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut watcher = Watcher::new(port, &["k"]).await;
     run(&mut c, &[&["SET", "k", "1"], &["DEL", "k"]]).await;
@@ -207,7 +206,7 @@ async fn only_the_classes_and_channels_turned_on_are_published() {
 
 #[tokio::test]
 async fn string_writes_publish_their_events() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["k", "l", "f", "n"]).await;
     run(
         &mut c,
@@ -252,7 +251,7 @@ async fn string_writes_publish_their_events() {
 
 #[tokio::test]
 async fn reads_of_missing_keys_publish_keymiss() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["n", "k"]).await;
     run(
         &mut c,
@@ -290,7 +289,7 @@ async fn reads_of_missing_keys_publish_keymiss() {
 
 #[tokio::test]
 async fn keyspace_writes_publish_their_events() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["a", "b", "c", "n"]).await;
     run(
         &mut c,
@@ -357,7 +356,7 @@ const REDIS_LIST: &str = "12010210100000000300816102816202816302ff11005fa2ae9879
 /// `blessGenericCommand`.
 #[tokio::test]
 async fn bless_publishes_only_a_change() {
-    let (mut c, mut watcher) = notifying(common::start_server(None), &["k"]).await;
+    let (mut c, mut watcher) = notifying(start_server(None), &["k"]).await;
     run(&mut c, &[&["SET", "k", "v"]]).await;
     watcher.events(&mut c).await;
     run(
@@ -396,7 +395,7 @@ async fn restore_list(c: &mut Client, key: &str) {
 
 #[tokio::test]
 async fn restore_and_sort_store_publish_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["d", "l", "w_1", "w_2"]).await;
     run(&mut c, &[&["SET", "d", "x"]]).await;
     restore_list(&mut c, "d").await;
@@ -440,7 +439,7 @@ async fn restore_and_sort_store_publish_as_redis_does() {
 
 #[tokio::test]
 async fn list_sorted_set_and_stream_writes_publish_their_events() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["l", "z", "x"]).await;
     run(
         &mut c,
@@ -482,7 +481,7 @@ async fn list_sorted_set_and_stream_writes_publish_their_events() {
 
 #[tokio::test]
 async fn a_served_blpop_publishes_the_pop() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["l"]).await;
     let mut blocked = Client::connect(port).await;
     let id = blocked.id().await;
@@ -503,7 +502,7 @@ async fn a_served_blpop_publishes_the_pop() {
 
 #[tokio::test]
 async fn a_lazily_expired_key_publishes_expired() {
-    let port = common::start_server_without_active_expiry(None);
+    let port = start_server_without_active_expiry(None);
     let (mut c, mut watcher) = notifying(port, &["a", "b"]).await;
     run(
         &mut c,
@@ -514,7 +513,7 @@ async fn a_lazily_expired_key_publishes_expired() {
     )
     .await;
     watcher.events(&mut c).await;
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     run(&mut c, &[&["GET", "a"], &["SET", "b", "2"]]).await;
     assert_eq!(
         watcher.events(&mut c).await,
@@ -533,7 +532,7 @@ async fn a_lazily_expired_key_publishes_expired() {
 /// and a read of a missing source misses.
 #[tokio::test]
 async fn geosearchstore_publishes_its_events() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["g", "d", "nosuch"]).await;
     let store = |source, longitude: &'static str, radius: &'static str| {
         [
@@ -613,7 +612,7 @@ async fn geosearchstore_publishes_its_events() {
 
 #[tokio::test]
 async fn an_actively_expired_key_publishes_expired() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut watcher) = notifying(port, &["a"]).await;
     run(&mut c, &[&["SET", "a", "1", "PX", "20"]]).await;
     watcher.events(&mut c).await;
@@ -621,7 +620,7 @@ async fn an_actively_expired_key_publishes_expired() {
     let events = expected(&[(0, "a", "expired")]);
     for attempt in 0.. {
         assert!(attempt < 100, "the key never expired");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         let found = watcher.events(&mut c).await;
         if !found.is_empty() {
             assert_eq!(found, events);
@@ -633,14 +632,14 @@ async fn an_actively_expired_key_publishes_expired() {
 
 #[tokio::test]
 async fn a_replica_publishes_the_writes_it_applies() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     for attempt in 0.. {
         assert!(attempt < 100, "the replica never synced");
         assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         if replica.call(&["GET", "warmup"]).await != Value::Null {
             break;
         }
@@ -664,7 +663,7 @@ async fn a_replica_publishes_the_writes_it_applies() {
         if applied.contains(&del) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(replica.call(&["EXISTS", "k"]).await, int(0));
     assert_eq!(

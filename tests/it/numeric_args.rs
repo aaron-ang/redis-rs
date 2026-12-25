@@ -3,16 +3,14 @@
 //! takes, hexadecimal included, and timeouts in seconds as `string2ld`
 //! does, in `long double`. The replies are the bytes Redis 8.12 sent.
 
-use crate::common;
-
-use common::{encode, Client};
+use crate::common::*;
 
 const NOT_AN_INTEGER: &str = "-ERR value is not an integer or out of range\r\n";
 const NOT_A_FLOAT: &str = "-ERR value is not a valid float\r\n";
 
 #[tokio::test]
 async fn scores_and_coordinates_are_read_as_strtod_reads_them() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["ZADD", "z", "0x10", "a", "4e-320", "b"],
@@ -58,7 +56,7 @@ async fn scores_and_coordinates_are_read_as_strtod_reads_them() {
 
 #[tokio::test]
 async fn geosearch_checks_its_center_and_radius_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     let search =
         |lon: &'static str, lat: &'static str, radius: &'static str, unit: &'static str| {
             [
@@ -104,7 +102,7 @@ async fn geosearch_checks_its_center_and_radius_as_redis_does() {
 
 #[tokio::test]
 async fn blpop_reads_its_timeout_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     for (timeout, reply) in [
         ("x", "-ERR timeout is not a float or out of range\r\n"),
@@ -141,7 +139,7 @@ async fn blpop_reads_its_timeout_as_redis_does() {
 
 #[tokio::test]
 async fn wait_reads_its_arguments_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["WAIT", "+0", "0"],
@@ -172,7 +170,7 @@ async fn wait_reads_its_arguments_as_redis_does() {
 
 #[tokio::test]
 async fn psync_reads_its_offset_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     for offset in ["+5", "05"] {
         let mut client = Client::connect(port).await;
         client.raw_write(&encode(&["PSYNC", "abc", offset])).await;

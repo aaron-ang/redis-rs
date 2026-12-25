@@ -1,6 +1,4 @@
-use crate::common;
-
-use common::{array, bulk, err, int, ok, simple, Client, Value};
+use crate::common::*;
 
 const MAX: &str = "18446744073709551615";
 const I64_MAX: &str = "9223372036854775807";
@@ -11,7 +9,7 @@ async fn xadd(c: &mut Client, id: &str) -> Value {
 
 #[tokio::test]
 async fn xadd_after_the_largest_sequence_number_matches_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let top_item =
         err("ERR The ID specified in XADD is equal or smaller than the target stream top item");
@@ -54,7 +52,7 @@ fn entries(ids: &[&str]) -> Value {
 
 #[tokio::test]
 async fn xadd_checks_the_id_before_the_key_type() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "s", "str"]).await, ok());
     let zero = err("ERR The ID specified in XADD must be greater than 0-0");
@@ -81,7 +79,7 @@ async fn xadd_checks_the_id_before_the_key_type() {
 
 #[tokio::test]
 async fn xrange_bounds_match_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["5-0", "5-1", "5-2", "6-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -126,7 +124,7 @@ async fn xrange_bounds_match_redis() {
 
 #[tokio::test]
 async fn xrevrange_returns_the_range_newest_first() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["5-0", "5-1", "5-2", "6-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -160,7 +158,7 @@ async fn xrevrange_returns_the_range_newest_first() {
 
 #[tokio::test]
 async fn xread_ids_parse_strictly() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["5-0", "5-1", "6-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -191,7 +189,7 @@ async fn xread_ids_parse_strictly() {
 async fn xread_rejects_unbalanced_streams_and_bad_timeouts() {
     const UNBALANCED: &str = "ERR Unbalanced 'xread' list of streams: \
         for each stream key an ID, '+', or '$' must be specified.";
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for (cmd, reply) in [
         (
@@ -234,7 +232,7 @@ async fn xread_rejects_unbalanced_streams_and_bad_timeouts() {
 
 #[tokio::test]
 async fn xread_plus_reads_the_newest_entry() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let read = |key: &'static str| ["XREAD", "STREAMS", key, "+"];
     let from = |key: &str, ids: &[&str]| array(vec![array(vec![bulk(key), entries(ids)])]);
@@ -267,7 +265,7 @@ async fn xread_plus_reads_the_newest_entry() {
 
 #[tokio::test]
 async fn xrange_count_limits_the_reply_as_in_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["1-0", "2-0", "3-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -316,7 +314,7 @@ async fn xrange_count_limits_the_reply_as_in_redis() {
 
 #[tokio::test]
 async fn xadd_takes_its_options() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     // NOMKSTREAM leaves a missing stream missing, and replies null.
     assert_eq!(
@@ -395,7 +393,7 @@ async fn xadd_takes_its_options() {
 
 #[tokio::test]
 async fn xtrim_trims_and_returns_how_many_it_removed() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["XTRIM", "k", "MAXLEN", "1"]).await, int(0));
     for id in ["1-0", "2-0", "3-0", "4-0"] {
@@ -435,7 +433,7 @@ async fn xtrim_trims_and_returns_how_many_it_removed() {
 
 #[tokio::test]
 async fn xread_count_limits_each_stream_as_in_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["1-0", "2-0", "3-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -545,7 +543,7 @@ async fn xread_count_limits_each_stream_as_in_redis() {
 /// transaction adds them, gets at most COUNT of each stream, as in Redis.
 #[tokio::test]
 async fn xread_count_limits_a_blocked_reader_woken_by_a_burst() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut reader = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
     let id = reader.id().await;
@@ -596,7 +594,7 @@ async fn xread_count_limits_a_blocked_reader_woken_by_a_burst() {
 /// name 11, and an array of entries counts its 4-byte header only after it.
 #[tokio::test]
 async fn xread_maxcount_and_maxsize_limit_the_whole_reply_as_in_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["1-0", "2-0", "3-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -706,7 +704,7 @@ async fn xread_maxcount_and_maxsize_limit_the_whole_reply_as_in_redis() {
 /// its MAXSIZE, as in Redis.
 #[tokio::test]
 async fn xread_maxsize_in_a_transaction_counts_only_its_own_reply() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for id in ["1-0", "2-0", "3-0"] {
         assert_eq!(xadd(&mut c, id).await, bulk(id));
@@ -738,7 +736,7 @@ async fn xread_maxsize_in_a_transaction_counts_only_its_own_reply() {
 /// `XREAD` checks `MAXCOUNT` and `MAXSIZE` as Redis does.
 #[tokio::test]
 async fn xread_rejects_bad_limits_as_in_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(xadd(&mut c, "1-0").await, bulk("1-0"));
     assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
@@ -840,7 +838,7 @@ async fn xread_rejects_bad_limits_as_in_redis() {
 /// argument order.
 #[tokio::test]
 async fn xread_names_the_options_only_xreadgroup_takes() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let group_only = |option: &str| {
         err(&format!(
@@ -892,7 +890,7 @@ async fn xread_names_the_options_only_xreadgroup_takes() {
 /// streams, as in Redis.
 #[tokio::test]
 async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut by_count = Client::connect(port).await;
     let mut by_size = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
@@ -948,7 +946,7 @@ async fn xread_maxcount_and_maxsize_limit_a_blocked_reader_woken_by_a_burst() {
 
 #[tokio::test]
 async fn xlen_counts_the_entries_of_a_stream() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["XLEN", "k"]).await, int(0));
     for id in ["1-0", "2-0", "3-0"] {
@@ -968,7 +966,7 @@ async fn xlen_counts_the_entries_of_a_stream() {
 
 #[tokio::test]
 async fn exists_counts_each_key_named_that_exists() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "a", "1"]).await, ok());
     assert_eq!(xadd(&mut c, "1-0").await, bulk("1-0"));
@@ -989,7 +987,7 @@ async fn exists_counts_each_key_named_that_exists() {
 /// then deleted reads as missing.
 #[tokio::test]
 async fn xread_woken_fails_if_a_key_changed_type_meanwhile() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut writer = Client::connect(port).await;
     let reads: [&[&str]; 2] = [
         &["XREAD", "BLOCK", "0", "STREAMS", "a", "b", "0", "0"],
@@ -1039,7 +1037,7 @@ async fn xread_woken_fails_if_a_key_changed_type_meanwhile() {
 /// the reader runs does not wake it.
 #[tokio::test]
 async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut writer = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
     let id = reader.id().await;
@@ -1121,7 +1119,7 @@ async fn xread_woken_runs_again_only_for_a_key_that_still_holds_a_stream() {
 /// reader runs.
 #[tokio::test]
 async fn xread_woken_is_served_right_after_the_xadd_that_woke_it() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut writer = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
     let id = reader.id().await;
@@ -1168,7 +1166,7 @@ async fn xread_woken_is_served_right_after_the_xadd_that_woke_it() {
 /// the later ones take the next sequence numbers in that millisecond.
 #[tokio::test]
 async fn xadd_in_a_transaction_dates_its_entries_at_one_time() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     // Keys for the filler to list, so the transaction takes a few
     // milliseconds.

@@ -1,16 +1,15 @@
 //! SAVE, BGSAVE, LASTSAVE, SHUTDOWN, TIME and ROLE, and the persistence
 //! fields of INFO.
 
-use crate::common;
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
 use redis_rs::Databases;
 use tokio::net::TcpStream;
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 const SYNTAX: &str = "ERR syntax error";
 const IN_PROGRESS: &str = "ERR Background save already in progress";
@@ -46,7 +45,7 @@ async fn wait_for_info(client: &mut Client, field: &str, value: &str) {
         if last == value {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{field} never became {value}, it is {last}");
 }
@@ -59,7 +58,7 @@ async fn wait_for_reply(client: &mut Client, command: &[&str], expected: &Value)
             return;
         }
         last = Some(reply);
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{command:?} never replied {expected:?}, it replies {last:?}");
 }
@@ -82,7 +81,7 @@ async fn until_blocked(observer: &mut Client, id: i64) {
         if flags.is_some_and(|f| f.contains('b')) {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("client {id} never blocked");
 }
@@ -119,7 +118,7 @@ async fn wait_until_gone(port: u16) {
         if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the server on {port} still listens");
 }
@@ -140,7 +139,7 @@ async fn shut_down(port: u16, flags: &[&str]) {
 /// does, even where the server's tasks keep running after `serve`.
 #[tokio::test]
 async fn shutdown_closes_connections_where_tasks_keep_running() {
-    let port = common::start_server_kept_running();
+    let port = start_server_kept_running();
     let mut other = Client::connect(port).await;
     assert_eq!(other.call(&["PING"]).await, simple("PONG"));
     shut_down(port, &["NOW"]).await;
@@ -150,7 +149,7 @@ async fn shutdown_closes_connections_where_tasks_keep_running() {
 
 #[tokio::test]
 async fn time_replies_the_seconds_and_microseconds() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let before = now_secs();
     let Value::Array(parts) = client.call(&["TIME"]).await else {
@@ -173,7 +172,7 @@ async fn time_replies_the_seconds_and_microseconds() {
 #[tokio::test]
 async fn lastsave_starts_at_the_startup_time() {
     let before = now_secs();
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let Value::Integer(lastsave) = client.call(&["LASTSAVE"]).await else {
         panic!("LASTSAVE is not an integer");
@@ -205,7 +204,7 @@ async fn lastsave_starts_at_the_startup_time() {
 /// running the same commands.
 #[tokio::test]
 async fn writes_count_their_changes_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let commands: &[(&[&str], i64)] = &[
         (&["SET", "a", "1"], 1),
@@ -282,7 +281,7 @@ async fn writes_count_their_changes_as_redis_does() {
 /// destination it deletes, as Redis 8.12 does, checked against it.
 #[tokio::test]
 async fn geosearchstore_counts_its_changes_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let search = |source, radius| {
         [
@@ -334,7 +333,7 @@ async fn geosearchstore_counts_its_changes_as_redis_does() {
 /// The string commands count as Redis 8.12 counts, checked against it.
 #[tokio::test]
 async fn string_writes_count_their_changes_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let commands: &[(&[&str], i64)] = &[
         (&["SET", "s", "v", "NX"], 1),
@@ -394,7 +393,7 @@ async fn string_writes_count_their_changes_as_redis_does() {
 /// A pop served to a blocked `BLPOP` counts as a change, as in Redis.
 #[tokio::test]
 async fn a_pop_served_to_a_blocked_client_counts() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut blocked = Client::connect(port).await;
     let mut client = Client::connect(port).await;
     let id = client_id(&mut blocked).await;
@@ -409,8 +408,8 @@ async fn a_pop_served_to_a_blocked_client_counts() {
 /// A replica counts the writes it applies from its leader.
 #[tokio::test]
 async fn a_replica_counts_the_writes_it_applies() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
@@ -436,7 +435,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 async fn save_compresses_strings_as_rdbcompression_says() {
     const COMPRESSED: &[u8] = b"\xc3\x0c\x41\x2c\x01aa\xe0\xff\x00\xe0\x17\x00\x01aa";
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     let value = "a".repeat(300);
     assert_eq!(client.call(&["SET", "k", &value]).await, ok());
@@ -452,7 +451,7 @@ async fn save_compresses_strings_as_rdbcompression_says() {
         let file = std::fs::read(dir.path().join("dump.rdb")).unwrap();
         assert!(contains(&file, saved), "{setting}");
         assert!(!contains(&file, absent), "{setting}");
-        let restarted = common::start_server_from_rdb(dir.path().to_owned());
+        let restarted = start_server_from_rdb(dir.path().to_owned());
         let mut restarted = Client::connect(restarted).await;
         assert_eq!(restarted.call(&["GET", "k"]).await, bulk(&value));
     }
@@ -462,7 +461,7 @@ async fn save_compresses_strings_as_rdbcompression_says() {
 #[tokio::test]
 async fn save_writes_the_dataset_and_resets_the_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(changes(&mut client).await, 1);
@@ -487,7 +486,7 @@ async fn save_writes_the_dataset_and_resets_the_changes() {
     assert_eq!(names, ["dump.rdb"]);
 
     // A server started from the file has the dataset.
-    let restarted = common::start_server_from_rdb(dir.path().to_owned());
+    let restarted = start_server_from_rdb(dir.path().to_owned());
     let mut restarted = Client::connect(restarted).await;
     assert_eq!(restarted.call(&["GET", "k"]).await, bulk("v"));
     client.finish().await;
@@ -496,7 +495,7 @@ async fn save_writes_the_dataset_and_resets_the_changes() {
 #[tokio::test]
 async fn save_fails_when_the_file_cannot_be_written() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().join("missing"));
+    let port = start_server_in(None, dir.path().join("missing"));
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(client.call(&["SAVE"]).await, err("ERR"));
@@ -508,7 +507,7 @@ async fn save_fails_when_the_file_cannot_be_written() {
 #[tokio::test]
 async fn bgsave_saves_in_the_background() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(
@@ -531,7 +530,7 @@ async fn bgsave_saves_in_the_background() {
 
 #[tokio::test]
 async fn bgsave_takes_only_schedule() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     for args in [
         &["BGSAVE", "CANCEL"][..],
@@ -552,7 +551,7 @@ async fn a_running_bgsave_refuses_saves() {
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
     let guard = hold.lock().unwrap();
-    let port = common::start_server_with(None, {
+    let port = start_server_with(None, {
         let dir = dir.path().to_owned();
         let hold = Arc::clone(&hold);
         move |config| {
@@ -588,7 +587,7 @@ async fn a_running_bgsave_refuses_saves() {
 #[tokio::test]
 async fn a_failed_bgsave_reports_its_status() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().join("missing"));
+    let port = start_server_in(None, dir.path().join("missing"));
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(
@@ -615,7 +614,7 @@ const BGSAVE_ERROR: &str = "MISCONF Redis is configured to save RDB snapshots, b
 async fn a_failed_bgsave_stops_writes_while_save_rules_are_set() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
-    let port = common::start_server_in(None, missing.clone());
+    let port = start_server_in(None, missing.clone());
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["BGSAVE"]).await,
@@ -692,13 +691,13 @@ async fn a_failed_bgsave_stops_writes_while_save_rules_are_set() {
 #[tokio::test]
 async fn a_replica_whose_bgsave_failed_exits_on_its_leaders_write() {
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     // The full sync writes its snapshot there; the BGSAVE after fails once
     // it is gone.
     let missing = dir.path().join("missing");
     std::fs::create_dir(&missing).unwrap();
-    let (replica, served) = common::start_replica_in_watched(leader_port, missing.clone());
+    let (replica, served) = start_replica_in_watched(leader_port, missing.clone());
     let mut reader = Client::connect(replica).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
     wait_for_key(&mut reader, "a", "1").await;
@@ -743,7 +742,7 @@ async fn wait_for_key(reader: &mut Client, key: &str, value: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while reader.call(&["GET", key]).await != bulk(value) {
         assert!(Instant::now() < deadline, "the replica never applied {key}");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -752,7 +751,7 @@ async fn wait_for_key(reader: &mut Client, key: &str, value: &str) {
 #[tokio::test]
 async fn bgsave_in_a_transaction_is_scheduled() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["MULTI"]).await, ok());
     assert_eq!(client.call(&["SET", "k", "v"]).await, simple("QUEUED"));
@@ -782,7 +781,7 @@ async fn bgsave_in_a_transaction_is_scheduled() {
 /// A leader that sends its replicas no periodic `PING`, which would move
 /// the offset between two reads of it.
 fn leader_without_pings() -> u16 {
-    common::start_server_with(None, |config| {
+    start_server_with(None, |config| {
         config.replication = std::rc::Rc::new(
             redis_rs::ReplicationHub::default().with_ping_period(Duration::from_secs(3600)),
         );
@@ -797,7 +796,7 @@ async fn role_on_a_leader_lists_its_online_replicas() {
         client.call(&["ROLE"]).await,
         array(vec![bulk("master"), int(0), array(vec![])])
     );
-    let replica_port = common::start_server(Some(port));
+    let replica_port = start_server(Some(port));
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(client.call(&["WAIT", "1", "5000"]).await, int(1));
     let offset: i64 = info_field(&mut client, "master_repl_offset")
@@ -824,7 +823,7 @@ async fn role_on_a_leader_lists_its_online_replicas() {
 /// port once its snapshot is sent, and with the offset it acknowledged.
 #[tokio::test]
 async fn role_lists_the_port_a_replica_announced() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let _replica = fake_replica(port).await;
     let expected = array(vec![
@@ -856,7 +855,7 @@ async fn role_lists_the_port_a_replica_announced() {
 #[tokio::test]
 async fn role_on_a_replica_reports_its_leader_and_link() {
     let leader_port = leader_without_pings();
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
@@ -885,7 +884,7 @@ async fn role_on_a_replica_without_a_link_has_no_offset() {
     // takes its port, and never accepts.
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = dead.local_addr().unwrap().port();
-    let replica_port = common::start_server(Some(dead_port));
+    let replica_port = start_server(Some(dead_port));
     let mut replica = Client::connect(replica_port).await;
     let Value::Array(role) = replica.call(&["ROLE"]).await else {
         panic!("ROLE is not an array");
@@ -906,8 +905,8 @@ async fn role_on_a_replica_without_a_link_has_no_offset() {
 /// ROLE follows `REPLICAOF` at runtime, as in Redis.
 #[tokio::test]
 async fn role_follows_replicaof_at_runtime() {
-    let leader_port = common::start_server(None);
-    let port = common::start_server(None);
+    let leader_port = start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     assert_eq!(
         client
@@ -940,8 +939,8 @@ async fn role_follows_replicaof_at_runtime() {
 #[tokio::test]
 async fn save_on_a_replica_writes_its_dataset() {
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server_in(Some(leader_port), dir.path().to_owned());
+    let leader_port = start_server(None);
+    let replica_port = start_server_in(Some(leader_port), dir.path().to_owned());
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
@@ -964,7 +963,7 @@ async fn save_on_a_replica_writes_its_dataset() {
 
 #[tokio::test]
 async fn shutdown_rejects_bad_flags() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["SHUTDOWN", "ABORT"]).await,
@@ -986,19 +985,19 @@ async fn shutdown_rejects_bad_flags() {
 #[tokio::test]
 async fn shutdown_closes_the_server_and_saves_only_if_told() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     shut_down(port, &[]).await;
     assert!(!dir.path().join("dump.rdb").exists());
 
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     shut_down(port, &["NOSAVE", "NOW"]).await;
     assert!(!dir.path().join("dump.rdb").exists());
 
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     shut_down(port, &["save", "now", "force"]).await;
@@ -1010,7 +1009,7 @@ async fn shutdown_closes_the_server_and_saves_only_if_told() {
 #[tokio::test]
 async fn shutdown_saves_when_a_save_rule_is_set() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["CONFIG", "SET", "save", "3600 1"]).await,
@@ -1020,7 +1019,7 @@ async fn shutdown_saves_when_a_save_rule_is_set() {
     shut_down(port, &["NOSAVE", "NOW"]).await;
     assert!(!dir.path().join("dump.rdb").exists());
 
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["CONFIG", "SET", "save", "3600 1"]).await,
@@ -1037,7 +1036,7 @@ async fn shutdown_saves_when_a_save_rule_is_set() {
 #[tokio::test]
 async fn a_save_rule_starts_a_bgsave_once_it_is_met() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     let Value::Integer(started) = client.call(&["LASTSAVE"]).await else {
         panic!("LASTSAVE is not an integer");
@@ -1045,7 +1044,7 @@ async fn a_save_rule_starts_a_bgsave_once_it_is_met() {
     assert_eq!(client.call(&["CONFIG", "SET", "save", "1 2"]).await, ok());
     assert_eq!(client.call(&["SET", "a", "1"]).await, ok());
     // The seconds pass, but one change is not enough.
-    sleep(Duration::from_millis(2100)).await;
+    time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(changes(&mut client).await, 1);
     assert!(!dir.path().join("dump.rdb").exists());
 
@@ -1063,7 +1062,7 @@ async fn a_save_rule_starts_a_bgsave_once_it_is_met() {
     assert_eq!(client.call(&["CONFIG", "SET", "save", ""]).await, ok());
     assert_eq!(client.call(&["SET", "c", "3"]).await, ok());
     assert_eq!(client.call(&["SET", "d", "4"]).await, ok());
-    sleep(Duration::from_millis(2100)).await;
+    time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(changes(&mut client).await, 2);
     assert_eq!(info_field(&mut client, "rdb_saves").await, "1");
     client.finish().await;
@@ -1074,7 +1073,7 @@ async fn a_save_rule_starts_a_bgsave_once_it_is_met() {
 #[tokio::test]
 async fn flushall_saves_when_a_save_rule_is_set() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_owned());
+    let port = start_server_in(None, dir.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(client.call(&["FLUSHALL"]).await, ok());
@@ -1100,8 +1099,8 @@ async fn flushall_saves_when_a_save_rule_is_set() {
 #[tokio::test]
 async fn a_replica_saves_on_its_leaders_flushall() {
     let dir = tempfile::tempdir().unwrap();
-    let leader = common::start_server(None);
-    let replica = common::start_server_in(Some(leader), dir.path().to_owned());
+    let leader = start_server(None);
+    let replica = start_server_in(Some(leader), dir.path().to_owned());
     let mut replica = Client::connect(replica).await;
     assert_eq!(
         replica.call(&["CONFIG", "SET", "save", "3600 1"]).await,
@@ -1124,7 +1123,7 @@ async fn a_replica_saves_on_its_leaders_flushall() {
 #[tokio::test]
 async fn shutdown_stays_up_if_its_save_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().join("missing"));
+    let port = start_server_in(None, dir.path().join("missing"));
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["SHUTDOWN", "SAVE"]).await,
@@ -1145,7 +1144,7 @@ async fn shutdown_stays_up_if_its_save_fails() {
 async fn a_failed_shutdown_counts_the_aof_it_fsynced() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) = redis_rs::AofWriter::setup(
             &path,
             "appendonlydir",
@@ -1176,7 +1175,7 @@ async fn a_failed_shutdown_counts_the_aof_it_fsynced() {
 /// `shutdown-timeout` reads and changes as in Redis, within its range.
 #[tokio::test]
 async fn config_set_changes_the_shutdown_timeout() {
-    let port = common::start_server_with(None, |_| {});
+    let port = start_server_with(None, |_| {});
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["CONFIG", "GET", "shutdown-timeout"]).await,
@@ -1207,7 +1206,7 @@ async fn config_set_changes_the_shutdown_timeout() {
 /// shutdown timeout passes. SHUTDOWN ABORT ends the wait.
 #[tokio::test]
 async fn shutdown_waits_for_lagging_replicas() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.shutdown.set_timeout(Duration::from_secs(60));
     });
     let mut replica = fake_replica(port).await;
@@ -1249,8 +1248,8 @@ async fn shutdown_waits_for_lagging_replicas() {
 
 #[tokio::test]
 async fn a_replica_waiting_to_shut_down_keeps_its_leaders_offset() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server_with(Some(leader_port), |config| {
+    let leader_port = start_server(None);
+    let replica_port = start_server_with(Some(leader_port), |config| {
         config.shutdown.set_timeout(Duration::from_secs(60));
     });
     let mut leader = Client::connect(leader_port).await;
@@ -1277,7 +1276,7 @@ async fn a_replica_waiting_to_shut_down_keeps_its_leaders_offset() {
 
 #[tokio::test]
 async fn shutdown_gives_up_on_lagging_replicas_after_its_timeout() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.shutdown.set_timeout(Duration::from_millis(500));
     });
     let _replica = fake_replica(port).await;
@@ -1294,7 +1293,7 @@ async fn shutdown_gives_up_on_lagging_replicas_after_its_timeout() {
 
 #[tokio::test]
 async fn shutdown_now_does_not_wait_for_replicas() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.shutdown.set_timeout(Duration::from_secs(60));
     });
     let _replica = fake_replica(port).await;
@@ -1306,8 +1305,8 @@ async fn shutdown_now_does_not_wait_for_replicas() {
 /// A replica that keeps up gets every write before its leader exits.
 #[tokio::test]
 async fn shutdown_lets_replicas_catch_up() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
@@ -1329,7 +1328,7 @@ async fn shutdown_lets_replicas_catch_up() {
 async fn shutdown_with_the_aof_on_keeps_every_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) = redis_rs::AofWriter::setup(
             &path,
             "appendonlydir",
@@ -1343,7 +1342,7 @@ async fn shutdown_with_the_aof_on_keeps_every_write() {
     assert_eq!(info_field(&mut client, "aof_enabled").await, "1");
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     shut_down(port, &[]).await;
-    let restarted = common::start_server_from_aof(dir.path().to_owned());
+    let restarted = start_server_from_aof(dir.path().to_owned());
     let mut restarted = Client::connect(restarted).await;
     assert_eq!(restarted.call(&["GET", "k"]).await, bulk("v"));
     // As in Redis, the AOF's writes count as changes since the last save.
@@ -1359,13 +1358,10 @@ async fn shutdown_with_the_aof_on_keeps_every_write() {
 async fn shutdown_refuses_while_the_aof_is_being_started() {
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let guard = hold.lock().unwrap();
-    let replica_port = common::start_replica_with_aof_restart_held(
-        leader_port,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let replica_port =
+        start_replica_with_aof_restart_held(leader_port, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "1").await;
     assert_eq!(
@@ -1378,7 +1374,7 @@ async fn shutdown_refuses_while_the_aof_is_being_started() {
     shut_down(replica_port, &["NOW", "FORCE"]).await;
     // The restart, stopped by the shutdown, names no files once let go.
     drop(guard);
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(std::fs::read(&manifest).unwrap(), before);
 }
 
@@ -1389,13 +1385,10 @@ async fn shutdown_refuses_while_the_aof_is_being_started() {
 async fn shutdown_refuses_after_the_aof_failed_to_start() {
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let guard = hold.lock().unwrap();
-    let replica_port = common::start_replica_with_aof_restart_held(
-        leader_port,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let replica_port =
+        start_replica_with_aof_restart_held(leader_port, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "1").await;
     // A file in the directory's place, so the restart cannot write its base

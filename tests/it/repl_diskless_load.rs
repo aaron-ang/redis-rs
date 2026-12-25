@@ -2,14 +2,13 @@
 //! `repl-diskless-load` says: through its RDB file by default, or as it
 //! arrives.
 
-use crate::common;
-
 use std::path::Path;
 use std::time::Duration;
 
-use common::{encode, int, ok, Client, Value};
 use tokio::net::TcpListener;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -29,13 +28,13 @@ async fn full_resync(leader: &TcpListener) -> Client {
     burst.extend(RDB);
     burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&burst).await;
-    conn.read_until(&common::ack("100")).await;
+    conn.read_until(&ack("100")).await;
     conn
 }
 
 /// Accept the replica's next connection to the fake leader on `leader`.
 async fn accept(leader: &TcpListener) -> Client {
-    let accept = timeout(Duration::from_secs(10), leader.accept());
+    let accept = time::timeout(Duration::from_secs(10), leader.accept());
     Client::from(accept.await.expect("the replica connects").unwrap().0)
 }
 
@@ -86,7 +85,7 @@ async fn dbsize(c: &mut Client) -> Value {
 async fn replica(settings: &[(&str, &str)]) -> (TcpListener, tempfile::TempDir, Client) {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(
+    let port = start_server_in(
         Some(leader.local_addr().unwrap().port()),
         dir.path().to_path_buf(),
     );
@@ -106,13 +105,10 @@ async fn a_replica_writes_the_leaders_snapshot_to_its_rdb_file() {
     let _conn = full_resync(&leader).await;
     assert_eq!(files(dir.path()), ["dump.rdb"]);
     assert_eq!(std::fs::read(dir.path().join("dump.rdb")).unwrap(), RDB);
-    assert_eq!(c.call(&["GET", "str"]).await, common::bulk("hello"));
+    assert_eq!(c.call(&["GET", "str"]).await, bulk("hello"));
     assert_eq!(
         c.call(&["CONFIG", "GET", "repl-diskless-load"]).await,
-        common::array(vec![
-            common::bulk("repl-diskless-load"),
-            common::bulk("disabled")
-        ])
+        array(vec![bulk("repl-diskless-load"), bulk("disabled")])
     );
     c.finish().await;
 }
@@ -125,7 +121,7 @@ async fn rdb_del_sync_files_removes_the_snapshot_without_save_rules() {
     let (leader, dir, mut c) = replica(&[("rdb-del-sync-files", "yes")]).await;
     let conn = full_resync(&leader).await;
     assert_eq!(files(dir.path()), Vec::<String>::new());
-    assert_eq!(c.call(&["GET", "str"]).await, common::bulk("hello"));
+    assert_eq!(c.call(&["GET", "str"]).await, bulk("hello"));
 
     assert_eq!(c.call(&["CONFIG", "SET", "save", "3600 1"]).await, ok());
     drop(conn);
@@ -168,7 +164,7 @@ async fn send_half(leader: &TcpListener, c: &mut Client) -> Client {
     let start = Instant::now();
     while field(c, "replication", "master_sync_read_bytes").await != half {
         assert!(start.elapsed() < Duration::from_secs(10), "never read");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     conn
 }
@@ -183,7 +179,7 @@ async fn loading_state(c: &mut Client) -> (String, String) {
 
 /// The `-LOADING` error.
 fn loading_error() -> Value {
-    common::err("LOADING Redis is loading the dataset in memory")
+    err("LOADING Redis is loading the dataset in memory")
 }
 
 async fn cut_transfer(mode: &str) -> Cut {
@@ -212,7 +208,7 @@ async fn cut_transfer(mode: &str) -> Cut {
         || field(&mut c, "replication", "master_sync_in_progress").await != "0"
     {
         assert!(start.elapsed() < Duration::from_secs(10), "never down");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     let left = dbsize(&mut c).await;
     let after = files(dir.path());
@@ -245,7 +241,7 @@ async fn a_cut_transfer_to_disk_keeps_the_dataset() {
     assert_eq!(cut.left, cut.before);
     // Not loading until all of it has arrived, as in Redis.
     assert_eq!(cut.loading, ("0".into(), "0".into()));
-    assert_eq!(cut.get, common::bulk("hello"));
+    assert_eq!(cut.get, bulk("hello"));
 }
 
 /// `flushdb`: the dataset is flushed before the snapshot is read, so a
@@ -281,7 +277,7 @@ async fn a_cut_swapdb_transfer_keeps_the_dataset() {
     // Loading asynchronously, serving the old dataset, as Redis does with
     // a snapshot of the same history: the first sync's replication ID.
     assert_eq!(cut.loading, ("0".into(), "1".into()));
-    assert_eq!(cut.get, common::bulk("hello"));
+    assert_eq!(cut.get, bulk("hello"));
     assert_eq!(cut.replicaof, Some(loading_error()));
 }
 
@@ -300,7 +296,7 @@ async fn on_empty_db_loads_as_it_arrives_only_onto_an_empty_dataset() {
     assert_ne!(cut.before, int(0));
     assert_eq!(cut.left, cut.before);
     assert_eq!(cut.loading, ("0".into(), "0".into()));
-    assert_eq!(cut.get, common::bulk("hello"));
+    assert_eq!(cut.get, bulk("hello"));
 }
 
 /// The first sync of a replica in `mode`, cut halfway, while it loads as
@@ -362,7 +358,7 @@ async fn a_load_from_the_rdb_file_refuses_clients_until_loaded() {
             break (info, get);
         }
         assert!(start.elapsed() < Duration::from_secs(10), "never loading");
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     };
     assert_eq!(get, loading_error());
     assert!(
@@ -371,9 +367,9 @@ async fn a_load_from_the_rdb_file_refuses_clients_until_loaded() {
     );
     while field(&mut c, "persistence", "loading").await != "0" {
         assert!(start.elapsed() < Duration::from_secs(30), "never loaded");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(c.call(&["GET", "str"]).await, common::bulk("hello"));
+    assert_eq!(c.call(&["GET", "str"]).await, bulk("hello"));
     assert_eq!(
         field(&mut c, "persistence", "loading_total_bytes").await,
         ""
@@ -385,7 +381,7 @@ async fn a_load_from_the_rdb_file_refuses_clients_until_loaded() {
 /// A replica run as the binary, of a fake leader, so its exit status and
 /// what it logs can be seen.
 struct Binary {
-    server: common::binary::Server,
+    server: binary::Server,
     leader: TcpListener,
     output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     readers: Vec<std::thread::JoinHandle<()>>,
@@ -432,7 +428,7 @@ impl Binary {
             })
             .collect();
         Self {
-            server: common::binary::Server::from(child),
+            server: binary::Server::from(child),
             leader,
             output,
             readers,
@@ -463,7 +459,7 @@ impl Binary {
                 return status.code();
             }
             assert!(start.elapsed() < Duration::from_secs(10), "never exited");
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -562,7 +558,7 @@ async fn a_replica_sends_newlines_while_it_loads_the_snapshot() {
         burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
         let start = Instant::now();
         conn.raw_write(&burst).await;
-        let ack = common::ack("100");
+        let ack = ack("100");
         let frame = encode(&["REPLCONF", "ACK", "100"]);
         let received = conn.read_until(&ack).await;
         let elapsed = start.elapsed();
@@ -629,7 +625,7 @@ async fn fill_past_the_interval(c: &mut Client) {
 /// saves it.
 async fn keys_past_the_interval() -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_in(None, dir.path().to_path_buf());
+    let port = start_server_in(None, dir.path().to_path_buf());
     let mut c = Client::connect(port).await;
     fill_past_the_interval(&mut c).await;
     assert_eq!(c.call(&["SAVE"]).await, ok());
@@ -644,7 +640,7 @@ async fn keys_past_the_interval() -> Vec<u8> {
 #[tokio::test]
 async fn a_leader_keeps_a_replica_that_loads_for_longer_than_the_timeout() {
     for mode in ["disabled", "on-empty-db"] {
-        let leader_port = common::start_server(None);
+        let leader_port = start_server(None);
         let mut leader = Client::connect(leader_port).await;
         // Newlines go once in each second the load yields in, so up to a
         // second and a yield apart.
@@ -653,7 +649,7 @@ async fn a_leader_keeps_a_replica_that_loads_for_longer_than_the_timeout() {
             ok()
         );
         fill_past_the_interval(&mut leader).await;
-        let replica_port = common::start_server(None);
+        let replica_port = start_server(None);
         let mut c = Client::connect(replica_port).await;
         for (name, value) in [
             ("repl-diskless-load", mode),
@@ -671,7 +667,7 @@ async fn a_leader_keeps_a_replica_that_loads_for_longer_than_the_timeout() {
                 start.elapsed() < Duration::from_secs(30),
                 "{mode}: never up"
             );
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
             start.elapsed() > Duration::from_secs(3),
@@ -679,7 +675,7 @@ async fn a_leader_keeps_a_replica_that_loads_for_longer_than_the_timeout() {
         );
         // Long enough for a replica the leader dropped to have seen the
         // cut and connected again.
-        sleep(Duration::from_secs(2)).await;
+        time::sleep(Duration::from_secs(2)).await;
         // This client's connection and the replica's one.
         assert_eq!(
             field(&mut leader, "stats", "total_connections_received").await,

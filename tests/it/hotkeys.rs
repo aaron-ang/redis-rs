@@ -1,12 +1,11 @@
 //! `HOTKEYS`. The expected replies and byte counts are what Redis 8.12
 //! sent for the same commands.
 
-use crate::common;
-
 use std::collections::HashMap;
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
 use redis_rs::ProtectedAction;
+
+use crate::common::*;
 
 /// The fields of a `HOTKEYS GET` reply, in order.
 async fn get(c: &mut Client) -> Vec<(String, Value)> {
@@ -55,7 +54,7 @@ fn names(fields: &[(String, Value)]) -> Vec<&str> {
 
 #[tokio::test]
 async fn net_bytes_are_redis_bytes() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["hotkeys", "start", "metrics", "1", "net"]).await,
         ok()
@@ -111,7 +110,7 @@ async fn net_bytes_are_redis_bytes() {
 
 #[tokio::test]
 async fn a_reply_not_sent_is_not_counted() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["hotkeys", "start", "metrics", "1", "net"]).await,
         ok()
@@ -136,7 +135,7 @@ async fn a_reply_not_sent_is_not_counted() {
 
 #[tokio::test]
 async fn cpu_time_ranks_keys() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["hotkeys", "start", "metrics", "2", "cpu", "net", "count", "1"])
             .await,
@@ -176,7 +175,7 @@ async fn cpu_time_ranks_keys() {
 
 #[tokio::test]
 async fn a_session_starts_stops_and_resets_as_in_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["hotkeys", "get"], Value::Null),
         (&["hotkeys", "stop"], Value::Null),
@@ -214,7 +213,7 @@ async fn a_session_starts_stops_and_resets_as_in_redis() {
 
 #[tokio::test]
 async fn start_refuses_what_redis_refuses() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let cases: &[(&[&str], &str)] = &[
         (&["metrics"], "ERR METRICS parameter is required"),
         (
@@ -290,7 +289,7 @@ async fn start_refuses_what_redis_refuses() {
 
 #[tokio::test]
 async fn a_session_stops_once_its_duration_has_passed() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut c = Client::connect(port).await;
@@ -323,7 +322,7 @@ async fn a_session_stops_once_its_duration_has_passed() {
 
 #[tokio::test]
 async fn sampling_still_counts_every_command() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&[
             "hotkeys",
@@ -345,7 +344,7 @@ async fn sampling_still_counts_every_command() {
 
 #[tokio::test]
 async fn transactions_count_their_commands() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["hotkeys", "start", "metrics", "1", "net"]).await,
         ok()
@@ -359,7 +358,7 @@ async fn transactions_count_their_commands() {
 
 #[tokio::test]
 async fn help_and_command_info_are_redis_ones() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let Value::Array(help) = c.call(&["hotkeys", "help"]).await else {
         panic!("HOTKEYS HELP replies with an array");
     };
@@ -390,11 +389,11 @@ async fn help_and_command_info_are_redis_ones() {
 
 #[tokio::test]
 async fn a_blocked_command_counts_only_what_it_sent_to_replicas() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut waiter = Client::connect(port).await;
     let mut c = Client::connect(port).await;
     // A replica, for which the leader keeps a backlog.
-    common::start_server(Some(port));
+    start_server(Some(port));
     let mut tries = 0;
     loop {
         let Value::Bulk(info) = c.call(&["info", "replication"]).await else {
@@ -427,7 +426,7 @@ async fn a_blocked_command_counts_only_what_it_sent_to_replicas() {
 
 #[tokio::test]
 async fn the_time_a_command_waits_blocked_is_not_its_cpu_time() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut waiter = Client::connect(port).await;
     let mut c = Client::connect(port).await;
     assert_eq!(
@@ -451,8 +450,8 @@ async fn the_time_a_command_waits_blocked_is_not_its_cpu_time() {
 
 #[tokio::test]
 async fn a_write_a_replica_refuses_is_not_counted() {
-    let leader = common::start_server(None);
-    let mut c = Client::connect(common::start_server(Some(leader))).await;
+    let leader = start_server(None);
+    let mut c = Client::connect(start_server(Some(leader))).await;
     assert_eq!(
         c.call(&["hotkeys", "start", "metrics", "1", "net"]).await,
         ok()

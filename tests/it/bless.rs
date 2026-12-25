@@ -3,13 +3,12 @@
 //! replicas. Its effect on eviction is in tests/it/maxmemory.rs, which runs
 //! the binary.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{array, bulk, err, int, ok, start_server, Client, Value};
 use redis_rs::{AppendFsync, ProtectedAction};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 const NO_SUCH_KEY: &str = "ERR no such key";
 const SYNTAX: &str = "ERR syntax error";
@@ -155,7 +154,7 @@ async fn bad_arguments_fail_as_redis_does() {
 
 #[tokio::test]
 async fn scan_walks_every_blessed_key_and_skips_expired_ones() {
-    let mut c = Client::connect(common::start_server_without_active_expiry(None)).await;
+    let mut c = Client::connect(start_server_without_active_expiry(None)).await;
     for n in 0..20 {
         let key = format!("k:{n}");
         c.call(&["SET", &key, "v"]).await;
@@ -169,7 +168,7 @@ async fn scan_walks_every_blessed_key_and_skips_expired_ones() {
     assert_eq!((keys.len(), calls), (20, 1));
     // An expired key is skipped, but stays until something drops it.
     c.call(&["PEXPIRE", "k:0", "1"]).await;
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     let (keys, _) = scan_all(&mut c, "1024").await;
     assert_eq!(keys.len(), 19);
     assert!(!keys.contains(&"k:0".to_owned()));
@@ -209,11 +208,11 @@ async fn writes_keep_the_flag_and_only_removal_clears_it() {
 
 #[tokio::test]
 async fn an_expired_key_written_again_is_not_blessed() {
-    let mut c = Client::connect(common::start_server_without_active_expiry(None)).await;
+    let mut c = Client::connect(start_server_without_active_expiry(None)).await;
     c.call(&["RPUSH", "l", "a"]).await;
     c.call(&["BLESS", "SET", "l", "NO-EVICT"]).await;
     c.call(&["PEXPIRE", "l", "1"]).await;
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     c.call(&["RPUSH", "l", "b"]).await;
     assert_eq!(c.call(&["BLESS", "GET", "l"]).await, plain());
     assert_eq!(info(&mut c, "blessed_keys").await, "0");
@@ -298,7 +297,7 @@ async fn dump_and_restore_carry_no_flag() {
 async fn the_flag_survives_a_reload_with_the_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         config.dir = dir_path;
         config.enable_debug_command = ProtectedAction::Yes;
     });
@@ -326,14 +325,14 @@ async fn the_flag_survives_a_reload_with_the_expiry() {
 #[tokio::test]
 async fn the_aof_replays_set_and_clear() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
     let mut c = Client::connect(port).await;
     for key in ["a", "b"] {
         c.call(&["SET", key, "v"]).await;
         assert_eq!(c.call(&["BLESS", "SET", key, "NO-EVICT"]).await, int(1));
     }
     assert_eq!(c.call(&["BLESS", "CLEAR", "b", "NO-EVICT"]).await, int(1));
-    let mut restarted = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    let mut restarted = Client::connect(start_server_from_aof(dir.path().to_owned())).await;
     assert_eq!(restarted.call(&["BLESS", "GET", "a"]).await, blessed());
     assert_eq!(restarted.call(&["BLESS", "GET", "b"]).await, plain());
 }
@@ -364,7 +363,7 @@ async fn wait_for(client: &mut Client, check: &[&str], want: &Value) {
         if client.call(check).await == *want {
             return;
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     let last = client.call(check).await;
     panic!("{check:?} never gave {want:?}, last {last:?}");

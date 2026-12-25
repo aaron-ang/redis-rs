@@ -4,15 +4,13 @@
 //! and in any set it rebuilds as one when it loads a file or a `RESTORE`
 //! payload. The expected replies are the bytes Redis 8.12 sent.
 
-use crate::common;
-
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::{array, bulk, int, ok, simple, Client, Value};
 use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
-use tempfile::tempdir;
+
+use crate::common::*;
 
 /// A 65-byte member: one over `zset-max-listpack-value`, so a set holding
 /// it is a B+ tree.
@@ -47,7 +45,7 @@ fn cmd(parts: &[&str]) -> Vec<String> {
 
 /// A leader that lets every client run `DEBUG`, with an AOF in `dir`.
 fn start_debug_server_with_aof(dir: PathBuf) -> u16 {
-    common::start_server_with(None, move |config| {
+    start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -80,7 +78,7 @@ fn score_and_encoding(key: &str, score: &str, encoding: &str) -> [(Vec<String>, 
 
 #[tokio::test]
 async fn a_listpack_stores_negative_zero_as_zero() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     check(
         &mut c,
         &[
@@ -109,7 +107,7 @@ async fn a_listpack_stores_negative_zero_as_zero() {
 
 #[tokio::test]
 async fn a_set_converted_from_a_listpack_keeps_the_zero_it_stored() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let long = long_member();
     let mut steps = vec![
         // Redis inserts the pairs one by one, into a listpack until the
@@ -125,7 +123,7 @@ async fn a_set_converted_from_a_listpack_keeps_the_zero_it_stored() {
 
 #[tokio::test]
 async fn a_btree_keeps_negative_zero() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let long = long_member();
     let mut steps = vec![
         // A set that starts as a B+ tree, from the first member's length
@@ -163,7 +161,7 @@ async fn a_btree_keeps_negative_zero() {
 
 #[tokio::test]
 async fn a_listpack_hashes_negative_zero_as_zero() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server_with_aof(dir.path().to_owned())).await;
     let long = long_member();
     check(
@@ -186,7 +184,7 @@ async fn a_listpack_hashes_negative_zero_as_zero() {
 
 #[tokio::test]
 async fn reloading_rebuilds_a_small_btree_as_a_listpack() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server_with_aof(dir.path().to_owned())).await;
     let long = long_member();
     let mut steps = vec![
@@ -280,7 +278,7 @@ async fn dump(c: &mut Client, key: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn restore_rebuilds_a_small_btree_as_a_listpack() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(restore(&mut c, "s1", &unhex(SMALL_BTREE)).await, ok());
     assert_eq!(restore(&mut c, "s2", &unhex(BIG_BTREE)).await, ok());
     let long = long_member();
@@ -304,7 +302,7 @@ async fn restore_rebuilds_a_small_btree_as_a_listpack() {
 
 #[tokio::test]
 async fn restore_keeps_a_listpack_payload_as_it_is() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(restore(&mut c, "p", &unhex(OLD_LISTPACK)).await, ok());
     assert_eq!(restore(&mut c, "q", &unhex(OLD_LISTPACK_LONG)).await, ok());
     let mut steps = vec![(
@@ -328,7 +326,7 @@ async fn restore_keeps_a_listpack_payload_as_it_is() {
 /// and the -0 survives `RESTORE` of that and `DEBUG RELOAD`.
 #[tokio::test]
 async fn a_listpack_keeps_minus_zero_through_dump_and_reload() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server_with_aof(dir.path().to_owned())).await;
     let payload = unhex(OLD_LISTPACK_INT);
     assert_eq!(restore(&mut c, "p", &payload).await, ok());

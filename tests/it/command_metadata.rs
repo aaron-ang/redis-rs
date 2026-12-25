@@ -1,9 +1,7 @@
 //! `COMMAND` and its subcommands, answered from per-command metadata with
 //! the replies Redis 8.12 sends.
 
-use crate::common;
-
-use common::{array, bulk, err, int, simple, Client, Value};
+use crate::common::*;
 
 fn statuses(items: &[&str]) -> Value {
     array(items.iter().map(|s| simple(s)).collect())
@@ -22,7 +20,7 @@ const GET_INFO: &str = "*10\r\n$3\r\nget\r\n:2\r\n*2\r\n+readonly\r\n+fast\r\n:1
 
 #[tokio::test]
 async fn command_info_matches_redis_byte_for_byte() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     c.send(&["COMMAND", "INFO", "get"]).await;
     c.expect_raw(format!("*1\r\n{GET_INFO}")).await;
     // Names are looked up without regard to case. Unknown ones are nil.
@@ -37,7 +35,7 @@ async fn command_info_matches_redis_byte_for_byte() {
 
 #[tokio::test]
 async fn command_docs_matches_redis_byte_for_byte() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     c.send(&["COMMAND", "DOCS", "get", "nosuch"]).await;
     c.expect_raw(
         "*2\r\n$3\r\nget\r\n*10\r\n$7\r\nsummary\r\n$34\r\nReturns the string value of a key.\r\n\
@@ -51,7 +49,7 @@ async fn command_docs_matches_redis_byte_for_byte() {
 
 #[tokio::test]
 async fn bare_command_lists_every_command() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let Value::Integer(count) = c.call(&["COMMAND", "COUNT"]).await else {
         panic!("COMMAND COUNT is not an integer");
     };
@@ -79,7 +77,7 @@ async fn bare_command_lists_every_command() {
 
 #[tokio::test]
 async fn command_info_lists_implemented_subcommands() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let config_get = array(vec![
         bulk("config|get"),
         int(-3),
@@ -178,7 +176,7 @@ async fn command_info_lists_implemented_subcommands() {
 
 #[tokio::test]
 async fn command_docs_shows_history_and_nested_arguments() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let Value::Array(docs) = c.call(&["COMMAND", "DOCS", "BLPOP"]).await else {
         panic!("COMMAND DOCS is not an array");
     };
@@ -245,7 +243,7 @@ async fn command_docs_shows_history_and_nested_arguments() {
 
 #[tokio::test]
 async fn command_getkeys_finds_keys_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (command, expected) in [
         (&["GET", "k"][..], bulks(&["k"])),
         (&["blpop", "a", "b", "0"], bulks(&["a", "b"])),
@@ -301,7 +299,7 @@ async fn command_getkeys_finds_keys_as_redis_does() {
 
 #[tokio::test]
 async fn command_getkeysandflags_reports_key_flags() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (command, expected) in [
         (&["get", "k"][..], vec![("k", &["RO", "access"][..])]),
         (&["set", "k", "v"], vec![("k", &["OW", "update"])]),
@@ -331,7 +329,7 @@ async fn command_getkeysandflags_reports_key_flags() {
 
 #[tokio::test]
 async fn command_help_lists_the_subcommands() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["COMMAND", "HELP"]).await,
         statuses(&[
@@ -363,7 +361,7 @@ async fn command_help_lists_the_subcommands() {
 
 #[tokio::test]
 async fn command_list_filters_by_acl_category() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["COMMAND", "LIST", "FILTERBY", "ACLCAT", "GEO"])
             .await,

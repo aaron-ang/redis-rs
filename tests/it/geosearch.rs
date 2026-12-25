@@ -1,9 +1,7 @@
 //! GEOSEARCH's reply order and the way it reads its arguments, as Redis'
 //! `georadiusGeneric` does. The replies are the bytes Redis 8.12 sent.
 
-use crate::common;
-
-use common::Client;
+use crate::common::*;
 
 /// Members around 0, 0, which a GEOSEARCH from there finds in an order
 /// other than their scores': `sw`, `nw`, `se`, `c`, `ne`, `far`.
@@ -19,7 +17,7 @@ async fn members(client: &mut Client) {
 
 #[tokio::test]
 async fn members_come_in_the_order_redis_scans_its_geohash_boxes() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     members(&mut client).await;
 
     // The box around the center first, then its neighbours to the north,
@@ -62,7 +60,7 @@ async fn members_come_in_the_order_redis_scans_its_geohash_boxes() {
 
 #[tokio::test]
 async fn options_come_in_any_order_and_the_last_one_counts() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     members(&mut client).await;
 
     client
@@ -103,7 +101,7 @@ async fn options_come_in_any_order_and_the_last_one_counts() {
 
 #[tokio::test]
 async fn option_words_are_checked() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     members(&mut client).await;
 
     for command in [
@@ -179,7 +177,7 @@ async fn option_words_are_checked() {
 
 #[tokio::test]
 async fn the_key_is_looked_up_before_the_arguments_are_read() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client.send(&["SET", "str", "v"]).await;
     client.expect_raw("+OK\r\n").await;
 
@@ -239,7 +237,7 @@ async fn the_key_is_looked_up_before_the_arguments_are_read() {
 
 #[tokio::test]
 async fn boxes_wrap_around_the_antimeridian() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send(&[
             "GEOADD", "am", "179.95", "0.01", "e1", "-179.95", "0.01", "w1", "179.99", "-0.01",
@@ -287,7 +285,7 @@ async fn boxes_wrap_around_the_antimeridian() {
 
 #[tokio::test]
 async fn options_out_of_place_are_syntax_errors() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     members(&mut client).await;
 
     for command in [

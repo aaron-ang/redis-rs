@@ -1,1 +1,3 @@
 doc-valid-idents = ["McGeoch", ".."]
+# The helpers that the tests share.
+allowed-wildcard-imports = ["common"]

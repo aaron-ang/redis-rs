@@ -1,21 +1,18 @@
 //! Multiple databases as in Redis: `SELECT`, `SWAPDB`, `MOVE`, `FLUSHDB`
 //! and how they reach watchers, blocked clients, replicas and the AOF.
 
-use crate::common;
-
 use std::{fs, path::Path, time::Duration};
 
-use tempfile::tempdir;
-use tokio::time::sleep;
-
-use common::{array, bulk, err, int, ok, simple, Client, Value};
+use tokio::time;
 
 use redis_rs::{AofWriter, AppendFsync};
+
+use crate::common::*;
 
 const INVALID_DB: &str = "ERR DB index is out of range";
 
 fn frame(parts: &[&str]) -> Vec<u8> {
-    common::encode(parts)
+    encode(parts)
 }
 
 fn frames(commands: &[&[&str]]) -> Vec<u8> {
@@ -25,7 +22,7 @@ fn frames(commands: &[&[&str]]) -> Vec<u8> {
 /// Start a leader logging every write to an AOF in `dir`.
 fn start_with_aof(dir: &Path) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with_aof(move || {
+    start_server_with_aof(move || {
         AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::Always)
             .unwrap()
             .0
@@ -42,7 +39,7 @@ async fn wait_for(client: &mut Client, key: &str, value: &Value) {
         if client.call(&["GET", key]).await == *value {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{key} never became {value:?}");
 }
@@ -81,7 +78,7 @@ async fn exec(client: &mut Client) -> Value {
 
 #[tokio::test]
 async fn select_checks_the_index_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
 
     assert_eq!(client.call(&["SELECT", "15"]).await, ok());
@@ -104,7 +101,7 @@ async fn select_checks_the_index_as_redis_does() {
 
 #[tokio::test]
 async fn each_database_has_its_own_keys() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
 
     assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
@@ -137,7 +134,7 @@ async fn each_database_has_its_own_keys() {
 
 #[tokio::test]
 async fn flushdb_empties_only_the_selected_database() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
 
     assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
@@ -167,7 +164,7 @@ async fn flushdb_empties_only_the_selected_database() {
 
 #[tokio::test]
 async fn swapdb_swaps_two_databases_for_every_client() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let mut other = Client::connect(port).await;
 
@@ -195,7 +192,7 @@ async fn swapdb_swaps_two_databases_for_every_client() {
 
 #[tokio::test]
 async fn move_moves_a_key_only_when_the_target_lacks_it() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
 
     assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
@@ -217,14 +214,14 @@ async fn move_moves_a_key_only_when_the_target_lacks_it() {
 
     // An expired key is not there to move.
     assert_eq!(client.call(&["SET", "e", "1", "PX", "20"]).await, ok());
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert_eq!(client.call(&["MOVE", "e", "0"]).await, int(0));
     client.finish().await;
 }
 
 #[tokio::test]
 async fn watch_tracks_a_key_in_the_database_it_was_watched_in() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut a = Client::connect(port).await;
     let mut b = Client::connect(port).await;
 
@@ -259,7 +256,7 @@ async fn watch_tracks_a_key_in_the_database_it_was_watched_in() {
 
 #[tokio::test]
 async fn swapdb_flushdb_and_move_touch_watched_keys() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut a = Client::connect(port).await;
     let mut b = Client::connect(port).await;
 
@@ -303,7 +300,7 @@ async fn swapdb_flushdb_and_move_touch_watched_keys() {
 
 #[tokio::test]
 async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut blocked = Client::connect(port).await;
     let mut client = Client::connect(port).await;
 
@@ -317,7 +314,7 @@ async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
         client.call(&["XADD", "s", "1-1", "f", "v"]).await,
         bulk("1-1")
     );
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert!(blocked.try_read().is_err());
     assert_eq!(client.call(&["SWAPDB", "0", "1"]).await, ok());
     let entry = |id: &str| array(vec![bulk(id), array(vec![bulk("f"), bulk("v")])]);
@@ -332,7 +329,7 @@ async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
         client.call(&["XADD", "t", "2-1", "f", "v"]).await,
         bulk("2-1")
     );
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert!(blocked.try_read().is_err());
     assert_eq!(client.call(&["MOVE", "t", "1"]).await, int(1));
     assert_eq!(blocked.reply().await, served("t", "2-1"));
@@ -342,7 +339,7 @@ async fn swapdb_and_move_wake_an_xread_blocked_in_the_target() {
 
 #[tokio::test]
 async fn swapdb_and_move_wake_a_client_blocked_in_the_target() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut blocked = Client::connect(port).await;
     let mut client = Client::connect(port).await;
 
@@ -352,7 +349,7 @@ async fn swapdb_and_move_wake_a_client_blocked_in_the_target() {
     client.wait_until_blocked(id).await;
     // A push in another database leaves it blocked.
     assert_eq!(client.call(&["RPUSH", "l", "a", "b"]).await, int(2));
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert!(blocked.try_read().is_err());
     assert_eq!(client.call(&["SWAPDB", "0", "1"]).await, ok());
     assert_eq!(blocked.reply().await, array(vec![bulk("l"), bulk("a")]));
@@ -368,7 +365,7 @@ async fn swapdb_and_move_wake_a_client_blocked_in_the_target() {
 
 #[tokio::test]
 async fn exec_runs_queued_commands_in_the_database_selected_before_each() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
 
     client
@@ -399,7 +396,7 @@ async fn exec_runs_queued_commands_in_the_database_selected_before_each() {
 
 #[tokio::test]
 async fn replicas_get_a_select_before_writes_in_another_database() {
-    let port = common::start_server_without_active_expiry(None);
+    let port = start_server_without_active_expiry(None);
     let mut replica = fake_replica(port).await;
     let mut client = Client::connect(port).await;
 
@@ -438,7 +435,7 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
     assert_eq!(client.call(&["MOVE", "m", "1"]).await, int(1));
     assert_eq!(blocked.reply().await, array(vec![bulk("m"), bulk("x")]));
     assert_eq!(blocked.call(&["SET", "e", "1", "PX", "20"]).await, ok());
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert_eq!(client.call(&["SET", "e", "0"]).await, ok());
     assert_eq!(client.call(&["MOVE", "e", "1"]).await, int(1));
     replica
@@ -503,12 +500,12 @@ async fn replicas_get_a_select_before_writes_in_another_database() {
 
 #[tokio::test]
 async fn a_replica_follows_selects_and_gets_every_database_in_a_full_sync() {
-    let leader = common::start_server(None);
+    let leader = start_server(None);
     let mut client = Client::connect(leader).await;
     assert_eq!(client.call(&["SELECT", "2"]).await, ok());
     assert_eq!(client.call(&["SET", "before", "2"]).await, ok());
 
-    let replica_port = common::start_server(Some(leader));
+    let replica_port = start_server(Some(leader));
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(replica.call(&["SELECT", "2"]).await, ok());
     wait_for(&mut replica, "before", &bulk("2")).await;
@@ -543,7 +540,7 @@ async fn a_replica_follows_selects_and_gets_every_database_in_a_full_sync() {
 
 #[tokio::test]
 async fn the_aof_selects_each_database_and_replays_into_it() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let port = start_with_aof(tmp.path());
     let mut client = Client::connect(port).await;
 
@@ -585,7 +582,7 @@ async fn the_aof_selects_each_database_and_replays_into_it() {
         ])
     );
 
-    let port = common::start_server_from_aof(tmp.path().to_owned());
+    let port = start_server_from_aof(tmp.path().to_owned());
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["GET", "a"]).await, bulk("0"));
     assert_eq!(client.call(&["SELECT", "1"]).await, ok());

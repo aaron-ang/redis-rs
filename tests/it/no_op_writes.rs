@@ -3,15 +3,14 @@
 //! propagates as the `ZADD` it turns into. The expected frames are what
 //! Redis 8.12 wrote to its AOF.
 
-use crate::common;
-
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, encode, int, ok, Client, Value};
 use redis_rs::{AofSink, AofWriter, AppendFsync};
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 /// Connect to `leader_port` as a replica and return the connection once the
 /// leader has accepted it.
@@ -104,7 +103,7 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
 
 #[tokio::test]
 async fn writes_that_change_nothing_are_not_sent_to_replicas() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 
@@ -123,7 +122,7 @@ async fn writes_that_change_nothing_are_not_sent_to_replicas() {
         &["LPOP", "nokey"],
         &["SET", "nokey", "v", "PXAT", "1"],
     ] {
-        assert_eq!(c.call(command).await, common::simple("QUEUED"));
+        assert_eq!(c.call(command).await, simple("QUEUED"));
     }
     assert_eq!(
         c.call(&["EXEC"]).await,
@@ -133,7 +132,7 @@ async fn writes_that_change_nothing_are_not_sent_to_replicas() {
     // One that deletes a key is wrapped with the write before it.
     assert_eq!(c.call(&["MULTI"]).await, ok());
     for command in [&["SET", "m", "v"][..], &["SET", "m", "v", "PXAT", "1"]] {
-        assert_eq!(c.call(command).await, common::simple("QUEUED"));
+        assert_eq!(c.call(command).await, simple("QUEUED"));
     }
     assert_eq!(c.call(&["EXEC"]).await, array(vec![ok(), ok()]));
     let mut expected = encode(&["MULTI"]);
@@ -150,7 +149,7 @@ async fn writes_that_change_nothing_are_not_sent_to_replicas() {
 /// not itself.
 #[tokio::test]
 async fn del_of_an_expired_key_sends_only_the_expiry() {
-    let leader_port = common::start_server_without_active_expiry(None);
+    let leader_port = start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 
@@ -159,7 +158,7 @@ async fn del_of_an_expired_key_sends_only_the_expiry() {
     assert_eq!(c.call(&["SET", "e2", "v", "PX", "50"]).await, ok());
     assert_eq!(c.call(&["SET", "sync", "1"]).await, ok());
     replica.read_until(&encode(&["SET", "sync", "1"])).await;
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(c.call(&["DEL", "e"]).await, int(0));
     assert_eq!(c.call(&["DEL", "e2", "f"]).await, int(1));
@@ -194,7 +193,7 @@ impl AofSink for SharedSink {
 #[tokio::test]
 async fn writes_that_change_nothing_are_not_written_to_the_aof() {
     let sink = SharedSink::default();
-    let port = common::start_server_with_aof({
+    let port = start_server_with_aof({
         let sink = sink.clone();
         move || AofWriter::with_sink(sink, AppendFsync::Always)
     });
@@ -217,7 +216,7 @@ async fn writes_that_change_nothing_are_not_written_to_the_aof() {
             );
             break;
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     c.finish().await;
 }

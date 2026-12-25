@@ -1,14 +1,12 @@
 //! `XADD ... IDMP` and `IDMPAUTO`, and `XCFGSET`, as Redis 8.12 has them.
 
-use crate::common;
-
 use std::fs;
 use std::time::Duration;
 
-use common::{array, bulk, encode, err, int, ok, Client, Value};
-use tempfile::tempdir;
 use tokio::net::TcpListener;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 const IDMP_RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -30,7 +28,7 @@ fn id_of(reply: Value) -> String {
 
 #[tokio::test]
 async fn a_retried_xadd_returns_the_first_entry() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
 
     let first = id_of(
@@ -71,7 +69,7 @@ async fn a_retried_xadd_returns_the_first_entry() {
 
 #[tokio::test]
 async fn xadd_idmp_errors_match_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "str", "v"]).await, ok());
     let cases: &[(&[&str], Value)] = &[
@@ -125,7 +123,7 @@ async fn xadd_idmp_errors_match_redis() {
 
 #[tokio::test]
 async fn xcfgset_matches_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "str", "v"]).await, ok());
     // The key is looked up before the parameters are read.
@@ -198,7 +196,7 @@ async fn xcfgset_matches_redis() {
 
 #[tokio::test]
 async fn iids_expire_after_the_duration() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     c.call(&["XADD", "s", "1-1", "f", "v"]).await;
     assert_eq!(c.call(&["XCFGSET", "s", "IDMP-DURATION", "1"]).await, ok());
@@ -206,7 +204,7 @@ async fn iids_expire_after_the_duration() {
         c.call(&["XADD", "s", "IDMP", "p", "i", "*", "f", "v"])
             .await,
     );
-    sleep(Duration::from_millis(1100)).await;
+    time::sleep(Duration::from_millis(1100)).await;
     let later = c
         .call(&["XADD", "s", "IDMP", "p", "i", "*", "f", "v"])
         .await;
@@ -219,7 +217,7 @@ async fn iids_expire_after_the_duration() {
 /// stream no one writes, so a replica's snapshot no longer holds them.
 #[tokio::test]
 async fn an_idle_stream_frees_expired_iids() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     c.call(&["XADD", "s", "1-1", "f", "v"]).await;
     assert_eq!(c.call(&["XCFGSET", "s", "IDMP-DURATION", "1"]).await, ok());
@@ -227,7 +225,7 @@ async fn an_idle_stream_frees_expired_iids() {
         .await;
     // The IID expires after a second, and the cron passes a second later
     // at most. Each try is a new replica, which gets a new snapshot.
-    sleep(Duration::from_millis(1000)).await;
+    time::sleep(Duration::from_millis(1000)).await;
     for attempt in 0.. {
         assert!(attempt < 20, "the snapshot still holds the expired IID");
         let mut replica = fake_replica(port).await;
@@ -241,7 +239,7 @@ async fn an_idle_stream_frees_expired_iids() {
         if !rdb.windows(b"idle-iid".len()).any(|w| w == b"idle-iid") {
             break;
         }
-        sleep(Duration::from_millis(250)).await;
+        time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(xlen(&mut c, "s").await, int(2));
     c.finish().await;
@@ -251,7 +249,7 @@ async fn an_idle_stream_frees_expired_iids() {
 /// `WATCH`.
 #[tokio::test]
 async fn a_duplicate_and_xcfgset_leave_watch_alone() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut other = Client::connect(port).await;
     other
@@ -292,7 +290,7 @@ async fn fake_replica(leader_port: u16) -> Client {
 /// do not propagate.
 #[tokio::test]
 async fn idmp_writes_propagate_as_appended() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 
@@ -339,7 +337,7 @@ async fn full_resync(leader: &TcpListener, rdb: &[u8], stream: &[u8]) -> Client 
     burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&burst).await;
     let offset = (100 + stream.len()).to_string();
-    conn.read_until(&common::ack(&offset)).await;
+    conn.read_until(&ack(&offset)).await;
     conn
 }
 
@@ -352,7 +350,7 @@ async fn full_resync(leader: &TcpListener, rdb: &[u8], stream: &[u8]) -> Client 
 #[tokio::test]
 async fn a_replica_keeps_the_leaders_iids() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut stream = Vec::new();
     for command in [
         // Tracked in the snapshot.
@@ -387,17 +385,17 @@ async fn a_replica_keeps_the_leaders_iids() {
 #[tokio::test]
 async fn a_chained_replica_keeps_the_same_iids() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let stream = encode(&["XADD", "s", "IDMP", "p3", "x", "4000000000002-0", "f", "v"]);
     let mut conn = full_resync(&leader, IDMP_RDB, &stream).await;
-    let chained_port = common::start_server(Some(replica_port));
+    let chained_port = start_server(Some(replica_port));
     let mut chained = Client::connect(chained_port).await;
     for attempt in 0.. {
         assert!(attempt < 100, "the chained replica never synced");
         if xlen(&mut chained, "s").await == int(7) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 
     // Duplicates as a Redis leader sends them: from the leader's snapshot,
@@ -413,7 +411,7 @@ async fn a_chained_replica_keeps_the_same_iids() {
             if client.call(&["GET", "done"]).await != Value::Null {
                 break;
             }
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(xlen(client, "s").await, int(7));
     }
@@ -426,7 +424,7 @@ async fn a_chained_replica_keeps_the_same_iids() {
 /// and wrote it only because it found the IID.
 #[test]
 fn the_aof_replays_iids() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";

@@ -2,15 +2,14 @@
 //! 8.12 gives, with the `failed_calls` and `rejected_calls` of
 //! `INFO commandstats` that Redis derives from the same counts.
 
-use crate::common;
-
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::{array, bulk, encode, err, int, ok, Client, Value};
 use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// The `INFO` reply to `args`.
 async fn info(c: &mut Client, args: &[&str]) -> String {
@@ -69,7 +68,7 @@ fn counts(calls: u64, rejected: u64, failed: u64) -> String {
 
 /// Start a server and a client with its counts reset.
 async fn reset_client() -> (u16, Client) {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["CONFIG", "RESETSTAT"]).await, ok());
     (port, c)
@@ -246,7 +245,7 @@ async fn an_unblocked_command_and_a_subscribed_refusal_count() {
         if field(&mut c, "clients", "blocked_clients").await == "1" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         c.call(&["CLIENT", "UNBLOCK", &id.to_string(), "ERROR"])
@@ -305,15 +304,15 @@ async fn config_resetstat_resets_the_errors() {
 
 /// A leader and its replica, linked, with `replica-read-only no`.
 async fn writable_replica() -> (Client, Client) {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     for _ in 0..250 {
         if field(&mut replica, "replication", "master_link_status").await == "up" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         replica
@@ -332,7 +331,7 @@ async fn an_error_replied_to_the_leader_counts() {
         if replica.call(&["GET", "a"]).await == bulk("1") {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(replica.call(&["CONFIG", "RESETSTAT"]).await, ok());
     // The replica's own write makes the leader's next one fail there.
@@ -342,7 +341,7 @@ async fn an_error_replied_to_the_leader_counts() {
         if field(&mut replica, "stats", "unexpected_error_replies").await == "1" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(errorstats(&mut replica).await, errors(&[("ERR", 1)]));
     assert_eq!(
@@ -366,7 +365,7 @@ async fn a_blpop_refused_as_it_wakes_is_rejected() {
         if field(&mut replica, "clients", "blocked_clients").await == "1" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         replica
@@ -401,7 +400,7 @@ async fn a_blpop_refused_as_it_wakes_is_rejected() {
 /// As Redis sends the error of `DEBUG ERROR` raw, without counting it.
 #[tokio::test]
 async fn debug_error_is_not_counted() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut c = Client::connect(port).await;
@@ -449,7 +448,7 @@ const FAILING_AOF: &[&[&str]] = &[
 async fn errors_loading_the_aof_count() {
     let tmp = tempfile::tempdir().unwrap();
     write_aof(tmp.path(), FAILING_AOF);
-    let mut c = Client::connect(common::start_server_from_aof(tmp.path().to_owned())).await;
+    let mut c = Client::connect(start_server_from_aof(tmp.path().to_owned())).await;
     assert_eq!(errorstats(&mut c).await, errors(&[("ERR", 2)]));
     assert_eq!(field(&mut c, "stats", "total_error_replies").await, "2");
     assert_eq!(
@@ -470,7 +469,7 @@ async fn a_nested_multi_in_the_aof_fails() {
         tmp.path(),
         &[&["MULTI"], &["MULTI"], &["SET", "a", "x"], &["EXEC"]],
     );
-    let mut c = Client::connect(common::start_server_from_aof(tmp.path().to_owned())).await;
+    let mut c = Client::connect(start_server_from_aof(tmp.path().to_owned())).await;
     assert_eq!(errorstats(&mut c).await, errors(&[("ERR", 1)]));
     assert_eq!(
         field(&mut c, "stats", "unexpected_error_replies").await,
@@ -485,7 +484,7 @@ async fn a_nested_multi_in_the_aof_fails() {
 /// or what is given holds, not loaded at start.
 fn start_with_aof(dir: &Path) -> u16 {
     let path = dir.to_owned();
-    common::start_server_with(None, move |config| {
+    start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));

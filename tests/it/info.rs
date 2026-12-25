@@ -1,9 +1,7 @@
 //! `INFO`: its sections, chosen as Redis 8.12 chooses them, and the fields
 //! that report on the server rather than on one command.
 
-use crate::common;
-
-use common::{bulk, int, ok, Client, Value};
+use crate::common::*;
 
 /// The sections this server gives, in the order Redis gives them.
 const ALL: [&str; 10] = [
@@ -50,7 +48,7 @@ fn number(info: &str, name: &str) -> u64 {
 
 #[tokio::test]
 async fn sections_come_in_redis_order_with_headers() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     for args in [&[][..], &["default"], &["all"], &["everything"], &["ALL"]] {
         let reply = info(&mut client, args).await;
@@ -78,7 +76,7 @@ async fn sections_come_in_redis_order_with_headers() {
 
 #[tokio::test]
 async fn only_the_requested_sections_are_given() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let reply = info(&mut client, &["replication"]).await;
     assert!(
@@ -125,7 +123,7 @@ async fn only_the_requested_sections_are_given() {
 
 #[tokio::test]
 async fn server_section_describes_the_process() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let reply = info(&mut client, &["server"]).await;
     assert_eq!(field(&reply, "redis_version"), "8.12.0");
@@ -159,7 +157,7 @@ async fn server_section_describes_the_process() {
 /// and keeps counting those of clients that have gone.
 #[tokio::test]
 async fn total_commands_processed_counts_commands_that_ran() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let tot_cmds = |line: Value| -> u64 {
         let Value::Bulk(line) = line else {
@@ -209,7 +207,7 @@ async fn total_commands_processed_counts_commands_that_ran() {
 /// cluster bus connections, right after `connected_clients`.
 #[tokio::test]
 async fn clients_section_shows_no_cluster_connections() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let reply = info(&mut client, &["clients"]).await;
     let names: Vec<&str> = reply
@@ -226,7 +224,7 @@ async fn clients_section_shows_no_cluster_connections() {
 
 #[tokio::test]
 async fn clients_section_counts_blocked_clients() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let reply = info(&mut client, &["clients"]).await;
     assert_eq!(number(&reply, "connected_clients"), 1, "{reply}");

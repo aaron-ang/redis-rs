@@ -2,14 +2,11 @@
 //! declared at startup with `--user`, with the replies and startup errors
 //! Redis 8.12 gives.
 
-use crate::common;
-
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use common::binary::start_without_aof;
-use common::{array, bulk, err, ok, Client, Value};
+use crate::common::*;
 
 const ALICE: &str = "user alice on sanitize-payload \
                      #30c952fab122c3f9759f02a6d95c3758b246b4fee239957b2d4fee46e26170c4 ~a* \
@@ -20,7 +17,7 @@ const DEFAULT: &str = "user default on nopass sanitize-payload ~* &* +@all";
 fn start_with_acl_file(dir: &Path, users: &str) -> u16 {
     fs::write(dir.join("users.acl"), users).unwrap();
     let dir = dir.to_owned();
-    common::start_server_with_config(move |config| {
+    start_server_with_config(move |config| {
         config.dir = dir;
         config.aclfile = "users.acl".to_owned();
         config.load_acl().unwrap();
@@ -162,7 +159,7 @@ async fn acl_save_reports_a_file_it_cannot_write() {
     let sub = dir.path().join("sub");
     fs::create_dir(&sub).unwrap();
     let root = dir.path().to_owned();
-    let port = common::start_server_with_config(move |config| {
+    let port = start_server_with_config(move |config| {
         config.dir = root;
         config.aclfile = "sub/users.acl".to_owned();
     });
@@ -182,7 +179,7 @@ async fn acl_save_reports_a_file_it_cannot_write() {
 #[tokio::test]
 async fn users_declared_at_startup_apply() {
     let dir = tempfile::tempdir().unwrap();
-    let (_server, mut c) = start_without_aof(
+    let (_server, mut c) = binary::start_without_aof(
         dir.path(),
         &[
             "--user",

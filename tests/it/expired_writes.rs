@@ -3,19 +3,17 @@
 //! the leader did, rather than as missing: a replica waits for the
 //! leader's `DEL`, and loading the AOF never expires a key.
 
-use crate::common;
-
 use std::fs;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, encode, int, simple, Client, Value};
 use redis_rs::{AofReplayer, AofWriter, AppendFsync, Databases, ExpiryMode, Store};
-use tempfile::tempdir;
 use tokio::net::TcpListener;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// How long the keys live once the test has built them.
 const TTL: Duration = Duration::from_millis(200);
@@ -109,7 +107,7 @@ async fn resync(leader: &TcpListener, rdb: &[u8], stream: &[u8]) -> Client {
     conn.raw_write(&burst).await;
     // Unprompted ACKs may arrive around it, with other offsets.
     let offset = (100 + stream.len()).to_string();
-    conn.read_until(&common::ack(&offset)).await;
+    conn.read_until(&ack(&offset)).await;
     conn
 }
 
@@ -146,7 +144,7 @@ async fn assert_writes_applied(mut rdb: Vec<u8>, at: SystemTime) {
     assert_eq!(kept, 4);
 
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let port = start_server(Some(leader.local_addr().unwrap().port()));
     let _conn = resync(&leader, &rdb, &[]).await;
     let mut client = Client::connect(port).await;
     let entry = |id: &str, value: &str| array(vec![bulk(id), array(vec![bulk("f"), bulk(value)])]);
@@ -175,7 +173,7 @@ async fn assert_writes_applied(mut rdb: Vec<u8>, at: SystemTime) {
 /// Wait until `at` has passed, with a margin for clock granularity.
 async fn sleep_past(at: SystemTime) {
     let left = at.duration_since(SystemTime::now()).unwrap_or_default();
-    sleep(left + Duration::from_millis(20)).await;
+    time::sleep(left + Duration::from_millis(20)).await;
 }
 
 /// A replica applies its leader's writes to keys that expired by its own
@@ -183,7 +181,7 @@ async fn sleep_past(at: SystemTime) {
 #[tokio::test]
 async fn a_replica_applies_leader_writes_to_expired_keys() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let at = SystemTime::now() + TTL;
     let mut conn = resync(&leader, &expiring_rdb(at), &[]).await;
 
@@ -200,7 +198,7 @@ async fn a_replica_applies_leader_writes_to_expired_keys() {
     let offset = (100 + getack.len() + stream.len()).to_string();
     stream.extend(&getack);
     conn.raw_write(&stream).await;
-    conn.read_until(&common::ack(&offset)).await;
+    conn.read_until(&ack(&offset)).await;
 
     // Still hidden from clients, and still there until the leader's `DEL`.
     assert_eq!(replica.call(&["GET", "n"]).await, Value::Null);
@@ -227,12 +225,11 @@ async fn leader_sends(conn: &mut Client, writes: &[&[&str]]) {
 #[tokio::test]
 async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let at = SystemTime::now() + TTL;
     let mut conn = resync(&leader, &expiring_rdb(at), &[]).await;
     sleep_past(at).await;
-    let wrongtype =
-        common::err("WRONGTYPE Operation against a key holding the wrong kind of value");
+    let wrongtype = err("WRONGTYPE Operation against a key holding the wrong kind of value");
 
     // `x` holds a string when the append ends, so the read fails, though
     // the batch deletes `x` again. A read that ran only after the batch
@@ -273,7 +270,7 @@ async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
     .await;
     // Kept: it lets the replica apply this append on its own, and the
     // read stay blocked through it, before the next one arrives.
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     leader_sends(
         &mut conn,
         &[&["DEL", "y", "t"], &["XADD", "t", "5-1", "f", "d"]],
@@ -294,7 +291,7 @@ async fn a_replica_xread_reruns_for_a_leader_append_to_an_expired_stream() {
 /// has none.
 #[tokio::test]
 async fn aof_replay_applies_writes_to_expired_keys() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";

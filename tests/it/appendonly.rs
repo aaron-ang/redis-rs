@@ -2,17 +2,16 @@
 //! the server runs: on, its first rewrite writes the dataset as the base,
 //! and the writes made meanwhile follow it; off, the AOF stops growing.
 
-use crate::common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{bulk, Client, Value};
 use redis_rs::{AofWriter, AppendFsync};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 const OK: &[u8] = b"+OK\r\n";
 
@@ -20,7 +19,7 @@ const OK: &[u8] = b"+OK\r\n";
 /// holds up each restart until `hold`, if given, is free.
 fn start_in(dir: &Path, hold: Option<Arc<Mutex<()>>>) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with(None, move |config| {
+    start_server_with(None, move |config| {
         config.dir = dir;
         if let Some(hold) = hold {
             config.aof.hold_restarts(hold);
@@ -57,7 +56,7 @@ async fn wait_for_info(conn: &mut Client, field: &str, value: &str) {
         if info_field(conn, field).await.as_deref() == Some(value) {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{field} never became {value}");
 }
@@ -79,7 +78,7 @@ fn files(dir: &Path) -> Vec<String> {
 
 /// A server started from the AOF in `dir`.
 async fn restored(dir: &Path) -> Client {
-    Client::connect(common::start_server_from_aof(PathBuf::from(dir))).await
+    Client::connect(start_server_from_aof(PathBuf::from(dir))).await
 }
 
 /// Turned on, the AOF's first rewrite writes the dataset as its base, and
@@ -157,7 +156,7 @@ async fn appendonly_yes_starts_the_aof_from_the_dataset() {
 async fn appendonly_no_stops_the_aof_and_yes_starts_it_afresh() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let mut conn = Client::connect(common::start_server_with(None, move |config| {
+    let mut conn = Client::connect(start_server_with(None, move |config| {
         let (aof, _) = AofWriter::setup(
             &path,
             "appendonlydir",
@@ -228,7 +227,7 @@ async fn appendonly_yes_in_a_transaction_schedules_the_rewrite() {
     ])
     .await;
     let replies = conn.replies(4).await;
-    assert_eq!(replies[2], Value::Array(vec![common::ok()]));
+    assert_eq!(replies[2], Value::Array(vec![ok()]));
     let Value::Bulk(info) = &replies[3] else {
         panic!("INFO replied {:?}", replies[3]);
     };
@@ -330,10 +329,10 @@ async fn shutdown_refuses_while_the_aof_is_turned_on() {
 #[tokio::test]
 async fn a_replica_turned_on_logs_the_leaders_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     expect(&mut leader, &["SET", "a", "1"], OK).await;
-    let replica_port = common::start_server_in(Some(leader_port), dir.path().to_owned());
+    let replica_port = start_server_in(Some(leader_port), dir.path().to_owned());
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
     expect(&mut replica, &["CONFIG", "SET", "appendonly", "yes"], OK).await;
@@ -345,7 +344,7 @@ async fn a_replica_turned_on_logs_the_leaders_writes() {
         if replica.call(&["GET", "b"]).await == bulk("2") {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     let mut loaded = restored(dir.path()).await;
     assert_eq!(loaded.call(&["GET", "a"]).await, bulk("1"));
@@ -359,16 +358,13 @@ async fn a_replica_turned_on_logs_the_leaders_writes() {
 #[allow(clippy::await_holding_lock)]
 async fn appendonly_no_during_a_replicas_restart_keeps_the_link() {
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     expect(&mut leader, &["SET", "a", "1"], OK).await;
     let hold = Arc::new(Mutex::new(()));
     let guard = hold.lock().unwrap();
-    let replica_port = common::start_replica_with_aof_restart_held(
-        leader_port,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let replica_port =
+        start_replica_with_aof_restart_held(leader_port, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(replica_port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
     assert_eq!(
@@ -383,7 +379,7 @@ async fn appendonly_no_during_a_replicas_restart_keeps_the_link() {
     drop(guard);
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
     // Longer than a follower waits before it connects again.
-    sleep(Duration::from_millis(1500)).await;
+    time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         info_field(&mut leader, "total_connections_received").await,
         connections
@@ -407,16 +403,16 @@ async fn appendonly_no_during_a_replicas_restart_keeps_the_link() {
 #[allow(clippy::await_holding_lock)]
 async fn a_full_resync_during_the_first_rewrite_restarts_the_aof() {
     let dir = tempfile::tempdir().unwrap();
-    let first_port = common::start_server(None);
+    let first_port = start_server(None);
     let mut first = Client::connect(first_port).await;
     expect(&mut first, &["SET", "first", "1"], OK).await;
-    let second_port = common::start_server(None);
+    let second_port = start_server(None);
     let mut second = Client::connect(second_port).await;
     expect(&mut second, &["SET", "second", "2"], OK).await;
     let hold = Arc::new(Mutex::new(()));
     let path = dir.path().to_owned();
     let replica_hold = Arc::clone(&hold);
-    let replica_port = common::start_server_with(Some(first_port), move |config| {
+    let replica_port = start_server_with(Some(first_port), move |config| {
         config.dir = path;
         config.aof.hold_restarts(replica_hold);
     });
@@ -445,14 +441,14 @@ async fn a_full_resync_during_the_first_rewrite_restarts_the_aof() {
             synced = true;
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(synced, "the full resync waited for the first rewrite");
     drop(guard);
     wait_for_info(&mut replica, "master_link_status", "up").await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
     // Longer than a follower waits before it connects again.
-    sleep(Duration::from_millis(1500)).await;
+    time::sleep(Duration::from_millis(1500)).await;
     let now: u64 = info_field(&mut second, "total_connections_received")
         .await
         .unwrap()

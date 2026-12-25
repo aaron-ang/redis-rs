@@ -1,13 +1,12 @@
 //! `FAILOVER`: a leader hands its role to one of its replicas, writes
 //! paused meanwhile, as Redis' coordinated failover does.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{bulk, encode, err, ok, Client, Value};
 use tokio::net::TcpListener;
-use tokio::time::{sleep, timeout};
+use tokio::time;
+
+use crate::common::*;
 
 const READONLY: &str = "READONLY You can't write against a read only replica.";
 
@@ -35,7 +34,7 @@ async fn wait_for_field(client: &mut Client, field: &str, value: &str) {
         if info_field(client, field).await == value {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{field} never became {value}: {}", info(client).await);
 }
@@ -46,7 +45,7 @@ async fn wait_for_value(client: &mut Client, key: &str, value: &Value) {
         if client.call(&["GET", key]).await == *value {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{key} never became {value:?}");
 }
@@ -87,7 +86,7 @@ async fn start_failover(leader: &mut Client, args: &[&str]) {
             assert_eq!(reply, ok());
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the replica never came online");
 }
@@ -95,7 +94,7 @@ async fn start_failover(leader: &mut Client, args: &[&str]) {
 /// Accept the connection of a leader that fails over to this listener, as
 /// its target, and answer its handshake up to `PSYNC`, which it returns.
 async fn accept_failover(target: &TcpListener, replid: &str, offset: &str) -> Client {
-    let (conn, _) = timeout(Duration::from_secs(5), target.accept())
+    let (conn, _) = time::timeout(Duration::from_secs(5), target.accept())
         .await
         .expect("the leader connects to its target")
         .unwrap();
@@ -108,7 +107,7 @@ async fn accept_failover(target: &TcpListener, replid: &str, offset: &str) -> Cl
 
 /// Whether the reply to the command `client` sent is still held.
 async fn still_waiting(client: &mut Client) -> bool {
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     matches!(
         client.try_read(),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -117,7 +116,7 @@ async fn still_waiting(client: &mut Client) -> bool {
 
 #[tokio::test]
 async fn failover_checks_its_arguments() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     // As in Redis, the arguments are parsed before the state is checked.
     assert_eq!(
@@ -133,7 +132,7 @@ async fn failover_checks_its_arguments() {
         err("ERR No failover in progress.")
     );
 
-    let replica_port = common::start_server(None);
+    let replica_port = start_server(None);
     let mut replica = Client::connect(replica_port).await;
     replicate(&mut replica, leader_port).await;
     let port = replica_port.to_string();
@@ -180,9 +179,9 @@ async fn failover_checks_its_arguments() {
 
 #[tokio::test]
 async fn failover_hands_the_role_to_a_caught_up_replica() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
-    let replica_port = common::start_server(None);
+    let replica_port = start_server(None);
     let mut replica = Client::connect(replica_port).await;
     replicate(&mut replica, leader_port).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
@@ -213,11 +212,11 @@ async fn failover_hands_the_role_to_a_caught_up_replica() {
 
 #[tokio::test]
 async fn failover_to_hands_the_role_to_the_named_replica() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
-    let first_port = common::start_server(None);
+    let first_port = start_server(None);
     let mut first = Client::connect(first_port).await;
-    let second_port = common::start_server(None);
+    let second_port = start_server(None);
     let mut second = Client::connect(second_port).await;
     replicate(&mut first, leader_port).await;
     replicate(&mut second, leader_port).await;
@@ -239,7 +238,7 @@ async fn failover_to_hands_the_role_to_the_named_replica() {
 
 #[tokio::test]
 async fn a_failover_waits_for_a_replica_then_gives_up_at_its_timeout() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     // A write puts the leader ahead of a replica that never acknowledges.
@@ -285,7 +284,7 @@ async fn a_failover_waits_for_a_replica_then_gives_up_at_its_timeout() {
 
 #[tokio::test]
 async fn failover_abort_resumes_writes() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     // A write puts the leader ahead of a replica that never acknowledges.
@@ -312,7 +311,7 @@ async fn failover_abort_resumes_writes() {
 async fn a_forced_failover_hands_over_and_refuses_the_writes_it_held() {
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_port = target.local_addr().unwrap().port();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     // A write puts the leader ahead of a replica that never acknowledges.
@@ -372,7 +371,7 @@ async fn a_forced_failover_hands_over_and_refuses_the_writes_it_held() {
 async fn a_failover_its_target_refuses_leaves_the_leader_in_charge() {
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_port = target.local_addr().unwrap().port();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     // A write puts the leader ahead of a replica that never acknowledges.
@@ -407,13 +406,13 @@ async fn a_failover_its_target_refuses_leaves_the_leader_in_charge() {
 
 #[tokio::test]
 async fn psync_failover_needs_a_replica_with_the_same_replid() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(
         leader.call(&["PSYNC", "?", "-1", "FAILOVER"]).await,
         err("ERR PSYNC FAILOVER can't be sent to a master.")
     );
-    let replica_port = common::start_server(None);
+    let replica_port = start_server(None);
     let mut replica = Client::connect(replica_port).await;
     replicate(&mut replica, leader_port).await;
     assert_eq!(
@@ -426,7 +425,7 @@ async fn psync_failover_needs_a_replica_with_the_same_replid() {
 
 #[tokio::test]
 async fn replconf_checks_the_address_a_replica_gives() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     assert_eq!(
         client.call(&["REPLCONF", "listening-port"]).await,

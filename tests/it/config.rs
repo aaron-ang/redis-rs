@@ -1,18 +1,17 @@
 //! `CONFIG GET`, `CONFIG SET` and `CONFIG HELP`, with Redis 8.12's replies
 //! and errors.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
 use redis_rs::AppendFsync;
 
-fn pairs(items: &[&str]) -> common::Value {
+use crate::common::*;
+
+fn pairs(items: &[&str]) -> Value {
     array(items.iter().map(|item| bulk(item)).collect())
 }
 
-fn set_failed(name: &str, reason: &str) -> common::Value {
+fn set_failed(name: &str, reason: &str) -> Value {
     err(&format!(
         "ERR CONFIG SET failed (possibly related to argument '{name}') - {reason}"
     ))
@@ -20,7 +19,7 @@ fn set_failed(name: &str, reason: &str) -> common::Value {
 
 #[tokio::test]
 async fn get_echoes_a_name_and_matches_a_pattern() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     // A name is shown as given, an alias too.
     assert_eq!(
         c.call(&["CONFIG", "GET", "REPL-PING-SLAVE-PERIOD"]).await,
@@ -88,7 +87,7 @@ async fn get_echoes_a_name_and_matches_a_pattern() {
 
 #[tokio::test]
 async fn set_changes_every_setting_or_none() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&[
             "CONFIG",
@@ -140,7 +139,7 @@ async fn set_changes_every_setting_or_none() {
 
 #[tokio::test]
 async fn set_refuses_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let arity = err("ERR wrong number of arguments for 'config|set' command");
     assert_eq!(c.call(&["CONFIG", "SET", "slowlog-max-len"]).await, arity);
     assert_eq!(
@@ -232,7 +231,7 @@ async fn set_refuses_as_redis_does() {
 
 #[tokio::test]
 async fn help_lists_the_subcommands() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let help = [
         "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "GET <pattern>",
@@ -259,7 +258,7 @@ async fn help_lists_the_subcommands() {
 /// large for 64 bits as `ULLONG_MAX`, which the bounds then refuse.
 #[tokio::test]
 async fn memory_settings_parse_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (name, value, shown) in [
         // Less than 16 KiB counts as 16 KiB.
         ("repl-backlog-size", "1", "16384"),
@@ -338,7 +337,7 @@ async fn memory_settings_parse_as_redis_does() {
 /// Redis' ranges.
 #[tokio::test]
 async fn policy_and_integer_settings_take_redis_values() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (name, value, shown) in [
         ("appendfsync", "ALWAYS", "always"),
         ("appendfsync", "no", "no"),
@@ -413,7 +412,7 @@ async fn policy_and_integer_settings_take_redis_values() {
 #[tokio::test]
 async fn appendfsync_changes_the_open_aof() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
     let mut c = Client::connect(port).await;
     let counts = |local, replicas| array(vec![int(local), int(replicas)]);
     assert_eq!(c.call(&["SET", "a", "1"]).await, ok());
@@ -471,7 +470,7 @@ async fn fake_replica(port: u16) -> Client {
 /// size, which `INFO` then shows.
 #[tokio::test]
 async fn repl_backlog_size_resizes_the_backlog() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let _replica = fake_replica(port).await;
     let value = "x".repeat(10_000);
@@ -525,7 +524,7 @@ async fn repl_backlog_size_resizes_the_backlog() {
 /// dropped once it has gone that long without acknowledging.
 #[tokio::test]
 async fn repl_timeout_applies_to_a_connected_replica() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut replica = fake_replica(port).await;
     assert_eq!(c.call(&["CONFIG", "SET", "repl-timeout", "1"]).await, ok());
@@ -542,7 +541,7 @@ async fn repl_timeout_applies_to_a_connected_replica() {
 #[tokio::test]
 async fn proto_max_bulk_len_applies_to_open_connections() {
     const MIB: usize = 1024 * 1024;
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut idle = Client::connect(port).await;
     let mut other = Client::connect(port).await;
@@ -583,7 +582,7 @@ async fn proto_max_bulk_len_applies_to_open_connections() {
 #[tokio::test]
 async fn auto_aof_rewrite_settings_apply_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
     let mut c = Client::connect(port).await;
     let value = "x".repeat(200);
     assert_eq!(c.call(&["SET", "a", &value]).await, ok());
@@ -629,7 +628,7 @@ async fn output_limits(c: &mut Client) -> Value {
 /// space, and shows each class, the replica one as `slave`.
 #[tokio::test]
 async fn client_output_buffer_limit_parses_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let default = "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60";
     assert_eq!(output_limits(&mut c).await, pairs(&[OBUF, default]));
     for value in [
@@ -729,7 +728,7 @@ async fn slow_reader(port: u16) -> Client {
 /// long before the default 32 MiB.
 #[tokio::test]
 async fn a_lowered_pubsub_limit_closes_a_subscriber() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&["CONFIG", "SET", OBUF, "pubsub 1mb 0 0"]).await,
@@ -759,7 +758,7 @@ async fn a_lowered_pubsub_limit_closes_a_subscriber() {
 /// checks every client.
 #[tokio::test]
 async fn a_lowered_pubsub_limit_closes_an_idle_subscriber() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut sub = slow_reader(port).await;
     assert_eq!(
@@ -784,7 +783,7 @@ async fn a_lowered_pubsub_limit_closes_an_idle_subscriber() {
 /// a normal client: one that falls behind past it is closed.
 #[tokio::test]
 async fn the_normal_limit_closes_a_monitor() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&["CONFIG", "SET", OBUF, "normal 1mb 0 0"]).await,
@@ -806,7 +805,7 @@ async fn the_normal_limit_closes_a_monitor() {
 /// it, drops a replica that falls behind past it.
 #[tokio::test]
 async fn a_lowered_replica_limit_drops_a_replica() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let _replica = fake_replica(port).await;
     assert_eq!(
@@ -886,7 +885,7 @@ async fn under_normal_limit(port: u16, limit: &str, commands: &[&[&str]]) -> Opt
 /// in the 16 KiB reply buffer counts as none, and past it all counts.
 #[tokio::test]
 async fn the_normal_limit_closes_a_client_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for (key, len) in [("k10", 10_000), ("k100", 100_000)] {
         assert_eq!(c.call(&["SET", key, &"x".repeat(len)]).await, ok());
@@ -938,7 +937,7 @@ async fn until_clients(c: &mut Client, n: usize) -> Duration {
 /// `clientsCron` closes it.
 #[tokio::test]
 async fn the_normal_soft_limit_closes_a_client_that_stays_past_it() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", &"x".repeat(100_000)]).await, ok());
     assert_eq!(
@@ -958,7 +957,7 @@ async fn the_normal_soft_limit_closes_a_client_that_stays_past_it() {
 /// it, as Redis' `clientsCron` checks every client.
 #[tokio::test]
 async fn a_lowered_normal_limit_closes_an_idle_client() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", &"x".repeat(100_000)]).await, ok());
     let mut client = slow_reader(port).await;
@@ -982,7 +981,7 @@ const MMC: &str = "maxmemory-clients";
 /// and shows a percentage with its `%`.
 #[tokio::test]
 async fn maxmemory_clients_parses_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["CONFIG", "GET", MMC]).await, pairs(&[MMC, "0"]));
     let not_memory = "argument must be a memory or percent value";
     let over = "percentage argument must be less or equal to 100";
@@ -1081,7 +1080,7 @@ async fn until_evicted(c: &mut Client, n: usize) {
 /// an idle client stays, and `INFO` counts one evicted.
 #[tokio::test]
 async fn a_client_past_maxmemory_clients_is_evicted() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut idle = Client::connect(port).await;
     let (mut c, mut big) = big_output(port, 10, false).await;
     assert_eq!(info_field(&mut c, "stats", "evicted_clients").await, "0");
@@ -1097,7 +1096,7 @@ async fn a_client_past_maxmemory_clients_is_evicted() {
 /// still counts, so the others are evicted for it, as Redis evicts them.
 #[tokio::test]
 async fn a_client_with_no_evict_on_is_not_evicted() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut idle = Client::connect(port).await;
     let (mut c, mut big) = big_output(port, 10, true).await;
     assert_eq!(c.call(&["CONFIG", "SET", MMC, "3mb"]).await, ok());
@@ -1113,7 +1112,7 @@ async fn a_client_with_no_evict_on_is_not_evicted() {
 /// A percentage is of `maxmemory`, and with no `maxmemory` is no limit.
 #[tokio::test]
 async fn maxmemory_clients_may_be_a_percentage_of_maxmemory() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let (mut c, mut big) = big_output(port, 10, false).await;
     assert_eq!(c.call(&["CONFIG", "SET", MMC, "1%"]).await, ok());
     until_evicted(&mut c, 0).await;

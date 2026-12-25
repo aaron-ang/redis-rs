@@ -3,12 +3,11 @@
 //! and the order of the commands, which in Redis follows its command
 //! table's hash order and changes with each start.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{array, bulk, encode, err, int, ok, Client, Value};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// The `INFO` reply to `args`.
 async fn info(c: &mut Client, args: &[&str]) -> String {
@@ -61,7 +60,7 @@ async fn field(c: &mut Client, section: &str, field: &str) -> String {
 
 /// Start a server and a client with its counts reset.
 async fn reset_client() -> Client {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["CONFIG", "RESETSTAT"]).await, ok());
     c
 }
@@ -342,7 +341,7 @@ async fn the_slow_log_counts_show_in_info_stats() {
 
 #[tokio::test]
 async fn config_resetstat_resets_the_statistics() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["CONFIG", "SET", "maxclients", "1"]).await, ok());
     assert_eq!(
@@ -355,7 +354,7 @@ async fn config_resetstat_resets_the_statistics() {
         ok()
     );
     assert_eq!(c.call(&["SET", "e", "1", "PX", "1"]).await, ok());
-    sleep(Duration::from_millis(20)).await;
+    time::sleep(Duration::from_millis(20)).await;
     assert_eq!(c.call(&["GET", "e"]).await, Value::Null);
     assert_eq!(field(&mut c, "stats", "expired_keys").await, "1");
     assert_ne!(
@@ -390,15 +389,15 @@ async fn config_resetstat_resets_the_statistics() {
 
 #[tokio::test]
 async fn an_error_replied_to_the_leader_is_unexpected() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     for _ in 0..250 {
         if field(&mut replica, "replication", "master_link_status").await == "up" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
         replica
@@ -411,7 +410,7 @@ async fn an_error_replied_to_the_leader_is_unexpected() {
         if replica.call(&["GET", "a"]).await == bulk("1") {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     // The replica's own write makes the leader's next one fail there.
     assert_eq!(replica.call(&["SET", "a", "x"]).await, ok());
@@ -420,7 +419,7 @@ async fn an_error_replied_to_the_leader_is_unexpected() {
         if field(&mut replica, "stats", "unexpected_error_replies").await == "1" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     let stats = commandstats(&mut replica).await;
     assert_eq!(
@@ -451,7 +450,7 @@ async fn an_error_loading_the_aof_is_unexpected() {
         "file appendonly.aof.1.incr.aof seq 1 type i\n",
     )
     .unwrap();
-    let mut c = Client::connect(common::start_server_from_aof(tmp.path().to_owned())).await;
+    let mut c = Client::connect(start_server_from_aof(tmp.path().to_owned())).await;
     // As Redis 8.12: the failed INCR is counted and skipped, and the load
     // goes on, but no command is counted in commandstats.
     assert_eq!(

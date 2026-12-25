@@ -1,32 +1,30 @@
 //! Restarts the real binary from its AOF.
 
-use crate::common;
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::binary::{free_port, start_without_aof, try_spawn, Server};
-use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
-use tokio::time::{sleep, timeout};
+use tokio::time;
+
+use crate::common::*;
 
 /// Start the binary with an AOF in `dir` and connect to it.
-async fn start(dir: &Path) -> (Server, Client) {
+async fn start(dir: &Path) -> (binary::Server, Client) {
     start_with(dir, &[]).await
 }
 
 /// Start the binary with an AOF in `dir` and `args`, and connect to it.
-async fn start_with(dir: &Path, args: &[&str]) -> (Server, Client) {
+async fn start_with(dir: &Path, args: &[&str]) -> (binary::Server, Client) {
     // Another process can bind the port between `free_port` finding it
     // and the server binding it; the server then exits, and is started
     // again on another port.
     for _ in 0..5 {
-        if let Some(started) = try_start(free_port(), dir, args).await {
+        if let Some(started) = try_start(binary::free_port(), dir, args).await {
             return started;
         }
     }
@@ -43,7 +41,7 @@ async fn accept_replica(leader: &TcpListener) -> Client {
     let ping = encode(&["PING"]);
     let replconf: &[u8] = b"*3\r\n$8\r\nREPLCONF";
     loop {
-        let (mut conn, _) = timeout(Duration::from_secs(5), leader.accept())
+        let (mut conn, _) = time::timeout(Duration::from_secs(5), leader.accept())
             .await
             .expect("the replica never connected")
             .unwrap();
@@ -59,7 +57,7 @@ async fn accept_replica(leader: &TcpListener) -> Client {
             Some(got == replconf)
         };
         // What the replica sends next is read from after these bytes.
-        if let Ok(Some(true)) = timeout(Duration::from_secs(5), replica).await {
+        if let Ok(Some(true)) = time::timeout(Duration::from_secs(5), replica).await {
             return Client::from(conn);
         }
     }
@@ -67,16 +65,16 @@ async fn accept_replica(leader: &TcpListener) -> Client {
 
 /// Start the binary in `dir` with neither `--dir` nor `--dbfilename`, and
 /// the AOF off, and connect to it, on another port if one is taken.
-async fn start_with_defaults(dir: &Path) -> (Server, Client) {
+async fn start_with_defaults(dir: &Path) -> (binary::Server, Client) {
     // The server's directory is its working one, as the OS names it.
     let dir = dir.canonicalize().unwrap();
     for _ in 0..5 {
-        let port = free_port();
+        let port = binary::free_port();
         let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
         command
             .args(["--port", &port.to_string()])
             .current_dir(&dir);
-        if let Some(started) = try_spawn(port, command, &dir).await {
+        if let Some(started) = binary::try_spawn(port, command, &dir).await {
             return started;
         }
     }
@@ -128,7 +126,7 @@ async fn save_rules_come_from_the_command_line() {
     ];
     let dir = tempfile::tempdir().unwrap();
     for &(args, expected) in cases {
-        let (_server, mut conn) = start_without_aof(dir.path(), args).await;
+        let (_server, mut conn) = binary::start_without_aof(dir.path(), args).await;
         assert_eq!(
             conn.call(&["CONFIG", "GET", "save"]).await,
             array(vec![bulk("save"), bulk(expected)]),
@@ -152,14 +150,14 @@ fn invalid_save_rules_are_refused() {
         &["100 5", "--save", "1"],
     ] {
         let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
-            .args(["--port", &free_port().to_string(), "--save"])
+            .args(["--port", &binary::free_port().to_string(), "--save"])
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         // A server that accepted the rules would run on, so give up on it.
-        let mut server = Server::from(child);
+        let mut server = binary::Server::from(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = server.0.try_wait().unwrap() {
@@ -196,14 +194,14 @@ fn refused_shutdown_flags_keep_the_server_from_starting() {
         (&["--shutdown-on-sigint", ""], "must be one of"),
     ] {
         let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
-            .args(["--port", &free_port().to_string()])
+            .args(["--port", &binary::free_port().to_string()])
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         // A server that accepted the flags would run on, so give up on it.
-        let mut server = Server::from(child);
+        let mut server = binary::Server::from(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = server.0.try_wait().unwrap() {
@@ -224,32 +222,32 @@ fn refused_shutdown_flags_keep_the_server_from_starting() {
 #[tokio::test]
 async fn shutdown_saves_with_the_default_save_rules() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut server, mut conn) = start_without_aof(dir.path(), &[]).await;
+    let (mut server, mut conn) = binary::start_without_aof(dir.path(), &[]).await;
     assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
     conn.send(&["SHUTDOWN"]).await;
     let _ = conn.read_to_close().await;
     assert!(server.0.wait().unwrap().success());
     assert!(dir.path().join("dump.rdb").exists());
 
-    let (_server, mut conn) = start_without_aof(dir.path(), &["--save", ""]).await;
+    let (_server, mut conn) = binary::start_without_aof(dir.path(), &["--save", ""]).await;
     assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
     assert_eq!(conn.call(&["DEL", "k"]).await, int(1));
     conn.send(&["SHUTDOWN"]).await;
     let _ = conn.read_to_close().await;
-    let (_server, mut conn) = start_without_aof(dir.path(), &["--save", ""]).await;
+    let (_server, mut conn) = binary::start_without_aof(dir.path(), &["--save", ""]).await;
     assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
     conn.finish().await;
 }
 
 /// Start the binary on `port` and connect to it, or `None` if another
 /// process holds the port.
-async fn try_start(port: u16, dir: &Path, args: &[&str]) -> Option<(Server, Client)> {
+async fn try_start(port: u16, dir: &Path, args: &[&str]) -> Option<(binary::Server, Client)> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
     command
         .args(["--port", &port.to_string(), "--appendonly", "yes", "--dir"])
         .arg(dir)
         .args(args);
-    try_spawn(port, command, dir).await
+    binary::try_spawn(port, command, dir).await
 }
 
 /// A server whose port another process holds gives up, rather than the
@@ -300,7 +298,7 @@ async fn the_named_rdb_file_is_read_with_the_aof_off() {
     rdb.extend([0; 8]);
     std::fs::write(dir.path().join("named.rdb"), rdb).unwrap();
 
-    let (_server, mut conn) = start_without_aof(
+    let (_server, mut conn) = binary::start_without_aof(
         dir.path(),
         &["--dbfilename", "named.rdb", "--databases", "2"],
     )
@@ -373,7 +371,7 @@ static RUNS: AtomicU64 = AtomicU64::new(0);
 /// leader that sends `RDB` and then `commands`. Returns once the replica
 /// has applied them, which a final `SET done` shows. Its value is unique
 /// to the call, so a `done` an earlier run left in the AOF does not count.
-async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> Server {
+async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> binary::Server {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let leader_port = leader.local_addr().unwrap().port();
     let replicaof = format!("127.0.0.1 {leader_port}");
@@ -408,7 +406,7 @@ async fn replicate(dir: &Path, appendfsync: &str, commands: &[&[&str]]) -> Serve
             replica.finish().await;
             return server;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the replica never applied the leader's commands");
 }
@@ -571,7 +569,7 @@ async fn wait_for(replica: &mut Client, key: &str, value: &str) {
         if replica.call(&["GET", key]).await == bulk(value) {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{key} never became {value} on the replica");
 }
@@ -581,7 +579,7 @@ async fn wait_for(replica: &mut Client, key: &str, value: &str) {
 /// replica reconnects and asks to continue, the leader answers `resync`,
 /// a PSYNC reply with any snapshot, and then sends `SET new 1`. Returns
 /// once the replica has applied it.
-async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> Server {
+async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> binary::Server {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let replicaof = format!("127.0.0.1 {}", leader.local_addr().unwrap().port());
     let (server, mut replica) = start_with(dir, &["--replicaof", &replicaof]).await;
@@ -612,7 +610,7 @@ async fn resync_after_reconnect(dir: &Path, resync: &[u8]) -> Server {
             replica.finish().await;
             return server;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the replica's AOF restart never finished");
 }
@@ -661,7 +659,7 @@ async fn a_partial_resync_after_a_reconnect_keeps_the_aof() {
 
 /// `INFO` field `field` of the server `conn` is connected to.
 async fn info_field(conn: &mut Client, field: &str) -> String {
-    let common::Value::Bulk(info) = conn.call(&["INFO"]).await else {
+    let Value::Bulk(info) = conn.call(&["INFO"]).await else {
         panic!("INFO is not a bulk string");
     };
     let prefix = format!("{field}:");
@@ -677,11 +675,11 @@ async fn info_field(conn: &mut Client, field: &str) -> String {
 #[tokio::test]
 async fn a_replica_that_continues_from_the_leaders_backlog_keeps_its_aof() {
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let cut = Arc::new(Notify::new());
     // The first connection goes through; the reconnect waits for a permit.
     let gate = Arc::new(Semaphore::new(1));
-    let proxy_port = common::proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
+    let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
     let replicaof = format!("127.0.0.1 {proxy_port}");
     let (server, mut replica) = start_with(dir.path(), &["--replicaof", &replicaof]).await;
     let mut leader = Client::connect(leader_port).await;
@@ -695,13 +693,13 @@ async fn a_replica_that_continues_from_the_leaders_backlog_keeps_its_aof() {
         if info_field(&mut replica, "master_link_status").await == "down" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(leader.call(&["SET", "new", "1"]).await, ok());
     assert_eq!(leader.call(&["DEL", "old"]).await, int(1));
     gate.add_permits(1);
     wait_for(&mut replica, "new", "1").await;
-    assert_eq!(replica.call(&["GET", "old"]).await, common::Value::Null);
+    assert_eq!(replica.call(&["GET", "old"]).await, Value::Null);
     // Continued: no second snapshot, and the AOF restarted once only, for
     // the first sync.
     assert_eq!(info_field(&mut leader, "rdb_saves").await, "1");
@@ -715,7 +713,7 @@ async fn a_replica_that_continues_from_the_leaders_backlog_keeps_its_aof() {
 
     let (_server, mut conn) = start(dir.path()).await;
     assert_eq!(conn.call(&["GET", "new"]).await, bulk("1"));
-    assert_eq!(conn.call(&["GET", "old"]).await, common::Value::Null);
+    assert_eq!(conn.call(&["GET", "old"]).await, Value::Null);
     conn.finish().await;
     leader.finish().await;
 }
@@ -809,14 +807,14 @@ async fn repl_timeout_is_configurable() {
 fn an_out_of_range_repl_timeout_is_refused() {
     for value in ["0", "-1", "2147483648", "abc"] {
         let child = Command::new(env!("CARGO_BIN_EXE_redis-rs"))
-            .args(["--port", &free_port().to_string()])
+            .args(["--port", &binary::free_port().to_string()])
             .arg(format!("--repl-timeout={value}"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         // A server that accepted the value would run on, so give up on it.
-        let mut server = Server::from(child);
+        let mut server = binary::Server::from(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             if let Some(status) = server.0.try_wait().unwrap() {
@@ -916,7 +914,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
     .await;
     monitor.read_until(b"\"WATCH\" \"cut\"").await;
     let open = applied + encode(&["SET", "marker", "1"]).len();
-    conn.read_until(&common::ack(&open.to_string())).await;
+    conn.read_until(&ack(&open.to_string())).await;
     assert_eq!(replica.call(&["GET", "one"]).await, bulk("1"));
     assert_eq!(replica.call(&["TYPE", "cut"]).await, simple("none"));
     // The AOF restart of the full resync runs while the stream is applied:
@@ -930,7 +928,7 @@ async fn a_replica_logs_its_leaders_transactions_wrapped() {
         if restarted {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(restarted, "the AOF restart never ended");
     replica.finish().await;
@@ -992,7 +990,7 @@ async fn a_restart_loads_what_shutdown_saved_to_the_default_path() {
 }
 
 /// Send `signal`, such as `-TERM`, to the server.
-fn signal(server: &Server, signal: &str) {
+fn signal(server: &binary::Server, signal: &str) {
     let status = Command::new("kill")
         .args([signal, &server.0.id().to_string()])
         .status()
@@ -1001,7 +999,7 @@ fn signal(server: &Server, signal: &str) {
 }
 
 /// Wait for the server to exit, and return its status.
-fn wait_for_exit(server: &mut Server) -> std::process::ExitStatus {
+fn wait_for_exit(server: &mut binary::Server) -> std::process::ExitStatus {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = server.0.try_wait().unwrap() {
@@ -1027,7 +1025,7 @@ async fn a_signal_shuts_down_as_shutdown_does() {
         ("-INT", &["--save", ""][..], false),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut server, mut conn) = start_without_aof(dir.path(), args).await;
+        let (mut server, mut conn) = binary::start_without_aof(dir.path(), args).await;
         assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
         signal(&server, name);
         let (read, _) = conn.read_to_close().await;
@@ -1080,7 +1078,7 @@ async fn a_signal_shuts_down_with_the_flags_set_for_it() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let args = [flags, rules].concat();
-        let (mut server, mut conn) = start_without_aof(dir.path(), &args).await;
+        let (mut server, mut conn) = binary::start_without_aof(dir.path(), &args).await;
         assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
         signal(&server, name);
         let (read, _) = conn.read_to_close().await;
@@ -1098,7 +1096,7 @@ async fn a_signal_shuts_down_with_the_flags_set_for_it() {
 #[tokio::test]
 async fn config_set_changes_the_flags_a_signal_shuts_down_with() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut server, mut conn) = start_without_aof(dir.path(), &["--save", ""]).await;
+    let (mut server, mut conn) = binary::start_without_aof(dir.path(), &["--save", ""]).await;
     assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(
         conn.call(&["CONFIG", "SET", "shutdown-on-sigterm", "save"])
@@ -1119,7 +1117,8 @@ async fn a_forced_signal_shutdown_exits_though_the_save_fails() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir(&data).unwrap();
-    let (mut server, mut conn) = start_without_aof(&data, &["--shutdown-on-sigint", "force"]).await;
+    let (mut server, mut conn) =
+        binary::start_without_aof(&data, &["--shutdown-on-sigint", "force"]).await;
     assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
     std::fs::remove_dir(&data).unwrap();
     signal(&server, "-INT");
@@ -1133,7 +1132,7 @@ async fn a_forced_signal_shutdown_exits_though_the_save_fails() {
 #[tokio::test]
 async fn a_signal_shutdown_set_to_now_does_not_wait_for_replicas() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut server, mut conn) = start_without_aof(
+    let (mut server, mut conn) = binary::start_without_aof(
         dir.path(),
         &["--shutdown-on-sigterm", "now", "--shutdown-timeout", "60"],
     )
@@ -1164,12 +1163,12 @@ async fn a_signal_whose_shutdown_fails_leaves_the_server_running() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir(&data).unwrap();
-    let (mut server, mut conn) = start_without_aof(&data, &[]).await;
+    let (mut server, mut conn) = binary::start_without_aof(&data, &[]).await;
     assert_eq!(conn.call(&["SET", "k", "v"]).await, ok());
     std::fs::remove_dir(&data).unwrap();
     for name in ["-TERM", "-INT"] {
         signal(&server, name);
-        sleep(Duration::from_millis(300)).await;
+        time::sleep(Duration::from_millis(300)).await;
         assert!(server.0.try_wait().unwrap().is_none(), "{name}");
         assert_eq!(conn.call(&["GET", "k"]).await, bulk("v"));
     }
@@ -1184,7 +1183,7 @@ async fn a_signal_whose_shutdown_fails_leaves_the_server_running() {
 #[tokio::test]
 async fn a_second_sigint_exits_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut server, mut conn) = start_without_aof(dir.path(), &[]).await;
+    let (mut server, mut conn) = binary::start_without_aof(dir.path(), &[]).await;
     let port = conn.peer_port();
     // A replica that never acknowledges what it is sent.
     let mut replica = Client::connect(port).await;
@@ -1209,17 +1208,17 @@ async fn a_second_sigint_exits_at_once() {
         let mut probe = Client::connect(port).await;
         let write = probe.call(&["SET", "p", "1"]);
         tokio::pin!(write);
-        if timeout(Duration::from_millis(200), &mut write)
+        if time::timeout(Duration::from_millis(200), &mut write)
             .await
             .is_ok()
         {
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
             continue;
         }
         let mut reader = Client::connect(port).await;
-        let read = timeout(Duration::from_secs(5), reader.call(&["GET", "k"]));
+        let read = time::timeout(Duration::from_secs(5), reader.call(&["GET", "k"]));
         assert_eq!(read.await.expect("reads are not paused"), bulk("v"));
-        if timeout(Duration::from_millis(50), &mut write)
+        if time::timeout(Duration::from_millis(50), &mut write)
             .await
             .is_err()
         {

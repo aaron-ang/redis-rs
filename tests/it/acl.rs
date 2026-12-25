@@ -2,9 +2,7 @@
 //! subcommands and categories, key and channel patterns, and the `ACL`
 //! subcommands, with the replies Redis 8.12 gives.
 
-use crate::common;
-
-use common::{array, bulk, err, int, ok, Client, Value};
+use crate::common::*;
 
 /// A client authenticated as `user`, whose password is `pw`.
 async fn login(port: u16, user: &str) -> Client {
@@ -43,7 +41,7 @@ fn no_command(user: &str, command: &str) -> Value {
 
 #[tokio::test]
 async fn rules_allow_commands_subcommands_categories_and_keys() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin
@@ -135,7 +133,7 @@ async fn rules_allow_commands_subcommands_categories_and_keys() {
 
 #[tokio::test]
 async fn selectors_allow_what_the_root_does_not() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin
@@ -198,7 +196,7 @@ async fn selectors_allow_what_the_root_does_not() {
 
 #[tokio::test]
 async fn channel_rules_hold_for_publish_and_subscribe() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin
@@ -253,17 +251,14 @@ async fn channel_rules_hold_for_publish_and_subscribe() {
 
 #[tokio::test]
 async fn exec_refuses_what_rules_changed_since_it_was_queued() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let rules = ["ACL", "SETUSER", "x1", "on", ">pw", "~*", "&*", "+@all"];
     assert_eq!(admin.call(&rules).await, ok());
     let mut x1 = login(port, "x1").await;
     assert_eq!(x1.call(&["MULTI"]).await, ok());
-    assert_eq!(x1.call(&["SET", "k", "v"]).await, common::simple("QUEUED"));
-    assert_eq!(
-        x1.call(&["PUBLISH", "c", "m"]).await,
-        common::simple("QUEUED")
-    );
+    assert_eq!(x1.call(&["SET", "k", "v"]).await, simple("QUEUED"));
+    assert_eq!(x1.call(&["PUBLISH", "c", "m"]).await, simple("QUEUED"));
     assert_eq!(
         admin
             .call(&["ACL", "SETUSER", "x1", "-set", "resetchannels"])
@@ -293,7 +288,7 @@ async fn exec_refuses_what_rules_changed_since_it_was_queued() {
 
 #[tokio::test]
 async fn acl_log_notes_failed_auth_and_resets() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let mut c = Client::connect(port).await;
     assert_eq!(
@@ -362,7 +357,7 @@ async fn acl_log_notes_failed_auth_and_resets() {
 
 #[tokio::test]
 async fn deluser_closes_the_users_clients() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin.call(&["ACL", "DELUSER", "default", "x"]).await,
@@ -386,7 +381,7 @@ async fn deluser_closes_the_users_clients() {
 
 #[tokio::test]
 async fn narrowed_channels_close_a_subscriber() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let rules = ["ACL", "SETUSER", "s", "on", ">pw", "&*", "+@all"];
     assert_eq!(admin.call(&rules).await, ok());
@@ -409,7 +404,7 @@ async fn narrowed_channels_close_a_subscriber() {
 
 #[tokio::test]
 async fn acl_subcommands_reply_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["ACL", "WHOAMI"]).await, bulk("default"));
     let Value::Array(categories) = c.call(&["ACL", "CAT"]).await else {
@@ -497,7 +492,7 @@ async fn acl_subcommands_reply_as_redis_does() {
 
 #[tokio::test]
 async fn dryrun_tells_without_running() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let rules = [
         "ACL", "SETUSER", "d", "on", "nopass", "~a*", "&c", "+get", "+publish",
@@ -535,7 +530,7 @@ async fn dryrun_tells_without_running() {
 
 #[tokio::test]
 async fn client_list_and_kill_know_users() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let rules = ["ACL", "SETUSER", "u", "on", ">pw", "+@all"];
     assert_eq!(admin.call(&rules).await, ok());
@@ -547,13 +542,13 @@ async fn client_list_and_kill_know_users() {
     assert_eq!(admin.call(&["CLIENT", "KILL", "USER", "u"]).await, int(1));
     // `RESET` goes back to the default user.
     let mut r = login(port, "u").await;
-    assert_eq!(r.call(&["RESET"]).await, common::simple("RESET"));
+    assert_eq!(r.call(&["RESET"]).await, simple("RESET"));
     assert_eq!(r.call(&["ACL", "WHOAMI"]).await, bulk("default"));
 }
 
 #[tokio::test]
 async fn a_default_user_turned_on_lets_commands_but_not_hello_through() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin.call(&["ACL", "SETUSER", "default", "off"]).await,

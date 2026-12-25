@@ -1,15 +1,14 @@
-use crate::common;
-
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, encode, int, ok, proxy, simple, Client, Value};
 use redis_rs::{AofSink, AofWriter, AppendFsync, ProtectedAction, ReplicationHub};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Notify, Semaphore};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::{self, *};
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -30,7 +29,7 @@ async fn wait_for_key(replica: &mut Client, key: &str) -> Value {
         if reply != Value::Null {
             return reply;
         }
-        sleep(POLL_INTERVAL).await;
+        time::sleep(POLL_INTERVAL).await;
     }
     panic!("{key} never reached the replica");
 }
@@ -52,7 +51,7 @@ async fn full_resync(leader: &TcpListener, stream: &[u8]) -> Client {
 
     // Unprompted ACKs may arrive around it, with other offsets.
     let offset = (100 + stream.len()).to_string();
-    conn.read_until(&common::ack(&offset)).await;
+    conn.read_until(&ack(&offset)).await;
     conn
 }
 
@@ -61,7 +60,7 @@ async fn full_resync(leader: &TcpListener, stream: &[u8]) -> Client {
 #[tokio::test]
 async fn replica_keeps_bytes_buffered_with_the_handshake() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
 
     let mut stream = encode(&["SET", "foo", "bar"]);
     stream.extend(b"*0\r\n"); // Empty arrays still count towards the offset.
@@ -76,8 +75,8 @@ async fn replica_keeps_bytes_buffered_with_the_handshake() {
 /// Start a leader and a replica, and return connections to both once the
 /// replica has finished its handshake.
 async fn leader_and_replica() -> (Client, Client) {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     // TODO(#129): this gives the handshake only about 2 s (100 tries 20 ms apart), which a loaded
@@ -88,7 +87,7 @@ async fn leader_and_replica() -> (Client, Client) {
     for attempt in 0.. {
         assert!(attempt < 100, "replica never finished its handshake");
         assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         if replica.call(&["GET", "warmup"]).await != Value::Null {
             break;
         }
@@ -105,7 +104,7 @@ fn entry(id: &str, field: &str, value: &str) -> Value {
 /// the leader's snapshot.
 #[tokio::test]
 async fn a_new_replica_loads_the_leaders_data() {
-    let leader_port = common::start_server_without_active_expiry(None);
+    let leader_port = start_server_without_active_expiry(None);
     let mut leader = Client::connect(leader_port).await;
     for command in [
         &["SET", "s", "v", "PX", "100000"][..],
@@ -119,9 +118,9 @@ async fn a_new_replica_loads_the_leaders_data() {
         assert!(!reply.is_error(), "{reply:?}");
     }
     // Let `gone` expire.
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
 
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(wait_for_key(&mut replica, "s").await, bulk("v"));
     assert_eq!(
@@ -162,7 +161,7 @@ async fn an_inline_write_reaches_the_replica_as_resp() {
 async fn wait_times_out_with_the_replicas_that_caught_up() {
     let (mut leader, _replica) = leader_and_replica().await;
     // Let unprompted ACKs arrive: they must not count as extra replicas.
-    sleep(Duration::from_millis(1200)).await;
+    time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(leader.call(&["WAIT", "2", "300"]).await, int(1));
 }
@@ -229,9 +228,9 @@ async fn xadd_propagates_the_generated_id_and_not_failures() {
 /// changed nothing does not propagate.
 #[tokio::test]
 async fn stream_trims_propagate_as_exact_trims() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut fake = fake_replica(leader_port).await;
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
@@ -353,7 +352,7 @@ async fn a_replica_rejects_client_writes() {
 #[tokio::test]
 async fn flushall_from_another_database_reaches_the_replica() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
 
     let mut stream = encode(&["SET", "foo", "bar"]);
     stream.extend(encode(&["SELECT", "1"]));
@@ -367,7 +366,7 @@ async fn flushall_from_another_database_reaches_the_replica() {
 
 #[tokio::test]
 async fn set_with_a_relative_ttl_propagates_an_absolute_one() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
     for ttl in [
@@ -406,7 +405,7 @@ async fn fake_replica(leader_port: u16) -> Client {
 
 #[tokio::test]
 async fn the_stream_counts_toward_the_bytes_written_to_a_replica() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = Client::connect(leader_port).await;
     // One step at a time, as Redis refuses a `PSYNC` behind unsent replies.
     assert_eq!(replica.call(&["PING"]).await, simple("PONG"));
@@ -437,13 +436,13 @@ async fn the_stream_counts_toward_the_bytes_written_to_a_replica() {
 
 #[tokio::test]
 async fn a_key_dropped_on_expiry_propagates_a_del_first() {
-    let leader_port = common::start_server_without_active_expiry(None);
+    let leader_port = start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
     assert_eq!(client.call(&["SET", "k", "10", "PX", "50"]).await, ok());
     assert_eq!(client.call(&["SET", "g", "1", "PX", "50"]).await, ok());
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     assert_eq!(client.call(&["RPUSH", "k", "a"]).await, int(1));
     let mut expected = encode(&["DEL", "k"]);
     expected.extend(encode(&["RPUSH", "k", "a"]));
@@ -458,26 +457,26 @@ async fn a_key_dropped_on_expiry_propagates_a_del_first() {
 /// and before a blocking command waits.
 #[tokio::test]
 async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
     assert_eq!(client.call(&["SET", "s", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "t", "v"]).await, ok());
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     // As in Redis, BLPOP looks up `s`, dropping it, before it fails on `t`.
     let failed = client.call(&["BLPOP", "s", "t", "0"]).await;
     assert!(failed.is_error(), "{failed:?}");
     replica.read_until(&encode(&["DEL", "s"])).await;
 
     assert_eq!(client.call(&["SET", "l", "v", "PX", "1"]).await, ok());
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     client.send(&["BLPOP", "l", "0"]).await;
     replica.read_until(&encode(&["DEL", "l"])).await;
 
     let mut reader = Client::connect(leader_port).await;
     assert_eq!(reader.call(&["SET", "x", "v", "PX", "1"]).await, ok());
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     reader
         .send(&["XREAD", "BLOCK", "0", "STREAMS", "x", "0"])
         .await;
@@ -489,7 +488,7 @@ async fn an_expiry_del_is_sent_for_a_failed_or_blocked_command() {
 /// store's tests cover a ready key that has expired when it is served.)
 #[tokio::test]
 async fn set_with_a_past_expiry_deletes_a_list_made_ready_for_blpop() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut blocked = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
@@ -527,7 +526,7 @@ async fn set_with_a_past_expiry_deletes_a_list_made_ready_for_blpop() {
     replica.read_until(&expected).await;
     // The element went with the key, so the client stays blocked, and
     // nothing more is sent.
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     assert!(blocked.try_read().is_err(), "BLPOP replied");
     assert!(replica.try_read().is_err(), "more was sent");
     writer.finish().await;
@@ -537,7 +536,7 @@ async fn set_with_a_past_expiry_deletes_a_list_made_ready_for_blpop() {
 /// the client whose push served it sent that pop.
 #[tokio::test]
 async fn wait_after_a_served_blpop_covers_its_pop() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     // Never acknowledges anything.
     let _replica = fake_replica(leader_port).await;
     let mut blocked = Client::connect(leader_port).await;
@@ -557,7 +556,7 @@ async fn wait_after_a_served_blpop_covers_its_pop() {
 /// own write only, not for the pop sent after it for the other client.
 #[tokio::test]
 async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut blocked = Client::connect(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
@@ -588,7 +587,7 @@ async fn wait_after_a_push_does_not_cover_the_pops_it_caused() {
 /// it, so `+5` is no offset at all.
 #[tokio::test]
 async fn ack_offsets_are_read_as_redis_reads_them() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     assert_eq!(writer.call(&["SET", "k", "v"]).await, ok());
@@ -614,7 +613,7 @@ async fn ack_offsets_are_read_as_redis_reads_them() {
 /// as Redis serves blocked clients once `EXEC` has run.
 #[tokio::test]
 async fn blocked_clients_are_served_in_order_once_a_transaction_ends() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut a = Client::connect(leader_port).await;
     let mut b = Client::connect(leader_port).await;
@@ -681,13 +680,13 @@ async fn transaction(client: &mut Client, commands: &[&[&str]]) -> Value {
 /// goes alone, and a transaction that only reads sends nothing.
 #[tokio::test]
 async fn exec_propagates_its_writes_inside_multi_and_exec() {
-    let leader_port = common::start_server_without_active_expiry(None);
+    let leader_port = start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
     assert_eq!(client.call(&["SET", "e", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "a", "0"]).await, ok());
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     replica.read_until(&encode(&["SET", "a", "0"])).await;
     let before = repl_offset(&mut client).await;
 
@@ -731,7 +730,7 @@ async fn exec_propagates_its_writes_inside_multi_and_exec() {
 /// an `XTRIM` that removed nothing left out.
 #[tokio::test]
 async fn stream_writes_in_exec_propagate_rewritten_inside_the_wrap() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
     assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
@@ -770,14 +769,14 @@ async fn stream_writes_in_exec_propagate_rewritten_inside_the_wrap() {
 /// `DEL` for each, inside `MULTI` and `EXEC`, as Redis does.
 #[tokio::test]
 async fn expired_keys_dropped_in_exec_send_a_del_each_inside_the_wrap() {
-    let leader_port = common::start_server_without_active_expiry(None);
+    let leader_port = start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
 
     assert_eq!(client.call(&["SET", "e1", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "e2", "v", "PX", "1"]).await, ok());
     assert_eq!(client.call(&["SET", "sync", "1"]).await, ok());
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     replica.read_until(&encode(&["SET", "sync", "1"])).await;
 
     let replies = transaction(&mut client, &[&["KEYS", "e*"]]).await;
@@ -832,7 +831,7 @@ async fn a_replica_applies_a_wrapped_transaction() {
 async fn a_replica_joining_a_snapshot_gets_a_transaction_wrapped() {
     let hold = Arc::new(Mutex::new(()));
     let encoding_held = hold.lock().unwrap();
-    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let leader_port = start_server_with_encoding_held(Arc::clone(&hold));
     let mut client = Client::connect(leader_port).await;
     let mut first = fake_replica(leader_port).await;
 
@@ -894,11 +893,11 @@ impl AofSink for GatedSink {
 #[allow(clippy::await_holding_lock)]
 async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     let sink = GatedSink::default();
-    let leader_port = common::start_server_with_aof({
+    let leader_port = start_server_with_aof({
         let sink = sink.clone();
         move || AofWriter::with_sink(sink, AppendFsync::No)
     });
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut stream = fake_replica(leader_port).await;
     let mut writer = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
@@ -922,14 +921,14 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while sink.writes.load(Ordering::SeqCst) == started {
         assert!(Instant::now() < deadline, "the SET never reached the AOF");
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
     // While the server waits on the AOF, the push arrives, then the
     // waiters close: it runs the push before it finds them gone.
     pusher.send(&["RPUSH", "k", "a", "b", "c", "d"]).await;
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     drop(waiters);
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     drop(held);
     assert_eq!(writer.reply().await, ok());
     assert_eq!(pusher.reply().await, int(4));
@@ -985,11 +984,11 @@ async fn elements_of_served_clients_that_are_gone_go_back_in_order() {
 #[allow(clippy::await_holding_lock)]
 async fn the_element_of_a_gone_client_goes_back_with_its_lists_expiry() {
     let sink = GatedSink::default();
-    let leader_port = common::start_server_with_aof({
+    let leader_port = start_server_with_aof({
         let sink = sink.clone();
         move || AofWriter::with_sink(sink, AppendFsync::No)
     });
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut writer = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(writer.call(&["SET", "warmup", "1"]).await, ok());
@@ -1010,7 +1009,7 @@ async fn the_element_of_a_gone_client_goes_back_with_its_lists_expiry() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while sink.writes.load(Ordering::SeqCst) == started {
         assert!(Instant::now() < deadline, "the SET never reached the AOF");
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
     pusher
         .send_many(&[
@@ -1021,9 +1020,9 @@ async fn the_element_of_a_gone_client_goes_back_with_its_lists_expiry() {
         ])
         .await;
     other.send(&["SET", "other", "1"]).await;
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     drop(waiter);
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     drop(held);
     assert_eq!(writer.reply().await, ok());
     assert_eq!(
@@ -1099,7 +1098,7 @@ const LOADED_REPL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[tokio::test]
 async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
-    let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
+    let leader_port = start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
     let mut leader = Client::connect(leader_port).await;
     // Far more than the leader's I/O queue and the kernel's buffers hold.
     let value = "x".repeat(4 * 1024 * 1024);
@@ -1122,7 +1121,7 @@ async fn a_replica_that_stops_reading_its_snapshot_is_dropped() {
 /// it serves other clients while the snapshot is still being written.
 #[tokio::test]
 async fn clients_are_served_while_a_snapshot_encodes() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut client = Client::connect(leader_port).await;
     // Enough elements that encoding them takes far longer than a PING.
     let items: Vec<String> = (0..10_000).map(|i| format!("item{i}")).collect();
@@ -1157,7 +1156,7 @@ async fn clients_are_served_while_a_snapshot_encodes() {
 
 #[tokio::test]
 async fn a_replica_that_never_acknowledges_is_dropped() {
-    let leader_port = common::start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
+    let leader_port = start_server_with_repl_timeout(SHORT_REPL_TIMEOUT);
     let mut replica = fake_replica(leader_port).await;
     let start = Instant::now();
     let _ = replica.read_to_close().await;
@@ -1169,14 +1168,14 @@ async fn a_replica_that_never_acknowledges_is_dropped() {
 async fn a_replica_that_acknowledges_is_kept() {
     // Well over the second between acknowledgements.
     let repl_timeout = Duration::from_secs(3);
-    let leader_port = common::start_server_with_repl_timeout(repl_timeout);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server_with_repl_timeout(repl_timeout);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
     wait_for_key(&mut replica, "a").await;
     // Longer than the timeout: its acknowledgements keep it.
-    sleep(repl_timeout * 2).await;
+    time::sleep(repl_timeout * 2).await;
     assert_eq!(leader.call(&["SET", "b", "2"]).await, ok());
     assert_eq!(wait_for_key(&mut replica, "b").await, bulk("2"));
 }
@@ -1185,7 +1184,7 @@ async fn a_replica_that_acknowledges_is_kept() {
 /// waits on a full socket, so `WAIT` counts the replica.
 #[tokio::test]
 async fn wait_counts_an_ack_sent_while_a_write_to_the_replica_waits() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
     // Far more than the leader's I/O queue and the kernel's buffers hold,
@@ -1204,12 +1203,12 @@ async fn wait_counts_an_ack_sent_while_a_write_to_the_replica_waits() {
 /// loads a snapshot is alive, like one that acknowledges.
 #[tokio::test]
 async fn a_replica_that_sends_only_newlines_is_kept() {
-    let leader_port = common::start_server_with_repl_timeout(LOADED_REPL_TIMEOUT);
+    let leader_port = start_server_with_repl_timeout(LOADED_REPL_TIMEOUT);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
     let start = Instant::now();
     while start.elapsed() < LOADED_REPL_TIMEOUT * 2 {
-        sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
         // Last just before the write, so the write has a whole timeout to
         // reach the replica.
         replica.raw_write(b"\n").await;
@@ -1225,7 +1224,7 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
     // Long enough that the replica takes something within each piece's
     // timeout.
     let repl_timeout = Duration::from_secs(1);
-    let leader_port = common::start_server_with_repl_timeout(repl_timeout);
+    let leader_port = start_server_with_repl_timeout(repl_timeout);
     let mut replica = fake_replica(leader_port).await;
     let mut client = Client::connect(leader_port).await;
     let value = "x".repeat(32 * 1024 * 1024);
@@ -1237,7 +1236,7 @@ async fn a_silent_replica_is_dropped_during_a_long_write() {
         if matches!(read, Ok(0) | Err(_)) {
             break;
         }
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
         start.elapsed() < repl_timeout * 5,
@@ -1266,14 +1265,14 @@ async fn info_field(leader: &mut Client, field: &str) -> String {
 async fn replicas_syncing_at_once_share_one_snapshot() {
     let hold = Arc::new(Mutex::new(()));
     let encoding_held = hold.lock().unwrap();
-    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let leader_port = start_server_with_encoding_held(Arc::clone(&hold));
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
 
     let count: i64 = 3;
     let mut ports = Vec::new();
     for i in 0..count {
-        ports.push(common::start_server(Some(leader_port)));
+        ports.push(start_server(Some(leader_port)));
         // Wait until the leader has the replica, so each write below lands
         // after some replicas joined the snapshot and before others did.
         for attempt in 0.. {
@@ -1281,7 +1280,7 @@ async fn replicas_syncing_at_once_share_one_snapshot() {
             if info_field(&mut leader, "connected_slaves").await == (i + 1).to_string() {
                 break;
             }
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(leader.call(&["SET", &format!("k{i}"), "v"]).await, ok());
     }
@@ -1327,7 +1326,7 @@ async fn wait_for_link_status(replica: &mut Client, status: &str) {
         if link_status(replica).await == status {
             return;
         }
-        sleep(POLL_INTERVAL).await;
+        time::sleep(POLL_INTERVAL).await;
     }
     panic!("the replica never reported {status}");
 }
@@ -1339,7 +1338,7 @@ async fn wait_for_link_status(replica: &mut Client, status: &str) {
 #[tokio::test]
 async fn a_replica_reconnects_and_continues_from_its_offset() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut replica = Client::connect(replica_port).await;
 
     let first = encode(&["SET", "foo", "bar"]);
@@ -1351,7 +1350,7 @@ async fn a_replica_reconnects_and_continues_from_its_offset() {
     wait_for_link_status(&mut replica, "master_link_status:down").await;
     assert_eq!(replica.call(&["GET", "foo"]).await, bulk("bar"));
 
-    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (conn, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica reconnects")
         .unwrap();
@@ -1382,18 +1381,18 @@ async fn a_replica_reconnects_and_continues_from_its_offset() {
 #[tokio::test]
 async fn a_replica_retries_a_snapshot_it_cannot_load() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut replica = Client::connect(replica_port).await;
     drop(full_resync(&leader, &encode(&["SET", "foo", "bar"])).await);
     wait_for_link_status(&mut replica, "master_link_status:down").await;
 
-    let accept = timeout(Duration::from_secs(5), leader.accept());
+    let accept = time::timeout(Duration::from_secs(5), leader.accept());
     let mut conn = Client::from(accept.await.expect("the replica reconnects").unwrap().0);
     conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 4567 500\r\n$9\r\nnot a rdb")
         .await;
     let _ = conn.read_to_close().await;
 
-    let accept = timeout(Duration::from_secs(5), leader.accept());
+    let accept = time::timeout(Duration::from_secs(5), leader.accept());
     let mut conn = Client::from(accept.await.expect("the replica retries").unwrap().0);
     conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n").await;
     conn.read_until(&encode(&["PSYNC", "?", "-1"])).await;
@@ -1412,10 +1411,10 @@ async fn a_replica_retries_a_snapshot_it_cannot_load() {
 async fn a_replica_retries_a_leader_that_stalls() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let leader_port = leader.local_addr().unwrap().port();
-    let replica_port = common::start_replica_with_repl_timeout(leader_port, SHORT_REPL_TIMEOUT);
+    let replica_port = start_replica_with_repl_timeout(leader_port, SHORT_REPL_TIMEOUT);
     let mut stalled = Client::from(leader.accept().await.unwrap().0);
     stalled.read_until(&encode(&["PING"])).await;
-    let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (retried, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica gives up and connects again")
         .unwrap();
@@ -1432,7 +1431,7 @@ async fn a_replica_retries_a_leader_that_stalls() {
 async fn a_replica_takes_a_new_repl_timeout_while_it_waits() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let leader_port = leader.local_addr().unwrap().port();
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut stalled = Client::from(leader.accept().await.unwrap().0);
     stalled.read_until(&encode(&["PING"])).await;
     let mut replica = Client::connect(replica_port).await;
@@ -1440,7 +1439,7 @@ async fn a_replica_takes_a_new_repl_timeout_while_it_waits() {
         replica.call(&["CONFIG", "SET", "repl-timeout", "1"]).await,
         ok()
     );
-    let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (retried, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica gives up after the new timeout")
         .unwrap();
@@ -1455,7 +1454,7 @@ async fn a_replica_takes_a_new_repl_timeout_while_it_waits() {
 async fn a_replica_waiting_for_its_snapshot_hears_newlines() {
     let hold = Arc::new(Mutex::new(()));
     let encoding_held = hold.lock().unwrap();
-    let leader_port = common::start_server_with_encoding_held(Arc::clone(&hold));
+    let leader_port = start_server_with_encoding_held(Arc::clone(&hold));
     let mut replica = fake_replica(leader_port).await;
     replica.read_until(b"\r\n").await;
     // The snapshot cannot be encoded yet, so the first byte to come is a
@@ -1479,7 +1478,7 @@ async fn a_replica_waiting_for_its_snapshot_hears_newlines() {
 #[tokio::test]
 async fn a_replica_skips_a_command_that_fails() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut stream = Vec::new();
     for command in [
         &["INCR", "n"][..],
@@ -1505,11 +1504,11 @@ async fn a_replica_skips_a_command_that_fails() {
 /// resync.
 #[tokio::test]
 async fn a_replica_resyncs_after_its_link_breaks() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let cut = Arc::new(Notify::new());
     let gate = Arc::new(Semaphore::new(1));
     let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
-    let replica_port = common::start_server(Some(proxy_port));
+    let replica_port = start_server(Some(proxy_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
@@ -1546,7 +1545,7 @@ const BEYOND_BACKLOG: usize = 256 * 1024;
 /// once it acknowledges the continued stream. `INFO` reports the backlog.
 #[tokio::test]
 async fn a_replica_continues_from_the_leaders_backlog() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(info_field(&mut leader, "repl_backlog_active").await, "0");
     assert_eq!(
@@ -1572,7 +1571,7 @@ async fn a_replica_continues_from_the_leaders_backlog() {
     let cut = Arc::new(Notify::new());
     let gate = Arc::new(Semaphore::new(1));
     let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
-    let mut replica = Client::connect(common::start_server(Some(proxy_port))).await;
+    let mut replica = Client::connect(start_server(Some(proxy_port))).await;
     wait_for_link_status(&mut replica, "master_link_status:up").await;
     // Begun at the offset of the first replica's snapshot, under the ID
     // the leader had.
@@ -1624,12 +1623,12 @@ async fn a_replica_continues_from_the_leaders_backlog() {
 /// snapshot, and goes on with the stream after it.
 #[tokio::test]
 async fn a_replica_beyond_the_leaders_backlog_resyncs_in_full() {
-    let leader_port = common::start_server_with_backlog(BACKLOG_MIN);
+    let leader_port = start_server_with_backlog(BACKLOG_MIN);
     let cut = Arc::new(Notify::new());
     // The first connection goes through; the reconnect waits for a permit.
     let gate = Arc::new(Semaphore::new(1));
     let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
-    let mut replica = Client::connect(common::start_server(Some(proxy_port))).await;
+    let mut replica = Client::connect(start_server(Some(proxy_port))).await;
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
@@ -1662,7 +1661,7 @@ async fn wait_for_replicas(leader: &mut Client, count: usize) {
         if info_field(leader, "connected_slaves").await == count.to_string() {
             return;
         }
-        sleep(POLL_INTERVAL).await;
+        time::sleep(POLL_INTERVAL).await;
     }
     panic!("the leader never had {count} replicas");
 }
@@ -1675,7 +1674,7 @@ async fn wait_for_replicas(leader: &mut Client, count: usize) {
 #[allow(clippy::await_holding_lock)]
 async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     let hold = Arc::new(Mutex::new(()));
-    let leader_port = common::start_server_with_hub(None, {
+    let leader_port = start_server_with_hub(None, {
         let hold = Arc::clone(&hold);
         move || {
             let hub = ReplicationHub::default().with_encoding_held(hold);
@@ -1688,12 +1687,12 @@ async fn a_reconnecting_replica_joins_a_snapshot_being_encoded() {
     // The first connection goes through; the reconnect waits for a permit.
     let gate = Arc::new(Semaphore::new(1));
     let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
-    let mut first = Client::connect(common::start_server(Some(proxy_port))).await;
+    let mut first = Client::connect(start_server(Some(proxy_port))).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(wait_for_key(&mut first, "before").await, bulk("1"));
 
     let encoding_held = hold.lock().unwrap();
-    let mut second = Client::connect(common::start_server(Some(leader_port))).await;
+    let mut second = Client::connect(start_server(Some(leader_port))).await;
     wait_for_replicas(&mut leader, 2).await;
     cut.notify_waiters();
     wait_for_link_status(&mut first, "master_link_status:down").await;
@@ -1729,7 +1728,7 @@ async fn wait_for_info(server: &mut Client, field: &str, value: &str) {
         if info_field(server, field).await == value {
             return;
         }
-        sleep(POLL_INTERVAL).await;
+        time::sleep(POLL_INTERVAL).await;
     }
     let last = info_field(server, field).await;
     panic!("{field} never became {value}, it is {last}");
@@ -1740,13 +1739,13 @@ async fn wait_for_info(server: &mut Client, field: &str, value: &str) {
 /// the ID and offset of the stream it has applied.
 #[tokio::test]
 async fn a_replica_passes_its_leaders_stream_to_its_replicas() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
-    let replica_port = common::start_server(Some(leader_port));
+    let replica_port = start_server(Some(leader_port));
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
-    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut sub = Client::connect(start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut sub, "before").await, bulk("1"));
 
     assert_eq!(leader.call(&["SET", "after", "2"]).await, ok());
@@ -1791,8 +1790,8 @@ async fn a_replica_passes_its_leaders_stream_to_its_replicas() {
 /// backlog, without a new snapshot, and gets the writes made meanwhile.
 #[tokio::test]
 async fn a_replicas_replica_continues_from_its_backlog() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let cut = Arc::new(Notify::new());
     // The first connection goes through; the reconnect waits for a permit.
     let gate = Arc::new(Semaphore::new(1));
@@ -1800,7 +1799,7 @@ async fn a_replicas_replica_continues_from_its_backlog() {
     let mut replica = Client::connect(replica_port).await;
     // Linked first, so the one permitted connection is not refused.
     wait_for_link_status(&mut replica, "master_link_status:up").await;
-    let mut sub = Client::connect(common::start_server(Some(proxy_port))).await;
+    let mut sub = Client::connect(start_server(Some(proxy_port))).await;
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(wait_for_key(&mut sub, "before").await, bulk("1"));
@@ -1835,13 +1834,13 @@ async fn a_replicas_replica_continues_from_its_backlog() {
 /// so they resync with it too and do not keep a dataset it replaced.
 #[tokio::test]
 async fn a_replicas_full_resync_makes_its_replicas_resync() {
-    let leader_port = common::start_server_with_backlog(BACKLOG_MIN);
+    let leader_port = start_server_with_backlog(BACKLOG_MIN);
     let cut = Arc::new(Notify::new());
     // The first connection goes through; the reconnect waits for a permit.
     let gate = Arc::new(Semaphore::new(1));
     let proxy_port = proxy(leader_port, Arc::clone(&cut), Arc::clone(&gate)).await;
-    let replica_port = common::start_server(Some(proxy_port));
-    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let replica_port = start_server(Some(proxy_port));
+    let mut sub = Client::connect(start_server(Some(replica_port))).await;
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
@@ -1885,17 +1884,17 @@ async fn a_replicas_full_resync_makes_its_replicas_resync() {
 #[tokio::test]
 async fn a_replicas_replicas_learn_a_new_replication_id() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut replica = Client::connect(replica_port).await;
     let conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
-    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut sub = Client::connect(start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut sub, "foo").await, bulk("bar"));
     assert_eq!(info_field(&mut sub, "master_replid").await, "0123");
     let offset = info_field(&mut replica, "master_repl_offset").await;
     wait_for_info(&mut sub, "master_repl_offset", &offset).await;
 
     drop(conn);
-    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (conn, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica reconnects")
         .unwrap();
@@ -1917,7 +1916,7 @@ async fn a_replicas_replicas_learn_a_new_replication_id() {
 #[tokio::test]
 async fn a_replica_serves_psync_only_with_its_link_up() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut sub = Client::connect(replica_port).await;
     assert_eq!(
         sub.call(&["PSYNC", "?", "-1"]).await,
@@ -1940,11 +1939,11 @@ async fn a_replica_serves_psync_only_with_its_link_up() {
 #[tokio::test]
 async fn a_replicas_replica_starts_in_the_streams_database() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut stream = encode(&["SELECT", "1"]);
     stream.extend(encode(&["SET", "in1", "x"]));
     let mut conn = full_resync(&leader, &stream).await;
-    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut sub = Client::connect(start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut sub, "str").await, bulk("hello"));
 
     let mut more = encode(&["SET", "also1", "x"]);
@@ -1966,7 +1965,7 @@ const SHORT_PING_PERIOD: Duration = Duration::from_millis(100);
 
 /// Start a leader that pings its replicas every `SHORT_PING_PERIOD`.
 fn start_pinging_leader() -> u16 {
-    common::start_server_with_hub(None, || {
+    start_server_with_hub(None, || {
         ReplicationHub::default().with_ping_period(SHORT_PING_PERIOD)
     })
 }
@@ -2006,7 +2005,7 @@ async fn a_leader_pings_an_idle_replica() {
     leader.finish().await;
 
     // Redis' default, in seconds.
-    let mut other = Client::connect(common::start_server(None)).await;
+    let mut other = Client::connect(start_server(None)).await;
     assert_eq!(
         other
             .call(&["CONFIG", "GET", "repl-ping-replica-period"])
@@ -2020,14 +2019,14 @@ async fn a_leader_pings_an_idle_replica() {
 /// Redis' default, or the one the server was given.
 #[tokio::test]
 async fn config_get_reports_the_repl_timeout() {
-    let mut default = Client::connect(common::start_server(None)).await;
+    let mut default = Client::connect(start_server(None)).await;
     assert_eq!(
         default.call(&["CONFIG", "GET", "repl-timeout"]).await,
         array(vec![bulk("repl-timeout"), bulk("60")])
     );
     default.finish().await;
 
-    let port = common::start_server_with_repl_timeout(Duration::from_secs(5));
+    let port = start_server_with_repl_timeout(Duration::from_secs(5));
     let mut set = Client::connect(port).await;
     assert_eq!(
         set.call(&["CONFIG", "GET", "REPL-TIMEOUT"]).await,
@@ -2047,14 +2046,14 @@ async fn a_replica_drops_a_leader_that_goes_silent() {
     // Long enough that the checks below fit well inside it, and that the
     // pings keep the link up through a held-up test thread.
     let repl_timeout = LOADED_REPL_TIMEOUT;
-    let replica_port = common::start_replica_with_repl_timeout(leader_port, repl_timeout);
+    let replica_port = start_replica_with_repl_timeout(leader_port, repl_timeout);
     let mut replica = Client::connect(replica_port).await;
     let mut silent = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
     // The timeout runs from the last bytes received, so pings keep the
     // link up well past it.
     let mut last_sent = Instant::now();
     for _ in 0..6 {
-        sleep(repl_timeout / 4).await;
+        time::sleep(repl_timeout / 4).await;
         // Taken before the write, as the replica can read the ping, and
         // so start its timeout, before the write returns.
         last_sent = Instant::now();
@@ -2067,7 +2066,7 @@ async fn a_replica_drops_a_leader_that_goes_silent() {
         .unwrap();
     assert!(last_io < repl_timeout.as_secs(), "{last_io}");
 
-    let (retried, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (retried, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica drops the silent leader and connects again")
         .unwrap();
@@ -2093,7 +2092,7 @@ async fn a_replica_drops_a_leader_that_goes_silent() {
 async fn an_idle_link_is_kept_by_the_leaders_pings() {
     let repl_timeout = LOADED_REPL_TIMEOUT;
     let leader_port = start_pinging_leader();
-    let replica_port = common::start_replica_with_repl_timeout(leader_port, repl_timeout);
+    let replica_port = start_replica_with_repl_timeout(leader_port, repl_timeout);
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
@@ -2104,7 +2103,7 @@ async fn an_idle_link_is_kept_by_the_leaders_pings() {
     let idle = Instant::now();
     while idle.elapsed() < repl_timeout * 2 {
         assert_eq!(link_status(&mut replica).await, "master_link_status:up");
-        sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
     // Whole seconds, so after a stall the pings not yet read may leave it
     // at 1, though still within the timeout.
@@ -2129,7 +2128,7 @@ async fn a_chained_replica_relays_the_leaders_pings() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let leader_port = leader.local_addr().unwrap().port();
     // Short, so it would send pings of its own well within the test.
-    let replica_port = common::start_server_with_hub(Some(leader_port), || {
+    let replica_port = start_server_with_hub(Some(leader_port), || {
         ReplicationHub::default().with_ping_period(Duration::from_millis(50))
     });
     let mut conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
@@ -2138,7 +2137,7 @@ async fn a_chained_replica_relays_the_leaders_pings() {
 
     conn.raw_write(PING).await;
     sub.expect_raw(PING).await;
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     let more = sub.try_read();
     assert!(
         matches!(&more, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
@@ -2166,7 +2165,7 @@ async fn a_replica_drops_a_leader_that_stops_reading() {
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let leader = socket.listen(16).unwrap();
     let leader_port = leader.local_addr().unwrap().port();
-    let replica_port = common::start_replica_with_repl_timeout(leader_port, LOADED_REPL_TIMEOUT);
+    let replica_port = start_replica_with_repl_timeout(leader_port, LOADED_REPL_TIMEOUT);
     let mut conn = full_resync(&leader, &encode(&["SET", "foo", "bar"])).await;
     // Far more acknowledgements than the socket buffers hold, none read.
     let burst = encode(&["REPLCONF", "GETACK", "*"]).repeat(1_000_000);
@@ -2177,7 +2176,7 @@ async fn a_replica_drops_a_leader_that_stops_reading() {
         std::future::pending::<()>().await;
     });
 
-    let (retried, _) = timeout(Duration::from_secs(20), leader.accept())
+    let (retried, _) = time::timeout(Duration::from_secs(20), leader.accept())
         .await
         .expect("the replica drops the leader and connects again")
         .unwrap();
@@ -2198,7 +2197,7 @@ async fn a_replica_drops_a_leader_that_stops_reading() {
 #[allow(clippy::await_holding_lock)]
 async fn a_replica_keeps_its_link_while_its_aof_restarts() {
     let repl_timeout = Duration::from_secs(2);
-    let leader_port = common::start_server_with_repl_timeout(repl_timeout);
+    let leader_port = start_server_with_repl_timeout(repl_timeout);
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     assert_eq!(leader.call(&["RPUSH", "l", "a", "b"]).await, int(2));
@@ -2206,11 +2205,8 @@ async fn a_replica_keeps_its_link_while_its_aof_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
     let restart_held = hold.lock().unwrap();
-    let replica_port = common::start_replica_with_aof_restart_held(
-        leader_port,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let replica_port =
+        start_replica_with_aof_restart_held(leader_port, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(replica_port).await;
     // The snapshot is loaded, so the restart has begun, and waits.
     assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
@@ -2218,10 +2214,10 @@ async fn a_replica_keeps_its_link_while_its_aof_restarts() {
     assert_eq!(leader.call(&["DEL", "before"]).await, int(1));
     assert_eq!(leader.call(&["RPUSH", "l", "c"]).await, int(3));
     assert_eq!(wait_for_key(&mut replica, "during").await, bulk("2"));
-    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut sub = Client::connect(start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut sub, "during").await, bulk("2"));
 
-    sleep(repl_timeout * 2).await;
+    time::sleep(repl_timeout * 2).await;
     assert_eq!(leader.call(&["MULTI"]).await, ok());
     assert_eq!(leader.call(&["SET", "t1", "x"]).await, simple("QUEUED"));
     assert_eq!(leader.call(&["SET", "t2", "y"]).await, simple("QUEUED"));
@@ -2245,7 +2241,7 @@ async fn a_replica_keeps_its_link_while_its_aof_restarts() {
     // The last write was logged as it was applied, and the restart ends
     // off the command thread.
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
-    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    let mut restored = Client::connect(start_server_from_aof(dir.path().to_owned())).await;
     for server in [&mut leader, &mut restored] {
         let mut keys = server.call(&["KEYS", "*"]).await;
         if let Value::Array(keys) = &mut keys {
@@ -2278,14 +2274,14 @@ async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
     let restart_held = hold.lock().unwrap();
-    let replica_port = common::start_replica_with_aof_restart_held(
+    let replica_port = start_replica_with_aof_restart_held(
         leader.local_addr().unwrap().port(),
         dir.path().to_owned(),
         Arc::clone(&hold),
     );
     let first = encode(&["SET", "foo", "bar"]);
     // Acknowledged while the restart waits.
-    let synced = timeout(Duration::from_secs(5), full_resync(&leader, &first)).await;
+    let synced = time::timeout(Duration::from_secs(5), full_resync(&leader, &first)).await;
     drop(synced.expect("the replica syncs"));
     // The link is down, and the restart still waits.
     let mut replica = Client::connect(replica_port).await;
@@ -2296,7 +2292,7 @@ async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
     );
     drop(restart_held);
 
-    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (conn, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica reconnects")
         .unwrap();
@@ -2314,7 +2310,7 @@ async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
         info_field(&mut replica, "aof_rewrite_in_progress").await,
         "0"
     );
-    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    let mut restored = Client::connect(start_server_from_aof(dir.path().to_owned())).await;
     for server in [&mut replica, &mut restored] {
         for (key, value) in [("foo", "bar"), ("baz", "qux"), ("str", "hello")] {
             assert_eq!(server.call(&["GET", key]).await, bulk(value), "{key}");
@@ -2331,7 +2327,7 @@ async fn a_replica_continues_after_its_link_breaks_during_its_aof_restart() {
 #[tokio::test]
 async fn a_transaction_cut_short_applies_only_once_resent_whole() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut replica = Client::connect(replica_port).await;
     let first = encode(&["SET", "a", "1"]);
     let mut conn = full_resync(&leader, &first).await;
@@ -2362,7 +2358,7 @@ async fn a_transaction_cut_short_applies_only_once_resent_whole() {
         before.to_string()
     );
 
-    let (conn, _) = timeout(Duration::from_secs(5), leader.accept())
+    let (conn, _) = time::timeout(Duration::from_secs(5), leader.accept())
         .await
         .expect("the replica reconnects")
         .unwrap();
@@ -2396,12 +2392,12 @@ async fn a_transaction_cut_short_applies_only_once_resent_whole() {
 #[tokio::test]
 async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut replica = Client::connect(replica_port).await;
     let first = encode(&["SET", "foo", "bar"]);
     let mut conn = full_resync(&leader, &first).await;
     let before = 100 + first.len() + encode(&["REPLCONF", "GETACK", "*"]).len();
-    let mut sub = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut sub = Client::connect(start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut sub, "foo").await, bulk("bar"));
 
     // The `WATCH`, refused inside a block without failing it, shows on a
@@ -2417,10 +2413,10 @@ async fn a_replicas_replicas_get_a_transaction_only_once_it_ends() {
     start.extend(encode(&["WATCH", "t1"]));
     conn.raw_write(&start).await;
     monitor.read_until(b"\"WATCH\" \"t1\"").await;
-    conn.read_until(&common::ack(&open)).await;
+    conn.read_until(&ack(&open)).await;
     assert_eq!(replica.call(&["TYPE", "t1"]).await, simple("none"));
     assert_eq!(info_field(&mut replica, "master_repl_offset").await, open);
-    let mut late = Client::connect(common::start_server(Some(replica_port))).await;
+    let mut late = Client::connect(start_server(Some(replica_port))).await;
     assert_eq!(wait_for_key(&mut late, "marker").await, bulk("1"));
     assert_eq!(info_field(&mut late, "master_repl_offset").await, open);
     assert_eq!(late.call(&["TYPE", "t1"]).await, simple("none"));
@@ -2490,7 +2486,7 @@ async fn a_replica_answers_a_getack_inside_a_block_only_if_the_block_runs() {
     // Many, so the ACKs sent each second cannot make up the count.
     const GETACKS: usize = 100;
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let _replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let _replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut conn = full_resync(&leader, &[]).await;
     let getack = encode(&["REPLCONF", "GETACK", "*"]);
 
@@ -2513,10 +2509,10 @@ async fn a_replica_answers_a_getack_inside_a_block_only_if_the_block_runs() {
     let end = 100 + getack.len() + stream.len();
     stream.extend(&getack);
     conn.raw_write(&stream).await;
-    let acks = conn.read_until(&common::ack(&end.to_string())).await;
+    let acks = conn.read_until(&ack(&end.to_string())).await;
 
     let count = |offset: usize| {
-        let needle = common::ack(&offset.to_string());
+        let needle = ack(&offset.to_string());
         acks.windows(needle.len()).filter(|w| *w == needle).count()
     };
     let [exec, discard, aborted] = before_block[..] else {
@@ -2543,7 +2539,7 @@ async fn a_replica_answers_a_getack_inside_a_block_only_if_the_block_runs() {
 async fn a_getack_inside_a_block_acknowledges_the_fsync_of_the_block_after_it() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let replica_port = common::start_server_with_aof_dir(
+    let replica_port = start_server_with_aof_dir(
         Some(leader.local_addr().unwrap().port()),
         dir.path().to_owned(),
         AppendFsync::Always,
@@ -2565,7 +2561,7 @@ async fn a_getack_inside_a_block_acknowledges_the_fsync_of_the_block_after_it() 
     conn.raw_write(&stream).await;
     let fack = |offset: usize| {
         let offset = offset.to_string();
-        let mut frame = common::ack(&offset);
+        let mut frame = ack(&offset);
         frame.extend(&encode(&["FACK", &offset])[4..]);
         frame
     };
@@ -2586,7 +2582,7 @@ async fn a_replica_keeps_a_leader_that_pinged_through_a_stall() {
     // link half the time when the timeout won.
     const STALLS: usize = 3;
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server_with_config(|config| {
+    let replica_port = start_server_with_config(|config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut replica = Client::connect(replica_port).await;
@@ -2638,7 +2634,7 @@ async fn a_replica_keeps_a_leader_that_pinged_through_a_stall() {
     let (mut conn, offset) = pinger.await.unwrap();
     // Only a link still up acknowledges every ping.
     conn.raw_write(&encode(&["REPLCONF", "GETACK", "*"])).await;
-    conn.read_until(&common::ack(&offset.to_string())).await;
+    conn.read_until(&ack(&offset.to_string())).await;
 }
 
 /// A list keeps its quicklist nodes through the snapshot of a full resync,
@@ -2646,7 +2642,7 @@ async fn a_replica_keeps_a_leader_that_pinged_through_a_stall() {
 /// together still make a quicklist on the replica, as on the leader.
 #[tokio::test]
 async fn a_quicklist_reaches_a_replica_as_a_quicklist() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let (big, a, b) = ("x".repeat(9000), "a".repeat(4090), "b".repeat(4084));
     assert_eq!(leader.call(&["RPUSH", "l", &big, &a]).await, int(2));
@@ -2656,7 +2652,7 @@ async fn a_quicklist_reaches_a_replica_as_a_quicklist() {
     assert_eq!(leader.call(&["OBJECT", "ENCODING", "l"]).await, quicklist);
 
     // Started after the writes, so it gets the list in the snapshot.
-    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    let mut replica = Client::connect(start_server(Some(leader_port))).await;
     wait_for_link_status(&mut replica, "master_link_status:up").await;
     assert_eq!(
         replica.call(&["LRANGE", "l", "0", "-1"]).await,
@@ -2674,12 +2670,12 @@ async fn a_quicklist_reaches_a_replica_as_a_quicklist() {
 async fn a_replica_neither_applies_nor_logs_a_command_of_the_wrong_arity() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let replica_port = common::start_server_with_aof_dir(
+    let replica_port = start_server_with_aof_dir(
         Some(leader.local_addr().unwrap().port()),
         dir.path().to_owned(),
         AppendFsync::Always,
     );
-    let synced = timeout(Duration::from_secs(5), full_resync(&leader, &[])).await;
+    let synced = time::timeout(Duration::from_secs(5), full_resync(&leader, &[])).await;
     let mut conn = synced.expect("the replica syncs");
     let mut sub = fake_replica(replica_port).await;
 
@@ -2691,7 +2687,7 @@ async fn a_replica_neither_applies_nor_logs_a_command_of_the_wrong_arity() {
     // Past the GETACK `full_resync` sent, and up to this one. With
     // `appendfsync always`, the AOF is written before the ACK goes out.
     let offset = 100 + stream.len();
-    conn.read_until(&common::ack(&offset.to_string())).await;
+    conn.read_until(&ack(&offset.to_string())).await;
     sub.read_until(&stream).await;
 
     let mut replica = Client::connect(replica_port).await;
@@ -2726,7 +2722,7 @@ async fn replica_omem(client: &mut Client) -> usize {
 async fn a_replica_that_stops_reading_shows_its_queued_stream_in_omem() {
     const VALUE: usize = 1024 * 1024;
     const WRITES: usize = 48;
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     // Reads no more, so the stream piles up on the leader once the
     // sockets' buffers are full.
     let _replica = fake_replica(leader_port).await;
@@ -2837,10 +2833,10 @@ async fn a_leader_paused_for_writes_sends_one_getack_once_the_pause_ends() {
         if offset(&mut leader).await == before + GETACK {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     // One, not one for each.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     assert_eq!(offset(&mut leader).await, before + GETACK);
     leader.finish().await;
     replica.finish().await;
@@ -2852,7 +2848,7 @@ async fn a_leader_paused_for_writes_sends_one_getack_once_the_pause_ends() {
 #[tokio::test]
 async fn a_replicas_acks_count_as_its_master_clients_output() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut conn = Client::from(leader.accept().await.unwrap().0);
     // The handshake's replies, which the replica reads one at a time.
     conn.raw_write(b"+PONG\r\n+OK\r\n+OK\r\n").await;
@@ -2969,7 +2965,7 @@ async fn killing_the_master_client_reconnects_as_the_same_client() {
                 break line;
             }
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     };
     // Sooner than the second a failed attempt waits.
     assert!(start.elapsed() < Duration::from_millis(900));
@@ -3016,7 +3012,7 @@ async fn a_paused_replica_reports_the_offset_read_past_the_one_applied() {
     let start = Instant::now();
     while replica_offsets(&mut replica).await != (sent, sent, sent) {
         assert!(start.elapsed() < Duration::from_secs(5), "never caught up");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     let offset = sent;
     assert_eq!(
@@ -3028,7 +3024,7 @@ async fn a_paused_replica_reports_the_offset_read_past_the_one_applied() {
     let start = Instant::now();
     while replica_offsets(&mut replica).await != (sent, offset, offset) {
         assert!(start.elapsed() < Duration::from_secs(5), "never read");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     let line = master_client(&mut replica)
         .await
@@ -3041,7 +3037,7 @@ async fn a_paused_replica_reports_the_offset_read_past_the_one_applied() {
     let start = Instant::now();
     while replica_offsets(&mut replica).await != (sent, sent, sent) {
         assert!(start.elapsed() < Duration::from_secs(5), "never applied");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     leader.finish().await;
     replica.finish().await;
@@ -3055,7 +3051,7 @@ async fn a_replica_without_a_link_reports_its_cached_offsets_or_one() {
     // A leader that never answers, so the link stays in its handshake.
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let silent_port = silent.local_addr().unwrap().port();
-    let replica_port = common::start_server(Some(silent_port));
+    let replica_port = start_server(Some(silent_port));
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(replica_offsets(&mut replica).await, (1, 1, 0));
     assert_eq!(
@@ -3065,7 +3061,7 @@ async fn a_replica_without_a_link_reports_its_cached_offsets_or_one() {
     assert!(master_client(&mut replica).await.is_none());
 
     // A leader made a replica may continue its own stream.
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let offset = info_number(&mut leader, "master_repl_offset").await as u64;
     let port = silent_port.to_string();
@@ -3126,7 +3122,7 @@ async fn wait_for_link_fields(
         if done(&fields) {
             return fields;
         }
-        sleep(POLL_INTERVAL).await;
+        time::sleep(POLL_INTERVAL).await;
     }
     panic!("never reached: {:?}", link_fields(replica).await);
 }
@@ -3187,7 +3183,7 @@ async fn a_replica_reports_its_sync_attempts_and_the_snapshot_coming() {
             }
         }
     });
-    let replica_port = common::start_server(Some(port));
+    let replica_port = start_server(Some(port));
     let mut replica = Client::connect(replica_port).await;
     let mut expected = LINK_FIELDS.to_vec();
     expected.push("master_link_down_since_seconds");
@@ -3376,8 +3372,8 @@ async fn a_replica_reports_its_priority_read_only_and_announced() {
 async fn a_replica_counts_its_time_without_a_link() {
     // Long enough for the Unix time in seconds to move on by two.
     const DOWN: Duration = Duration::from_millis(2200);
-    let leader_port = common::start_server(None);
-    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    let leader_port = start_server(None);
+    let mut replica = Client::connect(start_server(Some(leader_port))).await;
     wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;
     let leader_port = leader_port.to_string();
     let seconds = |fields: &[(String, String)], name| value(fields, name).parse::<i64>().unwrap();
@@ -3387,7 +3383,7 @@ async fn a_replica_counts_its_time_without_a_link() {
     let started = Instant::now();
     assert_eq!(replica.call(&other).await, ok());
     let _conn = silent.accept().await.unwrap();
-    sleep(DOWN).await;
+    time::sleep(DOWN).await;
     let fields = link_fields(&mut replica).await;
     let down = seconds(&fields, "master_link_down_since_seconds");
     assert!(down >= 2, "{fields:?}");
@@ -3401,12 +3397,12 @@ async fn a_replica_counts_its_time_without_a_link() {
     // No more than the test has taken, whatever a loaded machine adds.
     let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap();
     assert!((down..=elapsed + 1).contains(&first), "{fields:?}");
-    sleep(DOWN).await;
+    time::sleep(DOWN).await;
     let fields = link_fields(&mut replica).await;
     assert_eq!(seconds(&fields, "total_disconnect_time_sec"), first);
 
     assert_eq!(replica.call(&["REPLICAOF", "NO", "ONE"]).await, ok());
-    sleep(DOWN).await;
+    time::sleep(DOWN).await;
     assert_eq!(replica.call(&back).await, ok());
     let fields =
         wait_for_link_fields(&mut replica, |f| value(f, "master_link_status") == "up").await;

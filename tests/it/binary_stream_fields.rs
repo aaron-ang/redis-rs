@@ -2,16 +2,14 @@
 //! through RDB files, the AOF and replication. The replies and digests are
 //! the bytes Redis 8.12 sent for the same commands.
 
-use crate::common;
-
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::Client;
 use redis_rs::{AofWriter, AppendFsync, Databases, ProtectedAction};
-use tempfile::tempdir;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// A RESP request of `parts`, which may hold bytes that are not UTF-8.
 fn request(parts: &[&[u8]]) -> Vec<u8> {
@@ -135,7 +133,7 @@ async fn check_dataset(c: &mut Client) {
 
 /// A leader that lets every client run `DEBUG`, saving RDB files in `dir`.
 fn start_debug_server(dir: PathBuf) -> u16 {
-    common::start_server_with(None, move |config| {
+    start_server_with(None, move |config| {
         config.dir = dir;
         config.enable_debug_command = ProtectedAction::Yes;
     })
@@ -152,7 +150,7 @@ async fn bulk_reply(c: &mut Client, parts: &[&[u8]]) -> Vec<u8> {
 
 #[tokio::test]
 async fn stream_commands_take_fields_and_values_of_any_bytes() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     load_small(&mut c).await;
     check(
         &mut c,
@@ -235,7 +233,7 @@ async fn stream_commands_take_fields_and_values_of_any_bytes() {
 
 #[tokio::test]
 async fn a_blocked_xread_is_served_the_bytes_added() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut blocked = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
     let id = blocked.id().await;
@@ -260,7 +258,7 @@ async fn a_blocked_xread_is_served_the_bytes_added() {
 
 #[tokio::test]
 async fn an_rdb_reload_keeps_field_and_value_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     load_dataset(&mut c).await;
     check_dataset(&mut c).await;
@@ -276,10 +274,10 @@ const REDIS_RDB: &[u8] = include_bytes!(concat!(
 
 #[tokio::test]
 async fn an_rdb_file_from_redis_keeps_field_and_value_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("dump.rdb"), REDIS_RDB).unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         config.dbs = Databases::from_path(Some(&path), Some("dump.rdb"), 16, true).unwrap();
         config.dir = path;
         config.enable_debug_command = ProtectedAction::Yes;
@@ -290,9 +288,9 @@ async fn an_rdb_file_from_redis_keeps_field_and_value_bytes() {
 
 #[tokio::test]
 async fn an_aof_replay_keeps_field_and_value_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -318,38 +316,38 @@ async fn an_aof_replay_keeps_field_and_value_bytes() {
         if c.read_until(b"\r\n").await == b"+OK\r\n" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     check_dataset(&mut c).await;
 }
 
 #[tokio::test]
 async fn a_replica_gets_field_and_value_bytes() {
-    let leader_port = common::start_server_with(None, |config| {
+    let leader_port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut leader = Client::connect(leader_port).await;
     // The small streams reach the replica in its snapshot, the large one
     // in the stream after it.
     load_small(&mut leader).await;
-    let replica_port = common::start_server_with(Some(leader_port), |config| {
+    let replica_port = start_server_with(Some(leader_port), |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut replica = Client::connect(replica_port).await;
     for attempt in 0.. {
         assert!(attempt < 250, "the replica never synced");
-        if replica.call(&["EXISTS", "trimmed"]).await == common::int(1) {
+        if replica.call(&["EXISTS", "trimmed"]).await == int(1) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     load_big(&mut leader).await;
     for attempt in 0.. {
         assert!(attempt < 250, "the writes never reached the replica");
-        if replica.call(&["XLEN", "big"]).await == common::int(300) {
+        if replica.call(&["XLEN", "big"]).await == int(300) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     check_dataset(&mut replica).await;
 }

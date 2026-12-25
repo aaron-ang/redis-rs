@@ -1,9 +1,7 @@
 //! `MEMORY`: a key's cost as Redis 8.12 counts it, and this process's
 //! memory as its allocator reports it.
 
-use crate::common;
-
-use common::{bulk, err, int, ok, Client, Value};
+use crate::common::*;
 
 // As the binary, so the allocator's statistics cover the servers here.
 #[global_allocator]
@@ -20,7 +18,7 @@ async fn usage(client: &mut Client, args: &[&str]) -> i64 {
 
 #[tokio::test]
 async fn usage_counts_a_key_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     // The figures Redis 8.12 reports for the same keys.
     for (args, bytes) in [
@@ -57,7 +55,7 @@ async fn usage_counts_a_key_as_redis_does() {
 
 #[tokio::test]
 async fn usage_checks_its_options_before_the_key() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     for (args, reply) in [
         (&["missing", "SAMPLES", "-1"][..], "ERR syntax error"),
@@ -146,7 +144,7 @@ fn field<'a>(stats: &'a [(String, Value)], name: &str) -> &'a Value {
 
 #[tokio::test]
 async fn stats_lists_redis_fields_in_redis_order() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     client.call(&["FLUSHALL"]).await;
     let empty = stats(&mut client).await;
@@ -183,7 +181,7 @@ async fn stats_lists_redis_fields_in_redis_order() {
 
 #[tokio::test]
 async fn the_other_subcommands_reply_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let Value::Bulk(report) = client.call(&["MEMORY", "DOCTOR"]).await else {
         panic!("MEMORY DOCTOR is not a bulk string");

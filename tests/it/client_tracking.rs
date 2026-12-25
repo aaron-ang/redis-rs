@@ -3,13 +3,11 @@
 //! subscriber it redirects to. Messages are checked byte for byte, as
 //! Redis 8.12 sends them.
 
-use crate::common;
-
 use std::{fmt::Write, rc::Rc, time::Duration};
 
-use common::Client;
 use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
-use tempfile::tempdir;
+
+use crate::common::*;
 
 /// A client that has switched to RESP3.
 async fn resp3(port: u16) -> Client {
@@ -63,7 +61,7 @@ const FLUSHED: &str = ">2\r\n$10\r\ninvalidate\r\n_\r\n";
 
 #[tokio::test]
 async fn a_read_key_is_invalidated_once_when_another_client_writes_it() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     let mut w = Client::connect(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on"], "+OK\r\n").await;
@@ -86,7 +84,7 @@ async fn a_read_key_is_invalidated_once_when_another_client_writes_it() {
 
 #[tokio::test]
 async fn reads_of_any_kind_track_their_keys() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     let mut w = Client::connect(port).await;
     check(&mut w, &["LPUSH", "l", "x"], ":1\r\n").await;
@@ -123,7 +121,7 @@ async fn reads_of_any_kind_track_their_keys() {
 
 #[tokio::test]
 async fn its_own_write_is_invalidated_after_the_reply() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on"], "+OK\r\n").await;
     check(&mut c, &["GET", "k"], "_\r\n").await;
@@ -144,7 +142,7 @@ async fn its_own_write_is_invalidated_after_the_reply() {
 
 #[tokio::test]
 async fn noloop_skips_its_own_writes() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     let mut w = Client::connect(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on", "NOLOOP"], "+OK\r\n").await;
@@ -159,7 +157,7 @@ async fn noloop_skips_its_own_writes() {
 
 #[tokio::test]
 async fn a_flush_invalidates_everything_before_its_own_reply() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     let mut other = resp3(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on"], "+OK\r\n").await;
@@ -181,9 +179,9 @@ async fn a_flush_invalidates_everything_before_its_own_reply() {
 
 #[tokio::test]
 async fn debug_loadaof_invalidates_everything_once() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -217,7 +215,7 @@ async fn debug_loadaof_invalidates_everything_once() {
 
 #[tokio::test]
 async fn a_key_that_expires_is_invalidated() {
-    let port = common::start_server_without_active_expiry(None);
+    let port = start_server_without_active_expiry(None);
     let mut c = resp3(port).await;
     let mut n = resp3(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on"], "+OK\r\n").await;
@@ -237,7 +235,7 @@ async fn a_key_that_expires_is_invalidated() {
 
 #[tokio::test]
 async fn optin_tracks_only_after_caching_yes_and_optout_skips_after_caching_no() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     let mut w = Client::connect(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on", "OPTIN"], "+OK\r\n").await;
@@ -260,7 +258,7 @@ async fn optin_tracks_only_after_caching_yes_and_optout_skips_after_caching_no()
 
 #[tokio::test]
 async fn bcast_sends_a_batch_of_keys_for_each_prefix() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     let mut w = Client::connect(port).await;
     check(
@@ -300,7 +298,7 @@ async fn bcast_sends_a_batch_of_keys_for_each_prefix() {
 
 #[tokio::test]
 async fn redirect_sends_to_another_client() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut t = Client::connect(port).await;
     let mut sub = Client::connect(port).await;
     let mut r3 = resp3(port).await;
@@ -342,7 +340,7 @@ async fn redirect_sends_to_another_client() {
 
 #[tokio::test]
 async fn a_redirect_to_a_client_gone_is_reported_broken() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut t = resp3(port).await;
     let mut gone = Client::connect(port).await;
     let mut w = Client::connect(port).await;
@@ -359,7 +357,7 @@ async fn a_redirect_to_a_client_gone_is_reported_broken() {
     // Until the server has seen it close.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let common::Value::Bulk(list) = w.call(&["CLIENT", "LIST", "ID", &redirect]).await else {
+        let Value::Bulk(list) = w.call(&["CLIENT", "LIST", "ID", &redirect]).await else {
             panic!("CLIENT LIST did not reply with a bulk string");
         };
         if list.is_empty() {
@@ -390,7 +388,7 @@ async fn a_redirect_to_a_client_gone_is_reported_broken() {
 
 #[tokio::test]
 async fn a_resp2_client_without_redirect_is_sent_nothing_until_resp3() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut w = Client::connect(port).await;
     check(&mut c, &["CLIENT", "TRACKING", "on"], "+OK\r\n").await;
@@ -407,7 +405,7 @@ async fn a_resp2_client_without_redirect_is_sent_nothing_until_resp3() {
 
 #[tokio::test]
 async fn the_table_is_held_to_tracking_table_max_keys() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(
         &mut c,
@@ -448,7 +446,7 @@ async fn the_table_is_held_to_tracking_table_max_keys() {
 
 #[tokio::test]
 async fn info_counts_tracking_clients_keys_and_prefixes() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut a = Client::connect(port).await;
     let mut b = Client::connect(port).await;
     let mut w = Client::connect(port).await;
@@ -503,8 +501,8 @@ async fn wait_for_info(c: &mut Client, section: &str, line: &str) {
 /// `BLPOP` finds the key no longer tracked.
 #[tokio::test]
 async fn a_replicas_pop_for_its_leaders_push_invalidates_once() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut blocked = Client::connect(replica_port).await;
     let mut c = resp3(replica_port).await;

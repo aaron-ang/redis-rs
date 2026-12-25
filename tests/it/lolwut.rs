@@ -1,12 +1,10 @@
 //! `LOLWUT`, which replies Redis' computer art as one bulk string.
 
-use crate::common;
-
-use common::{bulk, err, Client, Value};
+use crate::common::*;
 
 #[tokio::test]
 async fn lolwut_replies_the_art_of_the_version_asked_for() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     client.send(&["LOLWUT", "VERSION", "7"]).await;
     client.expect_raw("$18\r\nRedis ver. 8.12.0\n\r\n").await;

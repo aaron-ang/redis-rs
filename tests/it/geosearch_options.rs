@@ -3,13 +3,12 @@
 //! fused multiply-adds as on x86-64, where the last digits of a coordinate
 //! or a stored distance can otherwise differ.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{Client, Value};
 use redis_rs::AppendFsync;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// Send `command`, split on spaces, and expect `reply`'s bytes.
 async fn expect(client: &mut Client, command: &str, reply: &str) {
@@ -29,7 +28,7 @@ async fn expect_all(client: &mut Client, cases: &[(&str, &str)]) {
 /// then `ne`, `se`, `nw` and `sw` at the same distance, and `far` out of
 /// reach), and `Sicily`.
 async fn client() -> Client {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     expect_all(
         &mut client,
         &[
@@ -442,7 +441,7 @@ async fn geosearchstore_replaces_the_destination() {
 /// A store of more members than a listpack holds is a tree, as in Redis.
 #[tokio::test]
 async fn geosearchstore_encodes_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     let mut geoadd = vec!["GEOADD".to_owned(), "big".to_owned()];
     for i in 0..200 {
         geoadd.push(format!("{}", 10.0 + f64::from(i) * 0.01));
@@ -513,8 +512,8 @@ const STORED: &[(&str, &str)] = &[
 
 #[tokio::test]
 async fn geosearchstore_reaches_the_replica_only_when_it_writes() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     wait_for(&mut leader, &mut replica, "warmup").await;
@@ -543,12 +542,12 @@ async fn geosearchstore_reaches_the_replica_only_when_it_writes() {
 #[tokio::test]
 async fn geosearchstore_replays_from_the_aof() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
     let mut client = Client::connect(port).await;
     expect_all(&mut client, STORES).await;
     client.finish().await;
 
-    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    let mut restored = Client::connect(start_server_from_aof(dir.path().to_owned())).await;
     expect_all(&mut restored, STORED).await;
 }
 
@@ -556,7 +555,7 @@ async fn geosearchstore_replays_from_the_aof() {
 async fn wait_for(leader: &mut Client, replica: &mut Client, key: &str) {
     for _ in 0..500 {
         expect(leader, &format!("SET {key} 1"), "+OK\r\n").await;
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         if replica.call(&["GET", key]).await != Value::Null {
             return;
         }

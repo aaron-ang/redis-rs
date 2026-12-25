@@ -3,9 +3,7 @@
 //! numbers, and pushes for pub/sub. Replies are checked byte for byte, as
 //! Redis 8.12 sends them.
 
-use crate::common;
-
-use common::Client;
+use crate::common::*;
 
 /// A client that has switched to RESP3.
 async fn resp3(port: u16) -> Client {
@@ -36,7 +34,7 @@ fn hello_map(proto: i64, id: i64) -> String {
 
 #[tokio::test]
 async fn hello_switches_the_protocol_both_ways() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let id = c.id().await;
     check(&mut c, &["HELLO", "3"], &hello_map(3, id)).await;
@@ -63,7 +61,7 @@ async fn hello_switches_the_protocol_both_ways() {
 
 #[tokio::test]
 async fn reset_returns_to_resp2() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(&mut c, &["RESET"], "+RESET\r\n").await;
     check(&mut c, &["GET", "missing"], "$-1\r\n").await;
@@ -73,7 +71,7 @@ async fn reset_returns_to_resp2() {
 /// after it in the same batch, or in the same `EXEC`.
 #[tokio::test]
 async fn a_hello_changes_only_the_replies_after_it() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let id = c.id().await;
     c.send_many(&[&["GET", "k"], &["HELLO", "3"], &["GET", "k"]])
@@ -97,7 +95,7 @@ async fn a_hello_changes_only_the_replies_after_it() {
 
 #[tokio::test]
 async fn nulls_are_one_type() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(&mut c, &["GET", "missing"], "_\r\n").await;
     check(&mut c, &["LPOP", "missing", "2"], "_\r\n").await;
@@ -108,7 +106,7 @@ async fn nulls_are_one_type() {
 
 #[tokio::test]
 async fn scores_and_coordinates_are_doubles() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(
         &mut c,
@@ -168,7 +166,7 @@ async fn zrank_withscore_adds_the_score() {
     const SYNTAX: &str = "-ERR syntax error\r\n";
     const WRONG_TYPE: &str =
         "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
-    let port = common::start_server(None);
+    let port = start_server(None);
     for resp3 in [false, true] {
         let mut c = if resp3 {
             self::resp3(port).await
@@ -240,7 +238,7 @@ async fn zrank_withscore_adds_the_score() {
 
 #[tokio::test]
 async fn maps_and_sets() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(
         &mut c,
@@ -305,7 +303,7 @@ async fn maps_and_sets() {
 /// `COMMAND` and `ACL` describe commands and users in maps and sets.
 #[tokio::test]
 async fn commands_and_users_are_maps_and_sets() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     check(
         &mut c,
@@ -358,7 +356,7 @@ async fn commands_and_users_are_maps_and_sets() {
 
 #[tokio::test]
 async fn text_for_people_is_verbatim() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = resp3(port).await;
     for command in [
         &["INFO", "server"][..],
@@ -388,7 +386,7 @@ async fn text_for_people_is_verbatim() {
 
 #[tokio::test]
 async fn debug_protocol_replies_each_type() {
-    let port = common::start_server_with_config(|config| {
+    let port = start_server_with_config(|config| {
         config.enable_debug_command = redis_rs::ProtectedAction::Yes;
     });
     let mut c = resp3(port).await;
@@ -437,7 +435,7 @@ async fn debug_protocol_replies_each_type() {
 
 #[tokio::test]
 async fn pubsub_messages_are_pushes() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut sub = resp3(port).await;
     let mut old = Client::connect(port).await;
     let mut publisher = Client::connect(port).await;
@@ -492,7 +490,7 @@ async fn pubsub_messages_are_pushes() {
 /// and gets the messages its commands publish after the `EXEC` reply.
 #[tokio::test]
 async fn a_subscriber_stays_subscribed_through_a_transaction() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut sub = resp3(port).await;
     let mut publisher = Client::connect(port).await;
     check(
@@ -524,7 +522,7 @@ async fn a_subscriber_stays_subscribed_through_a_transaction() {
 /// reply of the `PUBLISH`, before the replies of later commands.
 #[tokio::test]
 async fn a_message_to_oneself_follows_the_publish_reply() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut sub = resp3(port).await;
     check(
         &mut sub,
@@ -541,7 +539,7 @@ async fn a_message_to_oneself_follows_the_publish_reply() {
 /// As Redis, a RESP3 subscriber that blocks still gets its messages.
 #[tokio::test]
 async fn a_blocked_subscriber_gets_its_messages() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut sub = resp3(port).await;
     let mut publisher = Client::connect(port).await;
     check(
@@ -574,7 +572,7 @@ async fn a_blocked_subscriber_gets_its_messages() {
 /// protocol.
 #[tokio::test]
 async fn monitor_lines_stay_status_replies() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = resp3(port).await;
     check(&mut monitor, &["MONITOR"], "+OK\r\n").await;
     let mut other = Client::connect(port).await;

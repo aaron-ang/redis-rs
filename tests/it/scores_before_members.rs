@@ -2,9 +2,7 @@
 //! Redis does, so a bad score in a later pair is reported, and nothing
 //! changes. The replies are the bytes Redis 8.12 sent.
 
-use crate::common;
-
-use common::Client;
+use crate::common::*;
 
 /// A RESP request of `parts`, which may hold bytes that are not UTF-8.
 fn request(parts: &[&[u8]]) -> Vec<u8> {
@@ -19,7 +17,7 @@ fn request(parts: &[&[u8]]) -> Vec<u8> {
 
 #[tokio::test]
 async fn zadd_reads_every_score_before_any_member() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .raw_write(&request(&[b"ZADD", b"z", b"1", b"\xff", b"abc", b"m"]))
         .await;
@@ -33,7 +31,7 @@ async fn zadd_reads_every_score_before_any_member() {
 
 #[tokio::test]
 async fn geoadd_reads_every_coordinate_before_any_member() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .raw_write(&request(&[
             b"GEOADD", b"g", b"1", b"1", b"\xff", b"x", b"1", b"m",

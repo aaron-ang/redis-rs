@@ -2,10 +2,9 @@
 //! process-wide, as in Redis, so it would change other tests' lists. The
 //! expected nodes are what Redis 8.12 reported for the same commands.
 
-use crate::common;
-
-use common::{ok, Client, Value};
 use redis_rs::ProtectedAction;
+
+use crate::common::*;
 
 /// The quicklist fields of `DEBUG OBJECT key`.
 async fn quicklist(c: &mut Client, key: &str) -> String {
@@ -17,7 +16,7 @@ async fn quicklist(c: &mut Client, key: &str) -> String {
 
 #[tokio::test]
 async fn elements_from_the_threshold_get_plain_nodes() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut c = Client::connect(port).await;
