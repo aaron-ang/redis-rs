@@ -12,6 +12,7 @@ use std::{
 };
 
 use super::aof::Replayed;
+use super::by_name::ByName;
 use super::info::{self, Info};
 
 /// The most error codes counted, as Redis' `ERROR_STATS_NUMBER`. One more
@@ -53,7 +54,7 @@ fn millis(usec: u64) -> String {
 /// The counts of each command, by its full name, such as `config|get`.
 #[derive(Default)]
 pub struct CommandStats {
-    stats: RefCell<BTreeMap<&'static str, Stat>>,
+    stats: RefCell<ByName<Stat>>,
     /// Errors replied to the leader's link, or to commands loaded from
     /// the AOF, as Redis' `stat_unexpected_error_replies`.
     unexpected_errors: Cell<u64>,
@@ -91,7 +92,7 @@ impl CommandStats {
     /// replied with an error, as Redis' `call()` counts it.
     pub fn called(&self, name: &'static str, duration: Duration, failed: bool) {
         let mut stats = self.stats.borrow_mut();
-        let stat = stats.entry(name).or_default();
+        let stat = stats.entry(name);
         stat.calls += 1;
         stat.usec += micros(duration);
         if failed {
@@ -102,7 +103,7 @@ impl CommandStats {
     /// The command named `name` was refused before it ran, as Redis'
     /// `rejectCommand` counts it.
     pub fn rejected(&self, name: &'static str) {
-        self.stats.borrow_mut().entry(name).or_default().rejected += 1;
+        self.stats.borrow_mut().entry(name).rejected += 1;
     }
 
     /// The command named `name` was put in the slow log, taking
@@ -111,7 +112,7 @@ impl CommandStats {
     pub fn slowlogged(&self, name: &'static str, duration: Duration) {
         let usec = micros(duration);
         let mut stats = self.stats.borrow_mut();
-        stats.entry(name).or_default().slowlog.add(usec);
+        stats.entry(name).slowlog.add(usec);
         let mut all = self.slowlogged.get();
         all.add(usec);
         self.slowlogged.set(all);
@@ -122,7 +123,7 @@ impl CommandStats {
     /// never is (a command of a block in the AOF, as Redis' `call()`
     /// counts it).
     pub fn failed_uncalled(&self, name: &'static str) {
-        self.stats.borrow_mut().entry(name).or_default().failed += 1;
+        self.stats.borrow_mut().entry(name).failed += 1;
     }
 
     /// The error `message` was replied, as Redis' `afterErrorReply` counts
@@ -187,7 +188,7 @@ impl CommandStats {
 
     /// Forget every count, as `CONFIG RESETSTAT` does.
     pub fn reset(&self) {
-        self.stats.borrow_mut().clear();
+        self.stats.take();
         self.unexpected_errors.set(0);
         self.total_errors.set(0);
         self.errors.borrow_mut().clear();

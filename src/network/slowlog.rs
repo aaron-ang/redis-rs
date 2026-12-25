@@ -3,11 +3,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
+use crate::clock::Ticks;
 use crate::data;
 use crate::network::resp::Value;
 
@@ -17,6 +18,11 @@ use super::settings;
 /// Commands shorter than this are not measured for CPU time, as in Redis,
 /// whose estimate could not tell their time off the CPU from none.
 const CPU_MIN_MEASURED: Duration = Duration::from_millis(10);
+
+/// How old a checkpoint may be for a batch to share it. Reading the CPU time
+/// is a system call, slower than a short batch. A measured time is too high
+/// by at most this, a tenth of the shortest command measured.
+const CHECKPOINT_MAX_AGE: Duration = Duration::from_millis(1);
 
 /// A logged command.
 struct Entry {
@@ -40,8 +46,17 @@ struct Entry {
 /// command's CPU time is estimated, as Redis' `server.cpu_checkpoint`.
 #[derive(Clone, Copy)]
 struct CpuSample {
-    wall: Instant,
+    wall: Ticks,
     cpu: Duration,
+}
+
+impl CpuSample {
+    fn now() -> Option<Self> {
+        thread_cpu_time().map(|cpu| Self {
+            wall: Ticks::now(),
+            cpu,
+        })
+    }
 }
 
 /// A command about to be logged, if it was slow enough.
@@ -143,19 +158,22 @@ impl SlowLog {
         threshold >= 0 && self.max_len.get() > 0 && micros(duration) >= threshold
     }
 
-    /// Note the command thread's CPU time as it starts on a batch of
-    /// commands, as Redis does once per event loop cycle, so a slow command
-    /// in it can be measured without a system call for every command.
-    pub fn checkpoint(&self) {
-        let sample = (self.off_cpu_tracking.get() && self.log_slower_than.get() >= 0)
-            .then(|| {
-                thread_cpu_time().map(|cpu| CpuSample {
-                    wall: Instant::now(),
-                    cpu,
-                })
-            })
-            .flatten();
-        self.checkpoint.set(sample);
+    /// Checkpoint at most once per [`CHECKPOINT_MAX_AGE`]. Redis does so once
+    /// per event loop cycle, which may run many clients' batches.
+    pub fn start_batch(&self) {
+        let recent = self
+            .checkpoint
+            .get()
+            .is_some_and(|sample| sample.wall.elapsed() < CHECKPOINT_MAX_AGE);
+        if !recent {
+            self.checkpoint();
+        }
+    }
+
+    /// Lets a slow command be measured without a system call for every command.
+    fn checkpoint(&self) {
+        let tracks = self.off_cpu_tracking.get() && self.log_slower_than.get() >= 0;
+        self.checkpoint.set(tracks.then(CpuSample::now).flatten());
     }
 
     /// Log `command` if it was slow enough, as Redis'
@@ -196,16 +214,12 @@ impl SlowLog {
         let Some(start) = self.checkpoint.get() else {
             return 0;
         };
-        let Some(cpu) = thread_cpu_time() else {
+        let Some(now) = CpuSample::now() else {
             return 0;
-        };
-        let now = CpuSample {
-            wall: Instant::now(),
-            cpu,
         };
         self.checkpoint.set(Some(now));
         let measured = micros(duration);
-        let window = micros(now.wall - start.wall);
+        let window = micros(now.wall.since(start.wall));
         let window_cpu = micros(now.cpu.saturating_sub(start.cpu));
         let gap = (window - window_cpu).max(0);
         let cpu = window_cpu.min(measured);
@@ -452,5 +466,25 @@ mod tests {
         command.measurable = false;
         log.push(&command);
         assert_eq!(log.entries.borrow()[0].cpu, 0);
+    }
+
+    #[test]
+    fn batches_share_a_recent_checkpoint() {
+        let log = SlowLog::default();
+        let taken = |log: &SlowLog| log.checkpoint.get().expect("a checkpoint").wall;
+        log.start_batch();
+        let first = taken(&log);
+        std::thread::sleep(2 * CHECKPOINT_MAX_AGE);
+        log.start_batch();
+        let second = taken(&log);
+        assert!(second.since(first) >= CHECKPOINT_MAX_AGE);
+        // Retried, as this thread may be held up between the two.
+        let shared = (0..100).any(|_| {
+            log.checkpoint();
+            let first = taken(&log);
+            log.start_batch();
+            taken(&log) == first
+        });
+        assert!(shared);
     }
 }

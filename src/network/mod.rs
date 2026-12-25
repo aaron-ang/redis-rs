@@ -4,6 +4,7 @@ mod appendonly;
 pub(crate) mod args;
 mod backup;
 mod block;
+mod by_name;
 mod clients;
 mod command;
 mod commandstats;
