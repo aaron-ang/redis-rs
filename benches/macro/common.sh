@@ -4,6 +4,10 @@
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 KEY_MAX="${KEY_MAX:-1699396}"
+CLIENTS="${CLIENTS:-50}"
+THREADS="${THREADS:-6}"
+# With PIPELINE=1, system calls hide the servers' own work in a flamegraph.
+PIPELINE="${PIPELINE:-10}"
 # Dedicated port so a system Redis on 6379 (e.g. the apt/systemd service) is never benchmarked by mistake.
 PORT="${PORT:-6380}"
 # Optional CPU pinning (Linux only, via taskset), e.g. SERVER_CPUS=5-9 CLIENT_CPUS=15-19.

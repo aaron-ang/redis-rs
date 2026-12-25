@@ -2,9 +2,6 @@
 set -euo pipefail
 
 TEST_TIME="${TEST_TIME:-60}"
-CLIENTS="${CLIENTS:-50}"
-THREADS="${THREADS:-6}"
-PIPELINE="${PIPELINE:-10}"
 LATENCY_CLIENTS="${LATENCY_CLIENTS:-50}"
 LATENCY_THREADS="${LATENCY_THREADS:-4}"
 # Which servers to benchmark: any of "rs", "redis".
