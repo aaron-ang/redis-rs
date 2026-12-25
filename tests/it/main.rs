@@ -12,6 +12,7 @@ mod aof_errors;
 mod appendonly;
 mod arity;
 mod backup;
+mod batch;
 mod bgrewriteaof;
 mod binary_channels;
 mod binary_elements;

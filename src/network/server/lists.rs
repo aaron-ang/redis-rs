@@ -17,34 +17,20 @@ use crate::network::resp::Value;
 use crate::network::server;
 use crate::types::RedisError;
 
-use super::{Call, Response, Server, StoreCommands, Waiter};
+use super::waiting::{self, Waiter};
+use super::{Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `list` group.
-    pub(super) async fn list_command(
+    pub(super) fn list_command(
         &mut self,
         command: ListCommand,
         call: &mut Call<'_>,
     ) -> Result<Response> {
         let args = call.args;
         Ok(match command {
-            ListCommand::BLPop => {
-                let (popped, served) = self.handle_blpop(args).await?;
-                // As in Redis, replicas see the pop that happened, or
-                // nothing. A pop served while blocked was sent already.
-                call.propagate = popped
-                    .as_ref()
-                    .filter(|_| !served)
-                    .map(|(key, _)| Cow::Owned(server::lpop_frame(key)));
-                match popped {
-                    Some((key, value)) => Value::Array(vec![
-                        Value::BufBulk(key.into()),
-                        Value::BufBulk(value.to_vec()),
-                    ])
-                    .into(),
-                    None => Value::NullArray.into(),
-                }
-            }
+            // Reached only inside `EXEC`: elsewhere it goes to `dispatch_waiting`.
+            ListCommand::BLPop => waiting::without_waiting(self.blpop(call))?,
             ListCommand::LLen => self.handle_llen(args)?.into(),
             ListCommand::LPop => {
                 // Checked only here: replaying an older AOF or leader
@@ -65,6 +51,24 @@ impl Server {
             ListCommand::LPush => self.handle_lpush(args)?.into(),
             ListCommand::LRange => self.handle_lrange(args)?.into(),
             ListCommand::RPush => self.handle_rpush(args)?.into(),
+        })
+    }
+
+    pub(super) async fn blpop(&mut self, call: &mut Call<'_>) -> Result<Response> {
+        let (popped, served) = self.handle_blpop(call.args).await?;
+        // As in Redis, replicas see the pop that happened, or
+        // nothing. A pop served while blocked was sent already.
+        call.propagate = popped
+            .as_ref()
+            .filter(|_| !served)
+            .map(|(key, _)| Cow::Owned(server::lpop_frame(key)));
+        Ok(match popped {
+            Some((key, value)) => Value::Array(vec![
+                Value::BufBulk(key.into()),
+                Value::BufBulk(value.to_vec()),
+            ])
+            .into(),
+            None => Value::NullArray.into(),
         })
     }
 
@@ -112,7 +116,7 @@ impl Server {
         // back for other clients. A RESP3 subscriber gets its messages
         // while it waits, as Redis sends them.
         let output = self.output.as_ref();
-        let popped = server::unless_closed(
+        let popped = waiting::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),

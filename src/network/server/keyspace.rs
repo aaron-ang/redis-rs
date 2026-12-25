@@ -17,13 +17,13 @@ use crate::network::server;
 use crate::network::sort;
 use crate::types::{self, Command, RedisError};
 
-use super::{Call, Response, Server, StoreCommands};
+use super::{waiting, Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `generic` group.
     // One arm per command: it grows with each command, not in complexity.
     #[allow(clippy::too_many_lines)]
-    pub(super) async fn keyspace_command(
+    pub(super) fn keyspace_command(
         &mut self,
         command: KeyspaceCommand,
         call: &mut Call<'_>,
@@ -156,8 +156,8 @@ impl Server {
                 Value::Integer(expire::ttl(self.store(), args.key(0)?, false, false)).into()
             }
             KeyspaceCommand::Type => self.handle_type(args)?.into(),
-            KeyspaceCommand::Wait => self.handle_wait(args).await?.into(),
-            KeyspaceCommand::WaitAof => self.handle_waitaof(args).await?.into(),
+            KeyspaceCommand::Wait => waiting::without_waiting(self.handle_wait(args))?.into(),
+            KeyspaceCommand::WaitAof => waiting::without_waiting(self.handle_waitaof(args))?.into(),
         })
     }
 

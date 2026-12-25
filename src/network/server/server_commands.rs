@@ -24,7 +24,7 @@ use crate::network::server;
 use crate::network::{memory, rewrite, settings};
 use crate::types::RedisError;
 
-use super::{Call, Response, Server, StoreCommands};
+use super::{waiting, Call, Response, Server, StoreCommands};
 
 const OK: Response = Response::Static(b"+OK\r\n");
 const IN_PROGRESS: &str = "ERR Background save already in progress";
@@ -79,7 +79,7 @@ impl Server {
     }
 
     // SHUTDOWN [NOSAVE | SAVE] [NOW] [FORCE] [ABORT]
-    async fn handle_shutdown(&mut self, args: &[Bytes]) -> Result<Response> {
+    pub(super) async fn handle_shutdown(&mut self, args: &[Bytes]) -> Result<Response> {
         let mut flags = ShutdownFlags::default();
         let mut abort = false;
         for arg in args {
@@ -113,7 +113,7 @@ impl Server {
         // the server exits, it never replies.
         let config = self.config.clone();
         self.client.set_blocked(Some(Blocked::Shutdown));
-        let waited = server::unless_closed(
+        let waited = waiting::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             None,
@@ -178,7 +178,7 @@ impl Server {
     }
 
     /// Run a command of Redis' `server` group.
-    pub(super) async fn server_command(
+    pub(super) fn server_command(
         &mut self,
         command: ServerCommand,
         call: &mut Call<'_>,
@@ -198,7 +198,7 @@ impl Server {
                 settings::handle_config(&self.config, args, self.in_exec)?.into()
             }
             ServerCommand::DbSize => self.handle_db_size().into(),
-            ServerCommand::Debug => self.handle_debug(args).await?,
+            ServerCommand::Debug => waiting::without_waiting(self.handle_debug(args))?,
             ServerCommand::Hotkeys => self.handle_hotkeys(args)?.into(),
             ServerCommand::Failover => {
                 failover::failover_command(&self.config, args)?;
@@ -237,7 +237,7 @@ impl Server {
             ServerCommand::Sync => self.handle_sync()?,
             ServerCommand::Role => self.handle_role().into(),
             ServerCommand::Save => self.handle_save()?,
-            ServerCommand::Shutdown => self.handle_shutdown(args).await?,
+            ServerCommand::Shutdown => waiting::without_waiting(self.handle_shutdown(args))?,
             ServerCommand::SwapDb => {
                 self.handle_swapdb(args)?;
                 Response::Static(b"+OK\r\n")

@@ -62,7 +62,7 @@ impl Server {
     ) -> Option<Measure> {
         let command = command?;
         let session = self.config.hotkeys.tracking()?;
-        // Queued, or refused before it reaches `process`: not counted.
+        // Queued, or refused before `Server::admit`: not counted.
         let queued = matches!(self.mode, ClientMode::Transaction { .. })
             && !matches!(command, Command::Exec | Command::Quit | Command::Reset);
         if queued || args::check_arity(command, request.args()).is_err() {

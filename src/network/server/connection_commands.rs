@@ -7,7 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use tokio::time::{Duration, Instant};
 
-use super::{Call, ClientMode, Response, Server, StoreCommands, Waited};
+use super::waiting::{self, Waited};
+use super::{Call, ClientMode, Response, Server, StoreCommands};
 use crate::commands::ConnectionCommand;
 use crate::data;
 use crate::network::args::{self, Args};
@@ -660,7 +661,7 @@ impl Server {
             }
         };
         let waited =
-            server::unless_closed(&mut self.conn, &mut self.hung_up, None, None, released).await;
+            waiting::unless_closed(&mut self.conn, &mut self.hung_up, None, None, released).await;
         self.client.set_blocked(None);
         match waited {
             // Without a client to unblock, only the pause ends the wait.

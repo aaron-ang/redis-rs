@@ -93,7 +93,7 @@ impl Server {
             .collect()
     }
 
-    pub(super) async fn process_transaction(
+    pub(super) fn process_transaction(
         &mut self,
         command: Command,
         request: &Request,
@@ -142,9 +142,6 @@ impl Server {
                 let exec_ran = std::mem::take(&mut self.ran);
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
-                // Its commands may yield; no active expiry `DEL` may land
-                // before the block that holds their writes.
-                let _expiry_held = self.config.active_expire.hold_for_exec();
                 // What `begin_exec` sends for others, before the block,
                 // marks no reply: none of the commands below made it.
                 self.log.begin_exec(&self.config);
@@ -154,7 +151,7 @@ impl Server {
                 let mut any_logged = false;
                 let mut protos = Vec::with_capacity(commands.len());
                 for cmd in &commands {
-                    let (reply, logged) = self.run_queued(cmd).await;
+                    let (reply, logged) = self.run_queued(cmd);
                     any_logged |= logged;
                     replies.push(reply);
                     protos.push(self.client.proto());
@@ -181,7 +178,7 @@ impl Server {
                 Ok(Response::Then(Box::new(reply), messages))
             }
             Command::Discard => {
-                self.accept();
+                self.accept(Ticks::now());
                 self.mode = ClientMode::Normal;
                 self.conn.set_queued(0);
                 self.clear_watches();
@@ -189,11 +186,11 @@ impl Server {
             }
             // Refused as they run, so counted.
             Command::Watch => {
-                self.accept();
+                self.accept(Ticks::now());
                 bail!(RedisError::WatchInsideMulti)
             }
             Command::Multi => {
-                self.accept();
+                self.accept(Ticks::now());
                 bail!("ERR MULTI calls can not be nested")
             }
             // A write refused for the disk or on a replica was refused
@@ -233,12 +230,12 @@ impl Server {
     /// reply, none if `CLIENT REPLY` drops it, and whether it appended to
     /// the AOF. A refusal of the last command counts against the `EXEC`
     /// (see `late_error`), as no `call()` of a later command counts it.
-    async fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
+    fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
         self.log.logged = false;
         let command = server::extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let subscribed_before = self.subscriber.is_some();
-        let reply = Box::pin(self.execute(command, cmd)).await;
+        let reply = self.run(command, cmd, None);
         // Each command runs or is refused with an error.
         self.late_error.set(self.ran == 0 && reply.is_error());
         self.client.count_commands(std::mem::take(&mut self.ran));
