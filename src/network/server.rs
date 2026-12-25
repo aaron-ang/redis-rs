@@ -981,7 +981,7 @@ impl Server {
                 }
             };
             self.client.batch_read(requests.len(), consumed);
-            self.config.slowlog.checkpoint();
+            self.config.slowlog.start_batch();
             // Messages published before these requests were read go first,
             // as Redis has already added them to the client's output. Then
             // clients are evicted, as Redis' `processCommand` evicts them

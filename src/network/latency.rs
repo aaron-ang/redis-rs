@@ -2,7 +2,6 @@
 //! each event class, and a histogram of every command's latency.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -15,6 +14,7 @@ use crate::network::resp::Value;
 use crate::types::Command;
 
 use super::args::Args;
+use super::by_name::ByName;
 use super::settings;
 use super::slowlog::{self, SlowLog};
 
@@ -76,18 +76,28 @@ impl Series {
     }
 }
 
-/// The latencies of a command, as Redis keeps them in an HDR histogram of
-/// two significant digits, from 1 nanosecond to 1 second.
-#[derive(Default)]
+/// Matches Redis' HDR histogram of two significant digits.
 struct Histogram {
-    /// How many values fell in each bucket, by the lowest value of the
-    /// bucket.
-    buckets: BTreeMap<u64, u64>,
+    /// All [`SLOTS`] from the start, as in Redis: growing them would slow down
+    /// the calls that are already the slowest.
+    slots: Vec<u64>,
     total: u64,
 }
 
-/// The least and greatest value an HDR histogram records, in nanoseconds,
-/// as Redis' `LATENCY_HISTOGRAM_MIN_VALUE` and `LATENCY_HISTOGRAM_MAX_VALUE`.
+/// 256 for the first bucket, then 128 for each up to [`HISTOGRAM_MAX`]'s.
+const SLOTS: usize = 3072;
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            slots: vec![0; SLOTS],
+            total: 0,
+        }
+    }
+}
+
+/// In nanoseconds: Redis' `LATENCY_HISTOGRAM_MIN_VALUE` and
+/// `LATENCY_HISTOGRAM_MAX_VALUE`.
 const HISTOGRAM_MIN: u64 = 1;
 const HISTOGRAM_MAX: u64 = 1_000_000_000;
 
@@ -97,6 +107,11 @@ impl Histogram {
     /// first bucket use the upper half.
     fn bucket(value: u64) -> u32 {
         64 - (value | 255).leading_zeros() - 8
+    }
+
+    fn slot(value: u64) -> usize {
+        let bucket = Self::bucket(value);
+        usize::try_from(u64::from(bucket) * 128 + (value >> bucket)).unwrap_or(usize::MAX)
     }
 
     /// The lowest value counted as `value`.
@@ -111,11 +126,8 @@ impl Histogram {
     }
 
     fn record(&mut self, nanos: u64) {
-        let nanos = nanos.clamp(HISTOGRAM_MIN, HISTOGRAM_MAX);
-        *self
-            .buckets
-            .entry(Self::lowest_equivalent(nanos))
-            .or_default() += 1;
+        let slot = Self::slot(nanos.clamp(HISTOGRAM_MIN, HISTOGRAM_MAX));
+        self.slots[slot] += 1;
         self.total += 1;
     }
 
@@ -131,7 +143,7 @@ impl Histogram {
         let mut level: u64 = 1024;
         while previous < self.total {
             let (highest, count) = if level <= HISTOGRAM_MAX {
-                let count = self.buckets.range(..=level).map(|(_, n)| n).sum();
+                let count = self.slots.iter().take(Self::slot(level) + 1).sum();
                 (Self::highest_equivalent(level), count)
             } else {
                 (LAST, self.total)
@@ -164,7 +176,7 @@ pub struct Latency {
     /// The event classes, in the order they were first seen.
     events: RefCell<Vec<(&'static str, Series)>>,
     /// By the command's full name.
-    histograms: RefCell<HashMap<&'static str, Histogram>>,
+    histograms: RefCell<ByName<Histogram>>,
 }
 
 impl Default for Latency {
@@ -196,14 +208,18 @@ impl Latency {
         self.tracking.set(on);
     }
 
+    pub fn is_slow(&self, latency: Duration) -> bool {
+        let threshold = self.threshold.get();
+        threshold != 0 && latency.as_millis() >= u128::from(threshold.unsigned_abs())
+    }
+
     /// Note that `event` took `latency`, if that is at least the threshold,
     /// as Redis' `latencyAddSampleIfNeeded`.
     pub fn add_sample_if_needed(&self, event: &'static str, latency: Duration) {
-        let threshold = self.threshold.get();
-        let ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
-        if threshold == 0 || ms < threshold.unsigned_abs() {
+        if !self.is_slow(latency) {
             return;
         }
+        let ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
         let now = slowlog::unix_time();
         let mut events = self.events.borrow_mut();
         if let Some((_, series)) = events.iter_mut().find(|(name, _)| *name == event) {
@@ -217,7 +233,7 @@ impl Latency {
 
     /// Drop every command's histogram, as `CONFIG RESETSTAT` does.
     pub fn reset_histograms(&self) {
-        self.histograms.borrow_mut().clear();
+        self.histograms.take();
     }
 
     /// Add a call of the command named `name` to its histogram, if
@@ -227,11 +243,7 @@ impl Latency {
             return;
         }
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.histograms
-            .borrow_mut()
-            .entry(name)
-            .or_default()
-            .record(nanos);
+        self.histograms.borrow_mut().entry(name).record(nanos);
     }
 
     // LATENCY DOCTOR | GRAPH event | HISTOGRAM [command ...] | HISTORY event
@@ -578,6 +590,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_slots_end_with_the_slowest_call_a_histogram_tells_apart() {
+        let slowest = Histogram::bucket(HISTOGRAM_MAX);
+        let last = Histogram::slot((256 << slowest) - 1);
+        assert_eq!(last, SLOTS - 1);
+        Histogram::default().record(u64::MAX);
+    }
+
+    #[test]
     fn a_sample_in_the_same_second_raises_the_one_before() {
         let mut series = Series::new();
         series.add(5, 100);
@@ -599,6 +619,21 @@ mod tests {
         assert_eq!(history.len(), SAMPLES);
         assert_eq!((history[0], history[SAMPLES - 1]), (41, 200));
         assert_eq!(series.last().time, 200);
+    }
+
+    #[test]
+    fn each_slot_counts_the_values_equivalent_to_its_lowest() {
+        let mut last = 0;
+        let mut value = HISTOGRAM_MIN;
+        while value <= HISTOGRAM_MAX {
+            assert_eq!(value, Histogram::lowest_equivalent(value));
+            let slot = Histogram::slot(value);
+            assert_eq!(slot, last + 1);
+            let highest = Histogram::highest_equivalent(value);
+            assert_eq!(slot, Histogram::slot(highest));
+            (last, value) = (slot, highest + 1);
+        }
+        assert!(last < 3072);
     }
 
     #[test]
