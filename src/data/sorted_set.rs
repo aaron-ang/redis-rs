@@ -2,6 +2,19 @@
 //! member to score. Both share their structure with clones, so the first
 //! write to a set that a snapshot holds copies a path in each, not the
 //! whole set.
+//!
+//! ```text
+//! by_score     [ (score, member) | (score, member) | ... ]    ranges, ranks
+//!                          |
+//!                          v
+//!                        bytes       one allocation per member
+//!                          ^
+//!                          |
+//! by_member    {        member -> score, ... }                ZSCORE
+//! ```
+//!
+//! A change of score looks up the old one in `by_member` to find the entry to
+//! remove from `by_score`.
 
 use std::sync::Arc;
 

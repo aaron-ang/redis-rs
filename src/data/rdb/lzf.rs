@@ -7,6 +7,26 @@
 //! 0), and this starts from an empty one, which finds the same matches
 //! unless a stale entry of Redis' happens to point inside the input.
 //!
+//! The output is a series of literal runs and references to earlier input. The top
+//! 3 bits of the first byte tell which:
+//!
+//! ```text
+//! literals          000LLLLL  bytes ...                 L + 1 bytes follow
+//! short reference   LLLOOOOO  OOOOOOOO                  copies L + 2 bytes
+//! long reference    111OOOOO  LLLLLLLL  OOOOOOOO        copies L + 9 bytes
+//! ```
+//!
+//! A reference copies from `O + 1` bytes back:
+//!
+//! ```text
+//! input     ... [ match ] ......... [ match ] ...
+//!               ^                   ^
+//!               |<----- O + 1 ----->|
+//! ```
+//!
+//! To find it, the hash table holds the last position seen of each three bytes,
+//! by their hash.
+//!
 //! Parts are ported from Redis' `lzf_c.c` and `lzf_d.c`:
 //! Copyright (c) 2000-2010 Marc Alexander Lehmann.
 //! BSD licence: see `THIRD_PARTY_NOTICES.md`.

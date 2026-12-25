@@ -14,6 +14,15 @@
 //! Copying on write after a snapshot copies a pointer per producer and the
 //! index of their oldest IIDs; a producer's IIDs are copied only when that
 //! producer is written.
+//!
+//! ```text
+//! producers    pid -> ids      { iid -> entry ID, ... }      finds a duplicate
+//!                     order    [ (entry ID, iid), ... ]      oldest first
+//!                                    |
+//!                                    v
+//! oldest       { (entry ID of a producer's oldest IID, pid), ... }
+//!                                                            where expiry starts
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::RangeInclusive;

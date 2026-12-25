@@ -3,6 +3,20 @@
 //! it is read, or when it was last written), and the choice of the key to
 //! evict next, from a pool of the best candidates of a few keys sampled
 //! from each database.
+//!
+//! ```text
+//!  db 0      db 1  ...  db n
+//!    \         |         /       a few keys sampled from each
+//!     v        v        v
+//! [ worst  ...  ...  best ]      the pool, ordered by score
+//!                      |
+//!                      v
+//!                    evict       the best one still in its database
+//! ```
+//!
+//! A better candidate goes in by score. While the pool has room, those better than
+//! it shift right. A full pool drops its worst, and those worse than it shift left.
+//! The pool is kept between evictions, so good candidates add up.
 
 use std::cell::Cell;
 use std::sync::Arc;

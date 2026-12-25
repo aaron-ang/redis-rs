@@ -1,3 +1,21 @@
+//! Geohashes, as the scores of a sorted set: the bits of a longitude `x` and a
+//! latitude `y`, interleaved from the highest.
+//!
+//! ```text
+//! x25 y25 | x24 y24 | ... | x0 y0        52 bits, which an f64 holds exactly
+//! ```
+//!
+//! Each pair of bits picks a quarter of the cell that the bits before it name:
+//!
+//! ```text
+//! north    01 | 11
+//!          ---+---
+//! south    00 | 10
+//!         west  east
+//! ```
+//!
+//! So the places in one cell share their first bits, and are one range of scores.
+//!
 //! Parts are ported from Redis' `geohash.c` and `geohash_helper.c`:
 //! Copyright (c) 2013-2014 yinqiwen, Matt Stancliff, Redis Ltd.
 //! BSD licence: see `THIRD_PARTY_NOTICES.md`.

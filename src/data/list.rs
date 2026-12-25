@@ -3,6 +3,21 @@
 //! chunk written, not the whole list, much as Redis's quicklist and fork's
 //! per-page copy-on-write do.
 //!
+//! ```text
+//! chunks      [ Arc  | Arc  | ... | Arc  | Arc  ]
+//!                |      |            |      |
+//!                v      v            v      v
+//! elements    [ <= C ][  C  ] ... [  C  ][ <= C ]        C = CHUNK
+//!                ^                          ^
+//!          LPUSH, LPOP                    RPUSH
+//! ```
+//!
+//! Only the chunks at the ends change size. Those between stay full, so the chunk
+//! that holds an index is found by a division.
+//!
+//! Redis' own layout, a listpack or quicklist nodes, is only counted, in
+//! `Encoding`, for `OBJECT ENCODING` and `MEMORY USAGE`.
+//!
 //! Parts are ported from Redis' `util.c`:
 //! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
 //! BSD licence: see `THIRD_PARTY_NOTICES.md`.

@@ -4,6 +4,27 @@
 //! from an index stay logarithmic. A removal that leaves a node too small
 //! also copies the neighbour it merges with, so it copies at most two
 //! nodes per level.
+//!
+//! ```text
+//! branch    keys             K1      K2     ...     Kn
+//!           children     C0      C1      C2   ...      Cn
+//!           counts       N0      N1      N2   ...      Nn
+//!                        |       |       |             |
+//!                        v       v       v             v
+//! leaf or branch       items   items   items         items
+//!                      < K1    >= K1   >= K2         >= Kn
+//! ```
+//!
+//! The rank of an item under `Ci` is `N0 + ... + N(i-1)`, plus its rank within
+//! `Ci`. Finding the item at an index subtracts the same counts on the way down.
+//!
+//! A write to a tree that a clone shares copies the nodes marked `'`:
+//!
+//! ```text
+//! clone     root       map     root'
+//!          / |  \             / |  \
+//!         A  B   C           A  B'  C
+//! ```
 
 use std::sync::Arc;
 

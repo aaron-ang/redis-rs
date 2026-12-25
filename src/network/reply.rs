@@ -2,6 +2,14 @@
 //!
 //! Large stored values are held by reference and sent with a vectored write, so
 //! a GET never copies the value in user space.
+//!
+//! ```text
+//! buf       | encoded | encoded | ... | encoded |
+//!                     ^         ^
+//! shared         (offset, V1)  (offset, V2)  ...
+//!
+//! sent      | encoded | V1 | encoded | V2 | ... | encoded |
+//! ```
 
 use std::io::IoSlice;
 use std::sync::Arc;

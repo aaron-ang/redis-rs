@@ -10,6 +10,35 @@
 //! A key's place in [`ShardMap::scan`]'s order comes from its hash alone, and
 //! each shard holds one contiguous run of that order, so a scan can resume from
 //! a cursor however the map grew or shrank in between.
+//!
+//! ```text
+//! groups    [ G0 | G1 | ... | Gm ]          an Arc per GROUP shards
+//!              |
+//!              v
+//!           [ S0 | S1 | ... | Si | ... ]    an Arc per shard
+//!                             |
+//!                             v
+//!                         hash table        at most SHARD entries on average
+//! ```
+//!
+//! A clone copies `groups`. A write then copies the group and the shard it is in,
+//! and shares the rest:
+//!
+//! ```text
+//! clone     G0  -> [ S0 | S1 | ... | Si  | ... ]
+//! map       G0' -> [ S0 | S1 | ... | Si' | ... ]
+//! ```
+//!
+//! With `n` shards, `h` the next power of two at or above `n`, and `x` the upper
+//! half of a key's hash:
+//!
+//! ```text
+//! shard     0 ... n-h/2-1  |  n-h/2 ... h/2-1  |  h/2 ... n-1
+//! holds     x % h          |  x % (h/2)        |  x % h
+//!           split          |  yet to split     |  split off
+//! ```
+//!
+//! Growing splits the first shard yet to split, and appends the half split off.
 
 use std::{borrow::Borrow, hash::Hash, sync::Arc};
 

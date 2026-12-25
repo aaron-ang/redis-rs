@@ -1,3 +1,16 @@
+//! The replication stream: what a leader sends to its replicas, and the backlog
+//! from which one that reconnects may continue.
+//!
+//! ```text
+//! offset     start                                 end
+//!              v                                    v
+//! backlog      [ chunk | chunk | ... | chunk | tail ]
+//!                         ^
+//!                         a replica continues from its own offset
+//! ```
+//!
+//! The oldest chunk goes once the rest hold `repl-backlog-size` bytes.
+
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
