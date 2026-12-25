@@ -33,7 +33,7 @@ def parse_hdr_file(path):
     with open(path) as f:
         for line in f:
             line = line.strip()
-            if not line or line.startswith("#") or line.startswith("Value"):
+            if not line or line.startswith(("#", "Value")):
                 continue
             parts = line.split()
             if len(parts) < 4:
@@ -126,10 +126,14 @@ def main():
     percentile_labels = ["0%", "90%", "99%", "99.9%", "99.99%", "99.999%"]
 
     for ax, threads in zip(axes[0], panels):
-        for name, percentiles, values in sorted(runs[threads], key=lambda r: names.index(r[0])):
+        for name, percentiles, values in sorted(
+            runs[threads], key=lambda r: names.index(r[0])
+        ):
             # X-axis: 1/(1-percentile), log scale, as on the HdrHistogram website.
             inv = [1.0 / (1.0 - p) for p in percentiles]
-            ax.plot(inv, values, linewidth=2, color=colors[name], label=server_name(name))
+            ax.plot(
+                inv, values, linewidth=2, color=colors[name], label=server_name(name)
+            )
         ax.set_title(threads, fontsize=12, color=TEXT)
         ax.set_xscale("log")
         ax.set_xticks(percentile_ticks)

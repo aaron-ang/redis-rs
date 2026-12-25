@@ -112,7 +112,10 @@ def command_variants(added):
     table, then `added`, each placed before the first whose name sorts
     after its own."""
     source = TABLE.read_text()
-    body = re.search(r"pub enum Command \{(.*?)\n\}", source, re.S).group(1)
+    enum = re.search(r"pub enum Command \{(.*?)\n\}", source, re.DOTALL)
+    if enum is None:
+        raise RuntimeError(f"no `Command` enum in {TABLE}")
+    body = enum.group(1)
     variants = []
     serialize = None
     for line in body.splitlines():
@@ -206,7 +209,8 @@ def command_enums(variants, groups):
             "        match command {",
         ]
         out += [
-            f"            {family}Command::{name} => Command::{name}," for name, _ in members
+            f"            {family}Command::{name} => Command::{name},"
+            for name, _ in members
         ]
         out += ["        }", "    }", "}"]
     out += [
@@ -219,7 +223,9 @@ def command_enums(variants, groups):
     ]
     for (name, _), group in zip(variants, groups):
         family = family_name(group)
-        out.append(f"            Command::{name} => Family::{family}({family}Command::{name}),")
+        out.append(
+            f"            Command::{name} => Family::{family}({family}Command::{name}),"
+        )
     out += ["        }", "    }", "}"]
     return out
 
@@ -243,7 +249,12 @@ def blocking_fn(variants, blocking):
     elif len(pattern) + len("self, ") <= 60:
         out.append(f"        matches!(self, {pattern})")
     elif len(pattern) + 12 <= WIDTH:
-        out += ["        matches!(", "            self,", f"            {pattern}", "        )"]
+        out += [
+            "        matches!(",
+            "            self,",
+            f"            {pattern}",
+            "        )",
+        ]
     else:
         out += ["        matches!(", "            self,"]
         out.append(f"            {names[0]}")
@@ -353,7 +364,7 @@ def lit(s):
         elif ch == "\t":
             out.append("\\t")
         elif ord(ch) < 0x20:
-            out.append("\\u{%x}" % ord(ch))
+            out.append(f"\\u{{{ord(ch):x}}}")
         else:
             out.append(ch)
     out.append('"')
@@ -479,7 +490,9 @@ def docs(d):
     history = d.get("history")
     if history is not None:
         history = some(
-            slice_(Group("(", [lit(since), lit(change)], ")") for since, change in history)
+            slice_(
+                Group("(", [lit(since), lit(change)], ")") for since, change in history
+            )
         )
     arguments = d.get("arguments")
     return struct(
@@ -560,7 +573,10 @@ def acl_commands(redis):
 def main():
     redis = Resp3(sys.argv[1])
     version = redis.call("INFO", "server")
-    version = re.search(r"redis_version:(\S+)", version).group(1)
+    found = re.search(r"redis_version:(\S+)", version)
+    if found is None:
+        raise RuntimeError("INFO server has no redis_version")
+    version = found.group(1)
     variants = command_variants(sys.argv[2:])
     entries, groups, blocking = [], [], []
     for variant in variants:
