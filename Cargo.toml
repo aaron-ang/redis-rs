@@ -83,3 +83,8 @@ harness = false
 [[bench]]
 name = "request"
 harness = false
+
+# As Redis' makefile builds with link-time optimization.
+[profile.release]
+codegen-units = 1
+lto = "fat"
