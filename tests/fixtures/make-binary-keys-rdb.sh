@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate redis-8.12-binary-keys.rdb: keys of every type whose names are
-# not UTF-8, in two databases, the dataset tests/binary_keys.rs checks: a
+# not UTF-8, in two databases, the dataset tests/it/binary_keys.rs checks: a
 # list whose name holds a NUL, a string with an expiry in 2100, so it
 # loads live, and one whose name is too long to be held inline.
 # Needs redis-server and redis-cli on PATH.

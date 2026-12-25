@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate redis-8.12-binary-members.rdb: sorted sets and a geo set whose
-# members are not UTF-8, the same dataset tests/binary_members.rs writes.
+# members are not UTF-8, the same dataset tests/it/binary_members.rs writes.
 # Needs redis-server and redis-cli on PATH.
 set -euo pipefail
 

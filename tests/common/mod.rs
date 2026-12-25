@@ -1,6 +1,6 @@
 //! Shared setup for tests that talk to a running server.
 
-// Each test crate uses only some of these helpers.
+// Each test or bench crate uses only some of these helpers.
 #![allow(dead_code)]
 
 use std::{
@@ -339,18 +339,15 @@ fn io_threads() -> usize {
 /// a permit from `gate`. Notifying `cut` closes every link open so far;
 /// new ones are still accepted.
 ///
-/// `free_port` can hand a server started elsewhere, by a test binary or
-/// another process, a port that the proxy, binding port 0, takes before
-/// that server binds it. The server's start-up probe then connects here,
-/// and also sends `PING` first. So the proxy answers the `PING` itself,
-/// and forwards a connection, taking a permit, only once the replica's
-/// `REPLCONF` follows; the probe goes on with `CONFIG GET`, and is
-/// dropped. The target is sent a `PING` of its own, whose reply is
-/// dropped, so it sees the replica's whole handshake. An error reply to
-/// that `PING`, such as a loading target's, is not passed on, so a replica
-/// behind the proxy does not retry its `PING` as it would on a direct link;
-/// its `REPLCONF` likely fails instead, and it reconnects, taking another
-/// permit. A permit is given back if the target can't be reached.
+/// The proxy answers a link's `PING` itself, and forwards the connection,
+/// taking a permit, only once the replica's `REPLCONF` follows, so a stray
+/// connection takes no permit and is dropped. The target is sent a `PING`
+/// of its own, whose reply is dropped, so it sees the replica's whole
+/// handshake. An error reply to that `PING`, such as a loading target's, is
+/// not passed on, so a replica behind the proxy does not retry its `PING`
+/// as it would on a direct link; its `REPLCONF` likely fails instead, and
+/// it reconnects, taking another permit. A permit is given back if the
+/// target can't be reached.
 pub async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

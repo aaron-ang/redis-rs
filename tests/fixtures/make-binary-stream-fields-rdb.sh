@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate redis-8.12-binary-stream-fields.rdb: streams whose fields and
-# values are not UTF-8, the same dataset tests/binary_stream_fields.rs
+# values are not UTF-8, the same dataset tests/it/binary_stream_fields.rs
 # writes. Needs redis-server and redis-cli on PATH.
 set -euo pipefail
 

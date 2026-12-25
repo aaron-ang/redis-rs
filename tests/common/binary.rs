@@ -1,7 +1,7 @@
 //! Servers run as the real binary, in their own process, for tests that
 //! need what only it sets up, such as its allocator.
 
-use std::collections::BTreeSet;
+use std::fs::{File, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
@@ -33,23 +33,62 @@ impl Drop for Server {
     }
 }
 
-/// Ports given to servers so far. The kernel can hand a port it just gave
-/// one test to another before the first test's server binds it; that
-/// server then fails to start, and its test talks to the other's server.
-static PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+/// Where [`free_port`] takes ports from: below the range Linux draws from
+/// for port 0 and outgoing connections, so neither takes one before its
+/// server binds it. This assumes Linux's default range, from 32768.
+const FIRST_PORT: u16 = 20_000;
+const BLOCK_PORTS: u16 = 50;
+const BLOCKS: u16 = 240;
 
-/// A free port no other test in this process has been given.
+/// The blocks of ports this process holds, each by a lock on a file named
+/// after it, and the next port of the latest block. Nextest runs each test
+/// in its own process, so the locks keep tests off each other's ports.
+struct Ports {
+    held: Vec<File>,
+    next: u16,
+    end: u16,
+}
+
+static PORTS: Mutex<Ports> = Mutex::new(Ports {
+    held: Vec::new(),
+    next: 0,
+    end: 0,
+});
+
+/// A free port no other running test has been given.
 pub fn free_port() -> u16 {
+    let mut ports = PORTS.lock().unwrap();
     loop {
-        let port = StdTcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if PORTS.lock().unwrap().insert(port) {
-            return port;
+        while ports.next < ports.end {
+            let port = ports.next;
+            ports.next += 1;
+            if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        claim_block(&mut ports);
+    }
+}
+
+/// Lock a block no process holds, starting the search at one picked by
+/// process ID, so a test seldom gets the ports the test before it used.
+fn claim_block(ports: &mut Ports) {
+    let start = u16::try_from(std::process::id() % u32::from(BLOCKS)).unwrap();
+    for block in (0..BLOCKS).map(|i| (start + i) % BLOCKS) {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ports-{block}.lock"));
+        let file = File::create(path).unwrap();
+        match file.try_lock() {
+            Ok(()) => {
+                ports.held.push(file);
+                ports.next = FIRST_PORT + block * BLOCK_PORTS;
+                ports.end = ports.next + BLOCK_PORTS;
+                return;
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => panic!("cannot lock a block of ports: {error}"),
         }
     }
+    panic!("every block of ports is taken");
 }
 
 /// Start the binary with `--dir dir`, the AOF off and `args`, and connect
