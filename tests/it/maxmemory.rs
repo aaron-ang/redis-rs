@@ -4,13 +4,11 @@
 //! allocator counts, so those tests run the binary itself; each fills only
 //! a few megabytes.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::binary::{free_port, try_spawn, Server};
-use common::{bulk, err, int, ok, simple, Client, Value};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
 
@@ -37,7 +35,7 @@ async fn info_u64(client: &mut Client, name: &str) -> u64 {
 
 /// A server run as the binary, its port, and its directory.
 struct Binary {
-    _server: Server,
+    _server: binary::Server,
     port: u16,
     dir: tempfile::TempDir,
 }
@@ -46,13 +44,13 @@ struct Binary {
 async fn start(args: &[&str]) -> (Binary, Client) {
     let dir = tempfile::tempdir().unwrap();
     for _ in 0..5 {
-        let port = free_port();
+        let port = binary::free_port();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_redis-rs"));
         command
             .args(["--port", &port.to_string(), "--dir"])
             .arg(dir.path())
             .args(args);
-        if let Some((server, client)) = try_spawn(port, command, dir.path()).await {
+        if let Some((server, client)) = binary::try_spawn(port, command, dir.path()).await {
             let binary = Binary {
                 _server: server,
                 port,
@@ -148,7 +146,7 @@ async fn surviving(client: &mut Client, prefix: &str, count: usize) -> usize {
 
 #[tokio::test]
 async fn settings_are_shown_and_changed_at_runtime_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     for (name, default) in [
         ("maxmemory", "0"),
@@ -236,7 +234,7 @@ async fn settings_are_shown_and_changed_at_runtime_as_redis_does() {
 /// way. `RESTORE`'s `FREQ` sets the count under an LFU policy.
 #[tokio::test]
 async fn object_freq_and_idletime_follow_the_policy() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let lfu_off = "-ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
         Please note that when switching between policies at runtime LRU and LFU data will \
@@ -645,7 +643,7 @@ async fn wait_for_keys(client: &mut Client, count: i64) {
         if client.call(&["DBSIZE"]).await == int(count) {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("never reached {count} keys");
 }
@@ -666,7 +664,7 @@ async fn a_lowered_limit_is_evicted_down_to() {
         if info_u64(&mut client, "evicted_keys").await > 1000 {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(info_u64(&mut client, "evicted_keys").await > 1000);
     assert!(info(&mut client, "maxmemory_human").await.ends_with('M'));
@@ -689,7 +687,7 @@ async fn each_eviction_publishes_evicted() {
         subscriber
             .call(&["SUBSCRIBE", "__keyevent@0__:evicted"])
             .await,
-        common::array(vec![
+        array(vec![
             bulk("subscribe"),
             bulk("__keyevent@0__:evicted"),
             int(1)
@@ -737,7 +735,7 @@ async fn nothing_is_evicted_while_clients_are_paused() {
     );
     for _ in 0..5 {
         assert_eq!(client.call(&["GET", "k:0"]).await, bulk(&value()));
-        sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(info_u64(&mut client, "evicted_keys").await, 0);
     assert_eq!(client.call(&["DBSIZE"]).await, int(3000));
@@ -745,7 +743,7 @@ async fn nothing_is_evicted_while_clients_are_paused() {
         if info_u64(&mut client, "evicted_keys").await > 1000 {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(info_u64(&mut client, "evicted_keys").await > 1000);
     client.finish().await;

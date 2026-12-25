@@ -1,15 +1,13 @@
 //! The real binary while it loads its dataset at start-up: it refuses
 //! commands without the `loading` flag, as Redis does.
 
-use crate::common;
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::binary::{free_port, start_without_aof, try_spawn_loading, Server};
-use common::{array, bulk, err, int, ok, simple, Client, Value};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// Keys in each dataset loaded, and the microseconds loading each takes.
 const KEYS: &str = "2000";
@@ -22,9 +20,9 @@ fn loading_error() -> Value {
 /// Start the binary with `--dir dir` and `args`, slowed to load a key
 /// every [`DELAY`], and connect to it as soon as it accepts connections,
 /// while it may still be loading.
-async fn start_loading(dir: &Path, args: &[&str]) -> (Server, Client) {
+async fn start_loading(dir: &Path, args: &[&str]) -> (binary::Server, Client) {
     for _ in 0..5 {
-        let port = free_port();
+        let port = binary::free_port();
         let mut command = Command::new(env!("CARGO_BIN_EXE_redis-rs"));
         command
             .args(["--port", &port.to_string(), "--dir"])
@@ -32,7 +30,7 @@ async fn start_loading(dir: &Path, args: &[&str]) -> (Server, Client) {
             .args(["--key-load-delay", DELAY])
             .args(["--loading-process-events-interval-bytes", "1024"])
             .args(args);
-        if let Some(started) = try_spawn_loading(port, command, dir).await {
+        if let Some(started) = binary::try_spawn_loading(port, command, dir).await {
             return started;
         }
     }
@@ -55,14 +53,15 @@ async fn wait_loaded(c: &mut Client) {
     let start = Instant::now();
     while field(c, "loading").await != "0" {
         assert!(start.elapsed() < Duration::from_secs(60), "never loaded");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 /// A directory with a `dump.rdb` of [`KEYS`] keys.
 async fn saved() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let (_server, mut c) = start_without_aof(dir.path(), &["--enable-debug-command", "yes"]).await;
+    let (_server, mut c) =
+        binary::start_without_aof(dir.path(), &["--enable-debug-command", "yes"]).await;
     assert_eq!(c.call(&["DEBUG", "POPULATE", KEYS]).await, ok());
     assert_eq!(c.call(&["SAVE"]).await, ok());
     dir
@@ -149,7 +148,7 @@ async fn the_rdb_file_loading_refuses_commands_until_loaded() {
 async fn the_aof_loading_refuses_commands_until_loaded() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let (_server, mut c) = start_without_aof(
+        let (_server, mut c) = binary::start_without_aof(
             dir.path(),
             &["--appendonly", "yes", "--enable-debug-command", "yes"],
         )
@@ -162,7 +161,7 @@ async fn the_aof_loading_refuses_commands_until_loaded() {
         let start = Instant::now();
         while field(&mut c, "aof_rewrite_in_progress").await != "0" {
             assert!(start.elapsed() < Duration::from_secs(10), "never rewrote");
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(c.call(&["SET", "after", "rewrite"]).await, ok());
     }
@@ -208,7 +207,7 @@ async fn tracking_while_loading_is_not_invalidated_by_the_load() {
         );
         refused += 1;
         assert!(start.elapsed() < Duration::from_secs(60), "never loaded");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(refused > 0, "loaded too soon");
 }
@@ -228,7 +227,7 @@ async fn shutdown_while_loading_does_not_save() {
             break status;
         }
         assert!(start.elapsed() < Duration::from_secs(10), "never exited");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     };
     assert!(status.success(), "{status}");
     assert_eq!(std::fs::read(dump(dir.path())).unwrap(), before);
@@ -238,7 +237,7 @@ async fn shutdown_while_loading_does_not_save() {
 /// pattern does not match them, while their names do.
 #[tokio::test]
 async fn the_loading_settings_are_hidden() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let Value::Array(all) = c.call(&["CONFIG", "GET", "*"]).await else {
         panic!("CONFIG GET replies with an array");
@@ -287,7 +286,7 @@ async fn appendonly_yes_while_loading_takes_effect_once_loaded() {
     let start = Instant::now();
     while field(&mut c, "aof_rewrite_in_progress").await != "0" {
         assert!(start.elapsed() < Duration::from_secs(10), "never rewrote");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(field(&mut c, "aof_last_bgrewrite_status").await, "ok");
     assert_eq!(c.call(&["DBSIZE"]).await, int(KEYS.parse().unwrap()));
@@ -299,7 +298,7 @@ async fn appendonly_yes_while_loading_takes_effect_once_loaded() {
 async fn appendonly_no_while_loading_the_aof_takes_effect_once_loaded() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let (_server, mut c) = start_without_aof(
+        let (_server, mut c) = binary::start_without_aof(
             dir.path(),
             &["--appendonly", "yes", "--enable-debug-command", "yes"],
         )
@@ -312,7 +311,7 @@ async fn appendonly_no_while_loading_the_aof_takes_effect_once_loaded() {
         let start = Instant::now();
         while field(&mut c, "aof_rewrite_in_progress").await != "0" {
             assert!(start.elapsed() < Duration::from_secs(10), "never rewrote");
-            sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
     }
     let (_server, mut c) = start_loading(dir.path(), &["--appendonly", "yes"]).await;

@@ -2,8 +2,6 @@
 //! the unwritten bytes stay buffered and writes get `MISCONF` until a
 //! retry succeeds.
 
-use crate::common;
-
 use std::{
     io::{self, Write},
     rc::Rc,
@@ -14,9 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
-
 use redis_rs::{AofSink, AofWriter, AppendFsync, ReplicationHub};
+
+use crate::common::*;
 
 const MISCONF: &str = "MISCONF Errors writing to the AOF file: No space left on device";
 
@@ -113,7 +111,7 @@ impl AofSink for FlakySink {
 }
 
 fn frame(parts: &[&str]) -> String {
-    String::from_utf8(common::encode(parts)).unwrap()
+    String::from_utf8(encode(parts)).unwrap()
 }
 
 /// The `SELECT` that comes before the first write in a database.
@@ -123,7 +121,7 @@ fn select(db: usize) -> String {
 
 fn start(sink: &FlakySink, fsync: AppendFsync) -> u16 {
     let sink = sink.clone();
-    common::start_server_with_config(move |config| {
+    start_server_with_config(move |config| {
         config
             .aof
             .set(Some(Rc::new(AofWriter::with_sink(sink, fsync))));
@@ -227,7 +225,7 @@ fn a_flush_owes_only_the_frames_up_to_its_mark() {
 async fn waitaof_counts_a_write_only_once_it_is_fsynced() {
     let sink = FlakySink::new();
     let mut c = Client::connect(start(&sink, AppendFsync::Always)).await;
-    let counts = |local| common::array(vec![int(local), int(0)]);
+    let counts = |local| array(vec![int(local), int(0)]);
     sink.fail_sync(true);
     assert_eq!(c.call(&["SET", "k", "v"]).await, err(MISCONF));
     assert_eq!(c.call(&["WAITAOF", "1", "0", "100"]).await, counts(0));
@@ -309,7 +307,7 @@ async fn a_replica_syncs_once_the_leaders_aof_recovers() {
     assert_eq!(client.call(&["SET", "b", "2"]).await, ok());
 
     // Its handshake PING gets MISCONF until the leader's retry succeeds.
-    let replica = common::start_server(Some(leader));
+    let replica = start_server(Some(leader));
     tokio::time::sleep(Duration::from_millis(200)).await;
     sink.allow(usize::MAX);
 
@@ -994,10 +992,9 @@ async fn replica_on(
     leader_port: u16,
 ) -> Client {
     let sink = sink.clone();
-    let replica =
-        common::start_replica_with_aof_sink(leader_port, dir.to_owned(), fsync, move || {
-            Box::new(sink.clone())
-        });
+    let replica = start_replica_with_aof_sink(leader_port, dir.to_owned(), fsync, move || {
+        Box::new(sink.clone())
+    });
     let mut reader = Client::connect(replica).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1012,7 +1009,7 @@ async fn replica_on(
 async fn an_always_replica_neither_acks_nor_serves_what_its_aof_lacks() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut reader = replica_on(
         &sink,
@@ -1054,7 +1051,7 @@ async fn an_always_replica_neither_acks_nor_serves_what_its_aof_lacks() {
 async fn an_always_replica_with_a_failing_aof_refuses_psync_failover() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut reader = replica_on(
         &sink,
@@ -1101,7 +1098,7 @@ async fn an_always_replica_with_a_failing_aof_refuses_psync_failover() {
 async fn an_always_replica_acks_no_unwritten_bytes_after_following_anew() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut reader = replica_on(
         &sink,
@@ -1162,7 +1159,7 @@ async fn an_always_replica_acks_no_unwritten_bytes_after_following_anew() {
 async fn an_always_replica_gives_a_woken_xread_the_error() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut reader = replica_on(
         &sink,
@@ -1198,7 +1195,7 @@ async fn an_always_replica_gives_a_woken_xread_the_error() {
 async fn an_everysec_replica_acks_and_serves_while_its_aof_fails() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut reader = replica_on(
         &sink,
@@ -1233,10 +1230,10 @@ async fn wait_for(reader: &mut Client, key: &str, value: &str) {
 async fn a_replica_exits_on_a_write_it_cannot_write_to_disk() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let watched = sink.clone();
-    let (replica, served) = common::start_replica_with_aof_sink_watched(
+    let (replica, served) = start_replica_with_aof_sink_watched(
         leader_port,
         dir.path().to_owned(),
         AppendFsync::EverySec,
@@ -1271,7 +1268,7 @@ async fn a_replica_exits_on_a_write_it_cannot_write_to_disk() {
 async fn a_replica_ignoring_disk_write_errors_applies_writes() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut reader = replica_on(
         &sink,
@@ -1308,7 +1305,7 @@ async fn a_replica_ignoring_disk_write_errors_applies_writes() {
 async fn a_replica_takes_pings_it_cannot_write_to_disk() {
     let sink = FlakySink::new();
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server_with_hub(None, || {
+    let leader_port = start_server_with_hub(None, || {
         ReplicationHub::default().with_ping_period(Duration::from_millis(100))
     });
     let mut leader = Client::connect(leader_port).await;
@@ -1394,7 +1391,7 @@ async fn always_streams_no_write_the_aof_lacks_to_a_replica() {
     let sink = FlakySink::new();
     let leader_port = start(&sink, AppendFsync::Always);
     let mut leader = Client::connect(leader_port).await;
-    let mut reader = Client::connect(common::start_server(Some(leader_port))).await;
+    let mut reader = Client::connect(start_server(Some(leader_port))).await;
     assert_eq!(leader.call(&["SET", "a", "1"]).await, ok());
     let deadline = Instant::now() + Duration::from_secs(10);
     while reader.call(&["GET", "a"]).await != bulk("1") {

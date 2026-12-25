@@ -1,11 +1,9 @@
 //! `SLOWLOG`: the commands that ran at least `slowlog-log-slower-than`
 //! microseconds, with Redis 8.12's entries and errors.
 
-use crate::common;
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
+use crate::common::*;
 
 /// Log every command that runs.
 async fn log_everything(c: &mut Client) {
@@ -60,7 +58,7 @@ async fn addr(c: &mut Client) -> String {
 
 #[tokio::test]
 async fn an_entry_holds_what_redis_logs() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let addr = addr(&mut c).await;
     log_everything(&mut c).await;
     assert_eq!(c.call(&["CLIENT", "SETNAME", "me"]).await, ok());
@@ -89,7 +87,7 @@ async fn an_entry_holds_what_redis_logs() {
 
 #[tokio::test]
 async fn entries_are_newest_first_and_counted() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     log_everything(&mut c).await;
     for key in ["a", "b", "c"] {
         c.call(&["GET", key]).await;
@@ -127,7 +125,7 @@ async fn entries_are_newest_first_and_counted() {
 
 #[tokio::test]
 async fn the_log_is_trimmed_to_its_length_as_the_next_entry_comes() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     log_everything(&mut c).await;
     for key in ["a", "b", "c"] {
         c.call(&["GET", key]).await;
@@ -166,7 +164,7 @@ async fn the_log_is_trimmed_to_its_length_as_the_next_entry_comes() {
 
 #[tokio::test]
 async fn long_commands_and_secrets_are_shortened_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&[
             "CONFIG",
@@ -198,7 +196,7 @@ async fn long_commands_and_secrets_are_shortened_as_redis_does() {
 
 #[tokio::test]
 async fn the_commands_in_a_transaction_are_logged_but_not_exec() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     log_everything(&mut c).await;
     assert_eq!(c.call(&["MULTI"]).await, ok());
     assert_eq!(c.call(&["SET", "a", "1"]).await, simple("QUEUED"));
@@ -211,7 +209,7 @@ async fn the_commands_in_a_transaction_are_logged_but_not_exec() {
 
 #[tokio::test]
 async fn commands_that_did_not_run_are_not_logged() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     log_everything(&mut c).await;
     c.call(&["NOSUCH"]).await;
     c.call(&["GET"]).await;
@@ -229,7 +227,7 @@ async fn commands_that_did_not_run_are_not_logged() {
 
 #[tokio::test]
 async fn a_blocked_command_is_logged_once_it_ends() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     log_everything(&mut c).await;
     let id = c.id().await;
@@ -251,7 +249,7 @@ async fn a_blocked_command_is_logged_once_it_ends() {
 
 #[tokio::test]
 async fn slowlog_refuses_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for count in ["-2", "x"] {
         assert_eq!(
             c.call(&["SLOWLOG", "GET", count]).await,
@@ -305,7 +303,7 @@ async fn sort_a_long_list(c: &mut Client, len: &mut usize) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_long_command_is_measured_for_cpu_time_unless_tracking_is_off() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["CONFIG", "SET", "slowlog-log-slower-than", "0"])
             .await,

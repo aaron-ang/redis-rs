@@ -1,14 +1,13 @@
 //! Limits on what a client can make the server buffer, as Redis'
 //! `proto-max-bulk-len` and `client-query-buffer-limit`.
 
-use crate::common;
-
 use std::time::Duration;
 
-use common::{array, bulk, err, ok, simple, Client, Value};
 use redis_rs::InputLimits;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+use crate::common::*;
 
 const MIB: usize = 1024 * 1024;
 
@@ -55,7 +54,7 @@ async fn queue_two_sets(client: &mut Client, value: &str) {
 
 #[tokio::test]
 async fn a_bulk_over_the_limit_is_a_protocol_error() {
-    let port = common::start_server_with_input_limits(limits(MIB, 4 * MIB));
+    let port = start_server_with_input_limits(limits(MIB, 4 * MIB));
     let mut client = Client::connect(port).await;
     // Rejected from the header alone, before the data arrives.
     let header = format!("*2\r\n$4\r\nECHO\r\n${}\r\n", MIB + 1);
@@ -69,7 +68,7 @@ async fn a_bulk_over_the_limit_is_a_protocol_error() {
 
 #[tokio::test]
 async fn a_bulk_at_the_limit_is_accepted() {
-    let port = common::start_server_with_input_limits(limits(MIB, 4 * MIB));
+    let port = start_server_with_input_limits(limits(MIB, 4 * MIB));
     let mut client = Client::connect(port).await;
     let value = value(MIB);
     assert_eq!(client.call(&["ECHO", &value]).await, bulk(&value));
@@ -78,7 +77,7 @@ async fn a_bulk_at_the_limit_is_accepted() {
 
 #[tokio::test]
 async fn an_unfinished_bulk_past_the_query_buffer_limit_closes_the_connection() {
-    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let port = start_server_with_input_limits(limits(4 * MIB, MIB));
     let mut bytes = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3000000\r\n".to_vec();
     bytes.resize(bytes.len() + MIB + 1, b'x');
     let mut client = send_lossy(port, &bytes).await;
@@ -89,7 +88,7 @@ async fn an_unfinished_bulk_past_the_query_buffer_limit_closes_the_connection() 
 
 #[tokio::test]
 async fn commands_queued_in_multi_count_against_the_query_buffer_limit() {
-    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let port = start_server_with_input_limits(limits(4 * MIB, MIB));
     let value = value(400 * 1024);
     let mut client = Client::connect(port).await;
     queue_two_sets(&mut client, &value).await;
@@ -101,7 +100,7 @@ async fn commands_queued_in_multi_count_against_the_query_buffer_limit() {
 
 #[tokio::test]
 async fn an_unfinished_bulk_counts_with_the_queued_commands() {
-    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let port = start_server_with_input_limits(limits(4 * MIB, MIB));
     let value = value(400 * 1024);
     let mut client = Client::connect(port).await;
     queue_two_sets(&mut client, &value).await;
@@ -117,14 +116,14 @@ async fn an_unfinished_bulk_counts_with_the_queued_commands() {
 
 #[tokio::test]
 async fn a_pipelined_transaction_past_the_limit_never_runs() {
-    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let port = start_server_with_input_limits(limits(4 * MIB, MIB));
     let value = value(400 * 1024);
     let set: &[&str] = &["SET", "k", &value];
-    let mut pipeline = common::encode(&["MULTI"]);
+    let mut pipeline = encode(&["MULTI"]);
     for _ in 0..3 {
-        pipeline.extend(common::encode(set));
+        pipeline.extend(encode(set));
     }
-    pipeline.extend(common::encode(&["EXEC"]));
+    pipeline.extend(encode(&["EXEC"]));
     let mut client = send_lossy(port, &pipeline).await;
     let (replies, _) = client.read_to_close().await;
     assert!(!replies.windows(2).any(|w| w == b"*3"), "{replies:?}");
@@ -133,7 +132,7 @@ async fn a_pipelined_transaction_past_the_limit_never_runs() {
 
 #[tokio::test]
 async fn exec_and_discard_empty_the_queue() {
-    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let port = start_server_with_input_limits(limits(4 * MIB, MIB));
     let value = value(400 * 1024);
     let mut client = Client::connect(port).await;
     for end in ["EXEC", "DISCARD", "EXEC"] {
@@ -150,7 +149,7 @@ async fn exec_and_discard_empty_the_queue() {
 
 #[tokio::test]
 async fn config_get_reports_the_limits() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     for (name, value) in [
         ("proto-max-bulk-len", "536870912"),
@@ -167,12 +166,12 @@ async fn config_get_reports_the_limits() {
 #[tokio::test]
 async fn a_client_that_does_not_read_is_closed_at_the_limit() {
     const GETS: usize = 64;
-    let port = common::start_server_with_input_limits(limits(4 * MIB, MIB));
+    let port = start_server_with_input_limits(limits(4 * MIB, MIB));
     let value = value(900 * 1024);
     // A raw stream, as the test writes on one task while it reads on another.
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream
-        .write_all(&common::encode(&["SET", "k", &value]))
+        .write_all(&encode(&["SET", "k", &value]))
         .await
         .unwrap();
     let mut reply = [0; 5];
@@ -180,9 +179,7 @@ async fn a_client_that_does_not_read_is_closed_at_the_limit() {
     assert_eq!(&reply, b"+OK\r\n");
     // Far more replies than the socket buffers hold, left unread.
     let reply_len = format!("${}\r\n", value.len()).len() + value.len() + 2;
-    let gets: Vec<u8> = (0..GETS)
-        .flat_map(|_| common::encode(&["GET", "k"]))
-        .collect();
+    let gets: Vec<u8> = (0..GETS).flat_map(|_| encode(&["GET", "k"])).collect();
     stream.write_all(&gets).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     // Sent on its own task, as the test reads on this one.
@@ -224,8 +221,8 @@ async fn wait_for_key(client: &mut Client, key: &str) -> Value {
 
 #[tokio::test]
 async fn a_replica_takes_more_from_its_leader_than_from_a_client() {
-    let leader = common::start_server_with_input_limits(limits(4 * MIB, 8 * MIB));
-    let replica = common::start_replica_with_input_limits(leader, limits(MIB, MIB));
+    let leader = start_server_with_input_limits(limits(4 * MIB, 8 * MIB));
+    let replica = start_replica_with_input_limits(leader, limits(MIB, MIB));
     let mut writer = Client::connect(leader).await;
     let mut reader = Client::connect(replica).await;
     // Once the marker arrives, the replica is past its full resync, so the
@@ -243,7 +240,7 @@ async fn a_replica_takes_more_from_its_leader_than_from_a_client() {
 
 #[tokio::test]
 async fn a_negative_argument_count_is_skipped_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     // Redis reads any count of zero or below that fits a `long long` as an
     // empty request, and runs what follows.
@@ -272,7 +269,7 @@ const NOAUTH: &str = "NOAUTH Authentication required.";
 /// its port and a client that connected before the password was set, so
 /// it needs no `AUTH`.
 async fn start_with_password() -> (u16, Client) {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin.call(&["ACL", "SETUSER", "default", ">pw"]).await,
@@ -320,7 +317,7 @@ async fn an_unauthenticated_client_is_held_to_redis_tighter_limits() {
 
     // Requests before such a header are answered first, as in Redis.
     let mut client = Client::connect(port).await;
-    let mut bytes = common::encode(&["PING"]);
+    let mut bytes = encode(&["PING"]);
     bytes.extend_from_slice(b"*11\r\n");
     client.raw_write(&bytes).await;
     assert_eq!(client.reply().await, err(NOAUTH));
@@ -384,7 +381,7 @@ async fn an_unauthenticated_pipeline_past_one_mib_is_not_closed() {
     // As in Redis, the requests are read as they are answered, so many
     // small ones do not reach the 1 MiB limit together.
     let count = 80;
-    let request = common::encode(&["ECHO", &value(16000)]);
+    let request = encode(&["ECHO", &value(16000)]);
     let mut client = Client::connect(port).await;
     client.raw_write(&request.repeat(count)).await;
     for _ in 0..count {
@@ -414,7 +411,7 @@ async fn an_unauthenticated_client_sending_requests_fast_is_not_closed() {
     // smaller ones would make it close the client for the replies it
     // holds, which is another limit.
     let count = 600;
-    let request = common::encode(&["ECHO", &value(2000)]);
+    let request = encode(&["ECHO", &value(2000)]);
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut read, mut write) = stream.into_split();
     let bytes = request.repeat(count);
@@ -440,7 +437,7 @@ const NOAUTH_REPLY: &[u8] = b"-NOAUTH Authentication required.\r\n";
 #[tokio::test]
 async fn an_unauthenticated_client_is_closed_once_its_replies_pass_16_kib() {
     let (port, admin) = start_with_password().await;
-    let ping = common::encode(&["PING"]);
+    let ping = encode(&["PING"]);
     // As in Redis, the replies to the requests of one read may fill its
     // 16384-byte reply buffer: 481 of these take 16354 bytes.
     let mut client = Client::connect(port).await;
@@ -491,7 +488,7 @@ async fn an_unauthenticated_client_is_closed_once_its_replies_pass_16_kib() {
 #[tokio::test]
 async fn unauthenticated_requests_read_apart_have_their_replies_counted_apart() {
     let (port, admin) = start_with_password().await;
-    let ping = common::encode(&["PING"]);
+    let ping = encode(&["PING"]);
     let mut client = Client::connect(port).await;
     // Each pipeline's replies are written before the next is read.
     for _ in 0..3 {
@@ -508,7 +505,7 @@ async fn an_unauthenticated_flood_of_small_requests_is_closed() {
     // Redis closes the client at its first read: the replies to the
     // requests in it pass its reply buffer.
     let count = 100_000;
-    let bytes = common::encode(&["PING"]).repeat(count);
+    let bytes = encode(&["PING"]).repeat(count);
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut read, mut write) = stream.into_split();
     // May fail once the server closes the connection.
@@ -534,9 +531,9 @@ async fn an_unauthenticated_flood_of_small_requests_is_closed() {
 #[tokio::test]
 async fn a_pipelined_auth_lifts_the_output_limit_for_the_requests_after_it() {
     let (port, admin) = start_with_password().await;
-    let mut bytes = common::encode(&["AUTH", "default", "pw"]);
+    let mut bytes = encode(&["AUTH", "default", "pw"]);
     // 21000 bytes of replies, which Redis sends too.
-    bytes.extend(common::encode(&["PING"]).repeat(3000));
+    bytes.extend(encode(&["PING"]).repeat(3000));
     let mut client = Client::connect(port).await;
     client.raw_write(&bytes).await;
     assert_eq!(client.reply().await, ok());
@@ -555,7 +552,7 @@ async fn an_unauthenticated_client_that_does_not_read_is_closed() {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
     let mut stream = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
-    let pings = common::encode(&["PING"]).repeat(50);
+    let pings = encode(&["PING"]).repeat(50);
     let mut closed = false;
     for _ in 0..2000 {
         let write = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&pings))
@@ -591,7 +588,7 @@ async fn an_unauthenticated_client_that_reads_its_replies_is_not_closed() {
     let (port, admin) = start_with_password().await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let (mut read, mut write) = stream.into_split();
-    let pings = common::encode(&["PING"]).repeat(PER);
+    let pings = encode(&["PING"]).repeat(PER);
     let reply = b"-NOAUTH Authentication required.\r\n";
     let round = PER * reply.len();
     // The reply bytes read so far.
@@ -645,7 +642,7 @@ const SETS_PAST_READ_AHEAD: usize = 640;
 /// connection.
 async fn send_past_read_ahead(client: &mut Client) {
     let value = value(64 * 1024);
-    let set = common::encode(&["SET", "big", &value]);
+    let set = encode(&["SET", "big", &value]);
     let sets = set.repeat(SETS_PAST_READ_AHEAD);
     tokio::time::timeout(Duration::from_secs(10), client.raw_write(&sets))
         .await
@@ -675,7 +672,7 @@ async fn hold_a_write(admin: &mut Client, client: &mut Client) {
 async fn a_paused_client_is_read_past_the_read_ahead_up_to_its_limit() {
     // As Redis 8.12, which reads a paused client into its query buffer
     // and closes it only past `client-query-buffer-limit`.
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     let mut client = Client::connect(port).await;
     hold_a_write(&mut admin, &mut client).await;
@@ -689,14 +686,14 @@ async fn a_paused_client_is_read_past_the_read_ahead_up_to_its_limit() {
 
 #[tokio::test]
 async fn a_blocked_client_is_read_past_the_read_ahead_up_to_its_limit() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut pusher = Client::connect(port).await;
     let mut client = Client::connect(port).await;
     let id = client.id().await;
     client.send(&["BLPOP", "list", "0"]).await;
     pusher.wait_until_blocked(id).await;
     send_past_read_ahead(&mut client).await;
-    assert_eq!(pusher.call(&["LPUSH", "list", "a"]).await, common::int(1));
+    assert_eq!(pusher.call(&["LPUSH", "list", "a"]).await, int(1));
     assert_eq!(client.reply().await, array(vec![bulk("list"), bulk("a")]));
     expect_sets_past_read_ahead(&mut client).await;
     client.finish().await;
@@ -705,14 +702,14 @@ async fn a_blocked_client_is_read_past_the_read_ahead_up_to_its_limit() {
 
 #[tokio::test]
 async fn a_paused_client_past_its_query_buffer_limit_is_closed() {
-    let port = common::start_server_with_input_limits(limits(8 * MIB, 4 * MIB));
+    let port = start_server_with_input_limits(limits(8 * MIB, 4 * MIB));
     let mut admin = Client::connect(port).await;
     let mut client = Client::connect(port).await;
     hold_a_write(&mut admin, &mut client).await;
     // Raw bytes, as the server may close the connection before it has
     // read them all.
     let _ = client
-        .try_raw_write(&common::encode(&["SET", "big", &value(6 * MIB)]))
+        .try_raw_write(&encode(&["SET", "big", &value(6 * MIB)]))
         .await;
     // As in Redis, while it is still paused, and without a reply, even to
     // the write it held. The socket closes only once the command thread
@@ -731,8 +728,8 @@ async fn an_unauthenticated_client_held_by_a_pause_is_closed_past_one_mib() {
     let (port, mut admin) = start_with_password().await;
     assert_eq!(admin.call(&["CLIENT", "PAUSE", "20000", "ALL"]).await, ok());
     let mut client = Client::connect(port).await;
-    let mut bytes = common::encode(&["AUTH", "default", "pw"]);
-    bytes.extend(common::encode(&["PING"]).repeat(8 * MIB / 14));
+    let mut bytes = encode(&["AUTH", "default", "pw"]);
+    bytes.extend(encode(&["PING"]).repeat(8 * MIB / 14));
     let _ = client.try_raw_write(&bytes).await;
     expect_silent_close(&mut client).await;
     // The admin is held too, so it is dropped without its last reply.
@@ -742,12 +739,12 @@ async fn an_unauthenticated_client_held_by_a_pause_is_closed_past_one_mib() {
 /// `pings` PINGs, `SET k` of 1.5 MiB, `STRLEN k` and `QUIT`, all in one
 /// write, and return everything the server sends until it closes.
 async fn set_after_config_set(before: usize, after: &str, pings: usize) -> String {
-    let port = common::start_server_with_input_limits(limits(before, 4 * MIB));
-    let mut bytes = common::encode(&["CONFIG", "SET", "proto-max-bulk-len", after]);
-    bytes.extend(common::encode(&["PING"]).repeat(pings));
-    bytes.extend(common::encode(&["SET", "k", &value(3 * MIB / 2)]));
-    bytes.extend(common::encode(&["STRLEN", "k"]));
-    bytes.extend(common::encode(&["QUIT"]));
+    let port = start_server_with_input_limits(limits(before, 4 * MIB));
+    let mut bytes = encode(&["CONFIG", "SET", "proto-max-bulk-len", after]);
+    bytes.extend(encode(&["PING"]).repeat(pings));
+    bytes.extend(encode(&["SET", "k", &value(3 * MIB / 2)]));
+    bytes.extend(encode(&["STRLEN", "k"]));
+    bytes.extend(encode(&["QUIT"]));
     let mut client = send_lossy(port, &bytes).await;
     let (replies, _) = client.read_to_close().await;
     String::from_utf8(replies).unwrap()
@@ -807,20 +804,15 @@ async fn requests_past_the_lookahead_of_config_set_take_the_new_limit() {
 
 #[tokio::test]
 async fn a_config_set_queued_in_multi_applies_past_the_lookahead_of_exec() {
-    let port = common::start_server_with_input_limits(limits(2 * MIB, 4 * MIB));
+    let port = start_server_with_input_limits(limits(2 * MIB, 4 * MIB));
     for (pings, set_taken) in [(12, true), (13, false)] {
-        let mut bytes = common::encode(&["MULTI"]);
-        bytes.extend(common::encode(&[
-            "CONFIG",
-            "SET",
-            "proto-max-bulk-len",
-            "1mb",
-        ]));
-        bytes.extend(common::encode(&["EXEC"]));
-        bytes.extend(common::encode(&["PING"]).repeat(pings));
-        bytes.extend(common::encode(&["SET", "k", &value(3 * MIB / 2)]));
-        bytes.extend(common::encode(&["STRLEN", "k"]));
-        bytes.extend(common::encode(&["QUIT"]));
+        let mut bytes = encode(&["MULTI"]);
+        bytes.extend(encode(&["CONFIG", "SET", "proto-max-bulk-len", "1mb"]));
+        bytes.extend(encode(&["EXEC"]));
+        bytes.extend(encode(&["PING"]).repeat(pings));
+        bytes.extend(encode(&["SET", "k", &value(3 * MIB / 2)]));
+        bytes.extend(encode(&["STRLEN", "k"]));
+        bytes.extend(encode(&["QUIT"]));
         let mut client = send_lossy(port, &bytes).await;
         let (replies, _) = client.read_to_close().await;
         let mut expected =
@@ -851,10 +843,10 @@ async fn requests_past_the_lookahead_of_reset_get_the_unauthenticated_limits() {
     for (pings, echo_parsed) in [(14, true), (15, false)] {
         let mut client = Client::connect(port).await;
         assert_eq!(client.call(&["AUTH", "default", "pw"]).await, ok());
-        let mut bytes = common::encode(&["RESET"]);
-        bytes.extend(common::encode(&["PING"]).repeat(pings));
-        bytes.extend(common::encode(&["ECHO", &value(20 * 1024)]));
-        bytes.extend(common::encode(&["QUIT"]));
+        let mut bytes = encode(&["RESET"]);
+        bytes.extend(encode(&["PING"]).repeat(pings));
+        bytes.extend(encode(&["ECHO", &value(20 * 1024)]));
+        bytes.extend(encode(&["QUIT"]));
         let _ = client.try_raw_write(&bytes).await;
         let (replies, _) = client.read_to_close().await;
         let noauth = "-NOAUTH Authentication required.\r\n";

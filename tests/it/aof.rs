@@ -1,13 +1,11 @@
 use std::fmt::Write;
 use std::fs;
 
-use tempfile::tempdir;
-
 use redis_rs::{AofWriter, AppendFsync};
 
 #[test]
 fn setup_creates_dir_file_and_manifest_when_missing() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let (writer, _) = AofWriter::setup(
         tmp.path(),
         "appendonlydir",
@@ -33,7 +31,7 @@ fn setup_creates_dir_file_and_manifest_when_missing() {
 
 #[test]
 fn setup_returns_existing_commands_for_replay() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
 
@@ -65,7 +63,7 @@ fn setup_returns_existing_commands_for_replay() {
 
 #[test]
 fn setup_reads_binary_values_and_ignores_truncated_tail() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     fs::write(
@@ -105,7 +103,7 @@ fn setup_reads_binary_values_and_ignores_truncated_tail() {
 
 #[test]
 fn setup_reuses_existing_manifest_incr_filename() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
 
@@ -137,7 +135,7 @@ fn setup_reuses_existing_manifest_incr_filename() {
 
 #[test]
 fn setup_errors_on_malformed_manifest() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     fs::write(
@@ -159,7 +157,7 @@ fn setup_errors_on_malformed_manifest() {
 /// recreated empty.
 #[test]
 fn setup_errors_on_a_missing_incr_after_a_base() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     fs::write(aof_dir.join("appendonly.aof.2.base.rdb"), b"").unwrap();
@@ -182,7 +180,7 @@ fn setup_errors_on_a_missing_incr_after_a_base() {
 
 #[test]
 fn append_concatenates_multiple_commands() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let (writer, _) = AofWriter::setup(
         tmp.path(),
         "appendonlydir",
@@ -210,7 +208,7 @@ fn append_concatenates_multiple_commands() {
 
 #[test]
 fn replay_pops_for_blpop_whatever_its_timeout() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";
@@ -258,7 +256,7 @@ fn appendfsync_parses_like_redis() {
 
 #[test]
 fn everysec_appends_through_the_writer() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let (writer, _) = AofWriter::setup(
         tmp.path(),
         "appendonlydir",
@@ -275,7 +273,7 @@ fn everysec_appends_through_the_writer() {
 
 #[test]
 fn replay_skips_a_command_that_fails() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";
@@ -309,7 +307,7 @@ fn replay_skips_a_command_that_fails() {
 
 #[test]
 fn replay_keeps_an_absolute_expiry() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";
@@ -348,7 +346,7 @@ fn replay_keeps_an_absolute_expiry() {
 /// apply them.
 #[test]
 fn replay_applies_writes_older_versions_accepted() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";
@@ -388,7 +386,7 @@ fn replay_applies_writes_older_versions_accepted() {
 
 #[test]
 fn replay_applies_a_del() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";
@@ -429,7 +427,7 @@ fn setup_with_incrs(
     before: &str,
     files: &[(&str, &[u8])],
 ) -> (tempfile::TempDir, anyhow::Result<Vec<Vec<u8>>>) {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let mut manifest = before.to_owned();

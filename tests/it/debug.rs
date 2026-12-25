@@ -2,23 +2,21 @@
 //! replies, digests included, are what Redis 8.12 sent for the same
 //! commands and dataset.
 
-use crate::common;
-
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
 use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
-use tempfile::tempdir;
+
+use crate::common::*;
 
 const DEBUG_REFUSED: &str = "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.";
 const MODULE_REFUSED: &str = "ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.";
 
 /// A leader that lets every client run `DEBUG`, saving RDB files in `dir`.
 fn start_debug_server(dir: PathBuf) -> u16 {
-    common::start_server_with(None, move |config| {
+    start_server_with(None, move |config| {
         config.dir = dir;
         config.enable_debug_command = ProtectedAction::Yes;
     })
@@ -56,7 +54,7 @@ const DATASET_DIGEST: &str = "dc0e67f1fdd046e3bcf55997609f45c95872968d";
 
 #[tokio::test]
 async fn debug_and_module_writes_are_refused_by_default() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     check(
         &mut c,
         &[
@@ -109,7 +107,7 @@ async fn debug_and_module_writes_are_refused_by_default() {
 
 #[tokio::test]
 async fn local_lets_a_loopback_client_run_them() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Local;
         config.enable_module_command = ProtectedAction::Local;
     });
@@ -149,7 +147,7 @@ async fn local_lets_a_loopback_client_run_them() {
 
 #[tokio::test]
 async fn digests_are_redis_digests() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     check(
         &mut c,
@@ -215,7 +213,7 @@ async fn debug_object(c: &mut Client, key: &str) -> String {
 
 #[tokio::test]
 async fn debug_object_shows_encodings_and_quicklist_nodes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     let elements: Vec<String> = (0..2000).map(|i| format!("element-{i}")).collect();
     let mut rpush = vec!["rpush", "ql"];
@@ -270,7 +268,7 @@ async fn debug_object_shows_encodings_and_quicklist_nodes() {
 
 #[tokio::test]
 async fn reload_saves_and_loads_the_rdb_file_back() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     load_dataset(&mut c).await;
     check(
@@ -318,9 +316,9 @@ async fn reload_saves_and_loads_the_rdb_file_back() {
 
 #[tokio::test]
 async fn loadaof_reloads_the_aof_files() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -345,9 +343,9 @@ async fn loadaof_reloads_the_aof_files() {
 
 #[tokio::test]
 async fn loadaof_reloads_a_rewritten_aof() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -390,12 +388,12 @@ async fn loadaof_reloads_a_rewritten_aof() {
 // The lock is what holds up the rewrite, on another thread.
 #[allow(clippy::await_holding_lock)]
 async fn loadaof_is_refused_while_a_rewrite_runs() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
     let hold = Arc::new(Mutex::new(()));
     let rewrite_held = hold.lock().unwrap();
     let gate = Arc::clone(&hold);
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof.with_restart_held(gate))));
@@ -427,9 +425,9 @@ async fn loadaof_is_refused_while_a_rewrite_runs() {
 /// frame waits for `EXEC` to end, so the files lack it.
 #[tokio::test]
 async fn loadaof_after_a_write_in_a_transaction_is_refused() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -463,7 +461,7 @@ async fn loadaof_after_a_write_in_a_transaction_is_refused() {
 
 #[tokio::test]
 async fn loadaof_without_aof_files_empties_the_dataset() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     check(
         &mut c,
@@ -481,7 +479,7 @@ async fn loadaof_without_aof_files_empties_the_dataset() {
 
 #[tokio::test]
 async fn populate_adds_the_keys_redis_does() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     check(
         &mut c,
@@ -530,7 +528,7 @@ async fn populate_adds_the_keys_redis_does() {
 
 #[tokio::test]
 async fn small_subcommands_reply_as_redis() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     let unknown = |name: &str| {
         err(&format!(
@@ -592,7 +590,7 @@ async fn small_subcommands_reply_as_redis() {
 
 #[tokio::test]
 async fn sleep_stops_the_whole_server() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let port = start_debug_server(dir.path().to_owned());
     let mut sleeper = Client::connect(port).await;
     let mut other = Client::connect(port).await;
@@ -624,7 +622,7 @@ async fn sleep_stops_the_whole_server() {
 
 #[tokio::test]
 async fn change_repl_id_starts_a_new_replication_id() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     let replid = |info: Value| {
         let Value::Bulk(info) = info else {
@@ -676,7 +674,7 @@ async fn a_reload_in_a_transaction_serves_blocked_clients_after_it() {
         &["debug", "reload", "nosave"][..],
         &["debug", "reload", "nosave", "noflush", "merge"][..],
     ] {
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let port = start_debug_server(dir.path().to_owned());
         let mut c = Client::connect(port).await;
         assert_eq!(c.call(&["rpush", "l", "a"]).await, int(1));
@@ -690,7 +688,7 @@ async fn a_reload_in_a_transaction_serves_blocked_clients_after_it() {
 /// loads once it has run.
 #[tokio::test]
 async fn a_reload_serves_blocked_clients() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let port = start_debug_server(dir.path().to_owned());
     let mut c = Client::connect(port).await;
     let mut waiter = Client::connect(port).await;
@@ -708,13 +706,13 @@ async fn a_reload_serves_blocked_clients() {
 #[tokio::test]
 async fn a_loadaof_in_a_transaction_serves_blocked_clients_after_it() {
     // The RDB file of a server that holds `l = [a]`, as the AOF's base.
-    let saved = tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(saved.path().to_owned())).await;
     assert_eq!(c.call(&["rpush", "l", "a"]).await, int(1));
     assert_eq!(c.call(&["debug", "reload"]).await, ok());
     let rdb = std::fs::read(saved.path().join("dump.rdb")).unwrap();
 
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let aof_dir = dir.path().join("appendonlydir");
     std::fs::create_dir(&aof_dir).unwrap();
     std::fs::write(aof_dir.join("appendonly.aof.1.base.rdb"), rdb).unwrap();
@@ -727,7 +725,7 @@ async fn a_loadaof_in_a_transaction_serves_blocked_clients_after_it() {
     .unwrap();
     let path = dir.path().to_owned();
     // The server starts empty: it does not load the AOF it sets up.
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -739,7 +737,7 @@ async fn a_loadaof_in_a_transaction_serves_blocked_clients_after_it() {
 
 #[tokio::test]
 async fn a_merge_modifies_only_the_watched_keys_it_loads() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let port = start_debug_server(dir.path().to_owned());
     let mut c = Client::connect(port).await;
     check(
@@ -765,7 +763,7 @@ async fn a_merge_modifies_only_the_watched_keys_it_loads() {
 
 #[tokio::test]
 async fn a_merge_keeps_the_idle_time_of_the_keys_it_does_not_load() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let port = start_debug_server(dir.path().to_owned());
     let mut c = Client::connect(port).await;
     check(
@@ -797,7 +795,7 @@ async fn a_merge_keeps_the_idle_time_of_the_keys_it_does_not_load() {
 
 #[tokio::test]
 async fn a_refusal_comes_before_a_client_pause() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut pauser = Client::connect(port).await;
     let mut c = Client::connect(port).await;
     // As in Redis, the pause holds even `CLIENT UNPAUSE`: it ends alone.
@@ -815,7 +813,7 @@ async fn a_refusal_comes_before_a_client_pause() {
 
 #[tokio::test]
 async fn sleep_whose_microseconds_overflow_replies_at_once() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_debug_server(dir.path().to_owned())).await;
     // 1e13 seconds is past `i64::MAX` microseconds, but fits a `Duration`.
     for seconds in ["1e13", "1e100"] {
@@ -830,7 +828,7 @@ async fn sleep_whose_microseconds_overflow_replies_at_once() {
 
 #[tokio::test]
 async fn command_info_shows_the_module_subcommands() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for sub in ["help", "list", "load", "loadex", "unload"] {
         let name = format!("module|{sub}");
         let Value::Array(info) = c.call(&["command", "info", &name]).await else {

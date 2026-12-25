@@ -1,9 +1,7 @@
 //! Replies to `AUTH`, `ZADD`, `GEOADD`, `COMMAND` and `SET` arguments, checked
 //! and worded as Redis does.
 
-use crate::common;
-
-use common::{array, bulk, err, int, ok, Client, Value};
+use crate::common::*;
 
 fn syntax_error() -> Value {
     err("ERR syntax error")
@@ -11,7 +9,7 @@ fn syntax_error() -> Value {
 
 #[tokio::test]
 async fn auth_with_only_a_password_authenticates_the_default_user() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     // Without a password set, Redis refuses the one-argument form.
     assert_eq!(
@@ -47,7 +45,7 @@ async fn auth_with_only_a_password_authenticates_the_default_user() {
 
 #[tokio::test]
 async fn zadd_errors_come_in_redis_order() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (command, expected) in [
         (
             &["ZADD", "z", "1"][..],
@@ -95,7 +93,7 @@ async fn zadd_errors_come_in_redis_order() {
 
 #[tokio::test]
 async fn zadd_options_change_what_it_adds_and_replies() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["ZADD", "z", "nx", "1", "a"]).await, int(1));
     assert_eq!(
         c.call(&["ZADD", "z", "NX", "5", "a", "2", "b"]).await,
@@ -161,7 +159,7 @@ async fn zadd_options_change_what_it_adds_and_replies() {
 
 #[tokio::test]
 async fn a_zadd_that_changes_nothing_leaves_watchers_alone() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut other = Client::connect(port).await;
     assert_eq!(c.call(&["ZADD", "z", "1", "a"]).await, int(1));
@@ -182,7 +180,7 @@ async fn a_zadd_that_changes_nothing_leaves_watchers_alone() {
 
 #[tokio::test]
 async fn geoadd_errors_and_options_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (command, expected) in [
         (
             &["GEOADD", "g", "1", "2"][..],
@@ -233,7 +231,7 @@ async fn geoadd_errors_and_options_as_redis() {
 
 #[tokio::test]
 async fn command_takes_redis_subcommands() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["COMMAND", "foo"]).await,
         err("ERR unknown subcommand 'foo'. Try COMMAND HELP.")
@@ -319,7 +317,7 @@ async fn command_takes_redis_subcommands() {
 /// repeated `PX` or `PXAT` replaces the one before.
 #[tokio::test]
 async fn set_checks_every_option_as_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for command in [
         &["SET", "k", "v", "PX", "100", "junk"][..],

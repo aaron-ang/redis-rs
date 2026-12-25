@@ -1,18 +1,17 @@
 //! `RENAME`, `RENAMENX`, `COPY`, `SCAN` and `OBJECT`, as Redis 8.12
 //! replies to them.
 
-use crate::common;
-
 use std::collections::HashSet;
 use std::fs;
 use std::time::Duration;
 
-use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 #[tokio::test]
 async fn rename_and_renamenx_move_a_key() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["RENAME", "nokey", "a"]).await,
         err("ERR no such key")
@@ -48,7 +47,7 @@ async fn rename_and_renamenx_move_a_key() {
 /// is no conflict across databases.
 #[tokio::test]
 async fn copy_reaches_another_database() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "s", "v", "PX", "100000"]).await, ok());
     assert_eq!(c.call(&["COPY", "s", "s", "DB", "1"]).await, int(1));
@@ -93,7 +92,7 @@ async fn copy_reaches_another_database() {
 
 #[tokio::test]
 async fn copy_duplicates_a_key() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["COPY", "nokey", "a"]).await, int(0));
     assert_eq!(c.call(&["RPUSH", "l", "a", "b"]).await, int(2));
     assert_eq!(
@@ -134,7 +133,7 @@ async fn copy_duplicates_a_key() {
 
 #[tokio::test]
 async fn rename_and_copy_keep_the_ttl() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     // A distant expiry, so no pause of the test can end it.
     let at = "4102444800000";
     assert_eq!(c.call(&["SET", "a", "1", "PXAT", at]).await, ok());
@@ -152,7 +151,7 @@ async fn rename_and_copy_keep_the_ttl() {
     // An expired key is no source, and no destination in the way.
     assert_eq!(c.call(&["SET", "f", "1", "PX", "1"]).await, ok());
     assert_eq!(c.call(&["SET", "g", "1", "PX", "1"]).await, ok());
-    sleep(Duration::from_millis(10)).await;
+    time::sleep(Duration::from_millis(10)).await;
     assert_eq!(c.call(&["RENAME", "f", "h"]).await, err("ERR no such key"));
     assert_eq!(c.call(&["COPY", "f", "h"]).await, int(0));
     assert_eq!(c.call(&["RENAMENX", "e", "g"]).await, int(1));
@@ -163,14 +162,14 @@ async fn rename_and_copy_keep_the_ttl() {
     assert_eq!(c.call(&["SET", "x", "1", "PX", "1000"]).await, ok());
     assert_eq!(c.call(&["COPY", "x", "z"]).await, int(1));
     assert_eq!(c.call(&["RENAME", "x", "y"]).await, ok());
-    sleep(Duration::from_millis(1200)).await;
+    time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(c.call(&["EXISTS", "y", "z"]).await, int(0));
     c.finish().await;
 }
 
 #[tokio::test]
 async fn a_key_moved_or_copied_onto_a_watched_one_aborts_exec() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut a = Client::connect(port).await;
     let mut b = Client::connect(port).await;
     for (command, watched) in [
@@ -201,7 +200,7 @@ async fn a_key_moved_or_copied_onto_a_watched_one_aborts_exec() {
 
 #[tokio::test]
 async fn rename_and_copy_work_inside_multi() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["MULTI"]).await, ok());
     for command in [
         &["SET", "a", "1"][..],
@@ -222,7 +221,7 @@ async fn rename_and_copy_work_inside_multi() {
 
 #[tokio::test]
 async fn a_list_moved_or_copied_serves_a_blocked_blpop() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for command in [&["RENAME", "src", "dst"][..], &["COPY", "src", "dst"]] {
         let mut blocked = Client::connect(port).await;
@@ -243,7 +242,7 @@ async fn a_list_moved_or_copied_serves_a_blocked_blpop() {
 
 #[tokio::test]
 async fn a_stream_moved_or_copied_serves_a_blocked_xread() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for command in [&["RENAME", "src", "dst"][..], &["COPY", "src", "dst"]] {
         let mut blocked = Client::connect(port).await;
@@ -269,7 +268,7 @@ async fn a_stream_moved_or_copied_serves_a_blocked_xread() {
 /// show the moved and copied streams are visited by the IDMP cron too.
 #[tokio::test]
 async fn a_stream_moved_or_copied_keeps_and_expires_its_iids() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["XADD", "src", "1-1", "f", "v"]).await, bulk("1-1"));
     assert_eq!(
         c.call(&["XCFGSET", "src", "IDMP-DURATION", "1"]).await,
@@ -284,7 +283,7 @@ async fn a_stream_moved_or_copied_keeps_and_expires_its_iids() {
     for key in ["cp", "mv"] {
         assert_eq!(c.call(&add(key)).await, bulk(&id), "{key}");
     }
-    sleep(Duration::from_millis(2500)).await;
+    time::sleep(Duration::from_millis(2500)).await;
     for key in ["cp", "mv"] {
         assert_ne!(c.call(&add(key)).await, bulk(&id), "{key}");
     }
@@ -293,8 +292,8 @@ async fn a_stream_moved_or_copied_keeps_and_expires_its_iids() {
 
 #[tokio::test]
 async fn a_replica_rejects_rename_and_copy() {
-    let leader_port = common::start_server(None);
-    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    let leader_port = start_server(None);
+    let mut replica = Client::connect(start_server(Some(leader_port))).await;
     let readonly = err("READONLY You can't write against a read only replica.");
     for command in [
         &["RENAME", "a", "b"][..],
@@ -383,14 +382,14 @@ async fn wait_for_link_up(replica: &mut Client) {
         if info.lines().any(|line| line == "master_link_status:up") {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the replica never synced");
 }
 
 #[tokio::test]
 async fn rename_and_copy_reach_replicas_only_when_they_change_a_key() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut fake = Client::connect(leader_port).await;
     fake.send_many(&[
         &["PING"],
@@ -400,7 +399,7 @@ async fn rename_and_copy_reach_replicas_only_when_they_change_a_key() {
     ])
     .await;
     fake.read_until(b"FULLRESYNC").await;
-    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    let mut replica = Client::connect(start_server(Some(leader_port))).await;
     // Synced first, so the writes reach it in the stream, not a snapshot.
     wait_for_link_up(&mut replica).await;
     let mut c = Client::connect(leader_port).await;
@@ -416,7 +415,7 @@ async fn rename_and_copy_reach_replicas_only_when_they_change_a_key() {
         if replica.call(&["GET", "end"]).await != Value::Null {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     check_written(&mut replica).await;
     c.finish().await;
@@ -424,7 +423,7 @@ async fn rename_and_copy_reach_replicas_only_when_they_change_a_key() {
 
 #[tokio::test]
 async fn rename_and_copy_replay_from_the_aof() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let frames = run_writes(&mut c).await;
     c.finish().await;
 
@@ -437,14 +436,14 @@ async fn rename_and_copy_replay_from_the_aof() {
         "file appendonly.aof.1.incr.aof seq 1 type i\n",
     )
     .unwrap();
-    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    let mut restored = Client::connect(start_server_from_aof(dir.path().to_owned())).await;
     check_written(&mut restored).await;
     restored.finish().await;
 }
 
 #[tokio::test]
 async fn scan_replies_and_errors() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["SCAN", "0"]).await,
         array(vec![bulk("0"), array(vec![])])
@@ -499,7 +498,7 @@ async fn scan_replies_and_errors() {
     assert_eq!(c.call(&["RPUSH", "l1", "v"]).await, int(1));
     assert_eq!(c.call(&["ZADD", "z1", "1", "m"]).await, int(1));
     assert_eq!(c.call(&["XADD", "x1", "1-1", "f", "v"]).await, bulk("1-1"));
-    sleep(Duration::from_millis(10)).await;
+    time::sleep(Duration::from_millis(10)).await;
     let scan = |options: &'static [&'static str]| {
         let mut command = vec!["SCAN", "0", "COUNT", "100"];
         command.extend(options);
@@ -532,7 +531,7 @@ async fn scan_replies_and_errors() {
 /// or removed meanwhile, as the keyspace grows and shrinks.
 #[tokio::test]
 async fn scan_returns_every_key_kept_while_others_come_and_go() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     // Deleting every `gone` key takes the keyspace well below the size at
     // which its shards merge, and the new keys then grow it past where it
     // started, so shards split again.
@@ -597,7 +596,7 @@ async fn scan_returns_every_key_kept_while_others_come_and_go() {
 
 #[tokio::test]
 async fn object_replies_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["SET", "i", "12345"]).await, ok());
     assert_eq!(c.call(&["SET", "s", "hello"]).await, ok());
     assert_eq!(c.call(&["SET", "r", &"x".repeat(45)]).await, ok());

@@ -1,16 +1,15 @@
 //! `BGREWRITEAOF` and automatic AOF rewrites.
 
-use crate::common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, err, int, simple, Client, Value};
 use redis_rs::{AofWriter, AppendFsync, ReplicationHub};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 const STARTED: &str = "Background append only file rewriting started";
 const SCHEDULED: &str = "Background append only file rewriting scheduled";
@@ -19,7 +18,7 @@ const SCHEDULED: &str = "Background append only file rewriting scheduled";
 /// says, whose rewrites each wait until `hold` is free.
 fn start_held(dir: &Path, fsync: AppendFsync, hold: Arc<Mutex<()>>) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with_config(move |config| {
+    start_server_with_config(move |config| {
         let (aof, _) = AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", fsync).unwrap();
         config.aof.set(Some(Rc::new(aof.with_restart_held(hold))));
     })
@@ -42,7 +41,7 @@ async fn wait_for_info(conn: &mut Client, field: &str, value: &str) {
         if info_field(conn, field).await == value {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{field} never became {value}");
 }
@@ -84,13 +83,13 @@ fn files(dir: &Path) -> Vec<String> {
 
 /// Connect to a server loaded from the AOF in `dir`.
 async fn load(dir: PathBuf) -> Client {
-    Client::connect(common::start_server_from_aof(dir)).await
+    Client::connect(start_server_from_aof(dir)).await
 }
 
 #[tokio::test]
 async fn bgrewriteaof_writes_a_new_base_and_incr_that_load_every_write() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
     let mut conn = Client::connect(port).await;
     assert_eq!(conn.call(&["SET", "a", "1"]).await, simple("OK"));
     assert_eq!(conn.call(&["SELECT", "1"]).await, simple("OK"));
@@ -169,7 +168,7 @@ async fn a_second_bgrewriteaof_while_one_runs_is_refused() {
 #[tokio::test]
 async fn bgrewriteaof_in_a_transaction_is_scheduled_until_it_ends() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
     let mut conn = Client::connect(port).await;
     assert_eq!(conn.call(&["MULTI"]).await, simple("OK"));
     assert_eq!(conn.call(&["BGREWRITEAOF"]).await, simple("QUEUED"));
@@ -189,7 +188,7 @@ async fn bgrewriteaof_is_scheduled_while_a_snapshot_encodes() {
     let hold = Arc::new(Mutex::new(()));
     let encoding_held = hold.lock().unwrap();
     let (path, encoding) = (dir.path().to_owned(), Arc::clone(&hold));
-    let port = common::start_server_with_config(move |config| {
+    let port = start_server_with_config(move |config| {
         config.replication = Rc::new(ReplicationHub::default().with_encoding_held(encoding));
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
@@ -212,7 +211,7 @@ async fn bgrewriteaof_is_scheduled_while_a_snapshot_encodes() {
     assert_eq!(info_field(&mut conn, "aof_pending_rewrite").await, "1");
     // Asked for again, it is still only scheduled.
     assert_eq!(conn.call(&["BGREWRITEAOF"]).await, simple(SCHEDULED));
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "0");
 
     drop(encoding_held);
@@ -227,7 +226,7 @@ async fn bgrewriteaof_is_scheduled_while_a_snapshot_encodes() {
 async fn bgrewriteaof_without_the_aof_writes_a_base_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with_config(move |config| config.dir = path);
+    let port = start_server_with_config(move |config| config.dir = path);
     let mut conn = Client::connect(port).await;
     assert_eq!(conn.call(&["SET", "a", "1"]).await, simple("OK"));
     assert_eq!(info_field(&mut conn, "aof_enabled").await, "0");
@@ -342,7 +341,7 @@ async fn waitaof_counts_writes_during_and_after_a_rewrite() {
 #[tokio::test]
 async fn a_failed_rewrite_keeps_every_incr_file_until_the_next() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::Always);
     let mut conn = Client::connect(port).await;
     assert_eq!(conn.call(&["SET", "a", "1"]).await, simple("OK"));
     // The base cannot replace a directory.
@@ -399,7 +398,7 @@ async fn a_failed_rewrite_keeps_every_incr_file_until_the_next() {
 #[tokio::test]
 async fn info_reports_the_aof_fields_as_redis_does() {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), AppendFsync::No);
     let mut conn = Client::connect(port).await;
     for (field, value) in [
         ("aof_enabled", "1"),
@@ -445,7 +444,7 @@ async fn info_reports_the_aof_fields_as_redis_does() {
 async fn the_aof_is_rewritten_once_it_grows_enough() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with_config(move |config| {
+    let port = start_server_with_config(move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -454,7 +453,7 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
     let mut conn = Client::connect(port).await;
     // Under the minimum size, nothing starts.
     assert_eq!(conn.call(&["SET", "a", "1"]).await, simple("OK"));
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "0");
 
     let value = "x".repeat(200);
@@ -470,7 +469,7 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
     );
     // Not doubled since: no second rewrite.
     assert_eq!(conn.call(&["SET", "c", "1"]).await, simple("OK"));
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "1");
 }
 
@@ -482,18 +481,14 @@ async fn the_aof_is_rewritten_once_it_grows_enough() {
 #[allow(clippy::await_holding_lock)]
 async fn a_full_resync_during_a_rewrite_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
-    let first = common::start_server(None);
+    let first = start_server(None);
     let mut first_leader = Client::connect(first).await;
     assert_eq!(first_leader.call(&["SET", "old", "1"]).await, simple("OK"));
-    let second = common::start_server(None);
+    let second = start_server(None);
     let mut second_leader = Client::connect(second).await;
     assert_eq!(second_leader.call(&["SET", "new", "2"]).await, simple("OK"));
     let hold = Arc::new(Mutex::new(()));
-    let port = common::start_replica_with_aof_restart_held(
-        first,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let port = start_replica_with_aof_restart_held(first, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
@@ -513,7 +508,7 @@ async fn a_full_resync_during_a_rewrite_waits_for_it() {
         if replica.call(&["GET", "new"]).await == bulk("2") {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(replica.call(&["GET", "new"]).await, bulk("2"));
     assert_eq!(info_field(&mut replica, "master_link_status").await, "down");
@@ -551,18 +546,14 @@ async fn a_full_resync_during_a_rewrite_waits_for_it() {
 #[allow(clippy::await_holding_lock)]
 async fn a_replica_promoted_with_a_stale_aof_counts_no_write_until_it_restarts() {
     let dir = tempfile::tempdir().unwrap();
-    let first = common::start_server(None);
+    let first = start_server(None);
     let mut first_leader = Client::connect(first).await;
     assert_eq!(first_leader.call(&["SET", "old", "1"]).await, simple("OK"));
-    let second = common::start_server(None);
+    let second = start_server(None);
     let mut second_leader = Client::connect(second).await;
     assert_eq!(second_leader.call(&["SET", "new", "2"]).await, simple("OK"));
     let hold = Arc::new(Mutex::new(()));
-    let port = common::start_replica_with_aof_restart_held(
-        first,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let port = start_replica_with_aof_restart_held(first, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
     wait_for_info(&mut replica, "aof_rewrite_in_progress", "0").await;
@@ -581,7 +572,7 @@ async fn a_replica_promoted_with_a_stale_aof_counts_no_write_until_it_restarts()
         if replica.call(&["GET", "new"]).await == bulk("2") {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(replica.call(&["GET", "new"]).await, bulk("2"));
     assert_eq!(
@@ -615,7 +606,7 @@ fn start_with_both_held(
     save_hold: Arc<Mutex<()>>,
 ) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with_config(move |config| {
+    start_server_with_config(move |config| {
         let (aof, _) =
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config
@@ -644,7 +635,7 @@ async fn bgrewriteaof_is_scheduled_while_a_bgsave_runs() {
     );
     assert_eq!(conn.call(&["BGREWRITEAOF"]).await, simple(SCHEDULED));
     assert_eq!(info_field(&mut conn, "aof_rewrite_scheduled").await, "1");
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(info_field(&mut conn, "aof_rewrites").await, "0");
 
     drop(save_held);
@@ -677,7 +668,7 @@ async fn bgsave_waits_for_a_running_rewrite() {
         conn.call(&["BGSAVE", "SCHEDULE"]).await,
         simple("Background saving scheduled")
     );
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(info_field(&mut conn, "rdb_bgsave_in_progress").await, "0");
     assert_eq!(info_field(&mut conn, "rdb_saves").await, "0");
 
@@ -697,16 +688,13 @@ async fn bgsave_waits_for_a_running_rewrite() {
 #[allow(clippy::await_holding_lock)]
 async fn a_master_client_killed_during_the_aof_restart_continues_once_it_ends() {
     let dir = tempfile::tempdir().unwrap();
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["SET", "k", "1"]).await, simple("OK"));
     let hold = Arc::new(Mutex::new(()));
     let restart_held = hold.lock().unwrap();
-    let port = common::start_replica_with_aof_restart_held(
-        leader_port,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let port =
+        start_replica_with_aof_restart_held(leader_port, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(port).await;
     wait_for_info(&mut replica, "master_link_status", "up").await;
     let Value::Bulk(line) = replica.call(&["CLIENT", "LIST", "TYPE", "MASTER"]).await else {

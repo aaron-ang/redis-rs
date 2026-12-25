@@ -3,15 +3,14 @@
 //! Redis 8.12's `DUMP` returned, so restoring them checks that payloads
 //! interoperate.
 
-use crate::common;
-
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use redis_rs::{AofSink, AofWriter, AppendFsync, ProtectedAction};
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 /// Redis 8.12's `DUMP` of `RPUSH l a b c`, a quicklist.
 const REDIS_LIST: &str = "12010210100000000300816102816202816302ff11005fa2ae9879381022";
@@ -73,7 +72,7 @@ fn now_ms() -> u64 {
 
 #[tokio::test]
 async fn dump_and_restore_round_trip_every_type() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["SET", "s", "hello"]).await, ok());
     assert_eq!(c.call(&["SET", "n", "12345"]).await, ok());
     assert_eq!(c.call(&["RPUSH", "l", "a", "b", "c"]).await, int(3));
@@ -109,7 +108,7 @@ async fn dump_and_restore_round_trip_every_type() {
 /// as a quicklist of one packed node.
 #[tokio::test]
 async fn a_list_dumps_as_redis_dumps_it() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["RPUSH", "l", "a", "b", "c"]).await, int(3));
     assert_eq!(dump(&mut c, "l").await, Some(unhex(REDIS_LIST)));
 }
@@ -141,7 +140,7 @@ const REDIS_UNCOMPRESSED: [&str; 6] = [
 /// `DEBUG OBJECT` counts the serialized length either way, as Redis does.
 #[tokio::test]
 async fn dump_compresses_as_rdbcompression_says() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut c = Client::connect(port).await;
@@ -207,7 +206,7 @@ const REDIS_ZSET_SCORES: &str = "11405c5c0000000e00816102842d696e6605816402882d3
 /// prints it, stored as an integer if it reads as one.
 #[tokio::test]
 async fn a_small_sorted_set_dumps_as_redis_dumps_it() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["ZADD", "z", "1", "a", "2.5", "b"]).await, int(2));
     assert_eq!(dump(&mut c, "z").await, Some(unhex(REDIS_ZSET)));
     let scores = [
@@ -244,7 +243,7 @@ const REDIS_BIG_ZSET: &[u8] = include_bytes!(concat!(
 /// score down, and members of equal score from the greatest down.
 #[tokio::test]
 async fn a_large_sorted_set_dumps_as_redis_dumps_it() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let mut zadd = vec!["ZADD".to_owned(), "big".to_owned()];
     for i in 0..200 {
         zadd.extend([(i % 50).to_string(), format!("m{i}")]);
@@ -256,7 +255,7 @@ async fn a_large_sorted_set_dumps_as_redis_dumps_it() {
 
 #[tokio::test]
 async fn restore_reads_payloads_from_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (key, payload) in [
         ("l", REDIS_LIST),
         ("z", REDIS_ZSET),
@@ -281,7 +280,7 @@ async fn restore_reads_payloads_from_redis() {
 
 #[tokio::test]
 async fn restore_errors_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let payload = unhex(REDIS_LIST);
     let restore = |key: &'static str, ttl: &'static str, opts: &'static [&'static str]| {
         let mut parts: Vec<Vec<u8>> = vec![b"RESTORE".to_vec(), key.into(), ttl.into()];
@@ -377,7 +376,7 @@ async fn restore_errors_as_redis() {
 
 #[tokio::test]
 async fn restore_refuses_bad_packed_sorted_sets() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     // A NaN score or a repeated member in a packed sorted set (a listpack
     // of member, score), as
     // Redis refuses them with sanitize-dump-payload; the last is valid.
@@ -413,7 +412,7 @@ async fn restore_refuses_bad_packed_sorted_sets() {
 
 #[tokio::test]
 async fn restore_wakes_blocked_readers_and_touches_watch() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut popper = Client::connect(port).await;
     let mut reader = Client::connect(port).await;
@@ -430,7 +429,7 @@ async fn restore_wakes_blocked_readers_and_touches_watch() {
     assert_eq!(watcher.call(&["WATCH", "l"]).await, ok());
     assert_eq!(watcher.call(&["MULTI"]).await, ok());
     assert_eq!(watcher.call(&["GET", "other"]).await, simple("QUEUED"));
-    sleep(Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
 
     assert_eq!(
         call_bytes(&mut c, &[b"RESTORE", b"l", b"0", &list]).await,
@@ -488,7 +487,7 @@ async fn sort_fixture(c: &mut Client) {
 
 #[tokio::test]
 async fn sort_and_sort_ro_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     sort_fixture(&mut c).await;
     let wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";
     let not_double = "ERR One or more scores can't be converted into double";
@@ -592,7 +591,7 @@ async fn sort_and_sort_ro_reply_as_redis() {
 /// says otherwise; Redis 8.12 reports the same idle times.
 #[tokio::test]
 async fn restore_and_sort_store_set_the_idle_time() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let list = unhex(REDIS_LIST);
     for (opts, idle) in [
         (&[][..], 0),
@@ -626,7 +625,7 @@ async fn assert_idle(c: &mut Client, key: &str, idle: i64) {
 
 #[tokio::test]
 async fn sort_store_wakes_a_blocked_pop() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut popper = Client::connect(port).await;
     c.call(&["RPUSH", "src", "2", "1"]).await;
@@ -651,7 +650,7 @@ async fn fake_replica(leader_port: u16, c: &mut Client) -> Client {
         ])
         .await;
     replica.read_until(b"FULLRESYNC").await;
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     assert_eq!(c.call(&["SET", "sync", "1"]).await, ok());
     replica.read_until(&encode(&["SET", "sync", "1"])).await;
     replica
@@ -710,8 +709,8 @@ async fn writes_to_propagate(c: &mut Client, target_port: u16) -> Vec<u8> {
 
 #[tokio::test]
 async fn writes_reach_replicas_as_redis_propagates_them() {
-    let target = common::start_server(None);
-    let leader_port = common::start_server(None);
+    let target = start_server(None);
+    let leader_port = start_server(None);
     let mut c = Client::connect(leader_port).await;
     let mut replica = fake_replica(leader_port, &mut c).await;
 
@@ -741,15 +740,15 @@ async fn writes_reach_replicas_as_redis_propagates_them() {
 
 #[tokio::test]
 async fn a_replica_applies_the_writes_and_refuses_them_from_clients() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
-    let target = common::start_server(None);
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
+    let target = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     for attempt in 0.. {
         assert!(attempt < 100, "replica never synced");
         assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         if replica.call(&["GET", "warmup"]).await != Value::Null {
             break;
         }
@@ -760,7 +759,7 @@ async fn a_replica_applies_the_writes_and_refuses_them_from_clients() {
         if replica.call(&["GET", "done"]).await != Value::Null {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(replica.call(&["EXISTS", "r", "dst", "m1"]).await, int(0));
     assert_eq!(replica.call(&["GET", "m2"]).await, bulk("b"));
@@ -806,9 +805,9 @@ impl AofSink for SharedSink {
 
 #[tokio::test]
 async fn writes_reach_the_aof_as_redis_logs_them() {
-    let target = common::start_server(None);
+    let target = start_server(None);
     let sink = SharedSink::default();
-    let port = common::start_server_with_aof({
+    let port = start_server_with_aof({
         let sink = sink.clone();
         move || AofWriter::with_sink(sink, AppendFsync::Always)
     });
@@ -826,7 +825,7 @@ async fn writes_reach_the_aof_as_redis_logs_them() {
             );
             break;
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     c.finish().await;
 }
@@ -845,9 +844,9 @@ async fn migrate_to(c: &mut Client, port: u16, key: &str, db: &str, opts: &[&str
 
 #[tokio::test]
 async fn migrate_moves_keys_as_redis() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut target = Client::connect(port).await;
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
 
     assert_eq!(c.call(&["SET", "a", "1"]).await, ok());
     assert_eq!(c.call(&["RPUSH", "l", "x", "y"]).await, int(2));
@@ -911,9 +910,9 @@ async fn migrate_moves_keys_as_redis() {
 
 #[tokio::test]
 async fn migrate_moves_keys_between_databases() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut target = Client::connect(port).await;
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
 
     // The keys come from the selected database.
     assert_eq!(c.call(&["SELECT", "2"]).await, ok());
@@ -940,7 +939,7 @@ async fn migrate_moves_keys_between_databases() {
 
 #[tokio::test]
 async fn migrate_reports_an_unreachable_target() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["SET", "b", "2"]).await, ok());
     // A refused connection fails at its first write, as in Redis. The
     // port is bound but never listened on, so connections to it are
@@ -977,7 +976,7 @@ async fn changes(c: &mut Client) -> i64 {
 /// the last save, as Redis counts it.
 #[tokio::test]
 async fn restore_counts_its_changes_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let payload = unhex(REDIS_LIST);
     let restores: &[(&[&[u8]], i64)] = &[
         (&[b"0"], 1),
@@ -1000,7 +999,7 @@ async fn restore_counts_its_changes_as_redis_does() {
 /// its value, rather than being deleted with the key the target took.
 #[tokio::test]
 async fn a_write_during_migrate_runs_after_it_and_keeps_its_value() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "old"]).await, ok());
 
@@ -1032,7 +1031,7 @@ async fn a_write_during_migrate_runs_after_it_and_keeps_its_value() {
     let mut deleter = Client::connect(port).await;
     deleter.send(&["SET", "gone", "1"]).await;
     deleter.send(&["DEL", "gone"]).await;
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     assert!(writer.try_read().is_err(), "SET ran during MIGRATE");
 
     release.send(()).unwrap();

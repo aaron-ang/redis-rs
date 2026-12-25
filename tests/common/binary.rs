@@ -12,9 +12,11 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::time::{sleep, timeout};
+use tokio::time;
 
-use super::{encode, Client};
+use crate::common;
+
+use super::Client;
 
 /// Kills the server when dropped, so a failed test leaves no process behind,
 /// then removes the directory of the Unix socket it was probed on, if any.
@@ -168,12 +170,12 @@ async fn spawn(
         }
     });
     let mut server = Server(child, Some(socket_dir));
-    let dir_reply = encode(&["dir", &dir.to_string_lossy()]);
+    let dir_reply = common::encode(&["dir", &dir.to_string_lossy()]);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         if let Ok(mut conn) = UnixStream::connect(&socket).await {
             // `CONFIG GET` is served while loading, `PING` only after.
-            let config = encode(&["CONFIG", "GET", "dir"]);
+            let config = common::encode(&["CONFIG", "GET", "dir"]);
             if probe(&mut conn, &config, &dir_reply, deadline).await
                 && (!loaded
                     || probe(&mut conn, b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n", deadline).await)
@@ -191,7 +193,7 @@ async fn spawn(
             );
             return None;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("server never answered on {}", socket.display());
 }
@@ -206,6 +208,9 @@ async fn probe(
     let mut got = vec![0; reply.len()];
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     conn.write_all(request).await.is_ok()
-        && matches!(timeout(left, conn.read_exact(&mut got)).await, Ok(Ok(_)))
+        && matches!(
+            time::timeout(left, conn.read_exact(&mut got)).await,
+            Ok(Ok(_))
+        )
         && got == reply
 }

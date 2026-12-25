@@ -7,15 +7,14 @@
 //! (see `Loading::hold`), so it is seen in progress whatever the speed of
 //! the machine.
 
-use crate::common;
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{array, bulk, err, int, ok, simple, Client, Value};
 use redis_rs::{ProtectedAction, ReplicationHub};
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// Keys in each dataset loaded: enough for the load to serve clients.
 const KEYS: i64 = 2000;
@@ -29,7 +28,7 @@ fn loading_error() -> Value {
 /// loads wait at each step that serves clients while `hold` is held.
 fn start_held(leader_port: Option<u16>, dir: &Path, hold: &Arc<Mutex<()>>) -> u16 {
     let (dir, hold) = (dir.to_owned(), Arc::clone(hold));
-    common::start_server_with(leader_port, move |config| {
+    start_server_with(leader_port, move |config| {
         config.dir = dir;
         config.enable_debug_command = ProtectedAction::Yes;
         config.loading.hold(hold);
@@ -56,7 +55,7 @@ async fn wait_for(c: &mut Client, name: &str, value: &str) {
             start.elapsed() < Duration::from_secs(60),
             "{name} never became {value}"
         );
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -354,7 +353,7 @@ async fn debug_reload_in_a_transaction_serves_no_client() {
 async fn a_replica_applies_the_stream_once_reloaded() {
     // No `PING` in the test's time, which would move the offsets it
     // waits for.
-    let leader_port = common::start_server_with_hub(None, || {
+    let leader_port = start_server_with_hub(None, || {
         ReplicationHub::default().with_ping_period(Duration::from_secs(3600))
     });
     let mut leader = Client::connect(leader_port).await;
@@ -482,7 +481,7 @@ async fn a_full_sync_waits_for_the_reload() {
     wait_for(&mut c, "master_sync_left_bytes", "0").await;
     // Received whole, the snapshot waits for the reload, the link kept
     // by the replica's newlines past either side's timeout.
-    sleep(Duration::from_secs(5)).await;
+    time::sleep(Duration::from_secs(5)).await;
     assert_eq!(field(&mut c, "master_sync_in_progress").await, "1");
     assert_eq!(field(&mut c, "loading").await, "1", "loaded while held");
     assert_eq!(field(&mut leader, "connected_slaves").await, "1");

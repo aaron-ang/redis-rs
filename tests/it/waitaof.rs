@@ -1,11 +1,10 @@
-use crate::common;
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use redis_rs::{AofWriter, AppendFsync};
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 /// A `WAITAOF` reply: how many of the leader and of its replicas have
 /// fsynced the client's writes.
@@ -20,7 +19,7 @@ async fn wait_for_key(replica: &mut Client, key: &str) -> Value {
         if reply != Value::Null {
             return reply;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{key} never reached the replica");
 }
@@ -38,13 +37,13 @@ async fn synced(leader_port: u16, replica_port: u16) -> (Client, Client) {
 /// A leader whose AOF is fsynced as `fsync` says, in a new directory.
 fn leader_with_aof(fsync: AppendFsync) -> (u16, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let port = common::start_server_with_aof_dir(None, dir.path().to_owned(), fsync);
+    let port = start_server_with_aof_dir(None, dir.path().to_owned(), fsync);
     (port, dir)
 }
 
 #[tokio::test]
 async fn waitaof_checks_its_arguments_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (args, error) in [
         (
             &["0", "0"][..],
@@ -94,8 +93,8 @@ async fn waitaof_checks_its_arguments_as_redis_does() {
 
 #[tokio::test]
 async fn waitaof_is_refused_on_a_replica() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let (_leader, mut replica) = synced(leader_port, replica_port).await;
     // The arguments are checked first.
     assert_eq!(
@@ -114,8 +113,7 @@ async fn waitaof_is_refused_on_a_replica() {
 #[tokio::test]
 async fn waitaof_counts_the_local_fsync_with_always() {
     let sink = tempfile::tempfile().unwrap();
-    let port =
-        common::start_server_with_aof(move || AofWriter::with_sink(sink, AppendFsync::Always));
+    let port = start_server_with_aof(move || AofWriter::with_sink(sink, AppendFsync::Always));
     let mut c = Client::connect(port).await;
     // A client that wrote nothing has nothing to wait for.
     assert_eq!(c.call(&["WAITAOF", "1", "0", "0"]).await, counts(1, 0));
@@ -172,10 +170,10 @@ async fn client_unblock_ends_a_waitaof_with_its_counts() {
 #[tokio::test]
 async fn waitaof_counts_replicas_that_fsynced_the_write() {
     for fsync in [AppendFsync::Always, AppendFsync::EverySec] {
-        let leader_port = common::start_server(None);
+        let leader_port = start_server(None);
         let dir = tempfile::tempdir().unwrap();
         let replica_port =
-            common::start_server_with_aof_dir(Some(leader_port), dir.path().to_owned(), fsync);
+            start_server_with_aof_dir(Some(leader_port), dir.path().to_owned(), fsync);
         let (mut leader, _replica) = synced(leader_port, replica_port).await;
         assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
         assert_eq!(
@@ -188,8 +186,8 @@ async fn waitaof_counts_replicas_that_fsynced_the_write() {
 
 #[tokio::test]
 async fn a_replica_without_an_aof_is_not_counted() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let (mut leader, _replica) = synced(leader_port, replica_port).await;
     assert_eq!(leader.call(&["SET", "k", "v"]).await, ok());
     assert_eq!(leader.call(&["WAIT", "1", "5000"]).await, int(1));
@@ -203,7 +201,7 @@ async fn a_replica_without_an_aof_is_not_counted() {
 /// `WAIT` and `WAITAOF`, and one without `FACK` for `WAIT` only.
 #[tokio::test]
 async fn the_leader_reads_fsynced_offsets_from_acks() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = Client::connect(leader_port).await;
     replica
         .send_many(&[
@@ -235,17 +233,14 @@ async fn the_leader_reads_fsynced_offsets_from_acks() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn a_replica_restarting_its_aof_reports_nothing_fsynced() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut leader = Client::connect(leader_port).await;
     assert_eq!(leader.call(&["SET", "before", "1"]).await, ok());
     let dir = tempfile::tempdir().unwrap();
     let hold = Arc::new(Mutex::new(()));
     let restart_held = hold.lock().unwrap();
-    let replica_port = common::start_replica_with_aof_restart_held(
-        leader_port,
-        dir.path().to_owned(),
-        Arc::clone(&hold),
-    );
+    let replica_port =
+        start_replica_with_aof_restart_held(leader_port, dir.path().to_owned(), Arc::clone(&hold));
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(wait_for_key(&mut replica, "before").await, bulk("1"));
     assert_eq!(leader.call(&["SET", "during", "2"]).await, ok());

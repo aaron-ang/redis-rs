@@ -1,9 +1,7 @@
 //! Geo commands on sorted-set members whose scores are not geohashes, as
 //! ZADD can store. The replies are the bytes Redis 8.12 sent.
 
-use crate::common;
-
-use common::Client;
+use crate::common::*;
 
 /// Members `a` to `f` and `h` to `j`, whose scores are, in turn: +inf;
 /// negative; 2^52, one past the largest geohash; the largest geohash;
@@ -39,7 +37,7 @@ async fn scores(client: &mut Client) {
 
 #[tokio::test]
 async fn geopos_decodes_any_score_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     scores(&mut client).await;
     client
         .send(&["GEOPOS", "g", "a", "b", "c", "d", "e", "f", "h", "i", "j"])
@@ -63,7 +61,7 @@ async fn geopos_decodes_any_score_as_redis_does() {
 
 #[tokio::test]
 async fn geodist_decodes_any_score_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     scores(&mut client).await;
     client
         .send_many(&[
@@ -81,7 +79,7 @@ async fn geodist_decodes_any_score_as_redis_does() {
 /// score is outside `0..2^52` is never found, wherever it decodes to.
 #[tokio::test]
 async fn geosearch_skips_scores_outside_the_geohash_range() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     scores(&mut client).await;
     client
         .send_many(&[

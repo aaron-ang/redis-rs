@@ -1,15 +1,13 @@
 //! String commands and `SET` options. The expected replies and frames are
 //! what Redis 8.12 sent for the same commands.
 
-use crate::common;
-
 use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use redis_rs::{AofWriter, AppendFsync};
-use tempfile::tempdir;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// Send each command and check its reply.
 async fn check(c: &mut Client, steps: &[(&[&str], Value)]) {
@@ -20,7 +18,7 @@ async fn check(c: &mut Client, steps: &[(&[&str], Value)]) {
 
 #[tokio::test]
 async fn set_conditions_and_get_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["set", "k", "v"], ok()),
         (&["set", "k", "w", "NX"], Value::Null),
@@ -72,7 +70,7 @@ async fn set_conditions_and_get_reply_as_redis() {
 
 #[tokio::test]
 async fn set_refuses_options_that_cannot_go_together() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["set", "k", "y", "XX", "NX"], err("ERR syntax error")),
         (
@@ -106,7 +104,7 @@ async fn set_refuses_options_that_cannot_go_together() {
 
 #[tokio::test]
 async fn set_reads_expiry_values_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (
             &["set", "k", "y", "EX", "0"],
@@ -150,7 +148,7 @@ async fn set_reads_expiry_values_as_redis() {
 
 #[tokio::test]
 async fn deprecated_set_forms_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["set", "k", "v"], ok()),
         (&["lpush", "l", "a"], int(1)),
@@ -187,7 +185,7 @@ async fn deprecated_set_forms_reply_as_redis() {
 
 #[tokio::test]
 async fn getdel_and_delex_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["lpush", "l", "a"], int(1)),
         (&["set", "sx", "w"], ok()),
@@ -231,7 +229,7 @@ async fn getdel_and_delex_reply_as_redis() {
 
 #[tokio::test]
 async fn digest_replies_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["set", "dg", "v"], ok()),
         (&["digest", "dg"], bulk("f7042be43fb80714")),
@@ -248,7 +246,7 @@ async fn digest_replies_as_redis() {
 
 #[tokio::test]
 async fn mget_mset_and_msetnx_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["lpush", "l", "a"], int(1)),
         (&["mset", "a", "1", "b", "2"], ok()),
@@ -280,7 +278,7 @@ async fn mget_mset_and_msetnx_reply_as_redis() {
 
 #[tokio::test]
 async fn msetex_replies_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["mset", "a", "1", "b", "2"], ok()),
         (&["msetex", "2", "a", "1", "b", "2", "NX"], int(0)),
@@ -347,7 +345,7 @@ async fn msetex_replies_as_redis() {
 
 #[tokio::test]
 async fn range_commands_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["lpush", "l", "a"], int(1)),
         (&["set", "foo", "Hello World"], ok()),
@@ -413,7 +411,7 @@ async fn range_commands_reply_as_redis() {
 
 #[tokio::test]
 async fn integer_commands_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["set", "foo", "bar"], ok()),
         (&["lpush", "l", "a"], int(1)),
@@ -492,7 +490,7 @@ async fn integer_commands_reply_as_redis() {
 /// `GETEX` and its options.
 #[tokio::test]
 async fn getex_replies_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["SET", "g", "v"], ok()),
         (&["GETEX", "g"], bulk("v")),
@@ -574,7 +572,7 @@ async fn getex_replies_as_redis() {
 /// 128-bit long double.
 #[tokio::test]
 async fn incrbyfloat_replies_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["LPUSH", "l", "a"], int(1)),
         (&["INCRBYFLOAT", "f", "0.1"], bulk("0.1")),
@@ -632,7 +630,7 @@ async fn incrbyfloat_replies_as_redis() {
 /// `INCREX`'s options, and the order of its errors.
 #[tokio::test]
 async fn increx_options_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["INCREX", "x"], array(vec![int(1), int(1)])),
         (&["INCREX", "x"], array(vec![int(2), int(1)])),
@@ -694,7 +692,7 @@ async fn increx_options_reply_as_redis() {
 /// `INCREX`'s errors for bounds and expiry options, in Redis' order.
 #[tokio::test]
 async fn increx_option_errors_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (
             &["INCREX", "y", "BYFLOAT", "1", "LBOUND", "abc"],
@@ -778,7 +776,7 @@ async fn increx_option_errors_reply_as_redis() {
 /// `INCREX`'s bounds and `SATURATE`.
 #[tokio::test]
 async fn increx_bounds_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["LPUSH", "l", "a"], int(1)),
         (
@@ -853,7 +851,7 @@ async fn increx_bounds_reply_as_redis() {
 /// `INCREX`'s bounds and `SATURATE` with `BYFLOAT`, and its type errors.
 #[tokio::test]
 async fn increx_float_bounds_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["LPUSH", "l", "a"], int(1)),
         (&["SET", "fl", "5"], ok()),
@@ -903,7 +901,7 @@ async fn increx_float_bounds_reply_as_redis() {
 /// `INCREX`'s expiry options.
 #[tokio::test]
 async fn increx_expiry_options_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["INCREX", "t", "EX", "100"], array(vec![int(1), int(1)])),
         (&["TTL", "t"], int(100)),
@@ -945,7 +943,7 @@ async fn increx_expiry_options_reply_as_redis() {
 /// `LCS` and its options.
 #[tokio::test]
 async fn lcs_replies_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["LPUSH", "l", "a"], int(1)),
         (&["SET", "a", "ohmytext"], ok()),
@@ -1041,7 +1039,7 @@ async fn lcs_replies_as_redis() {
 /// `LCS`'s errors, and missing keys.
 #[tokio::test]
 async fn lcs_errors_and_missing_keys_reply_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["LPUSH", "l", "a"], int(1)),
         (&["SET", "a", "ohmytext"], ok()),
@@ -1132,7 +1130,7 @@ async fn lcs_errors_and_missing_keys_reply_as_redis() {
 /// Which writes keep a key's expiry, which set one and which clear it.
 #[tokio::test]
 async fn string_writes_keep_or_clear_the_expiry_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (&["set", "k", "v", "EXAT", "9999999999"], ok()),
         (&["pexpiretime", "k"], int(9_999_999_999_000)),
@@ -1178,7 +1176,7 @@ async fn string_writes_keep_or_clear_the_expiry_as_redis() {
 /// reading the value when it has a condition.
 #[tokio::test]
 async fn command_getkeys_reads_msetex_and_delex_as_redis() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let steps: &[(&[&str], Value)] = &[
         (
             &[
@@ -1261,7 +1259,7 @@ async fn fake_replica(leader_port: u16) -> Client {
 /// `SET` without its `GET`, and nothing for a write that changed nothing.
 #[tokio::test]
 async fn string_writes_propagate_as_redis() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
     // Past the snapshot and the `SELECT`.
@@ -1346,7 +1344,7 @@ async fn string_writes_propagate_as_redis() {
 /// and `INCREX` as a `SET` of their result, as Redis rewrites them.
 #[tokio::test]
 async fn getex_and_float_writes_propagate_as_redis() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
     // Past the snapshot and the `SELECT`.
@@ -1417,7 +1415,7 @@ async fn getex_and_float_writes_propagate_as_redis() {
 /// A relative expiry goes out as the absolute time it ends at.
 #[tokio::test]
 async fn relative_expiries_propagate_as_pxat() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
     let now = SystemTime::now()
@@ -1621,8 +1619,8 @@ fn expected_values() -> Value {
 
 #[tokio::test]
 async fn a_replica_applies_every_string_write() {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     // Synced first, so the replica applies the writes from the stream
@@ -1636,7 +1634,7 @@ async fn a_replica_applies_every_string_write() {
             linked = true;
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(linked, "the replica never synced");
     for command in WRITES {
@@ -1652,7 +1650,7 @@ async fn a_replica_applies_every_string_write() {
             ended = true;
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(ended, "the writes never reached the replica");
     // The replica first: the leader's reads expire `dup` and `dup2`, and
@@ -1665,8 +1663,8 @@ async fn a_replica_applies_every_string_write() {
 
 #[tokio::test]
 async fn the_aof_replays_every_string_write() {
-    let dir = tempdir().unwrap();
-    let port = common::start_server_with_aof({
+    let dir = tempfile::tempdir().unwrap();
+    let port = start_server_with_aof({
         let dir = dir.path().to_owned();
         move || {
             AofWriter::setup(&dir, "appendonlydir", "appendonly.aof", AppendFsync::Always)
@@ -1696,7 +1694,7 @@ async fn the_aof_replays_every_string_write() {
         .expect("the MSETEX is logged");
     let del = encode(&["DEL", "dup"]);
     assert!(!log[..at].windows(del.len()).any(|w| w == del.as_slice()));
-    let mut restored = Client::connect(common::start_server_from_aof(dir.path().to_owned())).await;
+    let mut restored = Client::connect(start_server_from_aof(dir.path().to_owned())).await;
     assert_eq!(values(&mut restored).await, expected_values());
     check_expiries(&mut restored).await;
 }
@@ -1704,8 +1702,8 @@ async fn the_aof_replays_every_string_write() {
 /// A replica refuses every string write, and runs every read.
 #[tokio::test]
 async fn a_replica_refuses_string_writes() {
-    let leader_port = common::start_server(None);
-    let mut replica = Client::connect(common::start_server(Some(leader_port))).await;
+    let leader_port = start_server(None);
+    let mut replica = Client::connect(start_server(Some(leader_port))).await;
     let readonly = err("READONLY You can't write against a read only replica.");
     for command in WRITES {
         assert_eq!(replica.call(command).await, readonly, "{command:?}");
@@ -1729,7 +1727,7 @@ async fn a_replica_refuses_string_writes() {
 /// Every string write touches the keys it writes, failing a `WATCH`.
 #[tokio::test]
 async fn string_writes_fail_a_watch() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut watcher = Client::connect(port).await;
     let mut writer = Client::connect(port).await;
     for command in WRITES {
@@ -1759,7 +1757,7 @@ async fn string_writes_fail_a_watch() {
 /// it as `SET` would.
 #[tokio::test]
 async fn string_writes_leave_the_encoding_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let cases: &[(&[&str], Value)] = &[
         (&["SET", "a", "1"], ok()),
         (&["APPEND", "a", "2"], int(2)),
@@ -1788,7 +1786,7 @@ async fn string_writes_leave_the_encoding_redis_does() {
 /// time `EXEC` began, as Redis' `commandTimeSnapshot`.
 #[tokio::test]
 async fn string_writes_in_a_transaction_count_from_one_time() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let mut commands: Vec<&[&str]> = vec![
         &["MULTI"],
         &["SET", "a", "v", "PX", "100000"],
@@ -1835,7 +1833,7 @@ async fn string_writes_in_a_transaction_count_from_one_time() {
 /// String commands queue in a transaction and run in order.
 #[tokio::test]
 async fn string_commands_run_in_a_transaction() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["MULTI"]).await, ok());
     for command in [
         &["SET", "k", "1", "GET"][..],
@@ -1873,7 +1871,7 @@ async fn string_commands_run_in_a_transaction() {
 /// replay still applies the options this version reads.
 #[test]
 fn replay_reads_every_set_option() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";

@@ -1,6 +1,4 @@
-use crate::common;
-
-use common::{err, int, ok, Client, Value};
+use crate::common::*;
 
 /// Fill the keyspace with a list and a sorted set large enough to be freed
 /// in the background, plus more keys than the background threshold.
@@ -19,7 +17,7 @@ async fn fill(client: &mut Client) {
 
 #[tokio::test]
 async fn flushall_async_empties_the_keyspace() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
 
     fill(&mut client).await;
     assert_eq!(client.call(&["FLUSHALL", "ASYNC"]).await, ok());
@@ -34,7 +32,7 @@ async fn flushall_async_empties_the_keyspace() {
 
 #[tokio::test]
 async fn flushall_sync_and_default_empty_the_keyspace() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
 
     for mode in [
         &["FLUSHALL", "sync"][..],
@@ -49,7 +47,7 @@ async fn flushall_sync_and_default_empty_the_keyspace() {
 
 #[tokio::test]
 async fn flushall_rejects_unknown_arguments() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
 
     assert_eq!(client.call(&["SET", "k", "v"]).await, ok());
     let syntax = err("ERR syntax error");

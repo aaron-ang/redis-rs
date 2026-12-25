@@ -19,16 +19,16 @@ pub mod binary;
 
 pub use resp::Value;
 use tokio::{
-    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream, UnixStream},
     sync::{oneshot, Notify, Semaphore},
     task::LocalSet,
-    time::{timeout_at, Instant},
+    time::{self, Instant},
 };
 
 use redis_rs::{
-    serve, start_following, AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config,
-    Databases, InputLimits, ReplicationHub,
+    AofOptions, AofReplayer, AofSink, AofWriter, AppendFsync, Config, Databases, InputLimits,
+    ReplicationHub,
 };
 
 /// Start a server on its own thread and return its port: a replica of the
@@ -307,9 +307,9 @@ fn start_thread(
             let dir = tempfile::tempdir().unwrap();
             let mut config = server_config(port, leader_port, dir.path());
             setup(&mut config);
-            start_following(&config).unwrap();
+            redis_rs::start_following(&config).unwrap();
             let run = async {
-                let result = serve(listener, config, io_threads()).await;
+                let result = redis_rs::serve(listener, config, io_threads()).await;
                 if let Some(served) = served {
                     let _ = served.send(result.map_err(|e| e.to_string()));
                 }
@@ -390,7 +390,7 @@ pub async fn proxy(target: u16, cut: Arc<Notify>, gate: Arc<Semaphore>) -> u16 {
                 }
                 permit.forget();
                 tokio::select! {
-                    _ = copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = io::copy_bidirectional(&mut inbound, &mut outbound) => {}
                     () = notified => {}
                 }
             });
@@ -627,7 +627,7 @@ impl Client {
             return Ok(self.buf.drain(..).len());
         }
         let mut chunk = vec![0; 16 * 1024];
-        timeout_at(Instant::now() + wait, self.stream.read(&mut chunk))
+        time::timeout_at(Instant::now() + wait, self.stream.read(&mut chunk))
             .await
             .expect("no bytes and no close")
     }
@@ -646,7 +646,7 @@ impl Client {
         let deadline = Instant::now() + wait;
         while self.buf.len() < n {
             self.buf.reserve(n - self.buf.len());
-            match timeout_at(deadline, self.stream.read_buf(&mut self.buf)).await {
+            match time::timeout_at(deadline, self.stream.read_buf(&mut self.buf)).await {
                 Ok(Ok(0) | Err(_)) | Err(_) => break,
                 Ok(Ok(_)) => {}
             }
@@ -678,7 +678,7 @@ impl Client {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.buf.reserve(64 * 1024);
-            let end = match timeout_at(deadline, self.stream.read_buf(&mut self.buf))
+            let end = match time::timeout_at(deadline, self.stream.read_buf(&mut self.buf))
                 .await
                 .expect("the server kept the connection open")
             {
@@ -693,7 +693,7 @@ impl Client {
     /// Read more bytes into the buffer, failing at `deadline` or on close.
     async fn fill(&mut self, deadline: Instant) {
         self.buf.reserve(16 * 1024);
-        let n = timeout_at(deadline, self.stream.read_buf(&mut self.buf))
+        let n = time::timeout_at(deadline, self.stream.read_buf(&mut self.buf))
             .await
             .unwrap_or_else(|_| panic!("timed out with {:?}", String::from_utf8_lossy(&self.buf)))
             .unwrap();

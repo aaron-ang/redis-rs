@@ -4,17 +4,14 @@
 //! it, and from `DEBUG POPULATE`. The replies and digests are the bytes
 //! Redis 8.12 sent for the same commands.
 
-use crate::common;
-
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::binary::{free_port, try_spawn, Server};
-use common::Client;
 use redis_rs::{AofWriter, AppendFsync, Config, Databases, ProtectedAction};
-use tempfile::tempdir;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// A RESP request of `parts`, which may hold bytes that are not UTF-8.
 fn request(parts: &[&[u8]]) -> Vec<u8> {
@@ -52,7 +49,7 @@ fn load_redis_rdb(config: &mut Config, dir: &Path) {
 
 /// A leader that starts with the dataset of the RDB file from Redis.
 fn start_loaded_server(dir: PathBuf) -> u16 {
-    common::start_server_with(None, move |config| load_redis_rdb(config, &dir))
+    start_server_with(None, move |config| load_redis_rdb(config, &dir))
 }
 
 /// What Redis 8.12 replied to `DEBUG DIGEST` for the dataset.
@@ -120,14 +117,14 @@ async fn check_dataset(c: &mut Client) {
 
 #[tokio::test]
 async fn an_rdb_file_from_redis_keeps_key_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_loaded_server(dir.path().to_owned())).await;
     check_dataset(&mut c).await;
 }
 
 #[tokio::test]
 async fn an_rdb_reload_keeps_key_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut c = Client::connect(start_loaded_server(dir.path().to_owned())).await;
     check(&mut c, &[(&[b"DEBUG", b"RELOAD"], b"+OK\r\n")]).await;
     check_dataset(&mut c).await;
@@ -135,9 +132,9 @@ async fn an_rdb_reload_keeps_key_bytes() {
 
 #[tokio::test]
 async fn an_aof_rewrite_keeps_key_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let port = common::start_server_with(None, move |config| {
+    let port = start_server_with(None, move |config| {
         load_redis_rdb(config, &path);
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
@@ -158,32 +155,32 @@ async fn an_aof_rewrite_keeps_key_bytes() {
         if c.read_until(b"\r\n").await == b"+OK\r\n" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     check_dataset(&mut c).await;
 }
 
 #[tokio::test]
 async fn a_replica_gets_key_bytes() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let leader_port = start_loaded_server(dir.path().to_owned());
-    let replica_port = common::start_server_with(Some(leader_port), |config| {
+    let replica_port = start_server_with(Some(leader_port), |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut replica = Client::connect(replica_port).await;
     for attempt in 0.. {
         assert!(attempt < 250, "the replica never synced");
-        if replica.call(&["DBSIZE"]).await == common::int(6) {
+        if replica.call(&["DBSIZE"]).await == int(6) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     check_dataset(&mut replica).await;
 }
 
 #[tokio::test]
 async fn populated_keys_of_any_bytes_notify_sort_and_digest() {
-    let port = common::start_server_with(None, |config| {
+    let port = start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut c = Client::connect(port).await;
@@ -261,23 +258,23 @@ async fn wait_for_keys(c: &mut Client, db: &str, count: i64, what: &str) {
         c.call(&["SELECT", db]).await;
         let size = c.call(&["DBSIZE"]).await;
         c.call(&["SELECT", "0"]).await;
-        if size == common::int(count) {
+        if size == int(count) {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 /// The binary, with `--dir dir` and `args`, its port, and a client.
-async fn start_binary(dir: &Path, args: &[&str]) -> (Server, u16, Client) {
+async fn start_binary(dir: &Path, args: &[&str]) -> (binary::Server, u16, Client) {
     for _ in 0..5 {
-        let port = free_port();
+        let port = binary::free_port();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_redis-rs"));
         command
             .args(["--port", &port.to_string(), "--dir"])
             .arg(dir)
             .args(args);
-        if let Some((server, client)) = try_spawn(port, command, dir).await {
+        if let Some((server, client)) = binary::try_spawn(port, command, dir).await {
             return (server, port, client);
         }
     }
@@ -288,7 +285,7 @@ async fn start_binary(dir: &Path, args: &[&str]) -> (Server, u16, Client) {
 // runs the binary itself.
 #[tokio::test]
 async fn evicted_keys_of_any_bytes_leave_replicas_and_the_aof() {
-    let leader_dir = tempdir().unwrap();
+    let leader_dir = tempfile::tempdir().unwrap();
     std::fs::write(leader_dir.path().join("dump.rdb"), REDIS_RDB).unwrap();
     let debug = ["--enable-debug-command", "yes"];
     let (_leader_server, leader_port, mut leader) = start_binary(
@@ -309,10 +306,10 @@ async fn evicted_keys_of_any_bytes_leave_replicas_and_the_aof() {
         if leader.read_until(b"\r\n").await == b"+OK\r\n" {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     check_dataset(&mut leader).await;
-    let replica_dir = tempdir().unwrap();
+    let replica_dir = tempfile::tempdir().unwrap();
     let leader_arg = format!("127.0.0.1 {leader_port}");
     let (_replica_server, _, mut replica) = start_binary(
         replica_dir.path(),
@@ -492,7 +489,7 @@ const COMMANDS: &[(&str, &[(&[&[u8]], &[u8])])] = &[
 
 #[tokio::test]
 async fn commands_take_keys_of_any_bytes() {
-    let mut c = Client::connect(common::start_server_with(None, |config| {
+    let mut c = Client::connect(start_server_with(None, |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     }))
     .await;
@@ -505,7 +502,7 @@ async fn commands_take_keys_of_any_bytes() {
 
 #[tokio::test]
 async fn keys_of_any_bytes_notify_unblock_and_watch() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut events = Client::connect(port).await;
     check(
@@ -594,7 +591,7 @@ async fn keys_of_any_bytes_notify_unblock_and_watch() {
 
 #[tokio::test]
 async fn acl_dryrun_names_a_key_of_any_bytes() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     check(
         &mut c,
         &[
@@ -656,9 +653,9 @@ async fn write_dataset(c: &mut Client) {
 
 #[tokio::test]
 async fn commands_write_keys_of_any_bytes_to_replicas_and_the_aof() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
-    let leader_port = common::start_server_with(None, move |config| {
+    let leader_port = start_server_with(None, move |config| {
         let (aof, _) =
             AofWriter::setup(&path, "appendonlydir", "appendonly.aof", AppendFsync::No).unwrap();
         config.aof.set(Some(Rc::new(aof)));
@@ -666,7 +663,7 @@ async fn commands_write_keys_of_any_bytes_to_replicas_and_the_aof() {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut leader = Client::connect(leader_port).await;
-    let replica_port = common::start_server_with(Some(leader_port), |config| {
+    let replica_port = start_server_with(Some(leader_port), |config| {
         config.enable_debug_command = ProtectedAction::Yes;
     });
     let mut replica = Client::connect(replica_port).await;
@@ -674,10 +671,10 @@ async fn commands_write_keys_of_any_bytes_to_replicas_and_the_aof() {
     leader.call(&["SET", "synced", "1"]).await;
     for attempt in 0.. {
         assert!(attempt < 250, "the replica never synced");
-        if replica.call(&["EXISTS", "synced"]).await == common::int(1) {
+        if replica.call(&["EXISTS", "synced"]).await == int(1) {
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     leader.call(&["DEL", "synced"]).await;
     write_dataset(&mut leader).await;

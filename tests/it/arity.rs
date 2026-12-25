@@ -1,9 +1,7 @@
 //! Errors for a command with the wrong number of arguments, or one that
 //! does not exist, worded as Redis words them.
 
-use crate::common;
-
-use common::{array, bulk, err, int, ok, simple, Client, Value};
+use crate::common::*;
 
 fn arity(name: &str) -> Value {
     err(&format!(
@@ -17,7 +15,7 @@ fn exec_abort() -> Value {
 
 #[tokio::test]
 async fn arity_errors_name_the_command() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     // The name is lowercase, however it was sent.
     for (command, name) in [
         (&["xAdd", "s"][..], "xadd"),
@@ -40,7 +38,7 @@ async fn arity_errors_name_the_command() {
 
 #[tokio::test]
 async fn arity_errors_name_the_subcommand() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(c.call(&["config", "GET"]).await, arity("config|get"));
     assert_eq!(c.call(&["ACL", "whoami", "x"]).await, arity("acl|whoami"));
     assert_eq!(c.call(&["ACL", "GETUSER"]).await, arity("acl|getuser"));
@@ -66,7 +64,7 @@ async fn arity_errors_name_the_subcommand() {
 
 #[tokio::test]
 async fn unknown_command_quotes_args_only_when_there_are_some() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     c.send(&["foo"]).await;
     c.expect_raw("-ERR unknown command 'foo'\r\n").await;
     // At most 128 bytes of arguments are quoted, and each at most that long.
@@ -97,7 +95,7 @@ async fn unknown_command_quotes_args_only_when_there_are_some() {
 
 #[tokio::test]
 async fn rejected_commands_abort_the_transaction() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for (bad, reply) in [
         (&["GET"][..], arity("get")),
         (
@@ -120,7 +118,7 @@ async fn rejected_commands_abort_the_transaction() {
 
 #[tokio::test]
 async fn malformed_exec_discards_the_transaction() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let abort = exec_abort();
     assert_eq!(c.call(&["EXEC", "x"]).await, abort);
     assert_eq!(c.call(&["MULTI"]).await, ok());
@@ -135,7 +133,7 @@ async fn malformed_exec_discards_the_transaction() {
 
 #[tokio::test]
 async fn malformed_exec_keeps_a_subscription() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&["SUBSCRIBE", "ch"]).await,
@@ -157,7 +155,7 @@ async fn malformed_exec_keeps_a_subscription() {
 async fn malformed_exec_empties_the_queue() {
     // Two rounds of queued commands together pass the query buffer limit,
     // so the second round is refused unless the first was let go.
-    let port = common::start_server_with_input_limits(redis_rs::InputLimits {
+    let port = start_server_with_input_limits(redis_rs::InputLimits {
         max_bulk_len: 4 * 1024 * 1024,
         query_buffer: 1024 * 1024,
     });

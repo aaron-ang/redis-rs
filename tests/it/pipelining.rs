@@ -1,15 +1,14 @@
-use crate::common;
-
 use std::time::Duration;
 
-use common::{bulk, encode, err, int, ok, simple, Client, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 #[tokio::test]
 async fn test_basic_pipelining() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["SET", "key1", "value1"],
@@ -23,7 +22,7 @@ async fn test_basic_pipelining() {
 
 #[tokio::test]
 async fn test_pipelined_get_responses() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[&["SET", "foo", "bar"], &["SET", "baz", "qux"]])
         .await;
@@ -39,7 +38,7 @@ async fn test_pipelined_get_responses() {
 
 #[tokio::test]
 async fn test_pipelining_preserves_order() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["SET", "num", "10"],
@@ -56,12 +55,12 @@ async fn test_pipelining_preserves_order() {
 
 #[tokio::test]
 async fn test_partial_command_buffering() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     let encoded = encode(&["SET", "key", "value"]);
     let split_point = encoded.len() - 10;
 
     client.raw_write(&encoded[..split_point]).await;
-    sleep(Duration::from_millis(10)).await;
+    time::sleep(Duration::from_millis(10)).await;
     client.raw_write(&encoded[split_point..]).await;
     client.expect_raw("+OK\r\n").await;
     client.finish().await;
@@ -69,7 +68,7 @@ async fn test_partial_command_buffering() {
 
 #[tokio::test]
 async fn test_mixed_commands_pipeline() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["PING"],
@@ -87,7 +86,7 @@ async fn test_mixed_commands_pipeline() {
 
 #[tokio::test]
 async fn test_large_pipeline() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     let burst: Vec<u8> = (0..100)
         .flat_map(|i| encode(&["SET", &format!("key{i}"), &format!("value{i}")]))
         .collect();
@@ -98,7 +97,7 @@ async fn test_large_pipeline() {
 
 #[tokio::test]
 async fn test_error_in_pipeline() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[&["SET", "a", "1"], &["INCR", "a"], &["INCR", "a"]])
         .await;
@@ -108,7 +107,7 @@ async fn test_error_in_pipeline() {
 
 #[tokio::test]
 async fn test_get_inside_transaction_is_queued() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["SET", "foo", "bar"],
@@ -127,7 +126,7 @@ async fn test_get_inside_transaction_is_queued() {
 
 #[tokio::test]
 async fn test_protocol_error_after_valid_commands() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     // A valid PING followed by an inline command with unbalanced quotes.
     client.raw_write(b"*1\r\n$4\r\nPING\r\n\"garbage\r\n").await;
     // The server closes the connection after the error, so read to EOF.
@@ -142,7 +141,7 @@ async fn test_protocol_error_after_valid_commands() {
 
 #[tokio::test]
 async fn inline_commands_run_as_in_redis() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .raw_write(b"PING\r\n\r\nSET k \"a b\"\nGET k\r\nECHO '\\'x'\r\n")
         .await;
@@ -160,7 +159,7 @@ async fn inline_commands_run_as_in_redis() {
 
 #[tokio::test]
 async fn an_inline_command_too_big_is_a_protocol_error() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client.raw_write(&vec![b'a'; 64 * 1024 + 1]).await;
     let (response, end) = client.read_to_close().await;
     end.unwrap();
@@ -169,7 +168,7 @@ async fn an_inline_command_too_big_is_a_protocol_error() {
 
 #[tokio::test]
 async fn test_empty_array_is_ignored() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client.raw_write(b"*0\r\n*1\r\n$4\r\nPING\r\n").await;
     // Replies keep request order, so a reply to `*0` would come first.
     client.expect_raw("+PONG\r\n").await;
@@ -178,7 +177,7 @@ async fn test_empty_array_is_ignored() {
 
 #[tokio::test]
 async fn test_unknown_command_quotes_plain_args() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client.send(&["FOO", "a", "b"]).await;
     client
         .expect_raw("-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
@@ -188,7 +187,7 @@ async fn test_unknown_command_quotes_plain_args() {
 
 #[tokio::test]
 async fn test_set_with_px_and_large_value() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     // Larger than one read buffer, so the request arrives in several reads.
     let value = "x".repeat(40_000);
     client
@@ -201,7 +200,7 @@ async fn test_set_with_px_and_large_value() {
 
 #[tokio::test]
 async fn test_subscribed_pipeline_keeps_reply_order() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .raw_write(b"*2\r\n$9\r\nSUBSCRIBE\r\n$1\r\na\r\n")
         .await;
@@ -219,7 +218,7 @@ async fn test_subscribed_pipeline_keeps_reply_order() {
 
 #[tokio::test]
 async fn test_binary_and_shared_values_round_trip() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     // Non-UTF-8 value, then a value large enough to be sent by reference,
     // interleaved with small replies so the vectored write must keep order.
     let mut request = b"*3\r\n$3\r\nSET\r\n$3\r\nbin\r\n$3\r\n\xff\x00\xfe\r\n".to_vec();
@@ -247,7 +246,7 @@ async fn subscribe_inside_multi_runs_at_exec() {
     // As Redis 8.12: `EXEC` declares one reply per command, but
     // `SUBSCRIBE` adds one per channel, and the client stays subscribed,
     // so a `PING` after it in the transaction replies as a subscriber's.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[&["MULTI"], &["SUBSCRIBE", "a", "b"], &["PING"], &["EXEC"]])
         .await;
@@ -293,7 +292,7 @@ async fn subscribe_inside_multi_runs_at_exec() {
 async fn messages_a_subscribe_in_exec_lets_in_follow_its_reply() {
     // As Redis 8.12: after the whole `EXEC` reply, even past an
     // `UNSUBSCRIBE` later in it.
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     client
         .send_many(&[
@@ -339,7 +338,7 @@ async fn messages_a_subscribe_in_exec_lets_in_follow_its_reply() {
 async fn client_reply_off_keeps_what_a_subscribe_in_exec_pushes() {
     // As Redis 8.12, which drops the `EXEC` reply but pushes the
     // subscription changes, then the messages.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["CLIENT", "REPLY", "OFF"],
@@ -363,7 +362,7 @@ async fn client_reply_off_keeps_what_a_subscribe_in_exec_pushes() {
 #[tokio::test]
 async fn client_reply_off_keeps_an_unsubscribe_in_exec_from_no_channel() {
     // As Redis 8.12, which pushes the nil-channel reply.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["CLIENT", "REPLY", "OFF"],
@@ -382,7 +381,7 @@ async fn client_reply_off_keeps_an_unsubscribe_in_exec_from_no_channel() {
 async fn client_reply_off_in_exec_drops_only_the_replies_after_it() {
     // As Redis 8.12, which checks the reply mode as each reply is added:
     // the array header and the reply before `OFF` are sent.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["MULTI"],
@@ -402,7 +401,7 @@ async fn client_reply_off_in_exec_drops_only_the_replies_after_it() {
 async fn client_reply_on_in_exec_sends_the_replies_after_it() {
     // As Redis 8.12: the header of an `EXEC` that starts silenced is
     // dropped, but the replies after `ON` in it are sent.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["CLIENT", "REPLY", "OFF"],
@@ -419,7 +418,7 @@ async fn client_reply_on_in_exec_sends_the_replies_after_it() {
 async fn client_reply_skip_in_exec_skips_the_command_after_exec() {
     // As Redis 8.12, where `SKIP` takes effect once the command running,
     // the `EXEC`, ends.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["MULTI"],
@@ -438,7 +437,7 @@ async fn client_reply_skip_in_exec_skips_the_command_after_exec() {
 #[tokio::test]
 async fn client_reply_on_ends_a_skip_and_replies() {
     // As Redis 8.12, where `ON` clears the skip it was to be skipped by.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["CLIENT", "REPLY", "SKIP"],
@@ -453,7 +452,7 @@ async fn client_reply_on_ends_a_skip_and_replies() {
 async fn client_reply_on_in_exec_keeps_a_skip_asked_before_it() {
     // As Redis 8.12, where `ON` does not clear a `SKIP` that is to take
     // effect once the `EXEC` ends.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["MULTI"],
@@ -473,7 +472,7 @@ async fn client_reply_on_in_exec_keeps_a_skip_asked_before_it() {
 #[tokio::test]
 async fn client_reply_off_drops_an_exec_that_fails() {
     // As Redis 8.12, which drops the `EXECABORT` and the null reply.
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let mut other = Client::connect(port).await;
     assert_eq!(client.call(&["WATCH", "k"]).await, ok());
@@ -497,7 +496,7 @@ async fn client_reply_off_drops_an_exec_that_fails() {
 async fn commands_in_exec_see_the_subscriptions_made_before_them() {
     // As Redis 8.12, where `CLIENT INFO` shows the subscription made
     // earlier in the same `EXEC`, and its end.
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["MULTI"],
@@ -534,7 +533,7 @@ async fn commands_in_exec_see_the_subscriptions_made_before_them() {
 
 #[tokio::test]
 async fn replies_before_a_blocking_command_are_not_held_back() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[&["PING"], &["BLPOP", "empty", "10"]])
         .await;
@@ -544,7 +543,7 @@ async fn replies_before_a_blocking_command_are_not_held_back() {
 
 #[tokio::test]
 async fn blocking_commands_do_not_block_inside_exec() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["RPUSH", "l", "a"],
@@ -567,7 +566,7 @@ async fn blocking_commands_do_not_block_inside_exec() {
 
 #[tokio::test]
 async fn nested_multi_and_negative_blpop_timeout_are_rejected() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["BLPOP", "l", "-1"],
@@ -591,7 +590,7 @@ async fn nested_multi_and_negative_blpop_timeout_are_rejected() {
 
 #[tokio::test]
 async fn zadd_with_a_bad_score_changes_nothing() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[&["ZADD", "z", "1", "a", "bad", "b"], &["TYPE", "z"]])
         .await;
@@ -603,7 +602,7 @@ async fn zadd_with_a_bad_score_changes_nothing() {
 
 #[tokio::test]
 async fn zadd_rejects_a_nan_score() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     assert_eq!(
         client.call(&["ZADD", "z", "nan", "m"]).await,
         err("ERR value is not a valid float")
@@ -613,7 +612,7 @@ async fn zadd_rejects_a_nan_score() {
 
 #[tokio::test]
 async fn test_xread_answers_each_stream_argument() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["XADD", "s", "1-1", "f", "v"],
@@ -648,7 +647,7 @@ async fn close_while_blocked(port: u16, then: &[&[&str]]) {
     observer.finish().await;
     drop(blocked);
     // Long enough for the server to see the close.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
 }
 
 /// Push to `k` from a new client and pop it back: the value must still be
@@ -657,13 +656,13 @@ async fn push_then_pop(port: u16) {
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["RPUSH", "k", "v"]).await, int(1));
     // Separately, so a waiter woken by the push would run first.
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     assert_eq!(client.call(&["LPOP", "k"]).await, bulk("v"));
 }
 
 #[tokio::test]
 async fn test_blpop_of_a_closed_client_takes_nothing() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     close_while_blocked(port, &[]).await;
     push_then_pop(port).await;
 }
@@ -672,14 +671,14 @@ async fn test_blpop_of_a_closed_client_takes_nothing() {
 async fn requests_behind_an_unread_reply_still_run() {
     // As Redis 8.12, which reads and runs a normal client's requests
     // while its output waits for the socket, setting no limit on it.
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut observer = Client::connect(port).await;
     let value = "x".repeat(32 * 1024 * 1024);
     assert_eq!(observer.call(&["SET", "big", &value]).await, ok());
     let mut client = Client::connect(port).await;
     client.send(&["GET", "big"]).await;
     // Sent apart, so the reply is waiting for the socket before it.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     client.send(&["SET", "after", "1"]).await;
     let mut ran = false;
     for _ in 0..100 {
@@ -687,7 +686,7 @@ async fn requests_behind_an_unread_reply_still_run() {
             ran = true;
             break;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert!(ran, "the request behind the unread reply did not run");
     let mut expected = format!("${}\r\n", value.len()).into_bytes();
@@ -700,7 +699,7 @@ async fn requests_behind_an_unread_reply_still_run() {
 
 #[tokio::test]
 async fn test_blpop_behind_an_unread_reply_of_a_closed_client_takes_nothing() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut setter = Client::connect(port).await;
     let value = "x".repeat(32 * 1024 * 1024);
     assert_eq!(setter.call(&["SET", "big", &value]).await, ok());
@@ -713,16 +712,16 @@ async fn test_blpop_behind_an_unread_reply_of_a_closed_client_takes_nothing() {
         .await;
     // Kept as a sleep: the `BLPOP` waits behind a reply that cannot be
     // written, so it may never show as blocked.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     blocked.shutdown_write().await;
     // Long enough for the server to see the close.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     push_then_pop(port).await;
 }
 
 #[tokio::test]
 async fn test_blpop_of_a_closed_client_with_pipelined_requests_takes_nothing() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     close_while_blocked(port, &[&["SET", "after", "1"]]).await;
     push_then_pop(port).await;
 
@@ -733,7 +732,7 @@ async fn test_blpop_of_a_closed_client_with_pipelined_requests_takes_nothing() {
 
 #[tokio::test]
 async fn test_blpop_of_a_client_that_sends_much_and_closes_takes_nothing() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     // Raw halves: the write below must run while the close is awaited.
     let (mut reader, mut writer) = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -764,7 +763,7 @@ async fn test_blpop_of_a_client_that_sends_much_and_closes_takes_nothing() {
 
 #[tokio::test]
 async fn test_blpop_of_a_client_that_sends_garbage_and_closes_takes_nothing() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     // A malformed request after the blocked one must not hide the close.
     let mut blocked = Client::connect(port).await;
     let mut observer = Client::connect(port).await;
@@ -775,16 +774,16 @@ async fn test_blpop_of_a_client_that_sends_garbage_and_closes_takes_nothing() {
     blocked.raw_write(b"*x\r\n").await;
     // Long enough for the server to read the malformed request, which
     // shows no sign of it while the client stays blocked.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     drop(blocked);
     // Long enough for the server to see the close.
-    sleep(Duration::from_millis(200)).await;
+    time::sleep(Duration::from_millis(200)).await;
     push_then_pop(port).await;
 }
 
 #[tokio::test]
 async fn test_xread_without_block_runs_before_a_half_close() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["XREAD", "STREAMS", "missing", "0-0"],
@@ -797,7 +796,7 @@ async fn test_xread_without_block_runs_before_a_half_close() {
 
 #[tokio::test]
 async fn test_requests_sent_before_a_half_close_are_run() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     let writes: Vec<u8> = (0..1000)
         .flat_map(|i| encode(&["SET", &format!("key{i}"), "v"]))
         .collect();

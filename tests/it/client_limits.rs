@@ -2,14 +2,13 @@
 //! connection past `maxclients` is refused, and a normal client idle
 //! longer than `timeout` is closed.
 
-use crate::common;
-
 use std::path::Path;
 use std::time::Duration;
 
-use common::{bulk, encode, err, ok, Client, Value};
 use tokio::net::{TcpListener, TcpSocket, UnixStream};
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 const REFUSED: &[u8] = b"-ERR max number of clients reached\r\n";
 
@@ -17,7 +16,7 @@ const REFUSED: &[u8] = b"-ERR max number of clients reached\r\n";
 /// TCP client to it.
 fn start(dir: &Path) -> u16 {
     let dir = dir.to_owned();
-    common::start_server_with_config(move |config| {
+    start_server_with_config(move |config| {
         config.dir = dir;
         config.unixsocket = "s.sock".to_owned();
     })
@@ -67,7 +66,7 @@ async fn wait_for_clients(c: &mut Client, count: usize) {
             return;
         }
         assert!(Instant::now() < deadline, "never {count} clients: {list}");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -144,7 +143,7 @@ async fn connections_past_maxclients_are_refused() {
 #[tokio::test]
 async fn config_set_maxclients_needs_the_open_files_for_them() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, mut c) = common::binary::start_without_aof(dir.path(), &[]).await;
+    let (server, mut c) = binary::start_without_aof(dir.path(), &[]).await;
     assert_eq!(
         c.call(&["CONFIG", "SET", "maxclients", "0"]).await,
         err(
@@ -160,7 +159,7 @@ async fn config_set_maxclients_needs_the_open_files_for_them() {
     );
     assert_eq!(
         c.call(&["CONFIG", "GET", "maxclients"]).await,
-        common::array(vec![bulk("maxclients"), bulk("4294967295")])
+        array(vec![bulk("maxclients"), bulk("4294967295")])
     );
     assert_eq!(c.call(&["CONFIG", "SET", "maxclients", "100"]).await, ok());
 
@@ -189,7 +188,7 @@ async fn config_set_maxclients_needs_the_open_files_for_them() {
     // Put back as it was, as Redis puts it back.
     assert_eq!(
         c.call(&["CONFIG", "GET", "maxclients"]).await,
-        common::array(vec![bulk("maxclients"), bulk("100")])
+        array(vec![bulk("maxclients"), bulk("100")])
     );
 }
 
@@ -200,12 +199,12 @@ async fn config_set_maxclients_needs_the_open_files_for_them() {
 /// a blocked one is still held to its own timeout.
 #[tokio::test]
 async fn idle_clients_are_closed_after_timeout() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut busy = Client::connect(port).await;
     assert_eq!(busy.call(&["CONFIG", "SET", "timeout", "1"]).await, ok());
     assert_eq!(
         busy.call(&["CONFIG", "GET", "timeout"]).await,
-        common::array(vec![bulk("timeout"), bulk("1")])
+        array(vec![bulk("timeout"), bulk("1")])
     );
     let mut idle = Client::connect(port).await;
     assert_eq!(idle.call(&["PING"]).await, Value::String("PONG".to_owned()));
@@ -230,7 +229,7 @@ async fn idle_clients_are_closed_after_timeout() {
                 assert_eq!(said.unwrap(), b"");
                 break;
             }
-            () = sleep(Duration::from_millis(200)) => {}
+            () = time::sleep(Duration::from_millis(200)) => {}
         }
         assert!(start.elapsed() < Duration::from_secs(4), "never closed");
     }
@@ -245,20 +244,17 @@ async fn idle_clients_are_closed_after_timeout() {
                 assert_eq!(reply.unwrap(), Value::NullArray);
                 break;
             }
-            () = sleep(Duration::from_millis(200)) => {}
+            () = time::sleep(Duration::from_millis(200)) => {}
         }
     }
     assert!(start.elapsed() >= Duration::from_millis(2900));
     // The others outlast it.
-    assert_eq!(busy.call(&["RPUSH", "list", "a"]).await, common::int(1));
-    assert_eq!(
-        blocked.reply().await,
-        common::array(vec![bulk("list"), bulk("a")])
-    );
-    assert_eq!(busy.call(&["PUBLISH", "ch", "m"]).await, common::int(1));
+    assert_eq!(busy.call(&["RPUSH", "list", "a"]).await, int(1));
+    assert_eq!(blocked.reply().await, array(vec![bulk("list"), bulk("a")]));
+    assert_eq!(busy.call(&["PUBLISH", "ch", "m"]).await, int(1));
     assert_eq!(
         subscriber.reply().await,
-        common::array(vec![bulk("message"), bulk("ch"), bulk("m")])
+        array(vec![bulk("message"), bulk("ch"), bulk("m")])
     );
     // The monitor, still open, sees the next command.
     assert_eq!(busy.call(&["CONFIG", "SET", "timeout", "0"]).await, ok());
@@ -271,7 +267,7 @@ async fn idle_clients_are_closed_after_timeout() {
 #[tokio::test]
 async fn the_link_to_a_leader_is_not_closed_for_timeout() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut replica = Client::connect(replica_port).await;
     assert_eq!(replica.call(&["CONFIG", "SET", "timeout", "1"]).await, ok());
     let mut conn = Client::from(leader.accept().await.unwrap().0);
@@ -287,17 +283,17 @@ async fn the_link_to_a_leader_is_not_closed_for_timeout() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while replica.call(&["GET", "foo"]).await != bulk("bar") {
         assert!(Instant::now() < deadline, "never synced");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     // Long past the timeout, with nothing from the leader. This client is
     // closed for it, so another asks after.
-    sleep(Duration::from_millis(3500)).await;
+    time::sleep(Duration::from_millis(3500)).await;
     let mut replica = Client::connect(replica_port).await;
     conn.raw_write(&encode(&["SET", "foo", "baz"])).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while replica.call(&["GET", "foo"]).await != bulk("baz") {
         assert!(Instant::now() < deadline, "the link was closed");
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
         info_field(&mut replica, "replication", "master_link_status").await,
@@ -309,7 +305,7 @@ async fn the_link_to_a_leader_is_not_closed_for_timeout() {
 /// idle, as Redis notes each read and write that moves bytes.
 #[tokio::test]
 async fn a_client_moving_bytes_is_not_idle() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     // Its receive buffer small, which stops the kernel growing it, so the
     // server writes the reply below as it is taken.
     let socket = TcpSocket::new_v4().unwrap();
@@ -321,7 +317,7 @@ async fn a_client_moving_bytes_is_not_idle() {
     // A request sent a byte at a time, for longer than the timeout.
     c.raw_write(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$8\r\n").await;
     for byte in b"abcdefgh\r\n" {
-        sleep(Duration::from_millis(350)).await;
+        time::sleep(Duration::from_millis(350)).await;
         c.raw_write(&[*byte]).await;
     }
     assert_eq!(c.reply().await, ok());
@@ -332,7 +328,7 @@ async fn a_client_moving_bytes_is_not_idle() {
     assert_eq!(
         c.call(&["SETRANGE", "big", &(len - 1).to_string(), "x"])
             .await,
-        common::int(len)
+        int(len)
     );
     c.send(&["GET", "big"]).await;
     let start = Instant::now();
@@ -342,7 +338,7 @@ async fn a_client_moving_bytes_is_not_idle() {
         let take = left.min(2 << 20);
         c.read_exact(take).await;
         left -= take;
-        sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     assert!(start.elapsed() > Duration::from_secs(2));
     assert_eq!(c.call(&["PING"]).await, Value::String("PONG".to_owned()));

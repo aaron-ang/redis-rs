@@ -1,10 +1,8 @@
 //! `ZRANGE` options. The replies are the bytes Redis 8.12 sent.
 
-use crate::common;
-
 use std::fmt::Write;
 
-use common::Client;
+use crate::common::*;
 
 const SYNTAX: &str = "-ERR syntax error\r\n";
 const NOT_AN_INTEGER: &str = "-ERR value is not an integer or out of range\r\n";
@@ -12,7 +10,7 @@ const LIMIT_BY_RANK: &str =
     "-ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX\r\n";
 
 async fn client() -> Client {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send(&[
             "ZADD",
@@ -312,7 +310,7 @@ async fn score_bounds_read_as_strtod_does() {
 
 #[tokio::test]
 async fn bylex_ranges_members_of_equal_scores() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send(&[
             "ZADD", "l", "0", "a", "0", "b", "0", "c", "0", "d", "0", "e", "0", "f", "0", "g",
@@ -355,7 +353,7 @@ async fn bylex_ranges_members_of_equal_scores() {
 /// searched as if every member had the first member's score.
 #[tokio::test]
 async fn bylex_over_mixed_scores_searches_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send(&[
             "ZADD", "small", "-1", "z", "0", "m000", "0", "m001", "1", "a",
@@ -405,7 +403,7 @@ async fn bylex_over_mixed_scores_searches_as_redis_does() {
 /// listpack's walk.
 #[tokio::test]
 async fn bylex_over_a_small_btree_searches_as_redis_does() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     let long = "x".repeat(65);
     client
         .send(&[

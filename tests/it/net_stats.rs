@@ -2,13 +2,12 @@
 //! replication's share of them, and their rates, as Redis 8.12 counts
 //! them.
 
-use crate::common;
-
 use std::time::{Duration, Instant};
 
-use common::{encode, ok, simple, Client, Value};
 use tokio::net::TcpListener;
-use tokio::time::sleep;
+use tokio::time;
+
+use crate::common::*;
 
 /// The network fields of `INFO stats`.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,7 +68,7 @@ const INFO_STATS: &[&str] = &["INFO", "stats"];
 
 #[tokio::test]
 async fn a_client_counts_the_bytes_it_sends_and_is_sent() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let info_request = encode(INFO_STATS).len();
     // Its own request is read before it runs, its reply not yet written.
@@ -103,7 +102,7 @@ async fn a_client_counts_the_bytes_it_sends_and_is_sent() {
 
 #[tokio::test]
 async fn the_rates_follow_the_traffic() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let (info, _) = info_stats(&mut client).await;
     // None but the bytes of this request, if a sample came after it.
@@ -113,7 +112,7 @@ async fn the_rates_follow_the_traffic() {
     for _ in 0..20 {
         assert_eq!(client.call(&["SET", "k", &value]).await, ok());
         assert!(matches!(client.call(&["GET", "k"]).await, Value::Bulk(_)));
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     let (info, _) = info_stats(&mut client).await;
     let [input, output, repl_input, repl_output] = rates(&info);
@@ -123,12 +122,12 @@ async fn the_rates_follow_the_traffic() {
 
 #[tokio::test]
 async fn config_resetstat_counts_from_zero_again() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let value = "x".repeat(64 * 1024);
     for _ in 0..5 {
         assert_eq!(client.call(&["SET", "k", &value]).await, ok());
-        sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(client.call(&["CONFIG", "RESETSTAT"]).await, ok());
     let (info, _) = info_stats(&mut client).await;
@@ -152,7 +151,7 @@ async fn config_resetstat_counts_from_zero_again() {
 /// nor the newlines that keep the link alive.
 #[tokio::test]
 async fn a_leader_counts_the_snapshot_and_stream_as_replication() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = Client::connect(leader_port).await;
     let handshake: [&[&str]; 4] = [
         &["PING"],
@@ -195,7 +194,7 @@ async fn a_leader_counts_the_snapshot_and_stream_as_replication() {
             break info;
         }
         earlier_replies += len;
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     };
     let handshake: usize = handshake.iter().map(|parts| encode(parts).len()).sum();
     assert_eq!(
@@ -223,7 +222,7 @@ async fn a_replica_counts_its_leaders_stream_as_replication() {
         "/tests/fixtures/redis-8.12-all-types.rdb"
     ));
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut conn = Client::from(leader.accept().await.unwrap().0);
     // In one write, so the replica reads past the `FULLRESYNC` reply with
     // it, with the newlines a Redis leader sends to keep the link alive
@@ -239,7 +238,7 @@ async fn a_replica_counts_its_leaders_stream_as_replication() {
     burst.extend(&synced);
     conn.raw_write(&burst).await;
     let offset = (100 + stream.len()).to_string();
-    let received = conn.read_until(&common::ack(&offset)).await;
+    let received = conn.read_until(&ack(&offset)).await;
     // What the replica wrote past its `PSYNC`: acknowledgements only.
     let psync = b"PSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
     let after_psync = |received: &[u8]| {
@@ -280,7 +279,7 @@ fn ops(info: &str) -> u64 {
 
 #[tokio::test]
 async fn the_ops_rate_follows_the_commands_run() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     let (info, _) = info_stats(&mut client).await;
     // Only `instantaneous_ops_per_sec` lies between, as in Redis.
@@ -304,7 +303,7 @@ async fn the_ops_rate_follows_the_commands_run() {
     for _ in 0..20 {
         client.send_many(&pings).await;
         client.replies(pings.len()).await;
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     let (info, _) = info_stats(&mut client).await;
     assert!(ops(&info) >= 20, "{info}");

@@ -1,13 +1,12 @@
 //! Clients on the Unix socket, as Redis 8.12 accepts and shows them.
 
-use crate::common;
-
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{array, bulk, err, int, ok, start_server_with_config, Client, Value};
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 /// A server on a new port that also accepts clients on `unixsocket`,
 /// with `perm`, and a TCP client to it.
@@ -55,7 +54,7 @@ async fn wait_for_socket_clients(tcp: &mut Client, addr: &str, count: usize) {
             Instant::now() < deadline,
             "not {count} clients on the socket: {list}"
         );
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -203,7 +202,7 @@ async fn startup_replaces_a_stale_file_and_shutdown_removes_the_socket() {
             Instant::now() < deadline,
             "the stale file was never replaced"
         );
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
     let mut unix = Client::connect_unix(&path).await;
     unix.send(&["SHUTDOWN", "NOSAVE"]).await;
@@ -212,6 +211,6 @@ async fn startup_replaces_a_stale_file_and_shutdown_removes_the_socket() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while path.exists() {
         assert!(Instant::now() < deadline, "the socket file was left behind");
-        sleep(Duration::from_millis(5)).await;
+        time::sleep(Duration::from_millis(5)).await;
     }
 }

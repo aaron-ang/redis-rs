@@ -1,9 +1,7 @@
 //! `LATENCY`: the latency spikes of each event class, and every command's
 //! latency histogram, with Redis 8.12's replies.
 
-use crate::common;
-
-use common::{array, bulk, err, int, ok, simple, Client, Value};
+use crate::common::*;
 
 /// Add `count` more items to the list `big`.
 async fn grow(c: &mut Client, from: usize, count: usize) {
@@ -76,7 +74,7 @@ fn integer(value: &Value) -> i64 {
 
 #[tokio::test]
 async fn spikes_are_noted_only_past_the_threshold() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     // Off by default.
     grow(&mut c, 0, 50_000).await;
     sort(&mut c).await;
@@ -124,7 +122,7 @@ async fn spikes_are_noted_only_past_the_threshold() {
 
 #[tokio::test]
 async fn graph_draws_an_event_and_reset_drops_it() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["CONFIG", "SET", "latency-monitor-threshold", "1"])
             .await,
@@ -175,7 +173,7 @@ async fn graph_draws_an_event_and_reset_drops_it() {
 
 #[tokio::test]
 async fn doctor_reports_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     let Value::Bulk(report) = c.call(&["LATENCY", "DOCTOR"]).await else {
         panic!("LATENCY DOCTOR is not a bulk string");
     };
@@ -209,7 +207,7 @@ async fn doctor_reports_as_redis_does() {
 
 #[tokio::test]
 async fn histogram_counts_the_calls_of_each_command() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     for _ in 0..3 {
         assert_eq!(c.call(&["SET", "k", "v"]).await, ok());
     }
@@ -257,7 +255,7 @@ async fn histogram_counts_the_calls_of_each_command() {
 
 #[tokio::test]
 async fn latency_refuses_as_redis_does() {
-    let mut c = Client::connect(common::start_server(None)).await;
+    let mut c = Client::connect(start_server(None)).await;
     assert_eq!(
         c.call(&["LATENCY", "foo"]).await,
         err("ERR unknown subcommand 'foo'. Try LATENCY HELP.")

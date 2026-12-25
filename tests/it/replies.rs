@@ -2,13 +2,11 @@
 //! `KEYS` patterns matched with Redis' rules. Every expected reply is what
 //! Redis 8.12 sent.
 
-use crate::common;
-
-use common::{array, bulk, err, int, ok, Client, Value};
+use crate::common::*;
 
 #[tokio::test]
 async fn scores_are_formatted_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for (score, expected) in [
         ("1e20", "1e+20"),
@@ -64,7 +62,7 @@ async fn scores_are_formatted_as_redis_does() {
 
 #[tokio::test]
 async fn geo_positions_and_distances_are_formatted_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&[
@@ -119,7 +117,7 @@ async fn geo_positions_and_distances_are_formatted_as_redis_does() {
 
 #[tokio::test]
 async fn geodist_converts_to_the_unit_given() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(
         c.call(&[
@@ -187,7 +185,7 @@ async fn geodist_converts_to_the_unit_given() {
 
 #[tokio::test]
 async fn lpop_with_a_count_replies_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["RPUSH", "l", "a", "b"]).await, int(2));
     assert_eq!(c.call(&["SET", "s", "v"]).await, ok());
@@ -226,7 +224,7 @@ async fn lpop_with_a_count_replies_as_redis_does() {
 
 #[tokio::test]
 async fn keys_matches_patterns_as_redis_does() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let keys = [
         "a",
@@ -244,7 +242,7 @@ async fn keys_matches_patterns_as_redis_does() {
         "",
     ];
     for key in keys {
-        assert_eq!(c.call(&["SET", key, "1"]).await, common::ok());
+        assert_eq!(c.call(&["SET", key, "1"]).await, ok());
     }
     for (pattern, expected) in [
         ("[^a]", &["A", "b", "h"][..]),

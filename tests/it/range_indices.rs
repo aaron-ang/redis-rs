@@ -2,15 +2,13 @@
 //! does, before it looks the key up. The replies are the bytes Redis 8.12
 //! sent.
 
-use crate::common;
-
-use common::Client;
+use crate::common::*;
 
 const NOT_AN_INTEGER: &str = "-ERR value is not an integer or out of range\r\n";
 
 #[tokio::test]
 async fn range_indices_must_be_canonical_integers() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client
         .send_many(&[
             &["RPUSH", "l", "a", "b", "c"],
@@ -52,7 +50,7 @@ async fn range_indices_must_be_canonical_integers() {
 
 #[tokio::test]
 async fn range_indices_are_checked_before_the_key_type() {
-    let mut client = Client::connect(common::start_server(None)).await;
+    let mut client = Client::connect(start_server(None)).await;
     client.send(&["SET", "k", "v"]).await;
     client.expect_raw("+OK\r\n").await;
     for command in ["LRANGE", "ZRANGE"] {

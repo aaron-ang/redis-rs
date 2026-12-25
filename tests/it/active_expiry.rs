@@ -4,17 +4,15 @@
 //! a `SELECT` if the database changed, as Redis 8.12 writes them. A replica
 //! waits for its leader's `DEL`, and a paused leader holds its expiry.
 
-use crate::common;
-
 use std::fs;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{bulk, encode, int, ok, Client, Value};
 use redis_rs::{AofWriter, AppendFsync, ProtectedAction};
-use tempfile::tempdir;
 use tokio::net::TcpListener;
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -47,7 +45,7 @@ async fn wait_for_dbsize(c: &mut Client, want: i64) {
             Instant::now() < deadline,
             "DBSIZE stayed {size}, not {want}"
         );
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -62,14 +60,14 @@ async fn info_field(c: &mut Client, field: &str) -> String {
 }
 
 fn debug_server() -> u16 {
-    common::start_server_with_config(|config| {
+    start_server_with_config(|config| {
         config.enable_debug_command = ProtectedAction::Yes;
     })
 }
 
 #[tokio::test]
 async fn keys_expire_without_being_accessed() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     for i in 0..200 {
         let key = format!("k{i}");
@@ -85,7 +83,7 @@ async fn keys_expire_without_being_accessed() {
 
 #[tokio::test]
 async fn info_keeps_the_expiry_stats_in_redis_order_and_the_average_ttl() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "v", "EX", "1000"]).await, ok());
     let Value::Bulk(info) = c.call(&["INFO"]).await else {
@@ -125,7 +123,7 @@ async fn info_keeps_the_expiry_stats_in_redis_order_and_the_average_ttl() {
             break;
         }
         assert!(Instant::now() < deadline, "avg_ttl stayed 0");
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -141,11 +139,11 @@ fn expected_dels() -> Vec<u8> {
 
 #[tokio::test]
 async fn expired_keys_reach_replicas_and_the_aof_as_one_del_each() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let aof_dir = dir.path().to_owned();
     // The cycle starts off, so it finds both keys expired in one run, and
     // samples database 0 before database 3.
-    let port = common::start_server_with_config(move |config| {
+    let port = start_server_with_config(move |config| {
         let (aof, _) = AofWriter::setup(
             &aof_dir,
             "appendonlydir",
@@ -186,7 +184,7 @@ async fn expired_keys_reach_replicas_and_the_aof_as_one_del_each() {
 
     // Then the cycle, once both have expired.
     while unix_ms_in(0) <= at_ms {
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(c.call(&["DEBUG", "SET-ACTIVE-EXPIRE", "1"]).await, ok());
     let dels = expected_dels();
@@ -211,7 +209,7 @@ async fn expired_keys_reach_replicas_and_the_aof_as_one_del_each() {
             "{}",
             String::from_utf8_lossy(&written)
         );
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(c.call(&["DBSIZE"]).await, int(0));
 }
@@ -219,7 +217,7 @@ async fn expired_keys_reach_replicas_and_the_aof_as_one_del_each() {
 #[tokio::test]
 async fn a_replica_keeps_expired_keys_until_its_leader_deletes_them() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let replica_port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let replica_port = start_server(Some(leader.local_addr().unwrap().port()));
     let mut conn = Client::from(leader.accept().await.unwrap().0);
     let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
     burst.extend(format!("${}\r\n", RDB.len()).as_bytes());
@@ -230,7 +228,7 @@ async fn a_replica_keeps_expired_keys_until_its_leader_deletes_them() {
     burst.extend(&stream);
     burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&burst).await;
-    conn.read_until(&common::ack(&(100 + stream.len()).to_string()))
+    conn.read_until(&ack(&(100 + stream.len()).to_string()))
         .await;
 
     let mut replica = Client::connect(replica_port).await;
@@ -238,7 +236,7 @@ async fn a_replica_keeps_expired_keys_until_its_leader_deletes_them() {
     let size = dbsize(&mut replica).await;
     // Hidden, but kept for its leader's `DEL`.
     assert_eq!(replica.call(&["GET", "gone"]).await, Value::Null);
-    sleep(Duration::from_millis(500)).await;
+    time::sleep(Duration::from_millis(500)).await;
     assert_eq!(dbsize(&mut replica).await, size);
     conn.raw_write(&encode(&["DEL", "gone"])).await;
     wait_for_dbsize(&mut replica, size - 1).await;
@@ -246,11 +244,11 @@ async fn a_replica_keeps_expired_keys_until_its_leader_deletes_them() {
 
 #[tokio::test]
 async fn a_paused_leader_holds_its_active_expiry() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "v", "PX", "50"]).await, ok());
     assert_eq!(c.call(&["CLIENT", "PAUSE", "800", "WRITE"]).await, ok());
-    sleep(Duration::from_millis(400)).await;
+    time::sleep(Duration::from_millis(400)).await;
     assert_eq!(dbsize(&mut c).await, 1);
     wait_for_dbsize(&mut c, 0).await;
 }
@@ -261,7 +259,7 @@ async fn debug_set_active_expire_turns_the_cycle_off_and_on() {
     let mut c = Client::connect(port).await;
     assert_eq!(c.call(&["DEBUG", "SET-ACTIVE-EXPIRE", "0"]).await, ok());
     assert_eq!(c.call(&["SET", "k", "v", "PX", "10"]).await, ok());
-    sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert_eq!(dbsize(&mut c).await, 1);
     // A lookup still drops it, and counts in `expired_keys` alone.
     assert_eq!(c.call(&["GET", "k"]).await, Value::Null);
@@ -275,13 +273,13 @@ async fn debug_set_active_expire_turns_the_cycle_off_and_on() {
 
 #[tokio::test]
 async fn hz_and_active_expire_effort_are_settings() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let get = |name: &'static str, value: &'static str| (name, value);
     for (name, value) in [get("hz", "10"), get("active-expire-effort", "1")] {
         assert_eq!(
             c.call(&["CONFIG", "GET", name]).await,
-            common::array(vec![bulk(name), bulk(value)])
+            array(vec![bulk(name), bulk(value)])
         );
     }
     // Clamped to 1 to 500, as Redis' `updateHZ` does.
@@ -289,7 +287,7 @@ async fn hz_and_active_expire_effort_are_settings() {
         assert_eq!(c.call(&["CONFIG", "SET", "hz", set]).await, ok());
         assert_eq!(
             c.call(&["CONFIG", "GET", "hz"]).await,
-            common::array(vec![bulk("hz"), bulk(shown)])
+            array(vec![bulk("hz"), bulk(shown)])
         );
     }
     assert_eq!(

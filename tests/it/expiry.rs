@@ -6,17 +6,15 @@
 //! changed nothing does not propagate. The expected frames are what Redis
 //! 8.12 sent its replicas.
 
-use crate::common;
-
 use std::fs;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{array, bulk, encode, int, ok, simple, Client, Value};
 use redis_rs::{AofReplayer, AofSink, AofWriter, AppendFsync, Databases};
-use tempfile::tempdir;
-use tokio::time::{sleep, Instant};
+use tokio::time::{self, Instant};
+
+use crate::common::*;
 
 /// Connect to `leader_port` as a replica and return the connection once the
 /// leader has accepted it.
@@ -100,7 +98,7 @@ async fn run_writes(c: &mut Client) -> Vec<u8> {
 
 #[tokio::test]
 async fn expiry_writes_propagate_as_redis_sends_them() {
-    let leader_port = common::start_server(None);
+    let leader_port = start_server(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 
@@ -141,7 +139,7 @@ async fn expiry_writes_propagate_as_redis_sends_them() {
 /// Reads that find an expired key drop it, and send its `DEL`.
 #[tokio::test]
 async fn reads_of_an_expired_key_send_its_del() {
-    let leader_port = common::start_server_without_active_expiry(None);
+    let leader_port = start_server_without_active_expiry(None);
     let mut replica = fake_replica(leader_port).await;
     let mut c = Client::connect(leader_port).await;
 
@@ -150,7 +148,7 @@ async fn reads_of_an_expired_key_send_its_del() {
     }
     assert_eq!(c.call(&["SET", "sync", "1"]).await, ok());
     replica.read_until(&encode(&["SET", "sync", "1"])).await;
-    sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
 
     assert_eq!(c.call(&["TTL", "t"]).await, int(-2));
     assert_eq!(c.call(&["TOUCH", "x"]).await, int(0));
@@ -205,7 +203,7 @@ impl AofSink for SharedSink {
 #[tokio::test]
 async fn expiry_writes_reach_the_aof_as_redis_writes_them() {
     let sink = SharedSink::default();
-    let port = common::start_server_with_aof({
+    let port = start_server_with_aof({
         let sink = sink.clone();
         move || AofWriter::with_sink(sink, AppendFsync::Always)
     });
@@ -224,7 +222,7 @@ async fn expiry_writes_reach_the_aof_as_redis_writes_them() {
             );
             break;
         }
-        sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     c.finish().await;
 }
@@ -233,7 +231,7 @@ async fn expiry_writes_reach_the_aof_as_redis_writes_them() {
 /// passed, and applies options and `PERSIST` and `UNLINK`.
 #[test]
 fn replay_applies_expiry_writes() {
-    let tmp = tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
     let aof_dir = tmp.path().join("appendonlydir");
     fs::create_dir_all(&aof_dir).unwrap();
     let incr = "appendonly.aof.1.incr.aof";
@@ -280,14 +278,14 @@ fn replay_applies_expiry_writes() {
 }
 
 async fn leader_and_replica() -> (Client, Client) {
-    let leader_port = common::start_server(None);
-    let replica_port = common::start_server(Some(leader_port));
+    let leader_port = start_server(None);
+    let replica_port = start_server(Some(leader_port));
     let mut leader = Client::connect(leader_port).await;
     let mut replica = Client::connect(replica_port).await;
     for attempt in 0.. {
         assert!(attempt < 100, "replica never finished its handshake");
         assert_eq!(leader.call(&["SET", "warmup", "1"]).await, ok());
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         if replica.call(&["GET", "warmup"]).await != Value::Null {
             break;
         }
@@ -301,7 +299,7 @@ async fn wait_for(replica: &mut Client, command: &[&str], expected: &Value) {
         if &replica.call(command).await == expected {
             return;
         }
-        sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("{command:?} never replied {expected:?}");
 }
@@ -341,7 +339,7 @@ async fn a_replica_applies_expiry_writes_and_refuses_them_from_clients() {
 
 #[tokio::test]
 async fn expiry_changes_break_a_watch() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     let mut other = Client::connect(port).await;
     assert_eq!(c.call(&["SET", "k", "v"]).await, ok());
@@ -376,7 +374,7 @@ async fn expiry_changes_break_a_watch() {
 /// key live when the transaction began stays live to its end.
 #[tokio::test]
 async fn a_transaction_runs_at_one_time() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut c = Client::connect(port).await;
     // Keys for the filler to list, so the transaction takes a few
     // milliseconds.
@@ -411,6 +409,6 @@ async fn a_transaction_runs_at_one_time() {
         [bulk("v"), int(100_000), int(1), int(50_000)]
     );
 
-    sleep(Duration::from_millis(5)).await;
+    time::sleep(Duration::from_millis(5)).await;
     assert_eq!(c.call(&["GET", "a"]).await, Value::Null);
 }

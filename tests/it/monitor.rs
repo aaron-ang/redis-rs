@@ -1,12 +1,11 @@
 //! `MONITOR`: each command a client runs, shown to the monitors as Redis
 //! 8.12 shows them.
 
-use crate::common;
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{array, bulk, encode, err, int, ok, simple, Client, Value};
 use tokio::net::TcpListener;
+
+use crate::common::*;
 
 const RDB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -84,7 +83,7 @@ async fn last_command_is(client: &mut Client, id: i64, command: &str) {
 
 #[tokio::test]
 async fn a_monitor_sees_each_command_quoted_with_its_database_and_client() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let mut client = Client::connect(port).await;
     let from = addr(&mut client).await;
@@ -135,7 +134,7 @@ async fn a_monitor_sees_each_command_quoted_with_its_database_and_client() {
 
 #[tokio::test]
 async fn passwords_are_redacted() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let mut client = Client::connect(port).await;
     let from = addr(&mut client).await;
@@ -164,7 +163,7 @@ async fn passwords_are_redacted() {
 
 #[tokio::test]
 async fn commands_refused_before_they_run_queued_or_administrative_are_not_shown() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let mut client = Client::connect(port).await;
     let from = addr(&mut client).await;
@@ -201,7 +200,7 @@ async fn commands_refused_before_they_run_queued_or_administrative_are_not_shown
 
 #[tokio::test]
 async fn a_blocking_command_is_shown_once_as_it_starts_to_wait() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let mut waiter = Client::connect(port).await;
     let mut pusher = Client::connect(port).await;
@@ -228,7 +227,7 @@ async fn a_blocking_command_is_shown_once_as_it_starts_to_wait() {
 
 #[tokio::test]
 async fn a_monitor_may_not_touch_the_keyspace_and_sees_its_own_commands_after_their_replies() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     assert_eq!(
@@ -284,7 +283,7 @@ async fn a_monitor_may_not_touch_the_keyspace_and_sees_its_own_commands_after_th
 
 #[tokio::test]
 async fn monitor_is_refused_inside_a_transaction() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut client = Client::connect(port).await;
     assert_eq!(client.call(&["MULTI"]).await, ok());
     assert_eq!(client.call(&["MONITOR"]).await, simple("QUEUED"));
@@ -301,7 +300,7 @@ async fn monitor_is_refused_inside_a_transaction() {
 
 #[tokio::test]
 async fn a_subscribed_monitor_gets_messages_and_commands_in_order() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
@@ -345,7 +344,7 @@ async fn a_subscribed_monitor_gets_messages_and_commands_in_order() {
 #[tokio::test]
 async fn a_monitor_that_falls_behind_loses_nothing() {
     const COUNT: usize = 2000;
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let mut client = Client::connect(port).await;
     let from = addr(&mut client).await;
@@ -367,7 +366,7 @@ async fn a_monitor_that_falls_behind_loses_nothing() {
 
 #[tokio::test]
 async fn a_monitor_that_quits_is_not_shown_its_quit() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut quitter = monitor(port).await;
     let mut watcher = monitor(port).await;
     let from = addr(&mut quitter).await;
@@ -392,7 +391,7 @@ async fn a_monitor_that_quits_is_not_shown_its_quit() {
 
 #[tokio::test]
 async fn client_reply_off_and_skip_drop_monitor_lines_too() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
@@ -434,7 +433,7 @@ async fn client_reply_off_and_skip_drop_monitor_lines_too() {
 
 #[tokio::test]
 async fn a_monitor_may_not_publish_or_sync() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
@@ -456,7 +455,7 @@ async fn a_monitor_may_not_publish_or_sync() {
 
 #[tokio::test]
 async fn an_exec_refused_for_its_arity_is_shown() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let mut client = Client::connect(port).await;
     let from = addr(&mut client).await;
@@ -481,7 +480,7 @@ async fn an_exec_refused_for_its_arity_is_shown() {
 
 #[tokio::test]
 async fn an_exec_refused_by_noauth_or_subscribed_mode_aborts_and_is_shown() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     // As in Redis 8.12, a subscribed RESP2 client's `EXEC` aborts.
     let mut subscriber = Client::connect(port).await;
@@ -533,7 +532,7 @@ async fn an_exec_refused_by_noauth_or_subscribed_mode_aborts_and_is_shown() {
 
 #[tokio::test]
 async fn reset_ends_both_monitoring_and_subscriptions() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     assert_eq!(
         monitor.call(&["SUBSCRIBE", "ch"]).await,
@@ -559,7 +558,7 @@ async fn reset_ends_both_monitoring_and_subscriptions() {
 /// blocked. One that does not block replies first, then shows the line.
 #[tokio::test]
 async fn a_monitor_that_blocks_is_shown_its_command_before_the_reply() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
@@ -610,7 +609,7 @@ async fn a_monitor_that_blocks_is_shown_its_command_before_the_reply() {
 /// once its command ends.
 #[tokio::test]
 async fn a_monitor_that_blocks_is_closed_once_it_passes_its_limit() {
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut admin = Client::connect(port).await;
     assert_eq!(
         admin
@@ -647,7 +646,7 @@ async fn a_monitor_that_blocks_is_closed_once_it_passes_its_limit() {
 async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
     // Past the pubsub hard limit of 32 MiB that `SUBSCRIBE` applies.
     let value = "x".repeat(33 << 20);
-    let port = common::start_server(None);
+    let port = start_server(None);
     let mut monitor = monitor(port).await;
     let from = addr(&mut monitor).await;
     next_line(&mut monitor).await;
@@ -708,7 +707,7 @@ async fn lines_written_before_a_wait_do_not_count_toward_a_later_limit() {
 async fn a_replica_shows_the_commands_it_applies_from_its_leader() {
     let leader = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let from = leader.local_addr().unwrap().to_string();
-    let port = common::start_server(Some(leader.local_addr().unwrap().port()));
+    let port = start_server(Some(leader.local_addr().unwrap().port()));
     let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), leader.accept());
     let mut conn = Client::from(accepted.await.expect("the replica connects").unwrap().0);
     let mut burst = b"+PONG\r\n+OK\r\n+OK\r\n+FULLRESYNC 0123 100\r\n".to_vec();
@@ -716,7 +715,7 @@ async fn a_replica_shows_the_commands_it_applies_from_its_leader() {
     burst.extend(RDB);
     burst.extend(encode(&["REPLCONF", "GETACK", "*"]));
     conn.raw_write(&burst).await;
-    conn.read_until(&common::ack("100")).await;
+    conn.read_until(&ack("100")).await;
 
     let mut monitor = monitor(port).await;
     let stream: &[&[&str]] = &[
