@@ -54,6 +54,13 @@ impl Reply {
         self.shared.clear();
     }
 
+    /// Enough room if they are short or shared.
+    pub fn reserve(&mut self, replies: usize) {
+        const HEADER: usize = 32;
+        self.buf.reserve(replies * HEADER);
+        self.shared.reserve(replies);
+    }
+
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }

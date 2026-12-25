@@ -82,7 +82,7 @@ pub fn encode_bulk_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 
 /// The length of a `*<len>\r\n` or `$<len>\r\n` line.
 pub fn header_len(len: usize) -> usize {
-    3 + itoa::Buffer::new().format(len).len()
+    3 + len.checked_ilog10().map_or(1, |tens| tens as usize + 1)
 }
 
 /// The length of `value` encoded in `proto`, without encoding it.
