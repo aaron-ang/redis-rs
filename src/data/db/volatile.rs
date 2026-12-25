@@ -63,12 +63,38 @@ impl Keyspace {
     /// and return the entry it replaced. A value stored over another keeps
     /// its NO-EVICT flag, as Redis' `dbSetValue` copies it; to store a new
     /// key in place of the old, as `RENAME` does, remove the old first.
-    pub fn insert(&mut self, key: Key, mut entry: Entry) -> Option<Entry> {
-        if entry.expiry.is_some() && !self.volatile.contains_key(&key) {
-            self.volatile.insert(key.clone(), ());
+    pub fn insert(&mut self, key: Key, entry: Entry) -> Option<Entry> {
+        self.replace(&key, entry)
+            .map_or_else(|entry| self.insert_new(key, entry), Some)
+    }
+
+    /// Makes a [`Key`] only if the key is new: after copying a large value,
+    /// the CPU cannot read a fresh key back until it has stored the whole copy.
+    pub fn put(&mut self, key: &[u8], entry: Entry) -> Option<Entry> {
+        self.replace(key, entry)
+            .map_or_else(|entry| self.insert_new(Key::from(key), entry), Some)
+    }
+
+    /// Gives `entry` back as the error if `key` is absent.
+    fn replace(&mut self, key: &[u8], mut entry: Entry) -> Result<Entry, Entry> {
+        let Some(old) = self.map.get_mut(key) else {
+            return Err(entry);
+        };
+        entry.no_evict |= old.no_evict;
+        let (expires, blessed) = (entry.expiry.is_some(), entry.no_evict);
+        let old = std::mem::replace(old, entry);
+        if expires {
+            self.note_expiry(key);
         }
-        if self.map.get(&key).is_some_and(|old| old.no_evict) {
-            entry.no_evict = true;
+        if blessed && !self.blessed.contains_key(key) {
+            self.blessed.insert(Key::from(key), ());
+        }
+        Ok(old)
+    }
+
+    fn insert_new(&mut self, key: Key, entry: Entry) -> Option<Entry> {
+        if entry.expiry.is_some() {
+            self.note_expiry(&key);
         }
         if entry.no_evict && !self.blessed.contains_key(&key) {
             self.blessed.insert(key.clone(), ());

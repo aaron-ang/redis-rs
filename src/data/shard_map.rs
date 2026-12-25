@@ -59,6 +59,52 @@ fn shard_in<K: Clone, V: Clone>(groups: &mut [Group<K, V>], i: usize) -> &mut Sh
     Arc::make_mut(&mut group[i % GROUP])
 }
 
+#[inline]
+fn prefetch_for_read(at: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch is a hint: it never faults or changes memory.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(at.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = at;
+}
+
+/// Where a key belongs in a [`ShardMap`], whether or not it is there.
+pub struct Place<'a, K, V> {
+    hash: u64,
+    shard: &'a Shard<K, V>,
+}
+
+impl<'a, K, V> Place<'a, K, V> {
+    /// The table's control bytes locate the entry without reading it, which
+    /// would wait for it. Rarely they give another key's entry.
+    pub fn prefetch_entry(&self) {
+        if let Some(entry) = self.shard.iter_hash(self.hash).next() {
+            let start = std::ptr::from_ref(entry).cast::<u8>();
+            // An entry of up to a cache line may span two.
+            prefetch_for_read(start);
+            prefetch_for_read(start.wrapping_add(std::mem::size_of::<(K, V)>() - 1));
+        }
+    }
+
+    /// `key` must be the one this place was made for.
+    pub fn get<Q>(&self, key: &Q) -> Option<&'a V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.shard
+            .find(self.hash, |(k, _)| k.borrow() == key)
+            .map(|(_, v)| v)
+    }
+}
+
 #[derive(Clone)]
 pub struct ShardMap<K, V> {
     /// Shard `i` is `groups[i / GROUP][i % GROUP]`. With `n` shards and
@@ -107,6 +153,7 @@ where
         }
     }
 
+    #[inline]
     fn shard(&self, i: usize) -> &Shard<K, V> {
         &self.groups[i / GROUP][i % GROUP]
     }
@@ -134,6 +181,17 @@ where
         self.shard(self.shard_of(hash))
             .find(hash, |(k, _)| k.borrow() == key)
             .map(|(k, v)| (k, v))
+    }
+
+    pub fn prefetch_shard<Q>(&self, key: &Q) -> Place<'_, K, V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.hash(key);
+        let shard = self.shard(self.shard_of(hash));
+        prefetch_for_read(std::ptr::from_ref(shard).cast());
+        Place { hash, shard }
     }
 
     /// The value at `key`, for writing, after copying its shard and group
@@ -534,6 +592,19 @@ mod tests {
         }
         let total: usize = map.all_shards().map(|shard| shard.len()).sum();
         assert_eq!(total, map.len);
+    }
+
+    #[test]
+    fn a_prefetched_place_holds_its_key() {
+        let mut map: ShardMap<String, usize> = ShardMap::default();
+        for i in 0..2000 {
+            map.insert(i.to_string(), i);
+        }
+        for i in 0..2000 {
+            let key = i.to_string();
+            assert_eq!(map.prefetch_shard(&key).get(&key), Some(&i));
+        }
+        assert_eq!(map.prefetch_shard("missing").get("missing"), None);
     }
 
     #[test]

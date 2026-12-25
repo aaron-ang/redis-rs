@@ -11,7 +11,7 @@ use super::{Arg, BeginSearch, CommandSpec, Docs, FindKeys, KeySpec};
 
 /// Every command this server runs, ordered as [`COMMANDS`]. To add one,
 /// rerun the script with its variant name.
-#[derive(Debug, Clone, Copy, PartialEq, Display, EnumString, VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumString, VariantArray)]
 #[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
 pub enum Command {
     Acl,

@@ -993,7 +993,7 @@ impl Server {
 
             if requests.len() > 1 {
                 self.store()
-                    .prefetch_strings(requests.iter().filter_map(get_key));
+                    .prefetch_strings(requests.iter().filter_map(string_key));
             }
             // A client that subscribes in this batch had its earlier
             // replies added before it was a subscriber.
@@ -1901,12 +1901,10 @@ pub fn extract_command(request: &Request) -> Result<Command> {
     ))
 }
 
-/// The key of a `GET` request.
-fn get_key(request: &Request) -> Option<&[u8]> {
-    match request.args() {
-        [key] if request.name().eq_ignore_ascii_case(b"GET") => Some(key),
-        _ => None,
-    }
+fn string_key(request: &Request) -> Option<&[u8]> {
+    matches!(request.command()?, Command::Get | Command::Set)
+        .then(|| request.args().first().map(|key| &key[..]))
+        .flatten()
 }
 
 /// Run `command`, a command's future, at one time, as Redis runs each

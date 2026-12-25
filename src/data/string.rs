@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::types::RedisError;
 
-use super::db::{self, Entry, Key, Store, Value};
+use super::db::{self, Entry, Store, Value};
 use super::list;
 use super::notify::Classes;
 use super::stream;
@@ -85,18 +85,18 @@ impl Store {
     /// [`Store::store_string`], which does not look again, so the key
     /// cannot expire between the two.
     pub fn current(&self, key: &[u8]) -> Current {
-        if self.expire_if_needed(key) {
-            return Current::Missing;
-        }
-        let entries = self.entries.borrow();
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = self.live(key) else {
             return Current::Missing;
         };
-        self.accessed(entry);
         match &entry.value {
             Value::String(value) => Current::String(Arc::clone(value)),
             _ => Current::Other,
         }
+    }
+
+    /// [`Store::current`] without taking the value.
+    pub fn is_held(&self, key: &[u8]) -> bool {
+        self.live(key).is_some()
     }
 
     /// Count a second lookup of `key`, as Redis makes when a write looks a
@@ -150,18 +150,29 @@ impl Store {
     /// of the value it replaced, if any, for the caller to report the
     /// write as its command does (see [`Store::notify_stored`]).
     pub fn store_string(&self, key: &[u8], value: Arc<[u8]>, ttl: Ttl) -> Option<&'static str> {
-        self.put_string(key, value, ttl, false)
+        self.replace_string(key, value, ttl).0
     }
 
-    /// [`Store::store_string`], held as Redis' `raw` encoding if `raw`, as
-    /// Redis leaves a string that `APPEND` or `SETRANGE` changed in place.
-    fn put_string(
+    /// Returns the string it replaced, for the caller to drop where it likes.
+    pub fn replace_string(
         &self,
         key: &[u8],
         value: Arc<[u8]>,
         ttl: Ttl,
-        raw: bool,
-    ) -> Option<&'static str> {
+    ) -> (Option<&'static str>, Option<Arc<[u8]>>) {
+        match self.put_string(key, value, ttl, false) {
+            None => (None, None),
+            Some(Value::String(old)) => (Some("string"), Some(old)),
+            Some(old) => {
+                let replaced = old.type_name();
+                self.free_value(old);
+                (Some(replaced), None)
+            }
+        }
+    }
+
+    /// `raw` keeps Redis' `raw` encoding, as `APPEND` and `SETRANGE` do.
+    fn put_string(&self, key: &[u8], value: Arc<[u8]>, ttl: Ttl, raw: bool) -> Option<Value> {
         let mut entries = self.entries.borrow_mut();
         let expiry = match ttl {
             Ttl::Clear => None,
@@ -171,7 +182,7 @@ impl Store {
         let mut entry = Entry::with_expiry(Value::String(value), expiry);
         entry.raw = raw;
         self.stamp_replacing(&entry, || entries.get(key).map(Entry::lru));
-        let old = entries.insert(Key::from(key), entry);
+        let old = entries.put(key, entry);
         drop(entries);
         // `KEEPTTL` keeps an expiry rather than give one, as in Redis.
         if matches!(ttl, Ttl::At(_)) {
@@ -179,11 +190,7 @@ impl Store {
         }
         self.notify_watchers(key);
         self.dirtied(1);
-        old.map(|old| {
-            let replaced = old.value.type_name();
-            self.free_value(old.value);
-            replaced
-        })
+        old.map(|old| old.value)
     }
 
     /// `INCRBY`: add `delta` to the integer at `key`, which counts as 0 if
@@ -340,18 +347,25 @@ impl Entry {
 
 impl Store {
     /// Bring the entries for `keys`, and the counters of the strings they
-    /// hold, into cache before a batch of reads runs. The lookups here are
+    /// hold, into cache before a batch that uses them runs. The lookups here are
     /// independent, so the CPU overlaps their memory accesses; done one
     /// command at a time, each miss would wait for the last.
     pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
         let entries = self.entries.borrow();
-        for key in keys {
+        let places: smallvec::SmallVec<[_; 16]> = keys
+            .into_iter()
+            .map(|key| (entries.prefetch_shard(key), key))
+            .collect();
+        for (place, _) in &places {
+            place.prefetch_entry();
+        }
+        for (place, key) in places {
             if let Some(Entry {
                 value: Value::String(value),
                 ..
-            }) = entries.get(key)
+            }) = place.get(key)
             {
-                // Reading the value takes its reference count, a write.
+                // Even a read writes: it takes the value's reference count.
                 prefetch_for_write(Arc::as_ptr(value).cast::<u8>());
             }
         }
@@ -387,7 +401,7 @@ impl Store {
                 old.lru()
             })
         });
-        let old = entries.insert(Key::from(key), entry);
+        let old = entries.put(key, entry);
         drop(entries);
         if let Some(old) = old {
             self.free_value(old.value);

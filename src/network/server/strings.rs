@@ -310,6 +310,10 @@ pub(super) struct SetCommand<'a> {
     command: Command,
     key: &'a [u8],
     value: &'a [u8],
+    /// `value`, if it was copied as the request was parsed.
+    copied: Option<Arc<[u8]>>,
+    /// Set once run, for the caller to drop.
+    replaced: Option<Arc<[u8]>>,
     options: StringOptions<'a>,
 }
 
@@ -362,6 +366,8 @@ impl<'a> SetCommand<'a> {
             command,
             key: args::arg_key(key),
             value,
+            copied: None,
+            replaced: None,
             options,
         })
     }
@@ -372,17 +378,25 @@ impl<'a> SetCommand<'a> {
     /// deletes the key rather than storing it; a replica and the AOF load
     /// store it, and the leader's `DEL` follows.
     fn run(
-        &self,
+        &mut self,
         store: &Store,
         delete_expired: bool,
         lenient: bool,
     ) -> Result<(Option<Arc<[u8]>>, SetOutcome)> {
-        let name = self.command.to_string().to_ascii_lowercase();
         let now_ms = store.now_ms();
-        let expiry = self.options.expiry(&name, lenient, now_ms)?;
+        let expiry = self
+            .options
+            .expiry(self.command.spec().name, lenient, now_ms)?;
         // One lookup decides the command, so the key cannot expire
         // between a condition that found it and the write.
-        let current = store.current(self.key);
+        let reads = self.options.get || self.options.condition.is_some_and(Condition::on_value);
+        let current = if reads {
+            store.current(self.key)
+        } else if store.is_held(self.key) {
+            Current::Other
+        } else {
+            Current::Missing
+        };
         if self.options.get && matches!(current, Current::Missing) {
             // Redis looks the key up again to read it.
             store.notify_miss(self.key);
@@ -426,7 +440,9 @@ impl<'a> SetCommand<'a> {
             None if self.options.keep_ttl => Ttl::Keep,
             None => Ttl::Clear,
         };
-        let replaced = store.store_string(self.key, self.value.into(), ttl);
+        let value = self.copied.take().unwrap_or_else(|| self.value.into());
+        let (replaced, string) = store.replace_string(self.key, value, ttl);
+        self.replaced = string;
         store.notify_stored(self.key, replaced, "string");
         store.notify(Classes::STRING, "set", self.key);
         if expiry.is_some() {
@@ -436,7 +452,7 @@ impl<'a> SetCommand<'a> {
     }
 
     /// Apply the command from the AOF or the leader.
-    pub(super) fn replay(&self, store: &Store) -> Result<()> {
+    pub(super) fn replay(mut self, store: &Store) -> Result<()> {
         self.run(store, false, true).map(drop)
     }
 
@@ -1419,9 +1435,17 @@ impl Server {
 
     /// `SET`, `SETNX`, `SETEX`, `PSETEX` or `GETSET`.
     fn handle_set(&self, command: Command, request: &Request) -> Result<(Response, Propagate)> {
-        let set = SetCommand::parse(command, request.args(), false)?;
+        let mut set = SetCommand::parse(command, request.args(), false)?;
+        if command == Command::Set {
+            set.copied = request.take_value();
+        }
+        // So a batch holds no more in replaced values than in copies.
+        let holdable = set.copied.as_ref().map_or(0, |value| value.len());
         let leader = self.config.role.is_leader();
         let (old, outcome) = set.run(self.store(), leader, false)?;
+        if let Some(replaced) = set.replaced.take().filter(|old| old.len() <= holdable) {
+            request.drop_with(replaced);
+        }
         let propagate = set.propagate(request, &outcome);
         // With `GET`, the old value is the only reply, whatever was done.
         let reply = match (command, &outcome) {
@@ -1698,7 +1722,7 @@ mod tests {
         let at = 1_000_000;
         store.set_command_time(std::num::NonZeroU64::new(at));
         let args = words(&["k", "v", "EX", "100"]);
-        let set = SetCommand::parse(Command::Set, &args, false).unwrap();
+        let mut set = SetCommand::parse(Command::Set, &args, false).unwrap();
         set.run(&store, true, false).unwrap();
         assert_eq!(store.expiry(b"k"), Some(Some(at + 100_000)));
         let args = words(&["1", "m", "v", "PX", "500"]);
