@@ -63,7 +63,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install the reference Redis 8.12
         run: |
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+          curl -fsSL https://packages.redis.io/keys/deb | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+          # Fail if the URL serves any key but Redis' current one.
+          test "$(gpg --show-keys --with-colons /usr/share/keyrings/redis-archive-keyring.gpg | grep -c '^pub:')" = 1
+          gpg --show-keys --with-colons /usr/share/keyrings/redis-archive-keyring.gpg \
+            | grep -q '^fpr:::::::::7D18B3118601AE8E7164060C1DAFBC586C45B649:'
           echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
             | sudo tee /etc/apt/sources.list.d/redis.list
           sudo apt-get update -qq
