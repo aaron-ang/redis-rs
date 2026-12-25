@@ -15,11 +15,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::Live;
 
-use super::io_threads::clock;
+use super::io_threads;
 use super::net_stats::{AtomicNetClass, NetClass, NetCounts};
 use super::reply::{Reply, PROTO_REPLY_CHUNK_BYTES};
 use super::request::{Request, RequestParser};
-use super::resp::{find_crlf, Proto, Value};
+use super::resp::{self, Proto, Value};
 use super::socket::{self, Stream};
 
 /// Initial and minimum free space for a read buffer. Matches Redis'
@@ -111,7 +111,7 @@ pub struct ClientState {
     /// The client has authenticated, or need not. Until it has, its input
     /// is held to Redis' tighter limits.
     authenticated: AtomicBool,
-    /// When bytes last came from or went to the socket, by [`clock`], as
+    /// When bytes last came from or went to the socket, by [`io_threads::clock`], as
     /// Redis' `readQueryFromClient` and `writeToClient` set
     /// `lastinteraction`, even for part of a request or reply.
     last_io: AtomicU64,
@@ -129,7 +129,7 @@ impl ClientState {
         Self {
             queued: AtomicUsize::new(0),
             authenticated: AtomicBool::new(authenticated),
-            last_io: AtomicU64::new(clock()),
+            last_io: AtomicU64::new(io_threads::clock()),
             net: OnceLock::new(),
             reads: AtomicNetClass::new(NetClass::Uncounted),
             writes: AtomicNetClass::new(NetClass::Uncounted),
@@ -180,18 +180,20 @@ impl ClientState {
     pub fn idle_for(&self, ago: Duration) {
         let ago = u64::try_from(ago.as_nanos()).unwrap_or(u64::MAX);
         self.last_io
-            .store(clock().saturating_sub(ago), Ordering::Relaxed);
+            .store(io_threads::clock().saturating_sub(ago), Ordering::Relaxed);
     }
 
     /// Bytes came from or went to the socket now.
     fn touch(&self) {
-        self.last_io.store(clock(), Ordering::Relaxed);
+        self.last_io.store(io_threads::clock(), Ordering::Relaxed);
     }
 
     /// How long since bytes last came from or went to the socket.
     #[must_use]
     pub fn since_io(&self) -> Duration {
-        Duration::from_nanos(clock().saturating_sub(self.last_io.load(Ordering::Relaxed)))
+        Duration::from_nanos(
+            io_threads::clock().saturating_sub(self.last_io.load(Ordering::Relaxed)),
+        )
     }
 
     /// Set the bytes of the arguments queued in `MULTI`.
@@ -336,7 +338,7 @@ struct Input {
     /// Bytes of empty arrays consumed by a `read_requests` call that has not
     /// returned yet. Kept here so cancelling the call loses no count.
     skipped: usize,
-    /// Set to [`clock`] whenever bytes arrive, once tracked.
+    /// Set to [`io_threads::clock`] whenever bytes arrive, once tracked.
     heard: Option<Arc<AtomicU64>>,
     /// Counts the bytes that arrive, once counted.
     read_count: Option<Arc<AtomicU64>>,
@@ -765,7 +767,7 @@ impl Connection {
                 .take_while(|&&b| b == b'\n')
                 .count();
             self.input.buffer.advance(newlines);
-            if let Some(end) = find_crlf(&self.input.buffer) {
+            if let Some(end) = resp::find_crlf(&self.input.buffer) {
                 let line = self.input.buffer.split_to(end + 2);
                 return Ok(std::str::from_utf8(&line[..end])?.to_owned());
             }
@@ -952,7 +954,7 @@ impl Input {
             }
         }
         if let Some(heard) = &self.heard {
-            heard.store(clock(), Ordering::Relaxed);
+            heard.store(io_threads::clock(), Ordering::Relaxed);
         }
         self.update_limit();
         self.check_limit()
@@ -1232,7 +1234,7 @@ impl Reader<'_> {
         self.input.count_reply(reply)
     }
 
-    /// From now on, set `heard` to [`clock`] whenever bytes arrive, even
+    /// From now on, set `heard` to [`io_threads::clock`] whenever bytes arrive, even
     /// ones that make no request, such as a keepalive newline.
     pub fn track_reads(&mut self, heard: Arc<AtomicU64>) {
         self.input.heard = Some(heard);

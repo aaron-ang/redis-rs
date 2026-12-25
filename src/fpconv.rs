@@ -762,7 +762,6 @@ pub fn fpconv_dtoa(d: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{d2string, fixed4, fpconv_dtoa};
 
     // Every expected string is what Redis 8.12 replied.
     #[test]
@@ -806,16 +805,16 @@ mod tests {
             (2.682_209_014_892_578e-6, "2.682209014892578e-6"),
             (1.267_360_579_669_475_5e-6, "1.2673605796694755e-6"),
         ] {
-            assert_eq!(d2string(value), expected, "{value:e}");
+            assert_eq!(super::d2string(value), expected, "{value:e}");
         }
     }
 
     #[test]
     fn fpconv_dtoa_prints_signs_and_specials() {
-        assert_eq!(fpconv_dtoa(-0.0), "-0");
-        assert_eq!(fpconv_dtoa(f64::NEG_INFINITY), "-inf");
-        assert_eq!(fpconv_dtoa(100.0), "100");
-        assert_eq!(fpconv_dtoa(-2.5), "-2.5");
+        assert_eq!(super::fpconv_dtoa(-0.0), "-0");
+        assert_eq!(super::fpconv_dtoa(f64::NEG_INFINITY), "-inf");
+        assert_eq!(super::fpconv_dtoa(100.0), "100");
+        assert_eq!(super::fpconv_dtoa(-2.5), "-2.5");
     }
 
     #[test]
@@ -832,7 +831,7 @@ mod tests {
             (0.000_35, "0.0004"),
             (-1.5, "-1.5000"),
         ] {
-            assert_eq!(fixed4(value), expected, "{value:e}");
+            assert_eq!(super::fixed4(value), expected, "{value:e}");
         }
     }
 }

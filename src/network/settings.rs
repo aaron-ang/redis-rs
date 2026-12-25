@@ -4,15 +4,15 @@
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::config::options::{lookup, settings, Set, Setting};
-use crate::config::{parse_save_rules, Config, SaveRule};
-use crate::data::{string2ll, Classes, INVALID_CLASSES};
+use crate::config::options::{self, Set, Setting};
+use crate::config::{self, Config, SaveRule};
+use crate::data::{self, Classes, INVALID_CLASSES};
 use crate::network::resp::Value;
 use crate::network::{
-    parse_output_limits, AuthClients, ClientClass, OutputLimit, ShutdownFlags, TlsField, TlsValue,
+    self, AuthClients, ClientClass, OutputLimit, ShutdownFlags, TlsField, TlsValue,
 };
-use crate::pattern::string_match;
-use crate::types::quotable;
+use crate::pattern;
+use crate::types;
 
 use super::args::Args;
 
@@ -45,7 +45,7 @@ pub(super) fn handle_config(config: &Config, args: &[Bytes], in_exec: bool) -> R
         "help" => Ok(help()),
         _ => bail!(
             "ERR Unsupported CONFIG subcommand: {}",
-            quotable(subcommand.as_bytes()).to_ascii_uppercase()
+            types::quotable(subcommand.as_bytes()).to_ascii_uppercase()
         ),
     }
 }
@@ -84,14 +84,14 @@ fn config_get(config: &Config, patterns: &[Bytes]) -> Value {
     let mut matches = Vec::new();
     for pattern in patterns {
         if !pattern.iter().any(|b| b"[*?".contains(b)) {
-            if let Some(setting) = lookup(pattern) {
+            if let Some(setting) = options::lookup(pattern) {
                 add(&mut matches, pattern, setting);
             }
             continue;
         }
-        for setting in settings().iter().filter(|setting| !setting.hidden) {
+        for setting in options::settings().iter().filter(|setting| !setting.hidden) {
             for name in setting.names {
-                if string_match(pattern, name.as_bytes(), true) {
+                if pattern::string_match(pattern, name.as_bytes(), true) {
                     add(&mut matches, name.as_bytes(), setting);
                 }
             }
@@ -122,7 +122,7 @@ fn config_set(config: &Config, pairs: &[Bytes], in_exec: bool) -> Result<Value> 
     let mut settings: Vec<&Setting> = Vec::with_capacity(pairs.len());
     for pair in pairs {
         let name = &pair[0];
-        let Some(setting) = lookup(name) else {
+        let Some(setting) = options::lookup(name) else {
             bail!(
                 "ERR Unknown option or number of arguments for CONFIG SET - '{}'",
                 one_line(name)
@@ -304,7 +304,7 @@ fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) ->
         Set::Integer { min, max, apply } => {
             let n = std::str::from_utf8(value)
                 .ok()
-                .and_then(string2ll)
+                .and_then(data::string2ll)
                 .ok_or_else(|| fail("argument couldn't be parsed into an integer".to_owned()))?;
             Checked::Integer(within(n, min, max).map_err(fail)?, apply)
         }
@@ -328,11 +328,11 @@ fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) ->
         }
         Set::Enum { values, apply } => Checked::Enum(one_of(values, value).map_err(fail)?, apply),
         Set::OutputLimits => Checked::OutputLimits(
-            parse_output_limits(&split_at_spaces(value))
+            network::parse_output_limits(&split_at_spaces(value))
                 .map_err(|reason| fail(reason.to_owned()))?,
         ),
         Set::SaveRules(apply) => {
-            let rules = parse_save_rules(&split_at_spaces(value))
+            let rules = config::parse_save_rules(&split_at_spaces(value))
                 .ok_or_else(|| fail("Invalid save parameters".to_owned()))?;
             Checked::SaveRules(rules, apply)
         }
@@ -351,7 +351,7 @@ fn check_set(set: Set, value: &[u8], fail: &impl Fn(String) -> anyhow::Error) ->
                 TlsField::Port => {
                     let n = std::str::from_utf8(value)
                         .ok()
-                        .and_then(string2ll)
+                        .and_then(data::string2ll)
                         .ok_or_else(|| {
                             fail("argument couldn't be parsed into an integer".to_owned())
                         })?;
@@ -453,7 +453,7 @@ pub(crate) fn memory_or_percent(value: &[u8]) -> Result<i64, String> {
         match value {
             [digits @ .., b'%'] if !digits.is_empty() => std::str::from_utf8(digits)
                 .ok()
-                .and_then(string2ll)
+                .and_then(data::string2ll)
                 .filter(|&n| n >= 0)
                 .map(|n| -n),
             _ => None,
@@ -575,7 +575,7 @@ mod tests {
     fn every_setting_round_trips_or_is_refused() {
         let dbs = Rc::new(Databases::new(1));
         let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
-        for setting in settings() {
+        for setting in options::settings() {
             let name = setting.names[0];
             // One applied as it is set, as the value it sets.
             let set = match setting.set {
@@ -831,7 +831,7 @@ mod tests {
     fn every_value_shown_is_one_config_set_takes() {
         let dbs = Rc::new(Databases::new(1));
         let config = Config::new(0, None, None, AofOptions::default(), dbs, None);
-        for setting in settings() {
+        for setting in options::settings() {
             if let Set::Refused(_) = setting.set {
                 continue;
             }

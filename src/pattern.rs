@@ -95,10 +95,9 @@ fn matches(mut p: &[u8], mut s: &[u8], nocase: bool, skip_longer: &mut bool, nes
 
 #[cfg(test)]
 mod tests {
-    use super::string_match;
 
     fn m(pattern: &str, string: &str) -> bool {
-        string_match(pattern.as_bytes(), string.as_bytes(), false)
+        super::string_match(pattern.as_bytes(), string.as_bytes(), false)
     }
 
     #[test]
@@ -136,8 +135,8 @@ mod tests {
 
     #[test]
     fn nocase_folds_ascii_letters() {
-        assert!(string_match(b"CONF*", b"config|get", true));
-        assert!(string_match(b"[A-C]*", b"config", true));
-        assert!(!string_match(b"CONF*", b"config", false));
+        assert!(super::string_match(b"CONF*", b"config|get", true));
+        assert!(super::string_match(b"[A-C]*", b"config", true));
+        assert!(!super::string_match(b"CONF*", b"config", false));
     }
 }

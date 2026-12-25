@@ -843,9 +843,9 @@ impl Shutdown {
 /// # Errors
 /// Returns an error if the handlers cannot be installed.
 pub fn shut_down_on_signals(config: &Config) -> std::io::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    use tokio::signal::unix::{self, SignalKind};
+    let mut terminate = unix::signal(SignalKind::terminate())?;
+    let mut interrupt = unix::signal(SignalKind::interrupt())?;
     let config = config.clone();
     // Whether a shutdown a signal asked for is under way: Redis'
     // `shutdown_asap`.
@@ -930,7 +930,7 @@ fn finish(config: &Config, flags: ShutdownFlags) -> Result<()> {
 mod tests {
     use std::io::Write;
 
-    use super::{fsync_range, FsyncEvery, WRITTEN_BEFORE_FSYNC};
+    use super::{FsyncEvery, WRITTEN_BEFORE_FSYNC};
 
     /// The snapshot a replica receives is fsynced every 8 MB written, from
     /// where the last fsync ended to what has been written, as Redis'
@@ -959,6 +959,6 @@ mod tests {
     fn fsync_range_accepts_a_real_file() {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&[1; 4096]).unwrap();
-        fsync_range(&file, 0, 4096).unwrap();
+        super::fsync_range(&file, 0, 4096).unwrap();
     }
 }

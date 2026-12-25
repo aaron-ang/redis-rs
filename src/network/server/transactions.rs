@@ -11,10 +11,11 @@ use crate::data::Key;
 use crate::network::args::Args;
 use crate::network::request::Request;
 use crate::network::resp::{Proto, Value};
+use crate::network::server;
 use crate::types::{Command, RedisError};
 
-use super::connection_commands::no_reply;
-use super::{extract_command, Call, ClientMode, Response, Server, StoreCommands};
+use super::connection_commands;
+use super::{Call, ClientMode, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `transactions` group.
@@ -233,7 +234,7 @@ impl Server {
     /// (see `late_error`), as no `call()` of a later command counts it.
     async fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
         self.log.logged = false;
-        let command = extract_command(cmd);
+        let command = server::extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let subscribed_before = self.subscriber.is_some();
         let reply = Box::pin(self.execute(command, cmd)).await;
@@ -257,7 +258,7 @@ impl Server {
         let sent = !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_));
         let logged = self.log.logged;
         if !sent {
-            return (no_reply(), logged);
+            return (connection_commands::no_reply(), logged);
         }
         // As Redis adds the reply to the output buffer, and checks the
         // limit of a subscribed client then, before a later command in

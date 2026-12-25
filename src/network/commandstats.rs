@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::aof::Replayed;
-use super::info::{fixed2, Info};
+use super::info::{self, Info};
 
 /// The most error codes counted, as Redis' `ERROR_STATS_NUMBER`. One more
 /// stops the counting by code until `CONFIG RESETSTAT`.
@@ -241,7 +241,7 @@ impl CommandStats {
                     "calls={},usec={},usec_per_call={},rejected_calls={},failed_calls={}{slowlog}",
                     stat.calls,
                     stat.usec,
-                    fixed2(per_call),
+                    info::fixed2(per_call),
                     stat.rejected,
                     stat.failed
                 ),

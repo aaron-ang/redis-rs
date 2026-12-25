@@ -7,12 +7,13 @@ use crate::commands::SortedSetCommand;
 use crate::data::{
     LexBound, LexRange, RangeBy, RangeQuery, ScoreRange, ZAddCompare, ZAddOnly, ZAddRules,
 };
-use crate::fpconv::d2string;
-use crate::network::args::{float_arg, integer_arg, is_option, strtod_bound, Args};
+use crate::fpconv;
+use crate::network::args::{self, Args};
 use crate::network::resp::{Proto, Value};
+use crate::network::server;
 use crate::types::RedisError;
 
-use super::{leading_options, Call, Response, Server, StoreCommands};
+use super::{Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `sorted-set` group.
@@ -62,7 +63,7 @@ impl Server {
                 .map(|(member, score)| {
                     Value::Array(vec![
                         Value::BufBulk(member.to_vec()),
-                        Value::Double(d2string(score)),
+                        Value::Double(fpconv::d2string(score)),
                     ])
                 })
                 .collect()
@@ -72,7 +73,7 @@ impl Server {
                 .flat_map(|(member, score)| {
                     [
                         Value::BufBulk(member.to_vec()),
-                        Value::Double(d2string(score)),
+                        Value::Double(fpconv::d2string(score)),
                     ]
                 })
                 .collect()
@@ -95,13 +96,14 @@ impl Server {
         }
         let withscore = match args.get(2) {
             None => false,
-            Some(option) if is_option(option, b"WITHSCORE") => true,
+            Some(option) if args::is_option(option, b"WITHSCORE") => true,
             Some(_) => bail!(RedisError::SyntaxError),
         };
         Ok(match self.store().zrank(args.key(0)?, &args[1])? {
-            Some((rank, score)) if withscore => {
-                Value::Array(vec![Value::Integer(rank), Value::Double(d2string(score))])
-            }
+            Some((rank, score)) if withscore => Value::Array(vec![
+                Value::Integer(rank),
+                Value::Double(fpconv::d2string(score)),
+            ]),
             Some((rank, _)) => Value::Integer(rank),
             None if withscore => Value::NullArray,
             None => Value::Null,
@@ -112,7 +114,7 @@ impl Server {
     fn handle_zscore(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(2)?;
         match self.store().zscore(args.key(0)?, &args[1])? {
-            Some(score) => Ok(Value::Double(d2string(score))),
+            Some(score) => Ok(Value::Double(fpconv::d2string(score))),
             None => Ok(Value::Null),
         }
     }
@@ -126,7 +128,7 @@ trait SortedSetWrites: StoreCommands {
     fn handle_zadd(&self, args: &[Bytes]) -> Result<(Value, bool)> {
         let key = args.key(0)?;
         let ([nx, xx, gt, lt, ch, incr], first) =
-            leading_options(args, 1, ["nx", "xx", "gt", "lt", "ch", "incr"]);
+            server::leading_options(args, 1, ["nx", "xx", "gt", "lt", "ch", "incr"]);
         // Checked in Redis' order: the pairs, the options, then the scores.
         let pairs = &args[first..];
         if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
@@ -145,7 +147,7 @@ trait SortedSetWrites: StoreCommands {
         // reads every score first. A member may be any bytes, as in Redis.
         let members = pairs
             .chunks(2)
-            .map(|pair| Ok((float_arg(&pair[0])?, &pair[1][..])))
+            .map(|pair| Ok((args::float_arg(&pair[0])?, &pair[1][..])))
             .collect::<Result<Vec<_>>>()?;
         let rules = ZAddRules {
             only: zadd_only(nx, xx),
@@ -162,7 +164,7 @@ trait SortedSetWrites: StoreCommands {
         let reply = if incr {
             // Null when the options skipped the member.
             done.score
-                .map_or(Value::Null, |score| Value::Double(d2string(score)))
+                .map_or(Value::Null, |score| Value::Double(fpconv::d2string(score)))
         } else if ch {
             Value::Integer(done.added + done.updated)
         } else {
@@ -206,17 +208,17 @@ fn parse_zrange(args: &[Bytes]) -> Result<(RangeQuery, bool)> {
         let word = &args[i];
         // Each of REV, BYSCORE and BYLEX may be given once, and only one
         // of the last two; a repeat is an unknown word.
-        if is_option(word, b"withscores") {
+        if args::is_option(word, b"withscores") {
             withscores = true;
-        } else if is_option(word, b"limit") && args.len() - i > 2 {
-            offset = integer_arg(&args[i + 1])?;
-            limit = integer_arg(&args[i + 2])?;
+        } else if args::is_option(word, b"limit") && args.len() - i > 2 {
+            offset = args::integer_arg(&args[i + 1])?;
+            limit = args::integer_arg(&args[i + 2])?;
             i += 2;
-        } else if !rev && is_option(word, b"rev") {
+        } else if !rev && args::is_option(word, b"rev") {
             rev = true;
-        } else if by.is_none() && is_option(word, b"bylex") {
+        } else if by.is_none() && args::is_option(word, b"bylex") {
             by = Some(RangeType::Lex);
-        } else if by.is_none() && is_option(word, b"byscore") {
+        } else if by.is_none() && args::is_option(word, b"byscore") {
             by = Some(RangeType::Score);
         } else {
             bail!(RedisError::SyntaxError);
@@ -240,7 +242,7 @@ fn parse_zrange(args: &[Bytes]) -> Result<(RangeQuery, bool)> {
         (&args[1], &args[2])
     };
     let by = match by {
-        RangeType::Rank => RangeBy::Rank(integer_arg(min)?, integer_arg(max)?),
+        RangeType::Rank => RangeBy::Rank(args::integer_arg(min)?, args::integer_arg(max)?),
         RangeType::Score => RangeBy::Score(
             score_range(min, max).ok_or_else(|| anyhow!("ERR min or max is not a float"))?,
         ),
@@ -263,8 +265,8 @@ fn parse_zrange(args: &[Bytes]) -> Result<(RangeQuery, bool)> {
 /// A score interval, as Redis' `zslParseRange` reads one.
 fn score_range(min: &[u8], max: &[u8]) -> Option<ScoreRange> {
     let bound = |word: &[u8]| match word.strip_prefix(b"(") {
-        Some(rest) => Some((strtod_bound(rest)?, true)),
-        None => Some((strtod_bound(word)?, false)),
+        Some(rest) => Some((args::strtod_bound(rest)?, true)),
+        None => Some((args::strtod_bound(word)?, false)),
     };
     let (min, min_open) = bound(min)?;
     let (max, max_open) = bound(max)?;

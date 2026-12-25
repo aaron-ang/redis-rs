@@ -196,7 +196,7 @@ fn compress_with(input: &[u8], out_len: usize, htab: &mut [usize], base: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::encoding::lzf_decompress;
+    use super::super::encoding;
     use super::*;
 
     /// Redis' `lzf_compress` output for these inputs, from the `DUMP`
@@ -248,7 +248,10 @@ mod tests {
         );
         for input in inputs {
             let compressed = compress(&input, input.len() - 4).unwrap();
-            assert_eq!(lzf_decompress(&compressed, input.len()).unwrap(), input);
+            assert_eq!(
+                encoding::lzf_decompress(&compressed, input.len()).unwrap(),
+                input
+            );
         }
     }
 

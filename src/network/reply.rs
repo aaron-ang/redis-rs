@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::resp::{encode_bulk_bytes, encode_header, encode_into, Proto, Value};
+use super::resp::{self, Proto, Value};
 
 /// Values at least this long are sent by reference rather than copied.
 /// Below it, a copy is cheaper than an extra `iovec` entry.
@@ -59,20 +59,20 @@ impl Reply {
     }
 
     pub fn push_value(&mut self, value: &Value, proto: Proto) {
-        encode_into(value, proto, &mut self.buf);
+        resp::encode_into(value, proto, &mut self.buf);
     }
 
     pub fn push_array_header(&mut self, len: usize) {
-        encode_header(b'*', len, &mut self.buf);
+        resp::encode_header(b'*', len, &mut self.buf);
     }
 
     /// Append `value` as a bulk string, by reference if it is large.
     pub fn push_bulk_shared(&mut self, value: Arc<[u8]>) {
         if value.len() < SHARE_MIN_LEN {
-            encode_bulk_bytes(&value, &mut self.buf);
+            resp::encode_bulk_bytes(&value, &mut self.buf);
             return;
         }
-        encode_header(b'$', value.len(), &mut self.buf);
+        resp::encode_header(b'$', value.len(), &mut self.buf);
         self.shared.push((self.buf.len(), value));
         self.buf.extend_from_slice(b"\r\n");
     }

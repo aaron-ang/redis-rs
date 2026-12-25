@@ -15,13 +15,11 @@ use clap::error::ErrorKind;
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 
 use crate::acl::ConfiguredUser;
-use crate::config::{
-    parse_save_rules, save_rules_text, AofOptions, Config, DisklessLoad, ProtectedAction, SaveRule,
-};
+use crate::config::{self, AofOptions, Config, DisklessLoad, ProtectedAction, SaveRule};
 use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
-    self, memory_or_percent, memory_or_percent_text, memtoull, parse_output_limits, AppendFsync,
-    AuthClients, ClientClass, InputLimits, ReplicationHub, ShutdownFlags, TlsField,
+    self, AppendFsync, AuthClients, ClientClass, InputLimits, ReplicationHub, ShutdownFlags,
+    TlsField,
 };
 
 /// One option.
@@ -79,7 +77,7 @@ pub(crate) enum Set {
     /// reads it, as Redis takes its `unsigned long long` memory settings.
     UnsignedMemory(fn(&Config, u64)),
     /// An amount of memory, or a percentage of `maxmemory` such as `10%`,
-    /// which `apply` is given as its negative, as [`memory_or_percent`]
+    /// which `apply` is given as its negative, as [`network::memory_or_percent`]
     /// reads it.
     MemoryOrPercent(fn(&Config, i64)),
     /// `yes` or `no`.
@@ -106,7 +104,7 @@ pub(crate) enum Set {
         apply: fn(&Config, usize),
     },
     /// `client-output-buffer-limit`'s groups of a class and its limits,
-    /// as [`parse_output_limits`] reads them.
+    /// as [`network::parse_output_limits`] reads them.
     OutputLimits,
     /// `save`'s rules, as Redis' `setConfigSaveOption` reads them from
     /// the value split at each space.
@@ -209,7 +207,7 @@ impl CliFlag for SaveFlag {
                 [value] if !value.is_empty() => split_args(value.as_bytes()),
                 values => values.iter().map(|value| value.as_bytes()).collect(),
             };
-            let Some(new) = parse_save_rules(&words) else {
+            let Some(new) = config::parse_save_rules(&words) else {
                 command()
                     .error(ErrorKind::ValueValidation, "Invalid save parameters")
                     .exit();
@@ -392,7 +390,7 @@ const PROTECTED: &str = "can't set protected config";
 const NOT_SETTABLE: &str = "can't set this config on this server yet";
 
 /// `--client-output-buffer-limit`, which may be given more than once,
-/// each time with the groups [`parse_output_limits`] reads, as separate
+/// each time with the groups [`network::parse_output_limits`] reads, as separate
 /// values or as one to split at spaces, as Redis takes a directive with
 /// several arguments.
 struct OutputLimitsFlag;
@@ -421,7 +419,7 @@ impl CliFlag for OutputLimitsFlag {
                 [one] if !one.is_empty() => one.split_whitespace().map(str::as_bytes).collect(),
                 many => many.iter().map(|value| value.as_bytes()).collect(),
             };
-            match parse_output_limits(&args) {
+            match network::parse_output_limits(&args) {
                 Ok(limits) => config.set_output_limits(&limits),
                 Err(reason) => clap::Error::raw(
                     clap::error::ErrorKind::InvalidValue,
@@ -764,7 +762,7 @@ static OPTIONS: &[ConfigOption] = &[
         names: &["save"],
         flag: Some(&SaveFlag),
         runtime: Some(Runtime {
-            get: |config| save_rules_text(&config.live.save_rules()),
+            get: |config| config::save_rules_text(&config.live.save_rules()),
             set: Set::SaveRules(|config, rules| config.live.set_save_rules(rules)),
         }),
     },
@@ -1007,7 +1005,7 @@ static OPTIONS: &[ConfigOption] = &[
             apply: |config, n| config.clients.set_maxmemory_clients(n),
         }),
         runtime: Some(Runtime {
-            get: |config| memory_or_percent_text(config.clients.maxmemory_clients()),
+            get: |config| network::memory_or_percent_text(config.clients.maxmemory_clients()),
             set: Set::MemoryOrPercent(|config, n| config.clients.set_maxmemory_clients(n)),
         }),
     },
@@ -1971,12 +1969,12 @@ fn parse_diskless_load(s: &str) -> Result<DisklessLoad, String> {
 
 /// Parse `maxmemory` as Redis' `memtoull` reads it.
 fn parse_maxmemory(s: &str) -> Result<u64, String> {
-    memtoull(s.as_bytes()).ok_or_else(|| "argument must be a memory value".to_owned())
+    network::memtoull(s.as_bytes()).ok_or_else(|| "argument must be a memory value".to_owned())
 }
 
 /// Parse `maxmemory-clients`, as `CONFIG SET` reads it.
 fn parse_maxmemory_clients(s: &str) -> Result<i64, String> {
-    memory_or_percent(s.as_bytes())
+    network::memory_or_percent(s.as_bytes())
 }
 
 /// Parse `maxmemory-policy`, in any case.

@@ -12,7 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::future::poll_fn;
+use std::future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -34,7 +34,7 @@ use super::connection::{self, ClientState, Connection, OutputBufferLimit, QueryB
 use super::net_stats::NetClass;
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encode_into, ParseError, Proto, Value};
+use super::resp::{self, ParseError, Proto, Value};
 use super::socket::{StdStream, Stream};
 
 /// A batch of parsed requests and the bytes they took, or the read error
@@ -178,7 +178,7 @@ impl<T> Queue<T> {
     /// The next item, or `None` once the queue is closed and drained.
     /// Cancel-safe.
     async fn recv(&self) -> Option<T> {
-        poll_fn(|cx| {
+        future::poll_fn(|cx| {
             if let Some(item) = self.items.borrow_mut().pop_front() {
                 return Poll::Ready(Some(item));
             }
@@ -198,7 +198,7 @@ impl Queue<Batch> {
     /// count: as in Redis, it is answered once the requests before it run.
     /// One that passes its query buffer limit does. Cancel-safe.
     async fn gone(&self) {
-        poll_fn(|cx| {
+        future::poll_fn(|cx| {
             if self.has_gone() {
                 return Poll::Ready(());
             }
@@ -416,7 +416,7 @@ impl<T> Outbox<T> {
 /// so their messages join the same send.
 async fn flush<T>(outbox: Rc<Outbox<T>>) {
     while !outbox.tx.is_closed() {
-        poll_fn(|cx| {
+        future::poll_fn(|cx| {
             if outbox.items.borrow().is_empty() {
                 outbox.signal.register(cx.waker());
                 Poll::Pending
@@ -559,7 +559,7 @@ impl ClientConn {
             ClientConn::Direct(conn) => conn.write_value(value).await,
             ClientConn::Threaded(conn) => {
                 let mut buf = Vec::new();
-                encode_into(value, Proto::Resp2, &mut buf);
+                resp::encode_into(value, Proto::Resp2, &mut buf);
                 conn.push(buf).await
             }
         }
@@ -1302,7 +1302,7 @@ async fn watch_stall<T>(
     // pending only while the socket is full.
     let write = tokio::task::unconstrained(write);
     let mut write = std::pin::pin!(write);
-    let written = poll_fn(|cx| {
+    let written = future::poll_fn(|cx| {
         let poll = std::future::Future::poll(write.as_mut(), cx);
         if poll.is_pending() && !stalled.replace(true) {
             stall.notify_one();
@@ -1332,14 +1332,14 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::LocalSet;
 
-    use super::{average, command_runtime, is_busy, ClientState, IoThreads, MAX_UNWRITTEN};
+    use super::{ClientState, IoThreads, MAX_UNWRITTEN};
 
     /// Bytes a peer that stops reading during a large write receives once
     /// it reads again, after the connection is dropped, aborted first if
     /// `abort`.
     fn received_after_a_stall(abort: bool) -> usize {
         const LEN: usize = 4 * MAX_UNWRITTEN;
-        let runtime = command_runtime().unwrap();
+        let runtime = super::command_runtime().unwrap();
         LocalSet::new().block_on(&runtime, async {
             let pool = IoThreads::start(1).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1379,7 +1379,7 @@ mod tests {
 
     #[test]
     fn dropping_the_pool_stops_its_threads() {
-        let runtime = command_runtime().unwrap();
+        let runtime = super::command_runtime().unwrap();
         LocalSet::new().block_on(&runtime, async {
             let pool = IoThreads::start(2).unwrap();
             let links: Vec<_> = pool.links.iter().map(Rc::clone).collect();
@@ -1396,22 +1396,22 @@ mod tests {
 
     #[test]
     fn busy_above_half_the_cycle() {
-        assert!(!is_busy(0, 1_000));
-        assert!(!is_busy(500, 1_000));
-        assert!(is_busy(501, 1_000));
-        assert!(is_busy(1_000, 1_000));
+        assert!(!super::is_busy(0, 1_000));
+        assert!(!super::is_busy(500, 1_000));
+        assert!(super::is_busy(501, 1_000));
+        assert!(super::is_busy(1_000, 1_000));
     }
 
     #[test]
     fn average_moves_an_eighth_toward_the_sample() {
-        assert_eq!(average(0, 8_000), 1_000);
-        assert_eq!(average(8_000, 0), 7_000);
-        assert_eq!(average(4_000, 4_000), 4_000);
+        assert_eq!(super::average(0, 8_000), 1_000);
+        assert_eq!(super::average(8_000, 0), 7_000);
+        assert_eq!(super::average(4_000, 4_000), 4_000);
     }
 
     #[test]
     fn average_converges_to_a_steady_sample() {
-        let avg = (0..100).fold(0, |avg, _| average(avg, 10_000));
+        let avg = (0..100).fold(0, |avg, _| super::average(avg, 10_000));
         assert!((9_900..=10_000).contains(&avg), "{avg}");
     }
 }

@@ -4,7 +4,7 @@
 //! A user has a root selector and any number of others, each with the
 //! commands, keys and channels it allows. A command runs if any selector
 //! allows it whole. Commands are known by their place in Redis' full
-//! command table (see [`acl_commands`]), so rules may name a command or
+//! command table (see [`commands::acl_commands`]), so rules may name a command or
 //! subcommand this server lacks, as they may in Redis.
 
 use std::cell::{Cell, RefCell};
@@ -15,8 +15,8 @@ use std::sync::LazyLock;
 
 use sha2::{Digest, Sha256};
 
-use crate::commands::acl_commands;
-use crate::pattern::string_match;
+use crate::commands;
+use crate::pattern;
 
 /// Redis' ACL categories, in its order, which `ACL CAT` lists.
 pub(crate) const CATEGORIES: &[&str] = &[
@@ -63,14 +63,14 @@ const LOG_GROUPING_MS: u64 = 60_000;
 #[must_use]
 pub(crate) fn command_index(name: &[u8]) -> Option<usize> {
     let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
-    acl_commands()
+    commands::acl_commands()
         .binary_search_by(|(entry, _)| (*entry).cmp(name.as_str()))
         .ok()
 }
 
 /// The places of each command's subcommands, by the command's place.
 static SUBCOMMANDS: LazyLock<Vec<Vec<usize>>> = LazyLock::new(|| {
-    let table = acl_commands();
+    let table = commands::acl_commands();
     let mut subs = vec![Vec::new(); table.len()];
     for (i, (name, _)) in table.iter().enumerate() {
         if let Some((parent, _)) = name.split_once('|') {
@@ -85,7 +85,7 @@ static SUBCOMMANDS: LazyLock<Vec<Vec<usize>>> = LazyLock::new(|| {
 /// The bit past every command's: set by `+@all`, it lets a selector run
 /// commands Redis may add later, and is how `-@all` and `+@all` describe.
 fn future_bit() -> usize {
-    acl_commands().len()
+    commands::acl_commands().len()
 }
 
 /// The words of the command bitmap.
@@ -183,7 +183,6 @@ struct Selector {
     allkeys: bool,
     allchannels: bool,
     allcommands: bool,
-    /// A bit per command of [`acl_commands`], and the future bit.
     allowed: Vec<u64>,
     /// The first arguments allowed of commands otherwise not, by command.
     firstargs: BTreeMap<usize, Vec<Vec<u8>>>,
@@ -303,7 +302,7 @@ impl Selector {
         } else if op.first() == Some(&b'-') && op.get(1) != Some(&b'@') {
             let i = command_index(&op[1..]).ok_or(RuleError::UnknownName)?;
             self.change_perm(i, false);
-            self.update_rules(acl_commands()[i].0, false);
+            self.update_rules(commands::acl_commands()[i].0, false);
         } else if matches!(op.first(), Some(b'+' | b'-')) {
             let allow = op[0] == b'+';
             let name = &op[2..];
@@ -312,7 +311,7 @@ impl Selector {
                 .find(|c| name.eq_ignore_ascii_case(c.as_bytes()))
                 .ok_or(RuleError::UnknownName)?;
             self.update_rules(&format!("@{category}"), allow);
-            for (i, (_, categories)) in acl_commands().iter().enumerate() {
+            for (i, (_, categories)) in commands::acl_commands().iter().enumerate() {
                 if categories.contains(category) {
                     self.change_perm(i, allow);
                 }
@@ -373,12 +372,12 @@ impl Selector {
         let Some(bar) = name.iter().rposition(|&b| b == b'|') else {
             let i = command_index(name).ok_or(RuleError::UnknownName)?;
             self.change_perm(i, true);
-            self.update_rules(acl_commands()[i].0, true);
+            self.update_rules(commands::acl_commands()[i].0, true);
             return Ok(());
         };
         let (base, sub) = (&name[..bar], &name[bar + 1..]);
         let i = command_index(base).ok_or(RuleError::UnknownName)?;
-        if acl_commands()[i].0.contains('|') {
+        if commands::acl_commands()[i].0.contains('|') {
             return Err(RuleError::SubcommandFirstArg);
         }
         if sub.is_empty() {
@@ -516,7 +515,7 @@ impl Selector {
             || self
                 .patterns
                 .iter()
-                .any(|p| p.flags & flags == flags && string_match(&p.pattern, key, false))
+                .any(|p| p.flags & flags == flags && pattern::string_match(&p.pattern, key, false))
     }
 }
 
@@ -528,7 +527,7 @@ fn channel_allowed(patterns: &[Vec<u8>], channel: &[u8], is_pattern: bool) -> bo
         if is_pattern {
             p == channel
         } else {
-            string_match(p, channel, false)
+            pattern::string_match(p, channel, false)
         }
     })
 }
@@ -567,7 +566,6 @@ pub(crate) struct ChannelAccess<'a> {
 
 /// What a command would do, for the checks.
 pub(crate) struct Access<'a> {
-    /// The command's place in [`acl_commands`].
     pub index: Option<usize>,
     /// The command runs before a client authenticates, so needs no
     /// permission, as Redis' `CMD_NO_AUTH`.

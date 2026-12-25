@@ -10,17 +10,16 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 
 use crate::commands::GeoCommand;
-use crate::data::{bytes_until_nul, GeoPoint, SortedSetRecord, ZAddRules};
-use crate::fpconv::{d2string, fixed4};
-use crate::geo::{
-    compare_asc, decode_score, encode, is_valid_coordinate, sort_first, Extent, Shape,
-};
-use crate::network::args::{float_arg, integer_arg, string2d, Args};
-use crate::network::resp::{encode_bulk_bytes, encode_header, Value};
+use crate::data::{self, GeoPoint, SortedSetRecord, ZAddRules};
+use crate::fpconv;
+use crate::geo::{self, Extent, Shape};
+use crate::network::args::{self, Args};
+use crate::network::resp::{self, Value};
+use crate::network::server;
 use crate::types::RedisError;
 
-use super::sorted_sets::zadd_only;
-use super::{leading_options, Call, Response, Server, StoreCommands};
+use super::sorted_sets;
+use super::{Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `geo` group.
@@ -61,7 +60,7 @@ impl Server {
         };
         let distance = self.store().geodist(args.key(0)?, &args[1], &args[2])?;
         match distance {
-            Some(d) => Ok(Value::Bulk(fixed4(d / meters_per_unit))),
+            Some(d) => Ok(Value::Bulk(fpconv::fixed4(d / meters_per_unit))),
             None => Ok(Value::Null),
         }
     }
@@ -76,8 +75,8 @@ impl Server {
             .into_iter()
             .map(|pos| match pos {
                 Some((lat, lon)) => Value::Array(vec![
-                    Value::Double(d2string(lon)),
-                    Value::Double(d2string(lat)),
+                    Value::Double(fpconv::d2string(lon)),
+                    Value::Double(fpconv::d2string(lat)),
                 ]),
                 None => Value::NullArray,
             })
@@ -115,7 +114,7 @@ impl Server {
             let mut fields = Vec::with_capacity(options + 1);
             fields.push(member);
             if search.withdist {
-                fields.push(Value::Bulk(fixed4(point.distance / conversion)));
+                fields.push(Value::Bulk(fpconv::fixed4(point.distance / conversion)));
             }
             if search.withhash {
                 // As Redis' `addReplyLongLong` of the score.
@@ -124,8 +123,8 @@ impl Server {
             }
             if search.withcoord {
                 fields.push(Value::Array(vec![
-                    Value::Bulk(d2string(point.longitude)),
-                    Value::Bulk(d2string(point.latitude)),
+                    Value::Bulk(fpconv::d2string(point.longitude)),
+                    Value::Bulk(fpconv::d2string(point.latitude)),
                 ]));
             }
             Value::Array(fields)
@@ -189,7 +188,7 @@ impl GeoSearch {
         while i < options.len() {
             let remaining = options.len() - i;
             // As Redis' `strcasecmp`, up to a NUL byte.
-            let word = bytes_until_nul(&options[i]).to_ascii_lowercase();
+            let word = data::bytes_until_nul(&options[i]).to_ascii_lowercase();
             match word.as_slice() {
                 b"withdist" => search.withdist = true,
                 b"withhash" => search.withhash = true,
@@ -198,7 +197,7 @@ impl GeoSearch {
                 b"asc" => search.sort = Sort::Asc,
                 b"desc" => search.sort = Sort::Desc,
                 b"count" if remaining > 1 => {
-                    let count = integer_arg(&options[i + 1])?;
+                    let count = args::integer_arg(&options[i + 1])?;
                     if count <= 0 {
                         bail!("ERR COUNT must be > 0");
                     }
@@ -213,7 +212,7 @@ impl GeoSearch {
                         let hash = set
                             .score(&options[i + 1])
                             .ok_or_else(|| anyhow!("ERR could not decode requested zset member"))?;
-                        let (latitude, longitude) = decode_score(hash);
+                        let (latitude, longitude) = geo::decode_score(hash);
                         center = Some((longitude, latitude));
                     }
                     frommember = true;
@@ -221,9 +220,9 @@ impl GeoSearch {
                 }
                 b"fromlonlat" if remaining > 2 && !frommember => {
                     // As Redis' `extractLongLatOrReply`.
-                    let longitude = float_arg(&options[i + 1])?;
-                    let latitude = float_arg(&options[i + 2])?;
-                    if !is_valid_coordinate(latitude, longitude) {
+                    let longitude = args::float_arg(&options[i + 1])?;
+                    let latitude = args::float_arg(&options[i + 2])?;
+                    if !geo::is_valid_coordinate(latitude, longitude) {
                         bail!(RedisError::InvalidCoordinates(longitude, latitude))
                     }
                     center = Some((longitude, latitude));
@@ -292,11 +291,11 @@ impl GeoSearch {
         };
         match self.sort {
             Sort::None => {}
-            Sort::Asc => sort_first(&mut points, keep, |a, b| {
-                compare_asc(a.distance, b.distance)
+            Sort::Asc => geo::sort_first(&mut points, keep, |a, b| {
+                geo::compare_asc(a.distance, b.distance)
             }),
-            Sort::Desc => sort_first(&mut points, keep, |a, b| {
-                -compare_asc(a.distance, b.distance)
+            Sort::Desc => geo::sort_first(&mut points, keep, |a, b| {
+                -geo::compare_asc(a.distance, b.distance)
             }),
         }
         points.truncate(keep);
@@ -314,7 +313,7 @@ trait GeoWrites: StoreCommands {
     #[allow(clippy::cast_precision_loss)]
     fn handle_geoadd(&self, args: &[Bytes], obey: bool) -> Result<(Value, Option<Vec<u8>>)> {
         let key = args.key(0)?;
-        let ([nx, xx, ch], first) = leading_options(args, 1, ["nx", "xx", "ch"]);
+        let ([nx, xx, ch], first) = server::leading_options(args, 1, ["nx", "xx", "ch"]);
         let triples = &args[first..];
         if triples.is_empty() || !triples.len().is_multiple_of(3) || (nx && xx) {
             bail!(RedisError::SyntaxError)
@@ -323,12 +322,12 @@ trait GeoWrites: StoreCommands {
         // A member may be any bytes, as in Redis.
         let mut hashes = Vec::with_capacity(triples.len() / 3);
         for chunk in triples.chunks(3) {
-            let longitude = float_arg(&chunk[0])?;
-            let latitude = float_arg(&chunk[1])?;
-            if !is_valid_coordinate(latitude, longitude) {
+            let longitude = args::float_arg(&chunk[0])?;
+            let latitude = args::float_arg(&chunk[1])?;
+            if !geo::is_valid_coordinate(latitude, longitude) {
                 bail!(RedisError::InvalidCoordinates(longitude, latitude))
             }
-            hashes.push((encode(latitude, longitude), &chunk[2][..]));
+            hashes.push((geo::encode(latitude, longitude), &chunk[2][..]));
         }
         let entries: Vec<_> = hashes
             .iter()
@@ -336,7 +335,7 @@ trait GeoWrites: StoreCommands {
             .collect();
 
         let rules = ZAddRules {
-            only: zadd_only(nx, xx),
+            only: sorted_sets::zadd_only(nx, xx),
             ..ZAddRules::default()
         };
         let done = self.store().zadd_with(key, &entries, rules)?;
@@ -356,15 +355,15 @@ trait GeoWrites: StoreCommands {
                     .sum::<usize>()
                 + hashes.iter().map(|(_, m)| m.len() + 48).sum::<usize>();
             let mut frame = Vec::with_capacity(size);
-            encode_header(b'*', 1 + first + 2 * hashes.len(), &mut frame);
-            encode_bulk_bytes(b"zadd", &mut frame);
+            resp::encode_header(b'*', 1 + first + 2 * hashes.len(), &mut frame);
+            resp::encode_bulk_bytes(b"zadd", &mut frame);
             for arg in &args[..first] {
-                encode_bulk_bytes(arg, &mut frame);
+                resp::encode_bulk_bytes(arg, &mut frame);
             }
             let mut digits = itoa::Buffer::new();
             for &(hash, member) in &hashes {
-                encode_bulk_bytes(digits.format(hash).as_bytes(), &mut frame);
-                encode_bulk_bytes(member, &mut frame);
+                resp::encode_bulk_bytes(digits.format(hash).as_bytes(), &mut frame);
+                resp::encode_bulk_bytes(member, &mut frame);
             }
             frame
         });
@@ -411,7 +410,7 @@ impl<T: StoreCommands + ?Sized> GeoSearchStore for T {}
 /// `BYRADIUS`'s `radius unit`, as Redis' `extractDistanceOrReply` reads
 /// them: the shape and the meters in its unit.
 fn radius_extent(args: &[Bytes]) -> Result<(Extent, f64)> {
-    let radius = string2d(&args[0]).ok_or_else(|| anyhow!("ERR need numeric radius"))?;
+    let radius = args::string2d(&args[0]).ok_or_else(|| anyhow!("ERR need numeric radius"))?;
     if radius < 0.0 {
         bail!("ERR radius cannot be negative");
     }
@@ -421,8 +420,8 @@ fn radius_extent(args: &[Bytes]) -> Result<(Extent, f64)> {
 /// `BYBOX`'s `width height unit`, as Redis' `extractBoxOrReply` reads
 /// them: the shape and the meters in its unit.
 fn box_extent(args: &[Bytes]) -> Result<(Extent, f64)> {
-    let width = string2d(&args[0]).ok_or_else(|| anyhow!("ERR need numeric width"))?;
-    let height = string2d(&args[1]).ok_or_else(|| anyhow!("ERR need numeric height"))?;
+    let width = args::string2d(&args[0]).ok_or_else(|| anyhow!("ERR need numeric width"))?;
+    let height = args::string2d(&args[1]).ok_or_else(|| anyhow!("ERR need numeric height"))?;
     if height < 0.0 || width < 0.0 {
         bail!("ERR height or width cannot be negative");
     }
@@ -433,7 +432,7 @@ fn box_extent(args: &[Bytes]) -> Result<(Extent, f64)> {
 /// factors.
 fn unit_in_meters(unit: &[u8]) -> Result<f64> {
     // As Redis' `strcasecmp`, up to a NUL byte.
-    let unit = bytes_until_nul(unit).to_ascii_lowercase();
+    let unit = data::bytes_until_nul(unit).to_ascii_lowercase();
     Ok(match unit.as_slice() {
         b"m" => 1.0,
         b"km" => 1000.0,

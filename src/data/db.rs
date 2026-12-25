@@ -1124,7 +1124,7 @@ pub(super) mod tests {
 
     use super::blocked_lists::Popped;
     use super::*;
-    use crate::data::list::strings;
+    use crate::data::list;
     use crate::data::stream::{StreamValue, XReadLimits};
     use crate::types::{RedisError, XReadBlockType};
 
@@ -1144,7 +1144,10 @@ pub(super) mod tests {
         assert_eq!(store.type_(b"k"), "list");
 
         store.set(b"k", Arc::from(&b"v"[..]), past);
-        assert_eq!(strings(store.lpop(b"k", 1).unwrap()), Vec::<String>::new());
+        assert_eq!(
+            list::strings(store.lpop(b"k", 1).unwrap()),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -1189,7 +1192,7 @@ pub(super) mod tests {
         }
 
         assert_eq!(
-            strings(store.lpop(b"popped", 1).unwrap()),
+            list::strings(store.lpop(b"popped", 1).unwrap()),
             Vec::<String>::new()
         );
         assert!(popped.get());
@@ -1200,7 +1203,7 @@ pub(super) mod tests {
 
         let missing = watch(b"missing");
         assert_eq!(
-            strings(store.lpop(b"missing", 1).unwrap()),
+            list::strings(store.lpop(b"missing", 1).unwrap()),
             Vec::<String>::new()
         );
         assert!(!missing.get());
@@ -1237,11 +1240,11 @@ pub(super) mod tests {
     fn emptying_a_list_or_sorted_set_deletes_the_key() {
         let store = Store::default();
         store.rpush(b"l", &["a", "b"]).unwrap();
-        assert_eq!(strings(store.lpop(b"l", 1).unwrap()), ["a"]);
+        assert_eq!(list::strings(store.lpop(b"l", 1).unwrap()), ["a"]);
         assert_eq!(store.type_(b"l"), "list");
         let watched = Rc::new(Cell::new(false));
         store.add_watcher(b"l", Rc::clone(&watched));
-        assert_eq!(strings(store.lpop(b"l", 5).unwrap()), ["b"]);
+        assert_eq!(list::strings(store.lpop(b"l", 5).unwrap()), ["b"]);
         assert_eq!(store.type_(b"l"), "none");
         assert!(watched.get());
 
@@ -1257,7 +1260,10 @@ pub(super) mod tests {
         store.rpush(b"e", &[] as &[&[u8]]).unwrap();
         let empty = Rc::new(Cell::new(false));
         store.add_watcher(b"e", Rc::clone(&empty));
-        assert_eq!(strings(store.lpop(b"e", 0).unwrap()), Vec::<String>::new());
+        assert_eq!(
+            list::strings(store.lpop(b"e", 0).unwrap()),
+            Vec::<String>::new()
+        );
         assert_eq!(store.type_(b"e"), "none");
         assert!(empty.get());
 
@@ -1445,7 +1451,7 @@ pub(super) mod tests {
 
         store.set_expiry_mode(ExpiryMode::Hide);
         assert_eq!(
-            strings(store.lrange(b"l", 0, -1).unwrap()),
+            list::strings(store.lrange(b"l", 0, -1).unwrap()),
             Vec::<String>::new()
         );
         assert_eq!(store.llen(b"l").unwrap(), 0);
@@ -1503,7 +1509,12 @@ pub(super) mod tests {
         let paths: [fn(&Store); 4] = [
             |store| assert!(store.with_string(b"k", |rec| rec.is_none()).unwrap()),
             |store| assert_eq!(store.keys(b"*"), Vec::<String>::new()),
-            |store| assert_eq!(strings(store.lpop(b"k", 1).unwrap()), Vec::<String>::new()),
+            |store| {
+                assert_eq!(
+                    list::strings(store.lpop(b"k", 1).unwrap()),
+                    Vec::<String>::new(),
+                );
+            },
             |store| {
                 store
                     .add_stream_entry(b"k", "*", vec![(b"f"[..].into(), b"v"[..].into())])
@@ -1524,7 +1535,10 @@ pub(super) mod tests {
         let store = Store::default();
         store.set_expiry_mode(ExpiryMode::Hide);
         insert(&store, b"k", big_list(), Some(NonZeroU64::MIN));
-        assert_eq!(strings(store.lpop(b"k", 1).unwrap()), Vec::<String>::new());
+        assert_eq!(
+            list::strings(store.lpop(b"k", 1).unwrap()),
+            Vec::<String>::new()
+        );
         assert_eq!(store.db_size(), 1);
         assert!(!store.shared.lazy_free.is_started());
     }
@@ -1617,7 +1631,10 @@ pub(super) mod tests {
         assert_eq!(taken, before);
 
         // The store itself has every write.
-        assert_eq!(strings(store.lrange(b"l", 0, -1).unwrap()), ["b", "c"]);
+        assert_eq!(
+            list::strings(store.lrange(b"l", 0, -1).unwrap()),
+            ["b", "c"]
+        );
         assert_eq!(
             store.zrange(b"z", 0, -1).unwrap(),
             [(Arc::from(&b"m"[..]), 3.0)]
@@ -1649,7 +1666,7 @@ pub(super) mod tests {
         let snapshot = store.snapshot();
         store.rpush(b"l", &["back"]).unwrap();
         store.lpush(b"l", &["front"]).unwrap();
-        assert_eq!(strings(store.lpop(b"l", 2).unwrap()), ["front", "0"]);
+        assert_eq!(list::strings(store.lpop(b"l", 2).unwrap()), ["front", "0"]);
         let entries = store.entries.borrow();
         let (Value::List(stored), Value::List(taken)) =
             (&entries[b"l"].value, &snapshot.dbs[0].1[0].1.value)

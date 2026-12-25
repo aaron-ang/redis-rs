@@ -12,12 +12,12 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use strum::Display;
 use tokio::task::AbortHandle;
-use tokio::time::{interval, Instant, MissedTickBehavior};
+use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::config::Config;
 use crate::types::RedisError;
 
-use super::args::integer_arg;
+use super::args;
 use super::role;
 
 /// How often a failover checks its replicas and its timeout, besides each
@@ -96,14 +96,14 @@ fn parse(args: &[Bytes]) -> Result<Request> {
     while j < args.len() {
         let arg = &args[j];
         if arg.eq_ignore_ascii_case(b"timeout") && j + 1 < args.len() && request.timeout_ms == 0 {
-            request.timeout_ms = integer_arg(&args[j + 1])?;
+            request.timeout_ms = args::integer_arg(&args[j + 1])?;
             if request.timeout_ms <= 0 {
                 bail!("ERR FAILOVER timeout must be greater than 0");
             }
             j += 2;
         } else if arg.eq_ignore_ascii_case(b"to") && j + 2 < args.len() && request.target.is_none()
         {
-            let port = integer_arg(&args[j + 2])?;
+            let port = args::integer_arg(&args[j + 2])?;
             request.target = Some((String::from_utf8_lossy(&args[j + 1]).into_owned(), port));
             j += 3;
         } else if arg.eq_ignore_ascii_case(b"force") && !request.force {
@@ -178,7 +178,7 @@ pub fn failover_command(config: &Config, args: &[Bytes]) -> Result<()> {
 /// replication cron does while one is on, until it hands over or stops.
 async fn watch(config: &Config) {
     let hub = Rc::clone(&config.replication);
-    let mut ticks = interval(CHECK_PERIOD);
+    let mut ticks = time::interval(CHECK_PERIOD);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     while !update(config) {
         tokio::select! {

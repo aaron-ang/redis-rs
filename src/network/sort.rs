@@ -10,8 +10,8 @@ use crate::data::{Element, SortSource, Store};
 use crate::network::resp::Value;
 use crate::types::RedisError;
 
-use super::args::{is_option, string2d, Args};
-use super::dump::parse_ll;
+use super::args::{self, Args};
+use super::dump;
 
 /// What `SORT` parsed after the key.
 #[derive(Default)]
@@ -32,22 +32,22 @@ fn sort_options(args: &[Bytes], readonly: bool) -> Result<SortOptions<'_>> {
     while i < args.len() {
         let word = &args[i][..];
         let left = args.len() - i - 1;
-        if is_option(word, b"asc") {
+        if args::is_option(word, b"asc") {
             options.desc = false;
-        } else if is_option(word, b"desc") {
+        } else if args::is_option(word, b"desc") {
             options.desc = true;
-        } else if is_option(word, b"alpha") {
+        } else if args::is_option(word, b"alpha") {
             options.alpha = true;
-        } else if is_option(word, b"limit") && left >= 2 {
-            options.limit = Some((parse_ll(&args[i + 1])?, parse_ll(&args[i + 2])?));
+        } else if args::is_option(word, b"limit") && left >= 2 {
+            options.limit = Some((dump::parse_ll(&args[i + 1])?, dump::parse_ll(&args[i + 2])?));
             i += 2;
-        } else if !readonly && is_option(word, b"store") && left >= 1 {
+        } else if !readonly && args::is_option(word, b"store") && left >= 1 {
             options.store = Some(args.key(i + 1)?);
             i += 1;
-        } else if is_option(word, b"by") && left >= 1 {
+        } else if args::is_option(word, b"by") && left >= 1 {
             options.by = Some(&args[i + 1][..]);
             i += 1;
-        } else if is_option(word, b"get") && left >= 1 {
+        } else if args::is_option(word, b"get") && left >= 1 {
             options.gets.push(&args[i + 1][..]);
             i += 1;
         } else {
@@ -161,7 +161,7 @@ fn weights<'a>(
                 };
             }
             let bytes = found.as_ref().map_or(*element, Found::bytes);
-            Weight::Score(string2d(bytes).unwrap_or_else(|| {
+            Weight::Score(args::string2d(bytes).unwrap_or_else(|| {
                 conversion_error = true;
                 0.0
             }))

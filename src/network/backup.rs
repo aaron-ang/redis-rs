@@ -29,8 +29,8 @@ use crate::config::Config;
 use crate::network::resp::Value;
 use crate::types::RedisError;
 
-use super::aof::strerror;
-use super::settings::help_reply;
+use super::aof;
+use super::settings;
 use super::{appendonly, rewrite};
 
 /// Where a backup is, as Redis' `BACKUP_STATE_*`.
@@ -170,7 +170,7 @@ fn link_file(config: &Config, aof_dir: &Path, name: &str) -> bool {
             "BACKUP: can't hard-link {} into {}: {}",
             from.display(),
             to.display(),
-            strerror(&e)
+            aof::strerror(&e)
         );
         return false;
     }
@@ -373,7 +373,7 @@ impl Backup {
             bail!(
                 "ERR Can't create backup directory {}: {}",
                 config.backupdirname,
-                strerror(&e)
+                aof::strerror(&e)
             );
         }
         if !dir_is_empty(&dir) {
@@ -524,7 +524,7 @@ pub(super) fn backup_command(config: &Config, args: &[Bytes], in_exec: bool) -> 
         .ok_or_else(|| anyhow!("ERR wrong number of arguments for 'backup' command"))?
         .to_ascii_lowercase();
     match &subcommand[..] {
-        b"help" => Ok(help_reply("BACKUP", HELP)),
+        b"help" => Ok(settings::help_reply("BACKUP", HELP)),
         b"start" => backup.start(config, in_exec),
         b"seal" => backup.seal(config),
         b"abort" => backup.abort(config),

@@ -7,21 +7,19 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use tokio::time::{Duration, Instant};
 
-use super::{
-    extract_command, queued_output, unless_closed, Call, ClientMode, Response, Server,
-    StoreCommands, Waited,
-};
+use super::{Call, ClientMode, Response, Server, StoreCommands, Waited};
 use crate::commands::ConnectionCommand;
-use crate::data::string2ll;
-use crate::network::args::{check_arity, is_option, Args};
+use crate::data;
+use crate::network::args::{self, Args};
 use crate::network::clients::{
-    self, flag, valid_attr, Blocked, Client, ClientType, Tracking, Unblock, REDIS_VERSION,
+    self, flag, Blocked, Client, ClientType, Tracking, Unblock, REDIS_VERSION,
 };
 use crate::network::pubsub::{Event, Output};
 use crate::network::replication::ReplicaType;
 use crate::network::request::Request;
 use crate::network::resp::{Proto, Value};
-use crate::types::{quotable, Command, RedisError};
+use crate::network::server;
+use crate::types::{self, Command, RedisError};
 
 const OK: Response = Response::Static(b"+OK\r\n");
 
@@ -64,16 +62,16 @@ impl Server {
             b"list" => Value::Verbatim(self.client_list(&args[1..])?.into_bytes()).into(),
             b"reply" => {
                 let mode = &args[1];
-                if is_option(mode, b"on") {
+                if args::is_option(mode, b"on") {
                     // As Redis: it ends a skip of its own reply, but not a
                     // `SKIP` in the same `EXEC`, for the command after it.
                     self.reply_mode.off = false;
                     self.reply_mode.skip_this = false;
                     OK
-                } else if is_option(mode, b"off") {
+                } else if args::is_option(mode, b"off") {
                     self.reply_mode.off = true;
                     no_reply()
-                } else if is_option(mode, b"skip") {
+                } else if args::is_option(mode, b"skip") {
                     if !self.reply_mode.off {
                         self.reply_mode.skip_next = true;
                     }
@@ -111,8 +109,8 @@ impl Server {
                 }
                 let all = match args.get(2) {
                     None => true,
-                    Some(mode) if is_option(mode, b"write") => false,
-                    Some(mode) if is_option(mode, b"all") => true,
+                    Some(mode) if args::is_option(mode, b"write") => false,
+                    Some(mode) if args::is_option(mode, b"all") => true,
                     Some(_) => bail!("ERR CLIENT PAUSE mode must be WRITE or ALL"),
                 };
                 let end = pause_end(&args[1])?;
@@ -137,7 +135,7 @@ impl Server {
                 OK
             }
             _ => bail!(RedisError::UnknownSubcommand(
-                quotable(&args[0]),
+                types::quotable(&args[0]),
                 Command::Client
             )),
         })
@@ -150,8 +148,8 @@ impl Server {
         }
         let reason = match args.get(1) {
             None => Unblock::Timeout,
-            Some(r) if is_option(r, b"timeout") => Unblock::Timeout,
-            Some(r) if is_option(r, b"error") => Unblock::Error,
+            Some(r) if args::is_option(r, b"timeout") => Unblock::Timeout,
+            Some(r) if args::is_option(r, b"error") => Unblock::Error,
             Some(_) => bail!("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"),
         };
         let id = parse_ll(&args[0]).ok_or(RedisError::InvalidInteger)?;
@@ -172,7 +170,7 @@ impl Server {
         let clients = &self.config.clients;
         let listed: Vec<Rc<Client>> = match args {
             [] => clients.all(),
-            [option, kind] if is_option(option, b"type") => {
+            [option, kind] if args::is_option(option, b"type") => {
                 let kind = parse_type(kind)?;
                 clients
                     .all()
@@ -180,7 +178,7 @@ impl Server {
                     .filter(|c| c.client_type() == kind)
                     .collect()
             }
-            [option, ids @ ..] if !ids.is_empty() && is_option(option, b"id") => {
+            [option, ids @ ..] if !ids.is_empty() && args::is_option(option, b"id") => {
                 let mut listed = Vec::new();
                 for id in ids {
                     let id = parse_ll(id).ok_or_else(|| anyhow!("ERR Invalid client ID"))?;
@@ -243,13 +241,13 @@ impl Server {
             let [option, value] = pair else {
                 bail!(RedisError::SyntaxError)
             };
-            if is_option(option, b"id") {
+            if args::is_option(option, b"id") {
                 let id = parse_ll(value)
                     .and_then(|id| u64::try_from(id).ok())
                     .filter(|&id| id >= 1)
                     .ok_or_else(|| anyhow!("ERR client-id should be greater than 0"))?;
                 filter.id = Some(id);
-            } else if is_option(option, b"maxage") {
+            } else if args::is_option(option, b"maxage") {
                 let age = parse_ll(value)
                     .ok_or_else(|| anyhow!("ERR maxage is not an integer or out of range"))?;
                 filter.max_age = Some(
@@ -258,23 +256,23 @@ impl Server {
                         .filter(|&age| age > 0)
                         .ok_or_else(|| anyhow!("ERR maxage should be greater than 0"))?,
                 );
-            } else if is_option(option, b"type") {
+            } else if args::is_option(option, b"type") {
                 filter.kind = Some(parse_type(value)?);
-            } else if is_option(option, b"addr") {
+            } else if args::is_option(option, b"addr") {
                 filter.addr = Some(value);
-            } else if is_option(option, b"laddr") {
+            } else if args::is_option(option, b"laddr") {
                 filter.laddr = Some(value);
-            } else if is_option(option, b"user") {
+            } else if args::is_option(option, b"user") {
                 let known = std::str::from_utf8(value)
                     .is_ok_and(|user| self.config.acl.user(user).is_some());
                 if !known {
                     bail!("ERR No such user '{}'", error_text(value))
                 }
                 filter.user = Some(value);
-            } else if is_option(option, b"skipme") {
-                filter.skipme = if is_option(value, b"yes") {
+            } else if args::is_option(option, b"skipme") {
+                filter.skipme = if args::is_option(value, b"yes") {
                     true
-                } else if is_option(value, b"no") {
+                } else if args::is_option(value, b"no") {
                     false
                 } else {
                     bail!(RedisError::SyntaxError)
@@ -300,7 +298,7 @@ impl Server {
         while i < args.len() {
             let more = i + 1 < args.len();
             let word = &args[i];
-            if is_option(word, b"redirect") && more {
+            if args::is_option(word, b"redirect") && more {
                 i += 1;
                 if redirect != 0 {
                     bail!("ERR A client can only redirect to a single other client")
@@ -309,15 +307,15 @@ impl Server {
                 if self.lookup_client(redirect).is_none() {
                     bail!("ERR The client ID you want redirect to does not exist")
                 }
-            } else if is_option(word, b"bcast") {
+            } else if args::is_option(word, b"bcast") {
                 bcast = true;
-            } else if is_option(word, b"optin") {
+            } else if args::is_option(word, b"optin") {
                 optin = true;
-            } else if is_option(word, b"optout") {
+            } else if args::is_option(word, b"optout") {
                 optout = true;
-            } else if is_option(word, b"noloop") {
+            } else if args::is_option(word, b"noloop") {
                 noloop = true;
-            } else if is_option(word, b"prefix") && more {
+            } else if args::is_option(word, b"prefix") && more {
                 i += 1;
                 prefixes.push(&args[i]);
             } else {
@@ -325,13 +323,13 @@ impl Server {
             }
             i += 1;
         }
-        if is_option(&args[0], b"off") {
+        if args::is_option(&args[0], b"off") {
             self.config.tracker.disable(&self.client);
             *self.client.tracking_mut() = Tracking::default();
             return Ok(());
         }
         let mut tracking = self.client.tracking_mut();
-        if !is_option(&args[0], b"on") {
+        if !args::is_option(&args[0], b"on") {
             bail!(RedisError::SyntaxError)
         }
         if !bcast && !prefixes.is_empty() {
@@ -402,10 +400,10 @@ impl Server {
         while i < options.len() {
             let more = options.len() - 1 - i;
             let option = &options[i];
-            if is_option(option, b"auth") && more >= 2 {
+            if args::is_option(option, b"auth") && more >= 2 {
                 auth = Some((&options[i + 1], &options[i + 2]));
                 i += 3;
-            } else if is_option(option, b"setname") && more >= 1 {
+            } else if args::is_option(option, b"setname") && more >= 1 {
                 name = Some(valid_name(&options[i + 1])?);
                 i += 2;
             } else {
@@ -513,7 +511,7 @@ impl Server {
             ClientMode::Transaction {
                 queued_commands, ..
             } => queued_commands.iter().any(|queued| {
-                extract_command(queued).is_ok_and(|c| may_replicate(c, queued.args()))
+                server::extract_command(queued).is_ok_and(|c| may_replicate(c, queued.args()))
             }),
             ClientMode::Normal => false,
         };
@@ -522,7 +520,7 @@ impl Server {
         if !self.config.clients.holds(may_replicate) {
             return None;
         }
-        let refused = check_arity(command, args).is_err()
+        let refused = args::check_arity(command, args).is_err()
             || self.check_protected(command, args).is_err()
             || (!self.authenticated
                 && self.config.acl.auth_required()
@@ -549,7 +547,7 @@ impl Server {
     /// it, and none to one that no longer does, and show the registry the
     /// client's output, through which invalidations reach it.
     pub(super) fn sync_output(&mut self) {
-        let shared = queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
+        let shared = server::queued_output(self.subscriber.as_ref(), self.monitor.as_ref());
         let output = match (shared, self.output.take()) {
             (Some(shared), Some(output)) if output.same_as(shared) => Some(output),
             (Some(shared), _) => Some(shared.share()),
@@ -661,7 +659,8 @@ impl Server {
                 () = limited => false,
             }
         };
-        let waited = unless_closed(&mut self.conn, &mut self.hung_up, None, None, released).await;
+        let waited =
+            server::unless_closed(&mut self.conn, &mut self.hung_up, None, None, released).await;
         self.client.set_blocked(None);
         match waited {
             // Without a client to unblock, only the pause ends the wait.
@@ -827,9 +826,9 @@ impl KillFilter<'_> {
 
 /// `ON` or `OFF`, without regard to case.
 fn on_off(arg: &[u8]) -> Result<bool> {
-    if is_option(arg, b"on") {
+    if args::is_option(arg, b"on") {
         Ok(true)
-    } else if is_option(arg, b"off") {
+    } else if args::is_option(arg, b"off") {
         Ok(false)
     } else {
         bail!(RedisError::SyntaxError)
@@ -838,14 +837,14 @@ fn on_off(arg: &[u8]) -> Result<bool> {
 
 // CLIENT SETINFO LIB-NAME|LIB-VER value
 fn client_setinfo(client: &Client, attr: &[u8], value: &[u8]) -> Result<()> {
-    let ver = if is_option(attr, b"lib-name") {
+    let ver = if args::is_option(attr, b"lib-name") {
         false
-    } else if is_option(attr, b"lib-ver") {
+    } else if args::is_option(attr, b"lib-ver") {
         true
     } else {
         bail!("ERR Unrecognized option '{}'", error_text(attr))
     };
-    if !valid_attr(value) {
+    if !clients::valid_attr(value) {
         bail!(
             "ERR {} cannot contain spaces, newlines or special characters.",
             error_text(attr)
@@ -864,11 +863,11 @@ fn client_caching(tracking: &mut Tracking, arg: &[u8]) -> Result<()> {
              OPTIN or OPTOUT mode enabled"
         )
     }
-    if is_option(arg, b"yes") {
+    if args::is_option(arg, b"yes") {
         if !tracking.optin {
             bail!("ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.")
         }
-    } else if is_option(arg, b"no") {
+    } else if args::is_option(arg, b"no") {
         if !tracking.optout {
             bail!("ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.")
         }
@@ -948,7 +947,7 @@ fn check_prefixes(existing: &std::collections::BTreeSet<Vec<u8>>, new: &[&[u8]])
 
 /// A client name that `CLIENT SETNAME` or `HELLO SETNAME` may set.
 pub(super) fn valid_name(name: &[u8]) -> Result<&str> {
-    if !valid_attr(name) {
+    if !clients::valid_attr(name) {
         bail!("ERR Client names cannot contain spaces, newlines or special characters.")
     }
     // Printable ASCII, so UTF-8.
@@ -961,7 +960,7 @@ fn parse_type(name: &[u8]) -> Result<ClientType> {
 
 /// A whole number as Redis' `string2ll` reads one.
 pub(super) fn parse_ll(arg: &[u8]) -> Option<i64> {
-    std::str::from_utf8(arg).ok().and_then(string2ll)
+    std::str::from_utf8(arg).ok().and_then(data::string2ll)
 }
 
 fn id_reply(id: u64) -> i64 {

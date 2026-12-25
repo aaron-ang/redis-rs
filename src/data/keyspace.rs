@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Result};
 
-use crate::pattern::string_match;
+use crate::pattern;
 use crate::types::RedisError;
 
 use super::db::{Entry, ExpiryMode, Key, Store, Value};
@@ -79,7 +79,7 @@ impl Store {
     }
 
     /// `KEYS`: the live keys that match `pattern`, with Redis' rules (see
-    /// [`string_match`]).
+    /// [`pattern::string_match`]).
     #[must_use]
     pub fn keys(&self, pattern: &[u8]) -> Vec<Key> {
         // As Redis, `*` skips the matcher, which alone would not match an
@@ -95,7 +95,7 @@ impl Store {
                 if drop_expired {
                     expired.push(key.clone());
                 }
-            } else if all || string_match(pattern, key.as_bytes(), false) {
+            } else if all || pattern::string_match(pattern, key.as_bytes(), false) {
                 matched.push(key.clone());
             }
         }
@@ -242,7 +242,9 @@ impl Store {
             .entries
             .borrow()
             .scan(cursor, count, shards, |key, entry| {
-                if pattern.is_some_and(|pattern| !string_match(pattern, key.as_bytes(), false)) {
+                if pattern
+                    .is_some_and(|pattern| !pattern::string_match(pattern, key.as_bytes(), false))
+                {
                     return;
                 }
                 if self.expired(entry) {
@@ -303,25 +305,25 @@ mod tests {
     use std::{cell::Cell, rc::Rc, sync::Arc, time::SystemTime};
 
     use super::*;
-    use crate::data::db::tests::{expired_keys, expiry_of, pending_pop, read_after};
+    use crate::data::db::tests;
 
     #[test]
     fn rename_and_copy_keep_the_expiry() {
         let store = Store::default();
         let later = SystemTime::now() + std::time::Duration::from_secs(100);
         store.set(b"a", Arc::from(&b"v"[..]), Some(later));
-        let expiry = expiry_of(&store, b"a");
+        let expiry = tests::expiry_of(&store, b"a");
         assert!(expiry.is_some());
         assert!(store.copy(b"a", &store, b"b", false));
         assert!(store.rename(b"a", b"c", false).unwrap());
-        assert_eq!(expiry_of(&store, b"b"), expiry);
-        assert_eq!(expiry_of(&store, b"c"), expiry);
+        assert_eq!(tests::expiry_of(&store, b"b"), expiry);
+        assert_eq!(tests::expiry_of(&store, b"c"), expiry);
         // The destination's own expiry goes with what it held.
         store.set(b"d", Arc::from(&b"v"[..]), None);
         assert!(store.rename(b"d", b"c", false).unwrap());
-        assert_eq!(expiry_of(&store, b"c"), None);
+        assert_eq!(tests::expiry_of(&store, b"c"), None);
         assert!(store.copy(b"b", &store, b"c", true));
-        assert_eq!(expiry_of(&store, b"c"), expiry);
+        assert_eq!(tests::expiry_of(&store, b"c"), expiry);
     }
 
     #[test]
@@ -367,7 +369,7 @@ mod tests {
                 "rename" => assert!(store.rename(b"src", b"dst", false).unwrap()),
                 _ => assert!(source.copy(b"src", store, b"dst", false)),
             };
-            let pop = pending_pop(&store, &[b"dst"]).await;
+            let pop = tests::pending_pop(&store, &[b"dst"]).await;
             source.rpush(b"src", &["a", "b"]).unwrap();
             move_to_dst(&store);
             store.serve_blocked_lists();
@@ -387,7 +389,7 @@ mod tests {
             let fields = vec![(b"f"[..].into(), b"v"[..].into())];
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let read = read_after(&store, "dst", "$", || {
+                    let read = tests::read_after(&store, "dst", "$", || {
                         source.add_stream_entry(b"src", "1-1", fields).unwrap();
                         move_to_dst(&store);
                     })
@@ -437,7 +439,7 @@ mod tests {
         // A leader drops only the expired keys the pattern matched.
         store.set_expiry_mode(ExpiryMode::Drop);
         assert_eq!(store.scan(0, 10, Some(b"g*"), None), (0, vec![]));
-        assert_eq!(expired_keys(&store), ["gone"]);
+        assert_eq!(tests::expired_keys(&store), ["gone"]);
         assert!(store.entries.borrow().contains_key(&b"other"[..]));
         assert_eq!(
             store.scan(0, 10, None, Some("string")),

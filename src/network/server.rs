@@ -2,7 +2,8 @@ use std::{
     borrow::Cow,
     cell::Cell,
     collections::HashSet,
-    future::{poll_fn, Future},
+    future::{self, Future},
+    pin::pin,
     rc::Rc,
     str::FromStr,
     sync::Arc,
@@ -21,14 +22,13 @@ use tokio_rustls::TlsStream;
 use crate::commands::{CommandSpec, Family};
 use crate::config::{Config, Live};
 use crate::data::{
-    idmp, keyspace_messages, string2ll, BlockedClient, Classes, Databases, ExpiryMode, Key,
-    ListEffect, Store,
+    self, idmp, BlockedClient, Classes, Databases, ExpiryMode, Key, ListEffect, Store,
 };
-use crate::types::{quotable, Command, QuotedArgs, RedisError};
+use crate::types::{self, Command, QuotedArgs, RedisError};
 
 use super::active_expire::{self, Cycle};
 use super::aof::{AofWriter, AppendFsync};
-use super::args::{check_arity, is_option, name_arity_error, Args};
+use super::args::{self, Args};
 use super::block::Block;
 use super::clients::{self, flag, Blocked, Client, Peer, Unblock};
 use super::connection::{ClientState, Connection};
@@ -43,7 +43,7 @@ use super::output_limit::ClientClass;
 use super::pubsub::{Event, Monitor, Output, Subscriber};
 use super::reply::Reply;
 use super::request::Request;
-use super::resp::{encoded_len, header_len, ParseError, Proto, Value};
+use super::resp::{self, ParseError, Proto, Value};
 use super::rewrite;
 use super::role::{self, Role};
 use super::slowlog::Logged;
@@ -198,15 +198,15 @@ impl Response {
     /// subscriber's output limit.
     fn encoded_len(&self, proto: Proto) -> usize {
         match self {
-            Response::Value(value) => encoded_len(value, proto),
-            Response::Bulk(value) => header_len(value.len()) + value.len() + 2,
+            Response::Value(value) => resp::encoded_len(value, proto),
+            Response::Bulk(value) => resp::header_len(value.len()) + value.len() + 2,
             Response::Static(bytes) => bytes.len(),
-            Response::Many(values) => values.iter().map(|v| encoded_len(v, proto)).sum(),
+            Response::Many(values) => values.iter().map(|v| resp::encoded_len(v, proto)).sum(),
             Response::Messages(messages, reply) | Response::Then(reply, messages) => {
                 messages.len() + reply.encoded_len(proto)
             }
             Response::Array(replies) => {
-                header_len(replies.len())
+                resp::header_len(replies.len())
                     + replies
                         .iter()
                         .map(|reply| reply.encoded_len(proto))
@@ -474,7 +474,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     config.dbs.set_notify_sink(Rc::new(
         move |class: Classes, event: &str, key: &[u8], db: usize| {
             let classes = live.notify_keyspace_events();
-            for (channel, message) in keyspace_messages(classes, class, event, key, db) {
+            for (channel, message) in data::keyspace_messages(classes, class, event, key, db) {
                 let _ = pubsub.publish(&channel, message);
             }
         },
@@ -792,7 +792,7 @@ impl Server {
             self.config.commandstats.error_replied(&error);
             let reply = Value::Error(error);
             self.client
-                .replied(encoded_len(&reply, self.client.proto()));
+                .replied(resp::encoded_len(&reply, self.client.proto()));
             if let Some(output) = self.output.as_ref() {
                 // Its limit still closes a subscriber that does not read.
                 tokio::select! {
@@ -1259,7 +1259,7 @@ impl Server {
                 Ok(Command::Subscribe | Command::Unsubscribe | Command::Reset)
             );
         let response = match command {
-            Ok(command) => match check_arity(command, args)
+            Ok(command) => match args::check_arity(command, args)
                 .and_then(|()| self.check_protected(command, args))
             {
                 // The transaction's time holds for the commands in it.
@@ -1274,7 +1274,7 @@ impl Server {
                     )
                     .await;
                     timing = Some(run);
-                    result.map_err(|e| name_arity_error(e, command, args))
+                    result.map_err(|e| args::name_arity_error(e, command, args))
                 }
                 Ok(()) => {
                     // Every database shares the command's time, so any
@@ -1298,7 +1298,7 @@ impl Server {
                     .await;
                     before = first;
                     timing = Some(run);
-                    result.map_err(|e| name_arity_error(e, command, args))
+                    result.map_err(|e| args::name_arity_error(e, command, args))
                 }
                 Err(e) => Err(self.refuse(command, request, e)),
             },
@@ -1887,8 +1887,17 @@ pub fn extract_command(request: &Request) -> Result<Command> {
     if let Some(command) = name.and_then(|name| Command::from_str(name).ok()) {
         return Ok(command);
     }
-    let quoted = QuotedArgs(request.args().iter().map(|arg| quotable(arg)).collect());
-    bail!(RedisError::UnknownCommand(quotable(request.name()), quoted))
+    let quoted = QuotedArgs(
+        request
+            .args()
+            .iter()
+            .map(|arg| types::quotable(arg))
+            .collect(),
+    );
+    bail!(RedisError::UnknownCommand(
+        types::quotable(request.name()),
+        quoted
+    ))
 }
 
 /// The key of a `GET` request.
@@ -1917,10 +1926,10 @@ async fn at_command_time<F: Future>(
     (tracker, id): (&super::Tracker, u64),
     command: F,
 ) -> (F::Output, Vec<u8>) {
-    let mut command = std::pin::pin!(command);
+    let mut command = pin!(command);
     let mut began = None;
     let mut before = Vec::new();
-    let output = poll_fn(|cx| {
+    let output = future::poll_fn(|cx| {
         let time = match began {
             Some(time) if !rerun => time,
             _ => Store::clock_ms(),
@@ -2005,13 +2014,13 @@ async fn timed<F: Future>(
     accepted: &Cell<Option<std::time::Instant>>,
     event: Option<&'static str>,
 ) -> (F::Output, Timing) {
-    let mut command = std::pin::pin!(command);
+    let mut command = pin!(command);
     let mut timing = Timing {
         busy: Duration::ZERO,
         last: Duration::ZERO,
         blocked: false,
     };
-    let output = poll_fn(|cx| {
+    let output = future::poll_fn(|cx| {
         // An enclosing `EXEC`'s mark is set aside while a command in it runs.
         let outer = accepted.take();
         let start = std::time::Instant::now();
@@ -2149,7 +2158,7 @@ fn leading_options<const N: usize>(
     while let Some(i) = args.get(next).and_then(|word| {
         options
             .iter()
-            .position(|option| is_option(word, option.as_bytes()))
+            .position(|option| args::is_option(word, option.as_bytes()))
     }) {
         given[i] = true;
         next += 1;
@@ -2166,7 +2175,7 @@ fn parse_db_index(arg: &[u8], message: Option<&str>) -> Result<i32> {
     };
     let value = std::str::from_utf8(arg)
         .ok()
-        .and_then(string2ll)
+        .and_then(data::string2ll)
         .ok_or_else(|| error(RedisError::InvalidInteger.to_string()))?;
     i32::try_from(value).map_err(|_| {
         error(format!(
@@ -2638,12 +2647,12 @@ async fn unless_closed<T>(
     output: Option<&Output>,
     wait: impl Future<Output = T>,
 ) -> Result<Waited<T>> {
-    let mut wait = std::pin::pin!(wait);
+    let mut wait = pin!(wait);
     // A command that need not block, such as `XREAD` without `BLOCK` or
     // `BLPOP` on a non-empty list, completes even for a client that has
     // closed its side. Its reply may then be lost, as in Redis, which also
     // runs a request before it finds that the socket is gone.
-    if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
+    if let Poll::Ready(done) = future::poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
         // Drops a ready check the wait set.
         if let Some(client) = client {
             client.set_blocked(None);
@@ -2674,7 +2683,7 @@ async fn unless_closed<T>(
             None => std::future::pending().await,
         }
     };
-    let mut unblocked = std::pin::pin!(unblocked);
+    let mut unblocked = pin!(unblocked);
     // Read on past the read-ahead limit while it waits, as Redis reads a
     // blocked client up to its query buffer limit.
     conn.set_waiting(true);

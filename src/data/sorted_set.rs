@@ -10,13 +10,13 @@ use ordered_float::OrderedFloat;
 
 use super::{
     db::{Store, Value},
-    list::{listpack_entry_size, LISTPACK_OVERHEAD},
+    list::{self, LISTPACK_OVERHEAD},
     notify::Classes,
     rank_tree::RankTree,
     shard_map::ShardMap,
 };
-use crate::fpconv::d2string;
-use crate::geo::{decode_score, get_distance, search_boxes, Shape};
+use crate::fpconv;
+use crate::geo::{self, Shape};
 use crate::types::RedisError;
 
 /// Ordered by score, then by member as Redis' `sdscmp` orders them: byte
@@ -276,8 +276,8 @@ impl SortedSetRecord {
             return LISTPACK_OVERHEAD
                 + entries
                     .map(|entry| {
-                        listpack_entry_size(&entry.member)
-                            + listpack_entry_size(d2string(entry.score.0).as_bytes())
+                        list::listpack_entry_size(&entry.member)
+                            + list::listpack_entry_size(fpconv::d2string(entry.score.0).as_bytes())
                     })
                     .sum::<usize>();
         }
@@ -872,9 +872,9 @@ impl Store {
         };
         match (score1, score2) {
             (Some(score1), Some(score2)) => {
-                let (lat1, lon1) = decode_score(score1);
-                let (lat2, lon2) = decode_score(score2);
-                let distance = get_distance(lon1, lat1, lon2, lat2);
+                let (lat1, lon1) = geo::decode_score(score1);
+                let (lat2, lon2) = geo::decode_score(score2);
+                let distance = geo::get_distance(lon1, lat1, lon2, lat2);
                 Ok(Some(distance))
             }
             _ => Ok(None),
@@ -894,7 +894,7 @@ impl Store {
             .iter()
             .map(|member| {
                 sorted_set.score(member).map(|score| {
-                    let (latitude, longitude) = decode_score(score);
+                    let (latitude, longitude) = geo::decode_score(score);
                     (latitude, longitude)
                 })
             })
@@ -970,7 +970,7 @@ impl SortedSetRecord {
     pub fn geo_search(&self, shape: &Shape, limit: usize) -> Vec<GeoPoint> {
         let mut found = Vec::new();
         let full = |found: &Vec<GeoPoint>| limit != 0 && found.len() >= limit;
-        for (min, max) in search_boxes(shape) {
+        for (min, max) in geo::search_boxes(shape) {
             if full(&found) {
                 break;
             }
@@ -980,7 +980,7 @@ impl SortedSetRecord {
                 if score >= max {
                     break;
                 }
-                let (latitude, longitude) = decode_score(score);
+                let (latitude, longitude) = geo::decode_score(score);
                 if let Some(distance) = shape.distance_to(longitude, latitude) {
                     found.push(GeoPoint {
                         member: Arc::clone(&entry.member),

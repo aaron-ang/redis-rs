@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 use super::{
     db::{ExpiryMode, Key, Store, Value},
     idmp::Idmp,
-    list::{listpack_entry_size, listpack_int_size, LISTPACK_OVERHEAD},
+    list::{self, LISTPACK_OVERHEAD},
     notify::Classes,
 };
 use crate::types::RedisError;
@@ -56,13 +56,16 @@ impl<'a> NodeLayout<'a> {
     /// A node whose master entry is `id`'s: its count, its deleted count,
     /// its fields and their number, then a terminating 0.
     fn new(id: StreamEntryId, fields: &'a StreamFields) -> Self {
-        let names: usize = fields.iter().map(|(f, _)| listpack_entry_size(f)).sum();
+        let names: usize = fields
+            .iter()
+            .map(|(f, _)| list::listpack_entry_size(f))
+            .sum();
         let bytes = LISTPACK_OVERHEAD
-            + listpack_int_size(1)
-            + listpack_int_size(0)
-            + listpack_int_size(i64::try_from(fields.len()).unwrap_or(i64::MAX))
+            + list::listpack_int_size(1)
+            + list::listpack_int_size(0)
+            + list::listpack_int_size(i64::try_from(fields.len()).unwrap_or(i64::MAX))
             + names
-            + listpack_int_size(0);
+            + list::listpack_int_size(0);
         Self {
             master: id,
             fields,
@@ -89,24 +92,24 @@ impl<'a> NodeLayout<'a> {
         let ms = id.ts_ms.wrapping_sub(self.master.ts_ms).cast_signed();
         let seq = id.seq_no.wrapping_sub(self.master.seq_no).cast_signed();
         let n = i64::try_from(fields.len()).unwrap_or(i64::MAX);
-        let mut bytes = listpack_int_size(if same { SAMEFIELDS } else { 0 })
-            + listpack_int_size(ms)
-            + listpack_int_size(seq);
+        let mut bytes = list::listpack_int_size(if same { SAMEFIELDS } else { 0 })
+            + list::listpack_int_size(ms)
+            + list::listpack_int_size(seq);
         let mut count = n + 3;
         if same {
             bytes += fields
                 .iter()
-                .map(|(_, v)| listpack_entry_size(v))
+                .map(|(_, v)| list::listpack_entry_size(v))
                 .sum::<usize>();
         } else {
-            bytes += listpack_int_size(n)
+            bytes += list::listpack_int_size(n)
                 + fields
                     .iter()
-                    .map(|(f, v)| listpack_entry_size(f) + listpack_entry_size(v))
+                    .map(|(f, v)| list::listpack_entry_size(f) + list::listpack_entry_size(v))
                     .sum::<usize>();
             count += n + 1;
         }
-        self.bytes += bytes + listpack_int_size(count);
+        self.bytes += bytes + list::listpack_int_size(count);
         self.entries += 1;
     }
 }

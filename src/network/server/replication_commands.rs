@@ -6,31 +6,33 @@ use std::rc::Rc;
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use tokio::time::{timeout, Duration};
+use tokio::time::{self, Duration};
 
 use crate::config::Config;
-use crate::data::string2ll;
+use crate::data;
 use crate::network::aof::AofWriter;
-use crate::network::args::{integer_arg, Args};
+use crate::network::args::{self, Args};
 use crate::network::net_stats::NetClass;
 use crate::network::replication::decide::{self, FailoverPsyncRefusal, SyncRefusal};
 use crate::network::replication::{ReplicaFeed, ReplicationHub, SharedSnapshot};
 use crate::network::resp::Value;
 use crate::network::role;
+use crate::network::server;
 use crate::types::{Command, RedisError, XReadBlockType};
 
-use super::connection_commands::no_reply;
-use super::{unless_closed, Response, Server};
+use super::connection_commands;
+use super::{Response, Server};
 
 impl Server {
     pub(super) fn handle_psync(&self, args: &[Bytes]) -> Result<Response> {
         // As Redis ignores it from a monitor, which it marks a replica.
         if self.monitor.is_some() {
-            return Ok(no_reply());
+            return Ok(connection_commands::no_reply());
         }
         // Read as Redis' `getLongLongFromObjectOrReply` reads it.
-        let offset =
-            || -> Result<i64> { integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?) };
+        let offset = || -> Result<i64> {
+            args::integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)
+        };
         // As Redis: a leader failing over asks its replica, which it now
         // follows, to take over, naming the ID they share.
         let failover = args.len() > 2 && args[2].eq_ignore_ascii_case(b"failover");
@@ -89,7 +91,7 @@ impl Server {
     pub(super) fn handle_sync(&self) -> Result<Response> {
         // As Redis ignores it from a monitor, which it marks a replica.
         if self.monitor.is_some() {
-            return Ok(no_reply());
+            return Ok(connection_commands::no_reply());
         }
         self.check_syncable()?;
         Ok(Response::Replicate(Psync {
@@ -180,7 +182,7 @@ impl Server {
         }
         for pair in pairs {
             if pair[0].eq_ignore_ascii_case(b"listening-port") {
-                let port = integer_arg(&pair[1])?;
+                let port = args::integer_arg(&pair[1])?;
                 // No replica listens beyond a TCP port.
                 self.replica_addr.1 = u16::try_from(port).unwrap_or_default();
             } else if pair[0].eq_ignore_ascii_case(b"ip-address") {
@@ -216,7 +218,7 @@ impl Server {
         }
         let port = std::str::from_utf8(port)
             .ok()
-            .and_then(string2ll)
+            .and_then(data::string2ll)
             .and_then(|port| u16::try_from(port).ok())
             .context("ERR Invalid master port")?;
         let host = String::from_utf8_lossy(host);
@@ -424,7 +426,7 @@ impl Server {
         }
         // Read as Redis reads them. Asking for fewer than none is asking
         // for none.
-        let num_replicas = usize::try_from(integer_arg(&args[0])?).unwrap_or(0);
+        let num_replicas = usize::try_from(args::integer_arg(&args[0])?).unwrap_or(0);
         let wait = timeout_arg(&args[1])?;
         let hub = &self.config.replication;
         // This client's writes must be acknowledged, not later ones.
@@ -445,7 +447,7 @@ impl Server {
             // A timeout of 0 waits forever, as in Redis.
             match wait {
                 XReadBlockType::Wait(duration) => {
-                    let _ = timeout(duration, enough).await;
+                    let _ = time::timeout(duration, enough).await;
                 }
                 XReadBlockType::WaitIndefinitely | XReadBlockType::NoWait => enough.await,
             }
@@ -458,7 +460,7 @@ impl Server {
         // Unblocked, it replies as when its timeout passes.
         // A monitor's line for it goes out before its reply once it blocks.
         let output = self.output.as_ref();
-        unless_closed(
+        server::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),
@@ -542,7 +544,7 @@ impl Server {
         let waited = async {
             match wait {
                 XReadBlockType::Wait(limit) => {
-                    let _ = timeout(limit, satisfied).await;
+                    let _ = time::timeout(limit, satisfied).await;
                 }
                 // A timeout of 0 waits forever, as in Redis.
                 XReadBlockType::WaitIndefinitely | XReadBlockType::NoWait => satisfied.await,
@@ -556,7 +558,7 @@ impl Server {
         // Unblocked, it replies as when its timeout passes.
         // A monitor's line for it goes out before its reply once it blocks.
         let output = self.output.as_ref();
-        unless_closed(
+        server::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),
@@ -615,7 +617,7 @@ impl FsyncedCounts {
 
 /// A whole number as Redis' `string2ll` reads one.
 fn parse_whole(arg: &[u8]) -> Option<i64> {
-    std::str::from_utf8(arg).ok().and_then(string2ll)
+    std::str::from_utf8(arg).ok().and_then(data::string2ll)
 }
 
 /// A timeout in milliseconds, as Redis' `getMonotonicTimeoutFromObjectOrReply`

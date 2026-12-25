@@ -12,18 +12,18 @@ use bytes::Bytes;
 use tikv_jemalloc_ctl::{epoch, raw, stats, stats_print};
 
 use super::{
-    args::{arg_key, integer_arg, is_option},
+    args,
     clients::ClientType,
-    info::{fixed2, Info},
+    info::{self, Info},
     maxmemory,
 };
+use crate::fpconv;
 use crate::network::resp::Value;
 use crate::{
     alloc,
     config::Config,
     data::Store,
-    fpconv::d2string,
-    types::{quotable, Command, RedisError},
+    types::{self, Command, RedisError},
 };
 
 /// `MEMORY USAGE`'s default for `SAMPLES` (`OBJ_COMPUTE_SIZE_DEF_SAMPLES`).
@@ -118,26 +118,26 @@ pub(super) fn note_startup() {
 /// `MEMORY <subcommand> ...`, its arity already checked.
 pub(super) fn memory(config: &Config, store: &Store, args: &[Bytes]) -> Result<Value> {
     let subcommand = &args[0];
-    if is_option(subcommand, b"usage") {
+    if args::is_option(subcommand, b"usage") {
         usage(store, &args[1..])
-    } else if is_option(subcommand, b"stats") {
+    } else if args::is_option(subcommand, b"stats") {
         Ok(Value::Map(stats(&Overhead::read(config))))
-    } else if is_option(subcommand, b"doctor") {
+    } else if args::is_option(subcommand, b"doctor") {
         Ok(Value::Verbatim(doctor(config).into_bytes()))
-    } else if is_option(subcommand, b"malloc-stats") {
+    } else if args::is_option(subcommand, b"malloc-stats") {
         let mut report = Vec::new();
         if stats_print::stats_print(&mut report, stats_print::Options::default()).is_err() {
             report = b"Stats not supported for the current allocator".to_vec();
         }
         Ok(Value::Verbatim(report))
-    } else if is_option(subcommand, b"purge") {
+    } else if args::is_option(subcommand, b"purge") {
         purge()?;
         Ok(Value::String("OK".to_owned()))
-    } else if is_option(subcommand, b"help") {
+    } else if args::is_option(subcommand, b"help") {
         Ok(help())
     } else {
         bail!(RedisError::UnknownSubcommand(
-            quotable(subcommand),
+            types::quotable(subcommand),
             Command::Memory
         ))
     }
@@ -149,15 +149,18 @@ fn usage(store: &Store, args: &[Bytes]) -> Result<Value> {
     let mut samples = DEFAULT_SAMPLES;
     let mut options = args[1..].iter();
     while let Some(option) = options.next() {
-        let count = options.next().filter(|_| is_option(option, b"samples"));
+        let count = options
+            .next()
+            .filter(|_| args::is_option(option, b"samples"));
         let Some(count) = count else {
             bail!(RedisError::SyntaxError)
         };
         // 0 samples all.
-        samples = usize::try_from(integer_arg(count)?).map_err(|_| RedisError::SyntaxError)?;
+        samples =
+            usize::try_from(args::integer_arg(count)?).map_err(|_| RedisError::SyntaxError)?;
     }
     Ok(store
-        .memory_usage(arg_key(&args[0]), samples)
+        .memory_usage(args::arg_key(&args[0]), samples)
         .map_or(Value::Null, int))
 }
 
@@ -271,7 +274,7 @@ fn difference(a: usize, b: usize) -> i64 {
 
 /// A double as Redis' `addReplyDouble` sends it.
 fn double(value: f32) -> Value {
-    Value::Double(d2string(f64::from(value)))
+    Value::Double(fpconv::d2string(f64::from(value)))
 }
 
 /// `MEMORY STATS`' map, its names and values in turn, in Redis' order. What this server has no counterpart for, such as
@@ -394,14 +397,14 @@ pub(super) fn info(config: &Config, info: &mut Info) {
     info.field("used_memory_peak_human", human(o.peak));
     info.field(
         "used_memory_peak_perc",
-        format_args!("{}%", fixed2(ratio(total * 100, o.peak))),
+        format_args!("{}%", info::fixed2(ratio(total * 100, o.peak))),
     );
     info.field("used_memory_overhead", o.overhead());
     info.field("used_memory_startup", o.startup);
     info.field("used_memory_dataset", dataset);
     info.field(
         "used_memory_dataset_perc",
-        format_args!("{}%", fixed2(ratio(dataset * 100, net))),
+        format_args!("{}%", info::fixed2(ratio(dataset * 100, net))),
     );
     info.field("allocator_allocated", a.allocated);
     info.field("allocator_active", a.active);
@@ -414,13 +417,19 @@ pub(super) fn info(config: &Config, info: &mut Info) {
         human(usize::try_from(limit).unwrap_or(usize::MAX)),
     );
     info.field("maxmemory_policy", config.dbs.policy().name());
-    info.field("allocator_frag_ratio", fixed2(ratio(a.active, a.allocated)));
+    info.field(
+        "allocator_frag_ratio",
+        info::fixed2(ratio(a.active, a.allocated)),
+    );
     info.field("allocator_frag_bytes", difference(a.active, a.allocated));
-    info.field("allocator_rss_ratio", fixed2(ratio(a.resident, a.active)));
+    info.field(
+        "allocator_rss_ratio",
+        info::fixed2(ratio(a.resident, a.active)),
+    );
     info.field("allocator_rss_bytes", difference(a.resident, a.active));
-    info.field("rss_overhead_ratio", fixed2(ratio(a.rss, a.resident)));
+    info.field("rss_overhead_ratio", info::fixed2(ratio(a.rss, a.resident)));
     info.field("rss_overhead_bytes", difference(a.rss, a.resident));
-    info.field("mem_fragmentation_ratio", fixed2(ratio(a.rss, total)));
+    info.field("mem_fragmentation_ratio", info::fixed2(ratio(a.rss, total)));
     info.field("mem_fragmentation_bytes", difference(a.rss, total));
     info.field("mem_not_counted_for_evict", maxmemory::not_counted(config));
     info.field("mem_replication_backlog", o.backlog);

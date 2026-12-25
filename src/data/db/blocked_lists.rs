@@ -780,9 +780,9 @@ mod tests {
         time::SystemTime,
     };
 
-    use super::super::tests::{expired_keys, expiry_of, pair, pending_pop};
+    use super::super::tests;
     use super::*;
-    use crate::data::list::strings;
+    use crate::data::list;
 
     /// A change putting `head` back at the head of `k` in place of its
     /// first `replaced` elements.
@@ -828,7 +828,7 @@ mod tests {
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
                 store.set(b"k", Arc::from(&b"v"[..]), past);
                 store.serve_blocked_lists();
-                assert_eq!(expired_keys(&store), ["k"]);
+                assert_eq!(tests::expired_keys(&store), ["k"]);
                 tokio::task::yield_now().await;
                 assert!(!blocked.is_finished());
                 assert_eq!(waits.get(), 1);
@@ -858,7 +858,7 @@ mod tests {
                         Box::new(|| false),
                     )
                     .await
-                    .map(pair)
+                    .map(tests::pair)
                     .unwrap()
             }
         });
@@ -889,7 +889,7 @@ mod tests {
                 let a = blocked_pop(&store, &[b"k"]).await;
                 let b = blocked_pop(&store, &[b"x", b"k"]).await;
                 store.rpush(b"x", &["v"]).unwrap();
-                assert_eq!(strings(store.lpop(b"x", 1).unwrap()), ["v"]);
+                assert_eq!(list::strings(store.lpop(b"x", 1).unwrap()), ["v"]);
                 store.rpush(b"k", &["a", "b"]).unwrap();
                 store.serve_blocked_lists();
                 assert_eq!(popped(b).await, ("k".to_owned(), "b".to_owned()));
@@ -992,7 +992,7 @@ mod tests {
                 let c = blocked_pop(&store, &[b"y"]).await;
                 store.rpush(b"x", &["1"]).unwrap();
                 store.rpush(b"y", &["2"]).unwrap();
-                assert_eq!(strings(store.lpop(b"x", 1).unwrap()), ["1"]);
+                assert_eq!(list::strings(store.lpop(b"x", 1).unwrap()), ["1"]);
                 store.serve_blocked_lists();
                 assert_eq!(popped(a).await, ("y".to_owned(), "2".to_owned()));
                 store.rpush(b"y", &["3"]).unwrap();
@@ -1016,7 +1016,7 @@ mod tests {
                 let second = blocked_pop(&store, &[b"k"]).await;
                 let third = blocked_pop(&store, &[b"k"]).await;
                 store.rpush(b"k", &["a", "b"]).unwrap();
-                assert_eq!(strings(store.lpop(b"k", 2).unwrap()), ["a", "b"]);
+                assert_eq!(list::strings(store.lpop(b"k", 2).unwrap()), ["a", "b"]);
                 store.serve_blocked_lists();
                 tokio::task::yield_now().await;
                 store.rpush(b"k", &["c"]).unwrap();
@@ -1121,7 +1121,7 @@ mod tests {
                 let timed = tokio::task::spawn_local({
                     let store = Rc::clone(&store);
                     async move {
-                        pair(
+                        tests::pair(
                             store
                                 .blpop(&[b"k"], 0.01, || Ok(()), Box::new(|| false))
                                 .await
@@ -1151,7 +1151,7 @@ mod tests {
                 store.rpush(b"k", &["a", "b"]).unwrap();
                 store.serve_blocked_lists();
                 assert_eq!(popped(waiter).await, ("k".to_owned(), "a".to_owned()));
-                assert_eq!(strings(store.lrange(b"k", 0, -1).unwrap()), ["b"]);
+                assert_eq!(list::strings(store.lrange(b"k", 0, -1).unwrap()), ["b"]);
                 assert!(store.list_waiters.borrow().is_empty());
             })
             .await;
@@ -1199,7 +1199,7 @@ mod tests {
                 assert!(store.list_effects_taken());
                 waiter.abort();
                 assert!(waiter.await.unwrap_err().is_cancelled());
-                assert_eq!(strings(store.lrange(b"k", 0, -1).unwrap()), ["a"]);
+                assert_eq!(list::strings(store.lrange(b"k", 0, -1).unwrap()), ["a"]);
                 assert!(store.only_returns_pending());
                 assert!(!store.list_effects_taken());
                 assert_eq!(store.take_list_effects().effects, [returned(0, &["a"])]);
@@ -1242,15 +1242,18 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_waiter_returns_its_element_after_writes_to_other_keys() {
         let store = Store::default();
-        let first = pending_pop(&store, &[b"k"]).await;
-        let second = pending_pop(&store, &[b"k"]).await;
+        let first = tests::pending_pop(&store, &[b"k"]).await;
+        let second = tests::pending_pop(&store, &[b"k"]).await;
         store.rpush(b"k", &["a", "b"]).unwrap();
         store.serve_blocked_lists();
         drop(second);
         store.set(b"other", Arc::from(&b"v"[..]), None);
         store.del(&[b"absent"]);
         drop(first);
-        assert_eq!(strings(store.lrange(b"k", 0, -1).unwrap()), ["a", "b"]);
+        assert_eq!(
+            list::strings(store.lrange(b"k", 0, -1).unwrap()),
+            ["a", "b"]
+        );
     }
 
     /// A dropped waiter does not put its element back once its key has
@@ -1284,7 +1287,7 @@ mod tests {
                         }
                         let what = format!("{pushed:?} {change}");
                         assert_eq!(
-                            strings(store.lrange(b"k", 0, -1).unwrap()),
+                            list::strings(store.lrange(b"k", 0, -1).unwrap()),
                             expected,
                             "{what}"
                         );
@@ -1317,7 +1320,10 @@ mod tests {
                 for waiter in waiters {
                     assert!(waiter.await.unwrap_err().is_cancelled());
                 }
-                assert_eq!(strings(store.lrange(b"k", 0, -1).unwrap()), ["a", "b", "c"]);
+                assert_eq!(
+                    list::strings(store.lrange(b"k", 0, -1).unwrap()),
+                    ["a", "b", "c"]
+                );
                 let popped = || ListEffect::Popped("k".into());
                 assert_eq!(
                     store.take_list_effects().effects,
@@ -1401,7 +1407,7 @@ mod tests {
                 let replica = Store::default();
                 let mut waiters = Vec::new();
                 for _ in 0..3 {
-                    waiters.push(Some(pending_pop(&store, &[b"k"]).await));
+                    waiters.push(Some(tests::pending_pop(&store, &[b"k"]).await));
                 }
                 store.rpush(b"k", &["a", "b", "c", "d"]).unwrap();
                 replica.rpush(b"k", &["a", "b", "c", "d"]).unwrap();
@@ -1418,12 +1424,12 @@ mod tests {
                     replay(&replica, effects);
                 }
                 assert_eq!(
-                    strings(store.lrange(b"k", 0, -1).unwrap()),
+                    list::strings(store.lrange(b"k", 0, -1).unwrap()),
                     ["a", "b", "c", "d"],
                     "{what}"
                 );
                 assert_eq!(
-                    strings(replica.lrange(b"k", 0, -1).unwrap()),
+                    list::strings(replica.lrange(b"k", 0, -1).unwrap()),
                     ["a", "b", "c", "d"],
                     "{what}"
                 );
@@ -1460,7 +1466,7 @@ mod tests {
     async fn a_list_that_expires_after_an_element_goes_back_is_deleted_after() {
         let store = Store::default();
         let replica = Store::default();
-        let waiter = pending_pop(&store, &[b"k"]).await;
+        let waiter = tests::pending_pop(&store, &[b"k"]).await;
         store.rpush(b"k", &["a", "b"]).unwrap();
         replica.rpush(b"k", &["a", "b"]).unwrap();
         let expire_at = |store: &Store, at: u64| {
@@ -1470,11 +1476,14 @@ mod tests {
         store.serve_blocked_lists();
         replay(&replica, &store.take_list_effects().effects);
         drop(waiter);
-        assert_eq!(strings(store.lrange(b"k", 0, -1).unwrap()), ["a", "b"]);
+        assert_eq!(
+            list::strings(store.lrange(b"k", 0, -1).unwrap()),
+            ["a", "b"]
+        );
         // It expires, and a read drops it, before the change is taken.
         expire_at(&store, 1);
         assert_eq!(
-            strings(store.lrange(b"k", 0, -1).unwrap()),
+            list::strings(store.lrange(b"k", 0, -1).unwrap()),
             Vec::<String>::new()
         );
         let ListEffects {
@@ -1483,7 +1492,7 @@ mod tests {
         assert_eq!(effects, [returned(0, &["a"])]);
         replay_with_dels(&replica, &effects, &expired);
         assert_eq!(
-            strings(replica.lrange(b"k", 0, -1).unwrap()),
+            list::strings(replica.lrange(b"k", 0, -1).unwrap()),
             Vec::<String>::new()
         );
         assert_eq!(expired, [(1, Key::from("k"))]);
@@ -1499,14 +1508,14 @@ mod tests {
         for late_goes in [false, true] {
             let store = Store::default();
             let replica = Store::default();
-            let first = pending_pop(&store, &[b"k"]).await;
-            let second = pending_pop(&store, &[b"k"]).await;
-            let third = pending_pop(&store, &[b"k"]).await;
+            let first = tests::pending_pop(&store, &[b"k"]).await;
+            let second = tests::pending_pop(&store, &[b"k"]).await;
+            let third = tests::pending_pop(&store, &[b"k"]).await;
             store.rpush(b"k", &["a", "b", "c"]).unwrap();
             replica.rpush(b"k", &["a", "b", "c"]).unwrap();
             store.serve_blocked_lists();
             // The pops emptied the key: a new waiter blocks.
-            let mut late = pending_pop(&store, &[b"k"]).await;
+            let mut late = tests::pending_pop(&store, &[b"k"]).await;
             drop(second);
             drop(first);
             drop(third);
@@ -1515,18 +1524,18 @@ mod tests {
                 drop(late);
                 &["a", "b", "c"]
             } else {
-                let late = pair(late.as_mut().await.unwrap());
+                let late = tests::pair(late.as_mut().await.unwrap());
                 assert_eq!(late, Some(("k".to_owned(), "b".to_owned())));
                 &["a", "c"]
             };
             replay(&replica, &store.take_list_effects().effects);
             assert_eq!(
-                strings(store.lrange(b"k", 0, -1).unwrap()),
+                list::strings(store.lrange(b"k", 0, -1).unwrap()),
                 expected,
                 "{late_goes}"
             );
             assert_eq!(
-                strings(replica.lrange(b"k", 0, -1).unwrap()),
+                list::strings(replica.lrange(b"k", 0, -1).unwrap()),
                 expected,
                 "{late_goes}"
             );
@@ -1544,7 +1553,7 @@ mod tests {
                     let store = Rc::clone(&store);
                     async move {
                         let popped = store.blpop(&[b"k"], 0.0, || Ok(()), Box::new(|| true));
-                        pair(popped.await.unwrap())
+                        tests::pair(popped.await.unwrap())
                     }
                 });
                 tokio::task::yield_now().await;
@@ -1582,7 +1591,7 @@ mod tests {
             let what = format!("{pushed:?} {expired}");
             let store = Store::default();
             let replica = Store::default();
-            let waiter = pending_pop(&store, &[b"k"]).await;
+            let waiter = tests::pending_pop(&store, &[b"k"]).await;
             store.rpush(b"k", pushed).unwrap();
             replica.rpush(b"k", pushed).unwrap();
             for store in [&store, &replica] {
@@ -1606,19 +1615,19 @@ mod tests {
                 continue;
             }
             assert_eq!(
-                strings(store.lrange(b"k", 0, -1).unwrap()),
+                list::strings(store.lrange(b"k", 0, -1).unwrap()),
                 expected,
                 "{what}"
             );
-            assert_eq!(expiry_of(&store, b"k"), Some(far), "{what}");
+            assert_eq!(tests::expiry_of(&store, b"k"), Some(far), "{what}");
             // Indexed again for the active expire cycle once created again.
             assert_eq!(store.volatile_count(), 1, "{what}");
             assert_eq!(
-                strings(replica.lrange(b"k", 0, -1).unwrap()),
+                list::strings(replica.lrange(b"k", 0, -1).unwrap()),
                 expected,
                 "{what}"
             );
-            assert_eq!(expiry_of(&replica, b"k"), Some(far), "{what}");
+            assert_eq!(tests::expiry_of(&replica, b"k"), Some(far), "{what}");
         }
     }
 
@@ -1629,13 +1638,13 @@ mod tests {
     async fn an_expiry_drop_makes_a_pending_return_final() {
         let at = NonZeroU64::new(u64::MAX >> 1).unwrap();
         let store = Store::default();
-        let waiter = pending_pop(&store, &[b"k"]).await;
+        let waiter = tests::pending_pop(&store, &[b"k"]).await;
         store.rpush(b"k", &["a", "b"]).unwrap();
         store.entries.borrow_mut().get_mut(b"k").unwrap().expiry = Some(at);
         store.serve_blocked_lists();
         store.set_command_time(at.checked_add(1));
         assert_eq!(
-            strings(store.lrange(b"k", 0, -1).unwrap()),
+            list::strings(store.lrange(b"k", 0, -1).unwrap()),
             Vec::<String>::new()
         );
         store.set_command_time(None);
@@ -1649,8 +1658,8 @@ mod tests {
     async fn an_expiry_drop_while_returning_makes_other_returns_final() {
         let at = NonZeroU64::new(u64::MAX >> 1).unwrap();
         let store = Store::default();
-        let first = pending_pop(&store, &[b"k"]).await;
-        let second = pending_pop(&store, &[b"k"]).await;
+        let first = tests::pending_pop(&store, &[b"k"]).await;
+        let second = tests::pending_pop(&store, &[b"k"]).await;
         store.rpush(b"k", &["a", "b", "c"]).unwrap();
         store.entries.borrow_mut().get_mut(b"k").unwrap().expiry = Some(at);
         store.serve_blocked_lists();
@@ -1673,8 +1682,8 @@ mod tests {
         let far = NonZeroU64::new(u64::MAX >> 1).unwrap();
         let store = Store::default();
         let replica = Store::default();
-        let first = pending_pop(&store, &[b"k"]).await;
-        let second = pending_pop(&store, &[b"k"]).await;
+        let first = tests::pending_pop(&store, &[b"k"]).await;
+        let second = tests::pending_pop(&store, &[b"k"]).await;
         for store in [&store, &replica] {
             store.rpush(b"k", &["a", "b"]).unwrap();
             store.entries.borrow_mut().get_mut(b"k").unwrap().expiry = Some(far);
@@ -1684,11 +1693,17 @@ mod tests {
         for (waiter, expected) in [(first, &["a"][..]), (second, &["a", "b"])] {
             drop(waiter);
             replay(&replica, &store.take_list_effects().effects);
-            assert_eq!(strings(replica.lrange(b"k", 0, -1).unwrap()), expected);
-            assert_eq!(expiry_of(&replica, b"k"), Some(far), "{expected:?}");
+            assert_eq!(
+                list::strings(replica.lrange(b"k", 0, -1).unwrap()),
+                expected
+            );
+            assert_eq!(tests::expiry_of(&replica, b"k"), Some(far), "{expected:?}");
         }
-        assert_eq!(strings(store.lrange(b"k", 0, -1).unwrap()), ["a", "b"]);
-        assert_eq!(expiry_of(&store, b"k"), Some(far));
+        assert_eq!(
+            list::strings(store.lrange(b"k", 0, -1).unwrap()),
+            ["a", "b"]
+        );
+        assert_eq!(tests::expiry_of(&store, b"k"), Some(far));
     }
 
     /// A key that no longer holds a list serves no one, and the waiter is
@@ -1755,7 +1770,7 @@ mod tests {
                                 Box::new(|| false),
                             )
                             .await
-                            .map(pair)
+                            .map(tests::pair)
                             .unwrap()
                     }
                 });

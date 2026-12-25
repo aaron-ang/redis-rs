@@ -7,15 +7,16 @@ use bytes::Bytes;
 
 use crate::commands::StreamCommand;
 use crate::data::{
-    idmp, parse_range_count, string2ll, until_nul, AddTrimArgs, Databases, IdmpArg, StreamEntryId,
-    StreamReady, StreamValue, Trimmed, XAdded, XReadLimits,
+    self, idmp, AddTrimArgs, Databases, IdmpArg, StreamEntryId, StreamReady, StreamValue, Trimmed,
+    XAdded, XReadLimits,
 };
-use crate::network::args::{arg_key, arg_str, is_option, Args};
+use crate::network::args::{self, Args};
 use crate::network::clients::Client;
-use crate::network::resp::{encode_into, Proto, Value};
+use crate::network::resp::{self, Proto, Value};
+use crate::network::server;
 use crate::types::{Command, RedisError, XReadBlockType};
 
-use super::{unless_closed, Call, Response, Server, StoreCommands};
+use super::{Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `stream` group.
@@ -69,7 +70,7 @@ impl Server {
         };
         // Checked in Redis's order: the range, then COUNT, then the key.
         let (start, end) = StreamEntryId::parse_range(start, end)?;
-        let count = parse_range_count(&args.bulks_from(3)?)?;
+        let count = data::parse_range_count(&args.bulks_from(3)?)?;
 
         let entries = self.store().stream_range(key, start, end, rev, count)?;
         Ok(match entries {
@@ -101,23 +102,23 @@ impl Server {
                 bail!(RedisError::SyntaxError)
             };
             let more = args_iter.len();
-            if is_option(word, b"streams") && more > 0 {
+            if args::is_option(word, b"streams") && more > 0 {
                 break;
             }
-            if is_option(word, b"noack") {
+            if args::is_option(word, b"noack") {
                 bail!(RedisError::XReadGroupOnly("NOACK"))
             }
-            if is_option(word, b"group") && more >= 2 {
+            if args::is_option(word, b"group") && more >= 2 {
                 bail!(RedisError::XReadGroupOnly("GROUP"))
             }
-            if is_option(word, b"claim") && more > 0 {
+            if args::is_option(word, b"claim") && more > 0 {
                 bail!(RedisError::XReadGroupOnly("CLAIM"))
             }
             let value = match args_iter.next() {
                 Some(value)
                     if [&b"block"[..], b"count", b"maxcount", b"maxsize"]
                         .iter()
-                        .any(|name| is_option(word, name)) =>
+                        .any(|name| args::is_option(word, name)) =>
                 {
                     value
                 }
@@ -125,19 +126,19 @@ impl Server {
             };
             // Bytes that are not UTF-8 are not a number either.
             let value = std::str::from_utf8(value).ok();
-            if is_option(word, b"block") {
+            if args::is_option(word, b"block") {
                 block_option = value.ok_or(RedisError::TimeoutNotInteger)?.parse()?;
                 continue;
             }
             let n = value
-                .and_then(string2ll)
+                .and_then(data::string2ll)
                 .ok_or(RedisError::InvalidInteger)?;
             // A limit too large for a `usize` is as good as none.
             let positive = (n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX));
-            if is_option(word, b"count") {
+            if args::is_option(word, b"count") {
                 // Redis reads a count below 1 as no limit.
                 limits.count = positive;
-            } else if is_option(word, b"maxcount") {
+            } else if args::is_option(word, b"maxcount") {
                 limits.max_count = Some(positive.ok_or(RedisError::MaxCountNotPositive)?);
             } else {
                 limits.max_size = Some(positive.ok_or(RedisError::MaxSizeNotPositive)?);
@@ -168,7 +169,7 @@ impl Server {
         let streams: Vec<(&[u8], &str)> = stream_keys
             .iter()
             .zip(start_ids)
-            .map(|(key, id)| Ok((arg_key(key), arg_str(id)?)))
+            .map(|(key, id)| Ok((args::arg_key(key), args::arg_str(id)?)))
             .collect::<Result<_>>()?;
 
         let dbs = Rc::clone(&self.config.dbs);
@@ -185,7 +186,7 @@ impl Server {
         );
         // A RESP3 subscriber gets its messages while it waits.
         let output = self.output.as_ref();
-        let entries = unless_closed(
+        let entries = server::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),
@@ -384,7 +385,7 @@ fn rewritten_frame(name: &[u8], args: &[Bytes], replace: &[(usize, &str)]) -> Ve
         Value::BufBulk(arg.to_vec())
     }));
     let mut frame = Vec::new();
-    encode_into(&Value::Array(parts), Proto::Resp2, &mut frame);
+    resp::encode_into(&Value::Array(parts), Proto::Resp2, &mut frame);
     frame
 }
 
@@ -403,7 +404,7 @@ fn parse_xcfgset(params: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
     let mut rest = params;
     while let Some((&name, after)) = rest.split_first() {
         // Redis compares the name as a C string, which ends at a NUL.
-        let name = until_nul(name);
+        let name = data::until_nul(name);
         let Some((&value, after)) = after.split_first() else {
             bail!(RedisError::SyntaxError)
         };
@@ -428,7 +429,7 @@ fn parse_xcfgset(params: &[&str]) -> Result<(Option<u64>, Option<u64>)> {
         if slot.is_some() {
             bail!(RedisError::XCfgSetGivenTwice(given_twice));
         }
-        let n = string2ll(value).ok_or(RedisError::InvalidInteger)?;
+        let n = data::string2ll(value).ok_or(RedisError::InvalidInteger)?;
         match u64::try_from(n) {
             Ok(n) if range.contains(&n) => *slot = Some(n),
             _ => bail!(out_of_range),

@@ -12,10 +12,10 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::types::RedisError;
 
-use super::db::{unix_millis, Entry, Key, Store, Value};
-use super::list::as_integer;
+use super::db::{self, Entry, Key, Store, Value};
+use super::list;
 use super::notify::Classes;
-use super::stream::string2ll;
+use super::stream;
 
 /// What writing a string does to its key's time to live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub enum Current {
 
 /// The decimal integer in `value`, as Redis' `string2ll` reads it.
 fn integer(value: &[u8]) -> Option<i64> {
-    std::str::from_utf8(value).ok().and_then(string2ll)
+    std::str::from_utf8(value).ok().and_then(stream::string2ll)
 }
 
 impl Store {
@@ -166,7 +166,7 @@ impl Store {
         let expiry = match ttl {
             Ttl::Clear => None,
             Ttl::Keep => entries.get(key).and_then(|entry| entry.expiry),
-            Ttl::At(time) => Some(unix_millis(time)),
+            Ttl::At(time) => Some(db::unix_millis(time)),
         };
         let mut entry = Entry::with_expiry(Value::String(value), expiry);
         entry.raw = raw;
@@ -328,7 +328,7 @@ impl Entry {
         };
         if self.raw {
             "raw"
-        } else if value.len() <= INT_ENCODING_MAX && as_integer(value).is_some() {
+        } else if value.len() <= INT_ENCODING_MAX && list::as_integer(value).is_some() {
             "int"
         } else if value.len() <= EMBSTR_MAX && EMBSTR_OVERHEAD + key.len() + value.len() <= 64 {
             "embstr"

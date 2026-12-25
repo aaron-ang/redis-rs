@@ -5,8 +5,8 @@ use anyhow::Result;
 use bytes::Bytes;
 use tokio::time::Duration;
 
-use crate::network::args::check_arity;
-use crate::network::command::key_positions;
+use crate::network::args;
+use crate::network::command;
 use crate::network::hotkeys::{Usage, HELP};
 use crate::network::resp::Value;
 use crate::types::Command;
@@ -65,11 +65,11 @@ impl Server {
         // Queued, or refused before it reaches `process`: not counted.
         let queued = matches!(self.mode, ClientMode::Transaction { .. })
             && !matches!(command, Command::Exec | Command::Quit | Command::Reset);
-        if queued || check_arity(command, request.args()).is_err() {
+        if queued || args::check_arity(command, request.args()).is_err() {
             return None;
         }
         let words = request.argv();
-        let keys: Vec<Bytes> = key_positions(command, words)
+        let keys: Vec<Bytes> = command::key_positions(command, words)
             .into_iter()
             .filter_map(|pos| words.get(pos).cloned())
             .collect();

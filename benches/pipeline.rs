@@ -14,7 +14,7 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use common::{encode, server_config, Client};
+use common::Client;
 use tokio::{net::TcpListener, task::LocalSet};
 
 fn main() {
@@ -39,7 +39,7 @@ fn set_get(bencher: divan::Bencher, depth: usize) {
         // The server listens on an unused loopback port too, as each does.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut config = server_config(port, None, dir.path());
+        let mut config = common::server_config(port, None, dir.path());
         config.unixsocket = socket.display().to_string();
         config.active_expire.set_enabled(false);
         config.active_expire.set_hz(1);
@@ -51,10 +51,10 @@ fn set_get(bencher: divan::Bencher, depth: usize) {
     let keys: Vec<String> = (0..depth).map(|n| format!("key:{n}")).collect();
     let mut request = Vec::new();
     for key in &keys {
-        request.extend(encode(&["SET", key, &value]));
+        request.extend(common::encode(&["SET", key, &value]));
     }
     for key in &keys {
-        request.extend(encode(&["GET", key]));
+        request.extend(common::encode(&["GET", key]));
     }
     let get_reply = format!("${VALUE_LEN}\r\n{value}\r\n");
     let replies = depth * ("+OK\r\n".len() + get_reply.len());

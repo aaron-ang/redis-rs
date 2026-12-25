@@ -14,13 +14,13 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 
-use crate::data::{self, dataset_digest, set_packed_threshold, Store, TOO_LONG};
-use crate::network::aof::{write_durably, Replayed};
+use crate::data::{self, dataset_digest, Store, TOO_LONG};
+use crate::network::aof::{self, Replayed};
 use crate::network::resp::{Proto, Value};
 use crate::network::{appendonly, command, loading, rewrite, AofReplayer, AofWriter};
-use crate::types::{quotable, Command, RedisError};
+use crate::types::{self, Command, RedisError};
 
-use super::super::args::arg_key;
+use super::super::args;
 use super::StoreCommands;
 use super::{Response, Server};
 
@@ -192,9 +192,9 @@ impl Server {
         } else if is("loadaof") {
             self.debug_loadaof().await?
         } else if is("object") && words == 3 {
-            debug_object(store, arg_key(&args[1]))?
+            debug_object(store, args::arg_key(&args[1]))?
         } else if is("listpack") && words == 3 {
-            let key = arg_key(&args[1]);
+            let key = args::arg_key(&args[1]);
             match store.object_encoding(key) {
                 None => bail!("ERR no such key"),
                 Some("listpack") => {
@@ -204,7 +204,7 @@ impl Server {
                 Some(_) => bail!("ERR Not a listpack encoded object."),
             }
         } else if is("quicklist") && (words == 3 || words == 4) {
-            let key = arg_key(&args[1]);
+            let key = args::arg_key(&args[1]);
             match store.object_encoding(key) {
                 None => bail!("ERR no such key"),
                 Some("quicklist") => {
@@ -272,7 +272,7 @@ impl Server {
             eprintln!("DEBUG LOG: {}", String::from_utf8_lossy(&args[1]));
             Value::String("OK".into())
         } else if is("quicklist-packed-threshold") && words == 3 {
-            if !memtoull(&args[1]).is_some_and(set_packed_threshold) {
+            if !memtoull(&args[1]).is_some_and(data::set_packed_threshold) {
                 bail!("ERR argument must be a memory value bigger than 1 and smaller than 4gb");
             }
             Value::String("OK".into())
@@ -292,7 +292,7 @@ impl Server {
         } else {
             bail!(
                 "ERR unknown subcommand or wrong number of arguments for '{}'. Try DEBUG HELP.",
-                quotable(sub)
+                types::quotable(sub)
             )
         };
         Ok(reply.into())
@@ -349,7 +349,7 @@ impl Server {
                 .snapshot()
                 .into_rdb(&AtomicBool::new(false))
                 .and_then(|rdb| {
-                    Ok(write_durably(
+                    Ok(aof::write_durably(
                         &self.config.dir,
                         &self.config.dbfilename,
                         &rdb,
@@ -643,27 +643,26 @@ fn memtoull(arg: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{memtoull, strtod_prefix};
 
     #[test]
     fn sleep_reads_the_number_its_argument_starts_with() {
-        assert!((strtod_prefix(b"0.5") - 0.5).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b"1.5s") - 1.5).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b" 2") - 2.0).abs() < f64::EPSILON);
-        assert!(strtod_prefix(b"x").abs() < f64::EPSILON);
-        assert!(strtod_prefix(b"").abs() < f64::EPSILON);
-        assert!(strtod_prefix(b"-1") < 0.0);
-        assert!((strtod_prefix(b"\x0b\x0c5") - 5.0).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b"1e3x") - 1000.0).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b"2e") - 2.0).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b"3e+") - 3.0).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b".5") - 0.5).abs() < f64::EPSILON);
-        assert!((strtod_prefix(b"5.") - 5.0).abs() < f64::EPSILON);
-        assert!(strtod_prefix(b".").abs() < f64::EPSILON);
-        assert!(strtod_prefix(b"-.e1").abs() < f64::EPSILON);
-        assert!(strtod_prefix(b"InFinityx").is_infinite());
-        assert!(strtod_prefix(b"-inf").is_infinite());
-        assert!(strtod_prefix(b"nan").is_nan());
+        assert!((super::strtod_prefix(b"0.5") - 0.5).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b"1.5s") - 1.5).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b" 2") - 2.0).abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(b"x").abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(b"").abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(b"-1") < 0.0);
+        assert!((super::strtod_prefix(b"\x0b\x0c5") - 5.0).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b"1e3x") - 1000.0).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b"2e") - 2.0).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b"3e+") - 3.0).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b".5") - 0.5).abs() < f64::EPSILON);
+        assert!((super::strtod_prefix(b"5.") - 5.0).abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(b".").abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(b"-.e1").abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(b"InFinityx").is_infinite());
+        assert!(super::strtod_prefix(b"-inf").is_infinite());
+        assert!(super::strtod_prefix(b"nan").is_nan());
     }
 
     #[test]
@@ -671,19 +670,19 @@ mod tests {
         let n = 1_000_000;
         let arg = format!("0.{}{}", "0".repeat(n), "x".repeat(n));
         let start = std::time::Instant::now();
-        assert!(strtod_prefix(arg.as_bytes()).abs() < f64::EPSILON);
+        assert!(super::strtod_prefix(arg.as_bytes()).abs() < f64::EPSILON);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
     fn memory_amounts_read_as_redis_memtoull() {
-        assert_eq!(memtoull(b"0"), Some(0));
-        assert_eq!(memtoull(b"100"), Some(100));
-        assert_eq!(memtoull(b"1k"), Some(1000));
-        assert_eq!(memtoull(b"1KB"), Some(1024));
-        assert_eq!(memtoull(b"4gb"), Some(4 << 30));
-        assert_eq!(memtoull(b"-1"), None);
-        assert_eq!(memtoull(b"1tb"), None);
-        assert_eq!(memtoull(b"x"), None);
+        assert_eq!(super::memtoull(b"0"), Some(0));
+        assert_eq!(super::memtoull(b"100"), Some(100));
+        assert_eq!(super::memtoull(b"1k"), Some(1000));
+        assert_eq!(super::memtoull(b"1KB"), Some(1024));
+        assert_eq!(super::memtoull(b"4gb"), Some(4 << 30));
+        assert_eq!(super::memtoull(b"-1"), None);
+        assert_eq!(super::memtoull(b"1tb"), None);
+        assert_eq!(super::memtoull(b"x"), None);
     }
 }

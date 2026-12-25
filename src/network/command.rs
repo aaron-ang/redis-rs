@@ -5,13 +5,13 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use strum::VariantArray;
 
-use crate::commands::{lookup, parse_command, Arg, BeginSearch, CommandSpec, FindKeys, KeySpec};
-use crate::data::string2ll;
+use crate::commands::{self, Arg, BeginSearch, CommandSpec, FindKeys, KeySpec};
+use crate::data;
 use crate::network::resp::Value;
-use crate::pattern::string_match;
-use crate::types::{quotable, Command, RedisError};
+use crate::pattern;
+use crate::types::{self, Command, RedisError};
 
-use super::args::is_option;
+use super::args;
 
 /// `COMMAND [subcommand ...]`. The arity of each subcommand is already
 /// checked.
@@ -30,7 +30,7 @@ pub(super) fn handle_command(args: &[Bytes]) -> Result<Value> {
         )),
         b"DOCS" => Ok(Value::Map(
             rest.iter()
-                .filter_map(|name| lookup(name))
+                .filter_map(|name| commands::lookup(name))
                 .flat_map(named_docs)
                 .collect(),
         )),
@@ -40,13 +40,13 @@ pub(super) fn handle_command(args: &[Bytes]) -> Result<Value> {
         b"INFO" if rest.is_empty() => Ok(all_info()),
         b"INFO" => Ok(Value::Array(
             rest.iter()
-                .map(|name| lookup(name).map_or(Value::Null, info))
+                .map(|name| commands::lookup(name).map_or(Value::Null, info))
                 .collect(),
         )),
         b"LIST" => list(rest),
         _ => bail!(
             "ERR Unsupported COMMAND subcommand: {}",
-            quotable(subcommand).to_ascii_uppercase()
+            types::quotable(subcommand).to_ascii_uppercase()
         ),
     }
 }
@@ -288,23 +288,23 @@ fn list(options: &[Bytes]) -> Result<Value> {
     // As Redis, a lone FILTERBY with its two arguments, or nothing.
     let specs: Vec<&CommandSpec> = match options {
         [] => specs.collect(),
-        [filterby, kind, arg] if is_option(filterby, b"filterby") => {
-            if is_option(kind, b"module") {
+        [filterby, kind, arg] if args::is_option(filterby, b"filterby") => {
+            if args::is_option(kind, b"module") {
                 // No modules are loaded.
                 Vec::new()
-            } else if is_option(kind, b"aclcat") {
+            } else if args::is_option(kind, b"aclcat") {
                 // An unknown category matches nothing.
                 specs
                     .filter(|spec| {
                         spec.acl_categories
                             .iter()
-                            .any(|category| is_option(arg, category.as_bytes()))
+                            .any(|category| args::is_option(arg, category.as_bytes()))
                     })
                     .collect()
-            } else if is_option(kind, b"pattern") {
+            } else if args::is_option(kind, b"pattern") {
                 // Redis matches names without regard to case.
                 specs
-                    .filter(|spec| string_match(arg, spec.name.as_bytes(), true))
+                    .filter(|spec| pattern::string_match(arg, spec.name.as_bytes(), true))
                     .collect()
             } else {
                 bail!(RedisError::SyntaxError)
@@ -336,7 +336,7 @@ type GetKeys = fn(&[Bytes]) -> Vec<Key>;
 /// `COMMAND GETKEYS` and `GETKEYSANDFLAGS`, as Redis'
 /// `getKeysSubcommandImpl`. `argv` is the full command, with its name.
 fn get_keys(argv: &[Bytes], with_flags: bool) -> Result<Value> {
-    let command = argv.first().and_then(|name| parse_command(name));
+    let command = argv.first().and_then(|name| commands::parse_command(name));
     let spec = match (command, argv.get(1)) {
         (Some(command), Some(sub)) if command.has_subcommands() => {
             command.subcommand(sub).filter(|sub| sub.is_implemented())
@@ -477,7 +477,7 @@ fn keys_from_specs(spec: &CommandSpec, argv: &[Bytes]) -> Option<Vec<Key>> {
                     .ok()
                     .and_then(|i| argv.get(i))
                     .and_then(|word| std::str::from_utf8(word).ok())
-                    .and_then(string2ll)
+                    .and_then(data::string2ll)
                     .filter(|&n| n >= 0)?;
                 let step = i64::from(keystep);
                 let first = first + i64::from(firstkey);
@@ -511,7 +511,7 @@ fn word_is(argv: &[Bytes], i: i64, keyword: &str) -> bool {
     usize::try_from(i)
         .ok()
         .and_then(|i| argv.get(i))
-        .is_some_and(|word| is_option(word, keyword.as_bytes()))
+        .is_some_and(|word| args::is_option(word, keyword.as_bytes()))
 }
 
 /// The command's own key rule, which Redis uses when its key specs cannot
@@ -536,7 +536,7 @@ fn migrate_keys(argv: &[Bytes]) -> Vec<Key> {
     let mut i = 6;
     while i < argv.len() {
         let word = &argv[i];
-        if is_option(word, b"keys") {
+        if args::is_option(word, b"keys") {
             if argv[3].is_empty() {
                 first = i + 1;
                 num = argv.len() - first;
@@ -545,9 +545,9 @@ fn migrate_keys(argv: &[Bytes]) -> Vec<Key> {
             }
             break;
         }
-        if is_option(word, b"auth") {
+        if args::is_option(word, b"auth") {
             i += 1;
-        } else if is_option(word, b"auth2") {
+        } else if args::is_option(word, b"auth2") {
             i += 2;
         }
         i += 1;
@@ -565,11 +565,11 @@ fn sort_keys(argv: &[Bytes]) -> Vec<Key> {
     let mut i = 2;
     while i < argv.len() {
         let word = &argv[i];
-        if is_option(word, b"limit") {
+        if args::is_option(word, b"limit") {
             i += 2;
-        } else if is_option(word, b"get") || is_option(word, b"by") {
+        } else if args::is_option(word, b"get") || args::is_option(word, b"by") {
             i += 1;
-        } else if is_option(word, b"store") && i + 1 < argv.len() {
+        } else if args::is_option(word, b"store") && i + 1 < argv.len() {
             store = Some(i + 1);
             i += 1;
         }
@@ -590,7 +590,7 @@ fn delex_keys(argv: &[Bytes]) -> Vec<Key> {
     let condition = argv.iter().skip(2).any(|word| {
         [&b"ifeq"[..], b"ifne", b"ifdeq", b"ifdne"]
             .iter()
-            .any(|name| is_option(word, name))
+            .any(|name| args::is_option(word, name))
     });
     vec![(1, if condition { RW_DELETE } else { RM_DELETE })]
 }
@@ -643,11 +643,11 @@ fn set_keys(argv: &[Bytes]) -> Vec<Key> {
     let mut get = false;
     let mut condition = false;
     for word in argv.iter().skip(3) {
-        if is_option(word, b"get") {
+        if args::is_option(word, b"get") {
             get = true;
         } else if [&b"ifeq"[..], b"ifne", b"ifdeq", b"ifdne"]
             .iter()
-            .any(|name| is_option(word, name))
+            .any(|name| args::is_option(word, name))
         {
             condition = true;
         }
@@ -669,15 +669,15 @@ fn xread_keys(argv: &[Bytes]) -> Vec<Key> {
         let word = &argv[i];
         if ["block", "count", "maxcount", "maxsize", "claim"]
             .iter()
-            .any(|option| is_option(word, option.as_bytes()))
+            .any(|option| args::is_option(word, option.as_bytes()))
         {
             i += 1;
-        } else if is_option(word, b"group") {
+        } else if args::is_option(word, b"group") {
             i += 2;
-        } else if is_option(word, b"streams") {
+        } else if args::is_option(word, b"streams") {
             streams = Some(i);
             break;
-        } else if !is_option(word, b"noack") {
+        } else if !args::is_option(word, b"noack") {
             break;
         }
         i += 1;

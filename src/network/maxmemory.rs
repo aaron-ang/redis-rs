@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use crate::alloc;
 use crate::config::Config;
-use crate::data::{snapshots_alive, Classes, EvictionPool, Policy, Victim};
+use crate::data::{self, Classes, EvictionPool, Policy, Victim};
 
 use super::info::Info;
-use super::server::propagate_evicted;
+use super::server;
 
 /// What the evictions before a command came to, as Redis'
 /// `performEvictions` returns it.
@@ -189,7 +189,7 @@ impl Maxmemory {
     /// still held by a key, as `COPY` shares a value, and so counts as the
     /// keyspace's.
     fn retained(&self) -> usize {
-        if !snapshots_alive() {
+        if !data::snapshots_alive() {
             self.retained_bytes.set(0);
         }
         self.retained_bytes.get()
@@ -368,7 +368,7 @@ fn evict_round(config: &Config) -> Round {
                 .set(maxmemory.retained_bytes.get() + evicted.size);
         }
         maxmemory.evicted_keys.set(maxmemory.evicted_keys.get() + 1);
-        propagate_evicted(config, db, &key, lazy);
+        server::propagate_evicted(config, db, &key, lazy);
         keys += 1;
         if keys % CHECK_EVERY == 0 {
             // What the background has freed by now counts.

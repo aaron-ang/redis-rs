@@ -11,10 +11,10 @@ use std::{
 
 use bytes::Bytes;
 
+use super::io_threads;
 use super::{
     active_expire,
     clients::{flag, Blocked, ClientType, REDIS_VERSION},
-    io_threads::clock,
     maxmemory, memory, rewrite,
     role::{LeaderLink, LinkState},
 };
@@ -359,7 +359,7 @@ fn transfer(link: &LeaderLink, info: &mut Info) {
     info.field("master_sync_perc", format!("{perc:.2}"));
     info.field(
         "master_sync_last_io_seconds_ago",
-        clock().saturating_sub(heard) / 1_000_000_000,
+        io_threads::clock().saturating_sub(heard) / 1_000_000_000,
     );
 }
 
@@ -380,7 +380,7 @@ fn replication(config: &Config, info: &mut Info) {
             info.field("master_link_status", "up");
             info.field(
                 "master_last_io_seconds_ago",
-                clock().saturating_sub(heard) / 1_000_000_000,
+                io_threads::clock().saturating_sub(heard) / 1_000_000_000,
             );
         } else {
             info.field("master_link_status", "down");

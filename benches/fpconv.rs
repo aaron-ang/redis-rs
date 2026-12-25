@@ -1,7 +1,7 @@
 //! `d2string`, which formats every double a reply carries: sorted set
 //! scores, `INCRBYFLOAT` results and geo distances.
 
-use redis_rs::bench::d2string;
+use redis_rs::bench;
 
 fn main() {
     divan::main();
@@ -32,7 +32,7 @@ const VALUES: &[f64] = &[
 fn mixed() -> usize {
     VALUES
         .iter()
-        .map(|&v| d2string(divan::black_box(v)).len())
+        .map(|&v| bench::d2string(divan::black_box(v)).len())
         .sum()
 }
 
@@ -41,6 +41,6 @@ fn mixed() -> usize {
 #[divan::bench]
 fn scores() -> usize {
     (1..=1000u32)
-        .map(|i| d2string(divan::black_box(f64::from(i) / 7.0)).len())
+        .map(|i| bench::d2string(divan::black_box(f64::from(i) / 7.0)).len())
         .sum()
 }
