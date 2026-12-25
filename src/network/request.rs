@@ -697,6 +697,23 @@ fn split_args(line: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 const INVALID_BULK_LEN: &str = "invalid bulk length";
 
+/// Reads a length of up to nine digits, without leading zeros, in one pass.
+/// Returns it and the length of its line, or `None` for any other input, valid
+/// or not.
+#[inline]
+fn parse_plain_len(line: &[u8]) -> Option<(usize, usize)> {
+    let mut len = 0;
+    for (i, &b) in line.iter().enumerate().take(10) {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            let plain = i > 0 && (i == 1 || line[0] != b'0') && line[i..].starts_with(b"\r\n");
+            return plain.then_some((len, i + 2));
+        }
+        len = len * 10 + usize::from(digit);
+    }
+    None
+}
+
 /// Returns the length (`None` if negative) and the offset just past the header,
 /// or `Ok(None)` if the header is not complete yet.
 fn parse_header(
@@ -719,6 +736,9 @@ fn parse_header(
                 "expected '$'"
             }))
         }
+    }
+    if let Some((len, line)) = parse_plain_len(&rest[1..]).filter(|&(len, _)| len <= max) {
+        return Ok(Some((Some(len), start + 1 + line)));
     }
     let Some(line_end) = resp::find_crlf(&rest[1..]) else {
         let max_len = if rest.get(1) == Some(&b'-') {
@@ -957,6 +977,31 @@ mod tests {
             let (result, _, rest) = split(&input[..end]);
             assert_eq!(result, Ok(0), "prefix {end}");
             assert_eq!(rest.as_ref(), &input[..end]);
+        }
+    }
+
+    #[test]
+    fn a_plain_length_reads_as_the_full_parser_reads_it() {
+        for line in ["0\r\n", "7\r\n$", "10\r\nx", "999999999\r\n"] {
+            let end = resp::find_crlf(line.as_bytes()).unwrap();
+            let len = resp::parse_len(&line.as_bytes()[..end], usize::MAX, true).unwrap();
+            let plain = parse_plain_len(line.as_bytes()).unwrap();
+            assert_eq!(plain, (len.unwrap(), end + 2), "{line:?}");
+        }
+        for line in [
+            "",
+            "1",
+            "12\r",
+            "\r\n",
+            "00\r\n",
+            "01\r\n",
+            "-1\r\n",
+            "1x\r\n",
+            "1\rx",
+            "1\n",
+            "1000000000\r\n",
+        ] {
+            assert_eq!(parse_plain_len(line.as_bytes()), None, "{line:?}");
         }
     }
 
