@@ -8,8 +8,8 @@ Generate latency percentile chart from memtier_benchmark HDR histogram output.
 Reproduces the chart from https://hdrhistogram.github.io/HdrHistogram/plotFiles.html
 
 Usage:
-    uv run benches/plot_latency.py [--output FILE] FILE1 [FILE2 ...]
-    # or just: ./benches/plot_latency.py FILE1 [FILE2 ...]
+    uv run benches/macro/plot_latency.py [--output FILE] FILE1 [FILE2 ...]
+    # or just: ./benches/macro/plot_latency.py FILE1 [FILE2 ...]
 
 Each FILE should be a .txt percentile distribution file produced by
 memtier_benchmark --hdr-file-prefix. The format is:

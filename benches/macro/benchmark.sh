@@ -15,7 +15,8 @@ REDIS_IO_THREADS="${REDIS_IO_THREADS:-}"
 RS_IO_THREADS="${RS_IO_THREADS:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+# out/ and ../assets/ are relative to benches/.
+cd "$SCRIPT_DIR/.."
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 

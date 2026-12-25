@@ -15,14 +15,14 @@ Both benchmarks GET 1024-byte values, with the script's default load and run len
 
 ```bash
 export SERVER_CPUS=5-9 CLIENT_CPUS=15-19
-./benches/benchmark.sh
-RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/benchmark.sh
+./benches/macro/benchmark.sh
+RS_IO_THREADS=5 REDIS_IO_THREADS=5 ./benches/macro/benchmark.sh
 ```
 
 `benchmark.sh` charts the latest run of each server and setting in `benches/out/`. For the published chart, the run with the median p99.99 was picked by hand for each server and setting, since beyond p99.99 latency varies from run to run for both servers and the order of the lines there can flip. It was plotted with:
 
 ```bash
-uv run benches/plot_latency.py <the four *_FULL_RUN_1.txt files> -o assets/latency.png
+uv run benches/macro/plot_latency.py <the four *_FULL_RUN_1.txt files> -o assets/latency.png
 ```
 
 ## Prerequisites
@@ -37,7 +37,7 @@ uv run benches/plot_latency.py <the four *_FULL_RUN_1.txt files> -o assets/laten
 ## Throughput and latency
 
 ```bash
-./benches/benchmark.sh
+./benches/macro/benchmark.sh
 ```
 
 The script will:
@@ -64,12 +64,12 @@ Servers listen on port `6380` so a system Redis on `6379` (the apt package start
 | `KEY_MAX`                            | `1699396`       | Key space size                                       |
 | `SERVER_CPUS`, `CLIENT_CPUS`         | unset           | Linux only: pin server and memtier with `taskset -c` |
 
-Example: benchmark only redis-rs with `TARGETS=rs ./benches/benchmark.sh`.
+Example: benchmark only redis-rs with `TARGETS=rs ./benches/macro/benchmark.sh`.
 
 ## Flamegraphs
 
 ```bash
-./benches/flamegraph.sh
+./benches/macro/flamegraph.sh
 ```
 
 Both servers run with their defaults: commands and I/O on one thread, no pipelining.

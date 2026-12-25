@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shared helpers for benchmark.sh and flamegraph.sh. Works on Linux and macOS.
 
-BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 KEY_MAX="${KEY_MAX:-1699396}"
 # Dedicated port so a system Redis on 6379 (e.g. the apt/systemd service) is never benchmarked by mistake.

@@ -6,7 +6,8 @@ TEST_TIME="${TEST_TIME:-30}"
 FLAME_PID=""
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+# out/ and ../assets/ are relative to benches/.
+cd "$SCRIPT_DIR/.."
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
