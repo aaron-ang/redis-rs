@@ -1,14 +1,11 @@
 //! Redis-style I/O threads.
 //!
-//! One thread runs every command. With `--io-threads N`, `N - 1` more
-//! threads own the client sockets: each reads and parses requests, hands
-//! them to the main thread, and writes the replies it gets back. The
+//! One thread runs every command. With `--io-threads N`, `N - 1` more own the
+//! client sockets: they read and parse requests, and write replies. The
 //! keyspace never leaves the main thread, so it needs no locks.
 //!
-//! Like Redis, the two sides trade work in batches. Messages for all the
-//! connections of one I/O thread queue up on the sending thread and cross
-//! in a single channel send, so a thread is woken once per batch rather
-//! than once per request.
+//! Messages for one thread cross in batches, so it is woken once per batch
+//! rather than once per request.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -38,19 +35,17 @@ use super::request::Request;
 use super::resp::{self, ParseError, Proto, Value};
 use super::socket::{StdStream, Stream};
 
-/// A batch of parsed requests and the bytes they took, or the read error
-/// that ended the connection.
+/// The requests and the bytes they took, or the read error that ended the
+/// connection.
 type Batch = Result<(Vec<Request>, usize)>;
 
 type ConnId = u64;
 
 type Map<V> = HashMap<ConnId, V, RandomState>;
 
-/// Bytes that may wait unwritten on an I/O thread before a sender that
-/// pushes more waits too. Replies need no limit: a socket reads no more
-/// requests while replies to it wait. A subscriber, which is read on
-/// while its output waits, does not wait to push: its unwritten output
-/// counts toward its own limit instead, which closes it: see `pubsub`.
+/// Bytes that may wait unwritten before `ThreadedConn::push` waits too. Replies
+/// and a subscriber's messages do not wait. A subscriber is closed by its own
+/// output limit instead: see `pubsub`.
 const MAX_UNWRITTEN: usize = 8 * 1024 * 1024;
 
 /// Bytes pushed or replied that are not yet written, shared by both ends
@@ -63,8 +58,8 @@ struct Unwritten {
     drained: Notify,
 }
 
-/// Marks `Unwritten` closed and wakes its sender once dropped: when the
-/// socket task ends, even by panic, or with an `Open` that never arrives.
+/// Marks `Unwritten` closed once dropped: when the socket task ends, even by
+/// panic, or with an `Open` that never arrives.
 struct SocketEnd(Arc<Unwritten>);
 
 impl Drop for SocketEnd {
@@ -74,52 +69,43 @@ impl Drop for SocketEnd {
     }
 }
 
-/// How a new socket's input is limited: see [`Connection::with_limits`].
 struct Input {
     limits: Arc<Live>,
     state: Arc<ClientState>,
 }
 
-/// From the command thread to an I/O thread.
 enum ToIo {
     Open(ConnId, StdStream, SocketEnd, Input),
     Socket(ConnId, ToSocket),
-    /// The command thread dropped the connection.
     Close(ConnId),
-    /// The command thread gave up on the connection: close the socket
-    /// now, even in the middle of a write.
+    /// Close the socket now, even in the middle of a write.
     Abort(ConnId),
-    /// The pool was dropped: end the thread and its sockets.
     Stop,
 }
 
-/// From the command thread to one socket.
 enum ToSocket {
     /// The command thread took the last batch, so the next may be read.
     Credit,
-    /// Replies, and the requests they answer: the requests are dropped on
-    /// the I/O thread, whose cache holds their buffer's reference count.
+    /// Carries the requests it answers, to be dropped on the I/O thread, whose
+    /// cache holds their buffer's reference count.
     Reply(Reply, Vec<Request>),
     Bytes(Vec<u8>),
     /// Set this to [`clock`] whenever bytes arrive.
     TrackReads(Arc<AtomicU64>),
     /// See [`Reader::set_waiting`](connection::Reader::set_waiting).
     Waiting(Option<usize>),
-    /// Count the bytes written after those queued before as this.
+    /// Applies only to bytes queued after it.
     CountWrites(NetClass),
 }
 
-/// From an I/O thread to the command thread.
 enum ToCmd {
     Batch(ConnId, Batch),
-    /// The peer closed the socket, or it failed, while batches it sent
-    /// before may still be on their way.
+    /// The peer has gone, though batches it sent before may still be on their
+    /// way.
     HungUp(ConnId),
-    /// The socket closed or failed.
     Closed(ConnId),
 }
 
-/// The waker of one task on this thread.
 #[derive(Default)]
 struct Signal(Cell<Option<Waker>>);
 
@@ -139,12 +125,11 @@ impl Signal {
     }
 }
 
-/// Messages for one task on this thread.
 struct Queue<T> {
     items: RefCell<VecDeque<T>>,
     closed: Cell<bool>,
-    /// For a connection's batches: the peer has gone, though batches it
-    /// sent before may still be queued or on their way.
+    /// For a connection's batches: the peer has gone, though batches it sent
+    /// before may still be queued or on their way.
     hung_up: Cell<bool>,
     signal: Signal,
 }
@@ -176,8 +161,7 @@ impl<T> Queue<T> {
         self.signal.wake();
     }
 
-    /// The next item, or `None` once the queue is closed and drained.
-    /// Cancel-safe.
+    /// `None` once the queue is closed and drained. Cancel-safe.
     async fn recv(&self) -> Option<T> {
         future::poll_fn(|cx| {
             if let Some(item) = self.items.borrow_mut().pop_front() {
@@ -194,10 +178,9 @@ impl<T> Queue<T> {
 }
 
 impl Queue<Batch> {
-    /// Complete once the peer has gone: the queue is closed or hung up, or
-    /// holds a failed read that ends it. A malformed request does not
-    /// count: as in Redis, it is answered once the requests before it run.
-    /// One that passes its query buffer limit does. Cancel-safe.
+    /// Complete once the peer has gone. A malformed request does not count, as
+    /// it is answered once the requests before it run. A passed limit does.
+    /// Cancel-safe.
     async fn gone(&self) {
         future::poll_fn(|cx| {
             if self.has_gone() {
@@ -209,9 +192,8 @@ impl Queue<Batch> {
         .await;
     }
 
-    /// Whether the peer has gone, as for [`Queue::gone`]. This stays true
-    /// until the connection takes the failed read, which a blocked command
-    /// does not do.
+    /// Stays true until the connection takes the failed read, which a blocked
+    /// command does not do.
     fn has_gone(&self) -> bool {
         let lost = |batch: &Batch| {
             batch
@@ -222,27 +204,24 @@ impl Queue<Batch> {
     }
 }
 
-/// Messages that trigger an early send, so an I/O thread need not idle
-/// while the command thread works through every other connection. Matches
-/// Redis' `IO_THREAD_MAX_PENDING_CLIENTS` of 16, at two messages per client.
+/// Messages that trigger an early send, so an I/O thread need not idle while
+/// the command thread works through every other connection. Redis'
+/// `IO_THREAD_MAX_PENDING_CLIENTS` of 16, at two messages per client.
 const MAX_BATCH: usize = 32;
 
 /// The longest an idle thread waits for a batch before parking, while the
-/// command thread is busy. The wait does not watch sockets, so requests
-/// pile up and cross in larger batches, like NIC interrupt coalescing.
+/// command thread is busy. The wait does not watch sockets, so requests pile up
+/// and cross in larger batches, like NIC interrupt coalescing.
 ///
 /// A spin of `s` where blocking costs `b` costs at most `1 + max(b/s, s/b)`
 /// times the best choice (Karlin, Manasse, McGeoch and Owicki, SODA 1990).
-/// 20 µs is the geometric midpoint of waking a core on bare metal (about
-/// 2 µs) and on a KVM guest (up to 200 µs, the x86 `halt_poll_ns` default),
-/// so no machine in that range does worse than 11 times the best.
+/// 20 µs is the geometric midpoint of waking a core on bare metal (about 2 µs)
+/// and on a KVM guest (up to 200 µs, the x86 `halt_poll_ns` default).
 const MAX_SPIN_NANOS: u64 = 20_000;
 
-/// Whether threads wait before parking. Set by the command thread at each
-/// park.
+/// Whether threads wait before parking, set by the command thread at each park.
 type Coalesce = Arc<AtomicBool>;
 
-/// What the command thread's park hooks use, while it has I/O threads.
 struct CmdPark {
     doorbell: Doorbell,
     coalesce: Coalesce,
@@ -271,9 +250,7 @@ fn ring(doorbell: &AtomicU64) {
 /// The command thread's share of time spent working, as moving averages
 /// weighted 1/8 per sample, like TCP round-trip times (RFC 6298).
 struct Load {
-    /// When the thread last woke.
     woke: Cell<Option<u64>>,
-    /// How long it worked after it last woke.
     worked: Cell<u64>,
     /// Average time worked per wake-up, in nanoseconds.
     busy: Cell<u64>,
@@ -294,10 +271,9 @@ thread_local! {
     };
 }
 
-/// Before the command thread parks, set whether threads coalesce, and if
-/// so, wait up to [`MAX_SPIN_NANOS`] for a batch. They coalesce while it
-/// works over half the time: in M/M/1, where queueing delay equals service
-/// time. Waiting does not count as work, so it cannot keep itself on.
+/// Threads coalesce while the command thread works over half the time: in
+/// M/M/1, where queueing delay equals service time. Waiting does not count as
+/// work, so it cannot keep itself on.
 fn before_park(park: &CmdPark) {
     let _ = LOAD.try_with(|load| {
         let doorbell = &park.doorbell;
@@ -318,13 +294,10 @@ fn is_busy(busy: u64, cycle: u64) -> bool {
     busy > cycle / 2
 }
 
-/// Move a moving average 1/8 of the way toward `sample`.
 fn average(avg: u64, sample: u64) -> u64 {
     avg - avg / 8 + sample / 8
 }
 
-/// Before an I/O thread parks, wait up to [`MAX_SPIN_NANOS`] for a batch
-/// if threads coalesce.
 fn before_io_park(doorbell: &AtomicU64, coalesce: &AtomicBool) {
     doorbell.store(0, Ordering::Relaxed);
     if coalesce.load(Ordering::Relaxed) {
@@ -332,15 +305,12 @@ fn before_io_park(doorbell: &AtomicU64, coalesce: &AtomicBool) {
     }
 }
 
-/// Wait from `start` until a batch arrives or [`MAX_SPIN_NANOS`] pass,
-/// yielding the core.
 fn spin(doorbell: &AtomicU64, start: u64) {
     while doorbell.load(Ordering::Acquire) == 0 && clock().saturating_sub(start) < MAX_SPIN_NANOS {
         std::thread::yield_now();
     }
 }
 
-/// Fold the last wake-up into the command thread's load.
 fn after_unpark() {
     let _ = LOAD.try_with(|load| {
         let now = clock();
@@ -352,7 +322,6 @@ fn after_unpark() {
     });
 }
 
-/// Run `f` on the command thread's park state, if it has I/O threads.
 fn with_cmd_park(f: impl FnOnce(&CmdPark)) {
     let _ = CMD_PARK.try_with(|park| {
         if let Some(park) = &*park.borrow() {
@@ -361,8 +330,7 @@ fn with_cmd_park(f: impl FnOnce(&CmdPark)) {
     });
 }
 
-/// Build the runtime for the command thread, which runs
-/// [`serve`](super::serve), with the park hooks above.
+/// The runtime for [`serve`](super::serve), with the park hooks above.
 ///
 /// # Errors
 /// Returns an error if the runtime cannot be built.
@@ -374,7 +342,6 @@ pub fn command_runtime() -> std::io::Result<runtime::Runtime> {
         .build()
 }
 
-/// Messages for the other thread, sent together.
 struct Outbox<T> {
     items: RefCell<Vec<T>>,
     signal: Signal,
@@ -415,8 +382,7 @@ impl<T> Outbox<T> {
     }
 }
 
-/// Send what was pushed to `outbox`. Runs after the tasks already ready,
-/// so their messages join the same send.
+/// Runs after the tasks already ready, so their messages join the same send.
 async fn flush<T>(outbox: Rc<Outbox<T>>) {
     while !outbox.tx.is_closed() {
         future::poll_fn(|cx| {
@@ -432,7 +398,6 @@ async fn flush<T>(outbox: Rc<Outbox<T>>) {
     }
 }
 
-/// A client connection as the command thread sees it.
 pub enum ClientConn {
     /// The command thread owns the socket.
     Direct(Box<Connection>),
@@ -440,14 +405,11 @@ pub enum ClientConn {
     Threaded(ThreadedConn),
 }
 
-/// The reading end of a [`ClientConn`], which can read while its
-/// [`ConnWriter`] writes.
 pub enum ConnReader<'a> {
     Direct(connection::Reader<'a>),
     Threaded(&'a ThreadedConn),
 }
 
-/// The writing end of a [`ClientConn`].
 pub enum ConnWriter<'a> {
     Direct(connection::Writer<'a>),
     Threaded(&'a ThreadedConn),
@@ -459,17 +421,14 @@ pub struct ThreadedConn {
     batches: Rc<Queue<Batch>>,
     link: Rc<Link>,
     unwritten: Arc<Unwritten>,
-    /// See [`Connection::state`].
     state: Arc<ClientState>,
-    /// The I/O thread's number, counting the command thread as 0.
+    /// Counts the command thread as 0.
     thread: usize,
-    /// See [`ClientConn::set_unrun`].
     unrun: usize,
 }
 
 impl ClientConn {
-    /// The number of the thread that reads the socket, as Redis'
-    /// `io-thread` in `CLIENT LIST`: 0 for the command thread.
+    /// As Redis' `io-thread` in `CLIENT LIST`: 0 for the command thread.
     #[must_use]
     pub fn io_thread(&self) -> usize {
         match self {
@@ -489,7 +448,7 @@ impl ClientConn {
         }
     }
 
-    /// Send `reply` and leave it empty, ready for the next batch.
+    /// Leaves `reply` empty, ready for the next batch.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -497,7 +456,8 @@ impl ClientConn {
         match self {
             ClientConn::Direct(conn) => {
                 conn.write_reply(reply)?;
-                // Clearing also releases shared values, so an idle connection holds none.
+                // Clearing also releases shared values, so an idle connection
+                // holds none.
                 reply.clear();
             }
             ClientConn::Threaded(conn) => {
@@ -507,10 +467,8 @@ impl ClientConn {
         Ok(())
     }
 
-    /// Send `reply`, as [`ClientConn::write_reply`], once the socket has
-    /// taken it and what waits before it, as before a sync, whose snapshot
-    /// is written past what waits. On the I/O-thread path it is only
-    /// queued behind what waits, which the I/O thread writes in order.
+    /// See [`Connection::write_reply_waiting`]. On the I/O-thread path the
+    /// reply is only queued, as that thread writes everything in order.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -527,9 +485,8 @@ impl ClientConn {
         Ok(())
     }
 
-    /// Wait for the socket to take what waits for it, before the
-    /// connection closes after a reply. The I/O thread writes what is
-    /// queued before it closes the socket.
+    /// Call before closing the connection after a reply. An I/O thread writes
+    /// what is queued before it closes the socket in any case.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -540,8 +497,8 @@ impl ClientConn {
         }
     }
 
-    /// Send the replies for a finished batch of `requests`, leaving both
-    /// empty for the next batch.
+    /// Leaves `reply` empty for the next batch. An I/O thread also takes
+    /// `requests`, to drop them there.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -577,8 +534,8 @@ impl ClientConn {
         }
     }
 
-    /// Write `parts` without waiting, behind what is queued: the client is
-    /// read on while the socket does not take them, as Redis does.
+    /// Does not wait: the client is read on while the socket does not take
+    /// `parts`.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -589,8 +546,7 @@ impl ClientConn {
         }
     }
 
-    /// Split into ends that can read and write at the same time. On the
-    /// threaded path, the I/O thread also reads while a write waits.
+    /// On the threaded path, the I/O thread also reads while a write waits.
     pub fn split(&mut self) -> (ConnReader<'_>, ConnWriter<'_>) {
         match self {
             ClientConn::Direct(conn) => {
@@ -611,8 +567,7 @@ impl ClientConn {
     }
 
     /// See [`Connection::set_waiting`]. Call it around [`closed`](Self::closed)
-    /// while the client blocks, so the peer is read on meanwhile, up to its
-    /// query buffer limit.
+    /// while the client blocks, so the peer is read on meanwhile.
     pub fn set_waiting(&mut self, waiting: bool) {
         match self {
             ClientConn::Direct(conn) => conn.set_waiting(waiting),
@@ -631,12 +586,10 @@ impl ClientConn {
         }
     }
 
-    /// See [`ClientState::set_queued`].
     pub fn set_queued(&self, bytes: usize) {
         self.state().set_queued(bytes);
     }
 
-    /// See [`Connection::state`].
     pub fn state(&self) -> &ClientState {
         match self {
             ClientConn::Direct(conn) => conn.state(),
@@ -644,10 +597,9 @@ impl ClientConn {
         }
     }
 
-    /// A check of whether the peer is known to have gone, without waiting,
-    /// for a blocked command to skip a client that `closed` is about to
-    /// end. On the threaded path the I/O thread has said so; a direct
-    /// connection finds out only by reading, so the check says no.
+    /// Whether the peer is known to have gone, for a blocked command to skip a
+    /// client that `closed` is about to end. A direct connection finds out only
+    /// by reading, so there the check says no.
     pub fn gone_check(&self) -> Box<dyn Fn() -> bool> {
         match self {
             ClientConn::Direct(_) => Box::new(|| false),
@@ -658,10 +610,9 @@ impl ClientConn {
         }
     }
 
-    /// A handle that does what [`abort`](Self::abort) does, for use where
-    /// the connection is not at hand. The abort is sent to the I/O thread
-    /// at once, not with the next flush, so the thread stops writing as
-    /// soon as it reads it.
+    /// Does what [`abort`](Self::abort) does, for use where the connection is
+    /// not at hand. The abort is sent at once, not with the next flush, so the
+    /// I/O thread stops writing as soon as it reads it.
     pub fn abort_handle(&self) -> Box<dyn Fn()> {
         match self {
             ClientConn::Direct(_) => Box::new(|| {}),
@@ -678,9 +629,8 @@ impl ClientConn {
         }
     }
 
-    /// A check of how many bytes written without waiting the socket has
-    /// not taken yet, or, on the threaded path, of how many bytes pushed
-    /// or replied its I/O thread has not yet written.
+    /// Bytes the socket has not taken or, on the threaded path, that the I/O
+    /// thread has not yet written.
     pub fn unwritten_check(&self) -> Box<dyn Fn() -> usize> {
         match self {
             ClientConn::Direct(conn) => {
@@ -694,9 +644,7 @@ impl ClientConn {
         }
     }
 
-    /// A check of how long since bytes last came from or went to the
-    /// socket, on whichever thread reads and writes it: see
-    /// [`ClientState::since_io`].
+    /// See [`ClientState::since_io`].
     pub fn since_io_check(&self) -> Box<dyn Fn() -> Duration> {
         let state = match self {
             ClientConn::Direct(conn) => conn.shared_state(),
@@ -705,15 +653,12 @@ impl ClientConn {
         Box::new(move || state.since_io())
     }
 
-    /// Drop what is still queued for the socket on its I/O thread, such as
-    /// a snapshot a peer that stopped reading would never take, and close
-    /// it there; what the kernel already buffered is still sent. Dropping
-    /// a threaded connection instead writes everything queued first. A
-    /// direct connection queues nothing, so this leaves it as it is: it
-    /// closes once dropped.
+    /// Close the socket without writing what is queued on its I/O thread, such
+    /// as a snapshot a peer that stopped reading would never take. Dropping a
+    /// threaded connection instead writes everything queued first. A direct
+    /// connection queues nothing elsewhere, and closes once dropped.
     pub fn abort(&mut self) {
         match self {
-            // Dropping the stream closes it: nothing is queued elsewhere.
             ClientConn::Direct(_) => {}
             ClientConn::Threaded(conn) => conn.abort(),
         }
@@ -757,8 +702,7 @@ impl ConnWriter<'_> {
         }
     }
 
-    /// Count the bytes written after those written or queued before as
-    /// `class` in `INFO stats`.
+    /// Applies only to bytes written after those already queued.
     ///
     /// # Errors
     /// Returns an error if the connection is closed.
@@ -793,7 +737,6 @@ impl ThreadedConn {
         Ok(())
     }
 
-    /// Send a reply, counted as unwritten until it is written.
     fn send_reply(&self, reply: Reply, requests: Vec<Request>) -> Result<()> {
         self.unwritten
             .bytes
@@ -801,7 +744,6 @@ impl ThreadedConn {
         self.send(ToSocket::Reply(reply, requests))
     }
 
-    /// Send bytes that answer no request, without waiting.
     fn push_now(&self, bytes: Vec<u8>) -> Result<()> {
         self.unwritten
             .bytes
@@ -809,7 +751,6 @@ impl ThreadedConn {
         self.send(ToSocket::Bytes(bytes))
     }
 
-    /// Send bytes that answer no request, waiting while too many are unwritten.
     async fn push(&self, bytes: Vec<u8>) -> Result<()> {
         self.push_now(bytes)?;
         while self.unwritten.bytes.load(Ordering::Acquire) > MAX_UNWRITTEN {
@@ -839,14 +780,12 @@ impl Drop for ThreadedConn {
     }
 }
 
-/// The command thread's end of one I/O thread.
 struct Link {
     outbox: Rc<Outbox<ToIo>>,
     conns: RefCell<Map<Rc<Queue<Batch>>>>,
     stopped: Cell<bool>,
 }
 
-/// Deliver each I/O-thread message to its connection.
 async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<ToCmd>>) {
     while let Some(msgs) = rx.recv().await {
         let conns = link.conns.borrow();
@@ -882,8 +821,7 @@ async fn dispatch_to_conns(link: Rc<Link>, mut rx: mpsc::UnboundedReceiver<Vec<T
     }
 }
 
-/// The I/O threads, which take new connections in turn. Must be started
-/// on a [`LocalSet`].
+/// Must be started on a [`LocalSet`].
 pub struct IoThreads {
     links: Vec<Rc<Link>>,
     flushes: Vec<AbortHandle>,
@@ -940,9 +878,7 @@ impl IoThreads {
         Ok(pool)
     }
 
-    /// Move `stream` to the next I/O thread, which reads it within the
-    /// limits `limits` holds and what `state` says, and return the command thread's end
-    /// of it.
+    /// Move `stream` to the next I/O thread, in turn.
     ///
     /// # Errors
     /// Returns an error if the socket cannot be moved or the thread is gone.
@@ -988,7 +924,7 @@ impl IoThreads {
 
 impl Drop for IoThreads {
     /// Stops the I/O threads, even while connections hold their links.
-    /// Unwritten replies are dropped. Resets the park state and load.
+    /// Unwritten replies are dropped.
     fn drop(&mut self) {
         for link in &self.links {
             link.outbox.push(ToIo::Stop);
@@ -1007,7 +943,6 @@ impl Drop for IoThreads {
     }
 }
 
-/// What the command thread sends one socket.
 #[derive(Default)]
 struct Inbox {
     messages: Queue<ToSocket>,
@@ -1017,8 +952,8 @@ struct Inbox {
 
 type Sockets = Rc<RefCell<Map<Rc<Inbox>>>>;
 
-/// Forgets a socket and tells the command thread it closed once dropped:
-/// when its task ends, even by panic.
+/// A guard, so the command thread hears of the close even if the socket's task
+/// panics.
 struct SocketTask {
     id: ConnId,
     sockets: Sockets,
@@ -1032,7 +967,6 @@ impl Drop for SocketTask {
     }
 }
 
-/// Serve the sockets the command thread sends until it stops.
 async fn run_io_thread(
     mut rx: mpsc::UnboundedReceiver<Vec<ToIo>>,
     tx: mpsc::UnboundedSender<Vec<ToCmd>>,
@@ -1082,16 +1016,11 @@ async fn run_io_thread(
     }
 }
 
-/// What one read of a socket on its I/O thread produced.
 enum Read {
-    /// The next batch of requests, and the bytes they took.
     Batch(Result<usize>),
-    /// Bytes buffered ahead of the batch the command thread holds.
     Ahead(Result<()>),
 }
 
-/// Serve one socket on an I/O thread until it fails or the command thread
-/// drops its end.
 async fn run_socket(
     id: ConnId,
     stream: StdStream,
@@ -1105,33 +1034,27 @@ async fn run_socket(
     };
     let mut conn = Connection::with_limits(stream, input.limits, input.state);
     let (mut reader, mut writer) = conn.split();
-    // Writes wait here, so the socket is still read while one is under way:
-    // a replica's acknowledgements are not held up by a long write to it.
+    // Writes wait here, so the socket is still read during a long one: a
+    // replica's acknowledgements are not held up by it.
     let to_write = Queue::default();
     // Replies queued or being written. Once the socket stops taking them,
     // requests are parsed on, as Redis keeps reading a client whose output
-    // waits: a subscriber, or a client that has not authenticated, is
-    // closed once its output passes its limit, as is a normal client once
-    // a normal limit is set, which Redis sets none of by default. Here
-    // only pushed bytes wait while more than `MAX_UNWRITTEN` are unwritten.
+    // waits.
     let replies = Cell::new(0_usize);
-    // The reply or bytes being written wait for the socket to take them.
+    // A write waits for the socket to take it.
     let stalled = Cell::new(false);
     let reply_written = Notify::new();
     let read = async {
         let mut batch = Vec::new();
-        // Only the latest batch is parsed ahead; later bytes are only
-        // buffered, so a close is noticed while the command thread runs it.
+        // Only one batch is parsed ahead: the command thread must take it
+        // before the next is parsed.
         let mut credit = true;
         let mut reading = true;
         let mut hung_up = false;
         loop {
-            // Parse the next batch only once the command thread can take it
-            // and replies have drained, or wait for a socket that will not
-            // take them. Otherwise only buffer what arrives, so a close is
-            // still seen: while a command blocks, before the socket stalls
-            // on a reply, or after a read error. A client that has not authenticated is
-            // read one batch at a time: see `may_parse`.
+            // Parse only once the command thread can take a batch, and replies
+            // have drained or wait for a full socket. Otherwise only buffer
+            // what arrives, so a close is still seen.
             let drained = replies.get() == 0;
             let parse = reading && credit && reader.may_parse() && (drained || stalled.get());
             if parse {
@@ -1147,8 +1070,8 @@ async fn run_socket(
                     }
                 }, if parse || !hung_up => match read {
                     Read::Batch(Err(e)) | Read::Ahead(Err(e)) if e.is::<QueryBufferLimit>() => {
-                        // As Redis frees such a client, stop now, without
-                        // writing what is queued: see `hold_until_dropped`.
+                        // Stop without writing what is queued: see
+                        // `hold_until_dropped`.
                         outbox.push(ToCmd::Batch(id, Err(e)));
                         return false;
                     }
@@ -1174,13 +1097,11 @@ async fn run_socket(
                 msg = inbox.recv() => match msg {
                     Some(ToSocket::Credit) => credit = true,
                     Some(ToSocket::TrackReads(heard)) => reader.track_reads(heard),
-                    // Read on past a full buffer, or stop there again.
                     Some(ToSocket::Waiting(waiting)) => reader.set_waiting(waiting),
                     Some(ToSocket::Reply(reply, requests)) => {
                         if let Err(e) = reader.count_reply(&reply) {
-                            // As Redis frees such a client, stop now, without
-                            // writing this reply or those queued: see
-                            // `hold_until_dropped`.
+                            // Stop without writing this reply or those queued:
+                            // see `hold_until_dropped`.
                             outbox.push(ToCmd::Batch(id, Err(e)));
                             return false;
                         }
@@ -1188,8 +1109,8 @@ async fn run_socket(
                         // requests, which are never empty.
                         if !requests.is_empty() {
                             if let Err(e) = reader.batch_finished() {
-                                // Closed now, even if the peer already hung up
-                                // and no read would report it.
+                                // If the peer already hung up, no read would
+                                // report it.
                                 outbox.push(ToCmd::Batch(id, Err(e)));
                                 return false;
                             }
@@ -1201,7 +1122,6 @@ async fn run_socket(
                     }
                     Some(msg) => to_write.push(msg),
                     None => {
-                        // Write what is queued before closing.
                         to_write.close();
                         return true;
                     }
@@ -1218,7 +1138,6 @@ async fn run_socket(
         unwritten,
     );
     tokio::pin!(write);
-    // Whether to write what is queued, once reading stops first.
     match tokio::select! {
         // Reads first, so a reply queued in this pass is written in it too.
         biased;
@@ -1231,22 +1150,18 @@ async fn run_socket(
     }
 }
 
-/// For a socket freed for a limit: write nothing more, but keep the socket
-/// open until the command thread drops its end, so it has heard why
-/// before the peer sees the close, as Redis frees the client on the thread
-/// that runs its commands. A held command is not run then. Marks
-/// `unwritten` closed at once, so a sender waiting for room gives up and
-/// the command thread can drop its end.
+/// For a socket freed for a limit: write nothing more, but keep the socket open
+/// until the command thread drops its end, so it has heard why before the peer
+/// sees the close. Marking `unwritten` closed makes a sender that waits for
+/// room give up, so that the command thread can drop its end.
 async fn hold_until_dropped(inbox: &Queue<ToSocket>, unwritten: &Unwritten) {
     unwritten.closed.store(true, Ordering::Release);
     unwritten.drained.notify_one();
     while inbox.recv().await.is_some() {}
 }
 
-/// Write what the socket task queues until the queue closes or a write
-/// fails, counting down `replies` and `unwritten` as they go out. Sets
-/// `stalled` while a write waits for the socket to take it, and tells
-/// `reply_written` when that starts, as well as when a reply is written.
+/// Runs until the queue closes or a write fails. Also notifies `reply_written`
+/// when a write starts to wait for the socket.
 async fn write_queued(
     to_write: &Queue<ToSocket>,
     writer: &mut connection::Writer<'_>,
@@ -1271,8 +1186,8 @@ async fn write_queued(
                 reply_written.notify_one();
                 written
             }
-            // A subscriber's messages, among others: a stalled write
-            // lets the client be read on.
+            // A stall here lets requests be parsed though replies are queued
+            // behind these bytes.
             ToSocket::Bytes(bytes) => {
                 let written = watch_stall(writer.write_all(&bytes), stalled, reply_written).await;
                 written_out(unwritten, bytes.len());
@@ -1288,14 +1203,12 @@ async fn write_queued(
         if written.is_err() {
             return;
         }
-        // Out of the write, so other sockets on this thread still get
-        // their turn while this one takes write after write.
+        // Let other sockets on this thread have a turn while this one takes
+        // write after write.
         tokio::task::consume_budget().await;
     }
 }
 
-/// Run `write`, setting `stalled` while it waits for the socket and
-/// telling `stall` once that starts.
 async fn watch_stall<T>(
     write: impl std::future::Future<Output = T>,
     stalled: &Cell<bool>,
@@ -1317,7 +1230,6 @@ async fn watch_stall<T>(
     written
 }
 
-/// Count down `len` written bytes, waking a sender that waits for them.
 fn written_out(unwritten: &Unwritten, len: usize) {
     let before = unwritten.bytes.fetch_sub(len, Ordering::AcqRel);
     if before > MAX_UNWRITTEN && before - len <= MAX_UNWRITTEN {
@@ -1337,9 +1249,8 @@ mod tests {
 
     use super::{ClientState, IoThreads, MAX_UNWRITTEN};
 
-    /// Bytes a peer that stops reading during a large write receives once
-    /// it reads again, after the connection is dropped, aborted first if
-    /// `abort`.
+    /// What a peer that stops reading during a large write receives once it
+    /// reads again, after the connection is aborted or only dropped.
     fn received_after_a_stall(abort: bool) -> usize {
         const LEN: usize = 4 * MAX_UNWRITTEN;
         let runtime = super::command_runtime().unwrap();

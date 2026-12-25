@@ -1,7 +1,6 @@
-//! The numbered databases of one server, as Redis' `server.db` array. Each
-//! is a [`Store`]; a client works in the one it selected. What spans them
-//! (`FLUSHALL`, `SWAPDB`, snapshots, and the blocked clients and list
-//! changes each command leaves) is handled here.
+//! The numbered databases of one server. What spans them (`FLUSHALL`, `SWAPDB`,
+//! snapshots, and the blocked clients and list changes each command leaves) is
+//! handled here.
 
 use std::{fs, io, path::Path, rc::Rc};
 
@@ -14,11 +13,10 @@ use super::notify::{Invalidation, Sink, TrackingSink};
 use super::rdb::{self, Step};
 
 /// The keys of every database an RDB snapshot holds, and the database its
-/// leader's stream is in, if it says (see [`rdb::load_dbs`]).
+/// leader's stream is in, if it says.
 pub(crate) type Loaded = (rdb::Databases, Option<usize>);
 
-/// An RDB snapshot read a step at a time (see [`Databases::rdb_load`]),
-/// each key's eviction clock stamped as [`Databases::load_rdb`] stamps it.
+/// An RDB snapshot read a step at a time (see [`Databases::rdb_load`]).
 pub(crate) struct RdbLoad<'a, R> {
     loader: rdb::Loader<R>,
     store: &'a Store,
@@ -26,35 +24,29 @@ pub(crate) struct RdbLoad<'a, R> {
 
 impl<R: io::Read> RdbLoad<'_, R> {
     /// Read the next opcode, and the key it starts, if any.
-    ///
-    /// # Errors
-    /// As [`Databases::load_rdb`].
     pub(crate) fn step(&mut self) -> Result<Step> {
         let store = self.store;
         self.loader
             .step(|entry, idle, freq| store.stamp_loaded(entry, idle, freq))
     }
 
-    /// The bytes read so far.
     pub(crate) fn read_bytes(&self) -> u64 {
         self.loader.read_bytes()
     }
 
-    /// The `used-mem` the snapshot records, once read.
     pub(crate) fn used_mem(&self) -> Option<u64> {
         self.loader.used_mem()
     }
 
-    /// What was read, once [`step`](Self::step) is done.
+    /// Call only once [`step`](Self::step) is done.
     pub(crate) fn finish(self) -> Loaded {
         self.loader.finish()
     }
 }
 
-/// The number of databases Redis has by default (its `databases` config).
+/// Redis' default for its `databases` config.
 pub const DEFAULT_DATABASES: usize = 16;
 
-/// The databases of one server.
 pub struct Databases {
     dbs: Box<[Store]>,
     pub(super) shared: Rc<Shared>,
@@ -76,10 +68,8 @@ impl Default for Databases {
 }
 
 impl Databases {
-    /// `count` empty databases.
-    ///
     /// # Panics
-    /// Panics if `count` is zero.
+    /// If `count` is zero.
     #[must_use]
     pub fn new(count: usize) -> Self {
         assert!(count > 0, "a server has at least one database");
@@ -90,15 +80,12 @@ impl Databases {
         Self { dbs, shared }
     }
 
-    /// `count` databases holding the RDB file at `dir/dbfilename`, if
-    /// there is one, with the defaults `SAVE` writes to for either left
-    /// out. A `leader` drops the keys that had expired, as Redis'
-    /// `rdbLoad` does on a master; a replica keeps them until its leader's
-    /// `DEL`.
+    /// A missing file loads as empty. A `leader` drops the keys that had
+    /// expired; a replica keeps them until its leader's `DEL`.
     ///
     /// # Errors
-    /// Returns an error if the file cannot be read or parsed, or holds a
-    /// database past the last one.
+    /// If the file cannot be read or parsed, or holds a database past the last
+    /// one.
     pub fn from_path(
         dir: Option<&Path>,
         dbfilename: Option<&str>,
@@ -112,12 +99,7 @@ impl Databases {
         Ok(Rc::new(dbs))
     }
 
-    /// Load the RDB file at `path`, if there is one, as
-    /// [`from_path`](Self::from_path) does.
-    ///
-    /// # Errors
-    /// Returns an error if the file cannot be read or parsed, or holds a
-    /// database past the last one.
+    /// As [`from_path`](Self::from_path).
     pub(crate) fn load_file(&self, path: &Path, leader: bool) -> Result<()> {
         let file = match fs::File::open(path) {
             Ok(file) => Some(file),
@@ -134,13 +116,8 @@ impl Databases {
         Ok(())
     }
 
-    /// Start reading the RDB snapshot `r` holds a step at a time, for the
-    /// caller to serve clients between steps, then to install it with
-    /// [`install_file`](Self::install_file) or
-    /// [`install_rdb`](Self::install_rdb).
-    ///
-    /// # Errors
-    /// Returns an error if its header cannot be read or is not RDB's.
+    /// Start reading an RDB snapshot a step at a time, so the caller can serve
+    /// clients between steps, then install it.
     pub(crate) fn rdb_load<R: io::Read>(&self, r: R) -> Result<RdbLoad<'_, R>> {
         Ok(RdbLoad {
             loader: rdb::Loader::new(r)?,
@@ -148,13 +125,9 @@ impl Databases {
         })
     }
 
-    /// Replace every database with those of an RDB file read at startup,
-    /// as [`from_path`](Self::from_path) loads it: a `leader` drops the
-    /// keys that had expired. Not signalled as a flush, as Redis' startup
-    /// load empties nothing, though clients may track keys meanwhile.
-    ///
-    /// # Errors
-    /// Returns an error if it holds a database past the last one.
+    /// Install an RDB file read at startup; a `leader` drops the keys that had
+    /// expired. Not signalled as a flush, as Redis' startup load empties
+    /// nothing, though clients may track keys meanwhile.
     pub(crate) fn install_file(&self, mut loaded: rdb::Databases, leader: bool) -> Result<()> {
         if leader {
             let now = Store::clock_ms().get();
@@ -165,72 +138,55 @@ impl Databases {
         self.replace(loaded)
     }
 
-    /// The number of databases.
     #[must_use]
     pub fn len(&self) -> usize {
         self.dbs.len()
     }
 
-    /// Always false: a server has at least one database.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.dbs.is_empty()
     }
 
-    /// Database `index`.
-    ///
     /// # Panics
-    /// Panics if there is no such database; callers check indexes from
-    /// clients with [`Databases::get`].
+    /// If there is no such database; check indexes from clients with
+    /// [`Databases::get`].
     #[must_use]
     pub fn db(&self, index: usize) -> &Store {
         &self.dbs[index]
     }
 
-    /// Database `index`, if there is one.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&Store> {
         self.dbs.get(index)
     }
 
-    /// Every database, by index.
     pub fn iter(&self) -> impl Iterator<Item = &Store> {
         self.dbs.iter()
     }
 
-    /// Replace every database with those of an RDB file, as a replica does
-    /// on a full resync; a database the file lacks is emptied. Returns the
-    /// database the leader's stream is in after it, if the file says and
-    /// this server has it. A file can name a database past the last one
-    /// while holding no keys there; as Redis' replica fails to select it
-    /// and stays where it was, that stream database is ignored.
+    /// Replace every database with those of an RDB file; one the file lacks is
+    /// emptied. Returns the database the leader's stream is in after it. A file
+    /// can name one past the last while holding no keys there; that is ignored,
+    /// as Redis' replica fails to select it and stays where it was.
     ///
     /// # Errors
-    /// Returns an error if the RDB cannot be parsed, or holds a database
-    /// past the last one, as Redis refuses to load it; the databases are
-    /// then unchanged.
+    /// If the RDB cannot be parsed, or holds a database past the last one; the
+    /// databases are then unchanged.
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let loaded = self.load(rdb)?;
         self.install_rdb(loaded)
     }
 
-    /// Install the base of an AOF read at startup with
-    /// [`rdb_load`](Self::rdb_load), not signalled as a flush, as
-    /// [`install_file`](Self::install_file).
-    ///
-    /// # Errors
-    /// As [`Databases::load_rdb`].
+    /// Install the base of an AOF read at startup, not signalled as a flush, as
+    /// in [`install_file`](Self::install_file).
     pub(crate) fn install_base(&self, loaded: Loaded) -> Result<()> {
         self.replace_loaded(loaded)?;
         self.serve_blocked_lists();
         Ok(())
     }
 
-    /// Install a snapshot read with [`rdb_load`](Self::rdb_load) as
-    /// [`load_rdb`](Self::load_rdb) does.
-    ///
-    /// # Errors
-    /// As [`Databases::load_rdb`].
+    /// Install a snapshot as [`load_rdb`](Self::load_rdb) does.
     pub(crate) fn install_rdb(&self, loaded: Loaded) -> Result<Option<usize>> {
         let stream_db = self.replace_loaded(loaded)?;
         // TODO(#12): a `BLPOP` that blocked on a writable replica is served here by a later full
@@ -242,20 +198,14 @@ impl Databases {
         Ok(stream_db)
     }
 
-    /// Install a snapshot read with [`rdb_load`](Self::rdb_load) as
-    /// [`load_rdb`](Self::load_rdb) does, but the readers blocked on keys
-    /// it loads are only signalled, for the caller to serve once its
-    /// command, or the whole transaction, has run, as `DEBUG LOADAOF`
-    /// does. Nor is the replacement signalled as a flush: `DEBUG LOADAOF`
-    /// flushed first.
-    ///
-    /// # Errors
-    /// As [`Databases::load_rdb`].
+    /// As [`install_rdb`](Self::install_rdb), but the readers blocked on keys
+    /// it loads are only signalled, for the caller to serve once its command,
+    /// or the whole transaction, has run. Nor is it signalled as a flush:
+    /// `DEBUG LOADAOF`, which uses it, flushed first.
     pub(crate) fn install_flushed(&self, loaded: Loaded) -> Result<Option<usize>> {
         self.replace_loaded(loaded)
     }
 
-    /// Replace every database with `loaded`.
     fn replace_loaded(&self, (dbs, stream_db): Loaded) -> Result<Option<usize>> {
         self.replace(dbs)?;
         if let Some(db) = stream_db.filter(|&db| db >= self.len()) {
@@ -264,19 +214,15 @@ impl Databases {
         Ok(stream_db.filter(|&db| db < self.len()))
     }
 
-    /// Add the keys of an RDB file read with [`rdb_load`](Self::rdb_load)
-    /// to the databases, as `DEBUG RELOAD` does with Redis' `rdbLoad`, the
-    /// databases emptied first unless `NOFLUSH`: with a key in both taking
-    /// the loaded value if `merge`. A `leader` drops the keys that had
-    /// expired, as on startup. Readers blocked on keys it loads are only
-    /// signalled, for the caller to serve once its command, or the whole
-    /// transaction, has run.
+    /// Add the keys of an RDB file to the databases, for `DEBUG RELOAD`. With
+    /// `merge`, a key in both takes the loaded value. A `leader` drops the keys
+    /// that had expired. Blocked readers are only signalled, for the caller to
+    /// serve once its command, or the whole transaction, has run.
     ///
     /// # Errors
-    /// Returns an error if the RDB holds a database past the last one, or,
-    /// without `merge`, a key a database holds already. A duplicate key
-    /// leaves the databases before its own loaded, where Redis stops the
-    /// server.
+    /// If the RDB holds a database past the last one, or, without `merge`, a
+    /// key a database holds already. A duplicate key leaves the databases
+    /// before its own loaded, where Redis stops the server.
     pub(crate) fn reload(
         &self,
         mut loaded: rdb::Databases,
@@ -304,9 +250,6 @@ impl Databases {
         Ok(())
     }
 
-    /// Read an RDB snapshot (see [`rdb::load_dbs`]), each key's eviction
-    /// clock stamped from what it saved, under the policy now set, as
-    /// Redis' `rdbLoad` does.
     fn load(&self, r: impl io::Read) -> Result<Loaded> {
         let store = self.db(0);
         rdb::load_dbs(r, |entry, idle, freq| store.stamp_loaded(entry, idle, freq))
@@ -327,14 +270,11 @@ impl Databases {
         Ok(())
     }
 
-    /// Signal a replacement as a flush, as Redis empties the data before
-    /// it loads, and signals that.
+    /// Redis empties the data before it loads, and signals that as a flush.
     fn signal_replaced(&self) {
         self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
-    /// Every database as it is now, as a leader sends on a full resync
-    /// (see [`Store::snapshot`]).
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -349,20 +289,17 @@ impl Databases {
         }
     }
 
-    /// Set how every database treats expired keys, returning the old mode.
+    /// Returns the old mode.
     #[allow(clippy::must_use_candidate)]
     pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
         self.shared.expiry_mode.replace(mode)
     }
 
-    /// How every database treats expired keys.
     #[must_use]
     pub fn expiry_mode(&self) -> ExpiryMode {
         self.shared.expiry_mode.get()
     }
 
-    /// Drop expired IDMP IIDs in every database (see
-    /// [`Store::expire_idmp`]).
     pub fn expire_idmp(&self, now_ms: u64) {
         for db in self.iter() {
             db.expire_idmp(now_ms);
@@ -374,39 +311,33 @@ impl Databases {
         !self.shared.pending.borrow().is_empty()
     }
 
-    /// The databases that may have something pending, in the order they
-    /// were first listed.
+    /// In the order they were first listed.
     fn pending(&self) -> Vec<usize> {
         self.shared.pending.borrow().clone()
     }
 
-    /// Keep each woken `XREAD` from running its read again until the
-    /// guard drops, while an AOF replays into the databases between the
-    /// times it serves clients, so none reads half the dataset: the
-    /// command that loads serves them once it ends.
+    /// Keep each woken `XREAD` from running its read again until the guard
+    /// drops, while an AOF replays between the times clients are served, so
+    /// none reads half the dataset. The command that loads serves them once it
+    /// ends.
     pub(crate) fn hold_readers(&self) -> ReadersHeld<'_> {
         self.shared.readers_held.set(true);
         ReadersHeld(&self.shared)
     }
 
-    /// Serve the `BLPOP`s blocked on lists made ready in any database (see
-    /// [`Store::serve_blocked_lists`]).
     pub fn serve_blocked_lists(&self) {
         for index in self.pending() {
             self.db(index).serve_blocked_lists();
         }
     }
 
-    /// Refuse the `BLPOP`s blocked on lists made ready in any database (see
-    /// [`Store::refuse_blocked_lists`]).
     pub fn refuse_blocked_lists(&self) {
         for index in self.pending() {
             self.db(index).refuse_blocked_lists();
         }
     }
 
-    /// The list changes and expiry `DEL`s of every database since the last
-    /// call, by database, in the order each first had any (see
+    /// By database, in the order each first had any (see
     /// [`Store::take_list_effects`]).
     #[must_use]
     pub fn take_list_effects(&self) -> Vec<(usize, ListEffects)> {
@@ -432,17 +363,12 @@ impl Databases {
         taken
     }
 
-    /// Whether the list changes and expired keys' `DEL`s of every database
-    /// have been taken (see
-    /// [`Store::list_effects_taken`]).
     #[must_use]
     pub fn list_effects_taken(&self) -> bool {
         self.iter().all(Store::list_effects_taken)
     }
 
-    /// Whether the list changes not yet taken, in every database, put
-    /// elements back and served no waiter (see
-    /// [`Store::only_returns_pending`]).
+    /// Across databases (see [`Store::only_returns_pending`]).
     #[must_use]
     pub fn only_returns_pending(&self) -> bool {
         let mut returned = false;
@@ -456,7 +382,7 @@ impl Databases {
         returned
     }
 
-    /// End a command of the leader in every database it signalled (see
+    /// Returns whether any database woke a reader (see
     /// [`Store::end_leader_command`]).
     #[must_use]
     pub fn end_leader_command(&self) -> bool {
@@ -467,8 +393,6 @@ impl Databases {
         woke
     }
 
-    /// `FLUSHALL`: empty every database, freeing the keys in the
-    /// background if `lazy`.
     pub fn flush(&self, lazy: bool) {
         self.forget_replica_keys();
         for db in self.iter() {
@@ -478,27 +402,20 @@ impl Databases {
         self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
-    /// `SWAPDB`: swap the keys of databases `a` and `b` (see
-    /// [`Store::swap_with`]).
     pub fn swap(&self, a: usize, b: usize) {
         self.db(a).swap_with(self.db(b));
         // One change, even swapping a database with itself, as in Redis.
         self.db(a).dirtied(1);
     }
 
-    /// Send keyspace notifications to `sink`, which publishes those of the
-    /// classes turned on.
     pub fn set_notify_sink(&self, sink: Sink) {
         self.shared.notifier.set_sink(sink);
     }
 
-    /// Tell `sink` of each change to the keys clients may cache.
     pub fn set_tracking_sink(&self, sink: TrackingSink) {
         self.shared.notifier.set_tracking_sink(sink);
     }
 
-    /// Whether snapshots and `DUMP` payloads LZF-compress their strings,
-    /// as Redis' `rdbcompression`.
     #[must_use]
     pub fn rdb_compression(&self) -> bool {
         self.shared.rdb_compression.get()
@@ -508,40 +425,35 @@ impl Databases {
         self.shared.rdb_compression.set(on);
     }
 
-    /// How many keys expired and were dropped, lazily or by the active
-    /// expire cycle, as Redis' `stat_expiredkeys`.
     #[must_use]
     pub fn expired_keys(&self) -> u64 {
         self.shared.expired_keys.get()
     }
 
-    /// Count expired keys from zero again, as `CONFIG RESETSTAT` does.
     pub fn reset_expired_keys(&self) {
         self.shared.expired_keys.set(0);
     }
 
-    /// Changes to the keyspace since the last save, Redis'
-    /// `rdb_changes_since_last_save` (see [`Store::dirtied`]).
     #[must_use]
     pub fn dirty(&self) -> u64 {
         self.shared.dirty.get()
     }
 
-    /// Count `n` changes made outside a command, as a replica's diskless
-    /// load does, which nothing saved.
+    /// For changes made outside a command, as by a replica's diskless load,
+    /// which nothing saved.
     pub fn dirtied(&self, n: usize) {
         self.db(0).dirtied(n);
     }
 
-    /// A save of the dataset as it was after `saved` changes ended: only
-    /// changes made since count, as Redis subtracts `dirty_before_bgsave`.
+    /// A save that began after `saved` changes has ended: only later ones still
+    /// count.
     pub fn saved(&self, saved: u64) {
         let dirty = &self.shared.dirty;
         dirty.set(dirty.get().saturating_sub(saved));
     }
 
-    /// For each database holding keys, its index, its number of keys, and
-    /// the number of those with an expiry, as `INFO keyspace` reports.
+    /// For each database holding keys: its index, its number of keys, and the
+    /// number of those with an expiry.
     #[must_use]
     pub fn keyspace(&self) -> Vec<(usize, usize, usize)> {
         self.iter()
@@ -579,10 +491,8 @@ mod tests {
         assert_eq!(loaded.keyspace(), [(0, 1, 0), (3, 1, 0)]);
     }
 
-    /// As Redis' `rdbLoad` on a master, a leader starting from an RDB file
-    /// drops the keys that had expired, in every database. A replica keeps
-    /// them, as do a `FULLRESYNC` snapshot and an AOF preamble, which
-    /// `load_rdb` loads.
+    /// A replica keeps them, as do a `FULLRESYNC` snapshot and an AOF preamble,
+    /// which `load_rdb` loads.
     #[test]
     fn a_leader_drops_keys_that_expired_before_it_loaded_them() {
         let past = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(1));
@@ -609,8 +519,8 @@ mod tests {
         assert_eq!(sizes(&loaded), [3, 3]);
     }
 
-    /// Only a missing RDB file starts the server empty. One that cannot be
-    /// looked up, here as its directory is a file, is an error.
+    /// A file that cannot be looked up, here as its directory is a file, is an
+    /// error.
     #[test]
     fn only_a_missing_rdb_file_starts_empty() {
         let dir = tempfile::tempdir().unwrap();

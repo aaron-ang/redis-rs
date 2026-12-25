@@ -1,6 +1,3 @@
-//! The slow log, as Redis' `slowlog.c`: the latest commands that took at
-//! least `slowlog-log-slower-than` microseconds to run, newest first.
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,35 +12,32 @@ use crate::network::resp::Value;
 use super::args::Args;
 use super::settings;
 
-/// Commands shorter than this are not measured for CPU time, as in Redis,
-/// whose estimate could not tell their time off the CPU from none.
+/// As in Redis, whose estimate could not tell a shorter command's time off the
+/// CPU from none.
 const CPU_MIN_MEASURED: Duration = Duration::from_millis(10);
 
-/// How old a checkpoint may be for a batch to share it. Reading the CPU time
-/// is a system call, slower than a short batch. A measured time is too high
-/// by at most this, a tenth of the shortest command measured.
+/// How old a checkpoint may be for a batch to share it. Reading the CPU time is
+/// a system call, slower than a short batch. A measured time is too high by at
+/// most this, a tenth of the shortest command measured.
 const CHECKPOINT_MAX_AGE: Duration = Duration::from_millis(1);
 
-/// A logged command.
 struct Entry {
     id: i64,
-    /// Unix time, in seconds, when it was logged.
+    /// Unix time, in seconds.
     time: i64,
-    /// How long it ran, in microseconds.
+    /// In microseconds.
     duration: i64,
-    /// Its name and arguments, trimmed as Redis trims them.
+    /// The name and arguments, trimmed.
     words: Vec<Bytes>,
     peer: String,
     client_name: String,
-    /// How many words it had before they were trimmed.
+    /// How many words there were before they were trimmed.
     argc: i64,
-    /// An upper bound of the CPU time it took, in microseconds, or 0 if
-    /// that was not measured.
+    /// An upper bound of the CPU time, in microseconds, or 0 if not measured.
     cpu: i64,
 }
 
-/// A checkpoint of the command thread's CPU time, from which a slow
-/// command's CPU time is estimated, as Redis' `server.cpu_checkpoint`.
+/// Where the estimate of a slow command's CPU time counts from.
 #[derive(Clone, Copy)]
 struct CpuSample {
     wall: Ticks,
@@ -59,15 +53,13 @@ impl CpuSample {
     }
 }
 
-/// A command about to be logged, if it was slow enough.
 pub(crate) struct Logged<'a> {
-    /// Its name and arguments, as given.
     pub words: &'a [&'a [u8]],
     /// The indexes in `words` hidden as `(redacted)`, in ascending order.
     pub redacted: &'a [usize],
     pub peer: &'a str,
     pub client_name: Option<String>,
-    /// How long it ran, not counting time spent blocked.
+    /// Not counting time spent blocked.
     pub duration: Duration,
     /// Whether it ran in one go, so its CPU time can be estimated.
     pub measurable: bool,
@@ -85,7 +77,6 @@ pub struct SlowLog {
 }
 
 impl Default for SlowLog {
-    /// Redis' defaults.
     fn default() -> Self {
         SlowLog {
             entries: RefCell::default(),
@@ -117,8 +108,8 @@ impl SlowLog {
         self.max_len.get()
     }
 
-    /// As in Redis, a log longer than this is trimmed when the next
-    /// command is logged.
+    /// As in Redis, a longer log is trimmed only when the next command is
+    /// logged.
     pub fn set_max_len(&self, len: i64) {
         self.max_len.set(len);
     }
@@ -145,14 +136,11 @@ impl SlowLog {
 
     pub fn set_off_cpu_tracking(&self, on: bool) {
         if self.off_cpu_tracking.replace(on) != on {
-            // A checkpoint from before it was off would cover time it did
-            // not track.
+            // An older checkpoint would cover time that was not tracked.
             self.checkpoint();
         }
     }
 
-    /// Whether a command that ran this long is logged, as Redis'
-    /// `slowlogWouldLog`.
     pub fn would_log(&self, duration: Duration) -> bool {
         let threshold = self.log_slower_than.get();
         threshold >= 0 && self.max_len.get() > 0 && micros(duration) >= threshold
@@ -176,8 +164,6 @@ impl SlowLog {
         self.checkpoint.set(tracks.then(CpuSample::now).flatten());
     }
 
-    /// Log `command` if it was slow enough, as Redis'
-    /// `slowlogPushCurrentCommand`.
     pub(crate) fn push(&self, command: &Logged) {
         if !self.would_log(command.duration) {
             return;
@@ -203,10 +189,9 @@ impl SlowLog {
         entries.truncate(max);
     }
 
-    /// As Redis' `slowlogMeasureCpu` on its main thread: at most the CPU
-    /// time the thread took since the checkpoint, and at most `duration`,
-    /// less the time the thread was surely off the CPU. The checkpoint then
-    /// moves to now, as in Redis.
+    /// As Redis' `slowlogMeasureCpu`: `duration` less the time the thread was
+    /// surely off the CPU, given that it may have run other work since the
+    /// checkpoint. The checkpoint then moves to now.
     fn cpu_estimate(&self, duration: Duration) -> i64 {
         if !self.off_cpu_tracking.get() || duration < CPU_MIN_MEASURED {
             return 0;
@@ -228,10 +213,9 @@ impl SlowLog {
         measured - off_min
     }
 
-    /// `words` as Redis' `slowlogCreateEntry` keeps them: at most
-    /// `slowlog-entry-max-argc`, the last of those then counting the rest,
-    /// and each at most `slowlog-entry-max-string-len` bytes long, a
-    /// redacted one too, as Redis has replaced it by then.
+    /// Keep at most `slowlog-entry-max-argc` words, the last then counting the
+    /// rest, and `slowlog-entry-max-string-len` bytes of each. `(redacted)` is
+    /// cut too, as Redis has replaced the word by then.
     fn trim(&self, words: &[&[u8]], redacted: &[usize]) -> Vec<Bytes> {
         let max_argc = usize::try_from(self.max_argc.get()).unwrap_or(usize::MAX);
         let max_len = usize::try_from(self.max_string_len.get()).unwrap_or(usize::MAX);
@@ -260,12 +244,10 @@ impl SlowLog {
         trimmed
     }
 
-    // SLOWLOG GET [count] | SLOWLOG LEN | SLOWLOG RESET | SLOWLOG HELP
     pub(crate) fn handle(&self, args: &[Bytes]) -> Result<Value> {
         let subcommand = args.bulk(0)?.to_ascii_lowercase();
         Ok(match subcommand.as_str() {
-            // As Redis' `addReplySubcommandSyntaxError`: its arity lets
-            // `GET` take any number of arguments, but it takes one.
+            // Redis' arity lets `GET` take any number of arguments.
             "get" if args.len() > 2 => bail!(
                 "ERR unknown subcommand or wrong number of arguments for '{}'. Try SLOWLOG HELP.",
                 settings::one_line(&args[0])
@@ -339,12 +321,10 @@ impl Entry {
     }
 }
 
-/// `duration` in whole microseconds.
 pub(crate) fn micros(duration: Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
 }
 
-/// The Unix time, in seconds.
 pub(crate) fn unix_time() -> i64 {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -352,7 +332,7 @@ pub(crate) fn unix_time() -> i64 {
     i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
 }
 
-/// The CPU time the calling thread has taken, user and system.
+/// User and system time of the calling thread.
 fn thread_cpu_time() -> Option<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -460,8 +440,6 @@ mod tests {
         command.duration = Duration::from_millis(50);
         log.push(&command);
         let cpu = log.entries.borrow()[0].cpu;
-        // At most the command's time, and more than none, as the thread
-        // ran meanwhile.
         assert!((1..=50_000).contains(&cpu), "{cpu}");
         command.measurable = false;
         log.push(&command);

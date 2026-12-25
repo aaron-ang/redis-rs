@@ -1,7 +1,5 @@
-//! Channels, and the messages published to them waiting for each
-//! subscriber, held to Redis' `client-output-buffer-limit pubsub`.
-//! Also the clients in `MONITOR` mode, and the commands waiting for each:
-//! a client that is both shares one queue, so all arrive in order.
+//! Channels and `MONITOR` clients, with the messages waiting for each client.
+//! One that both subscribes and monitors has one queue, so all arrive in order.
 
 use std::{
     cell::{Cell, RefCell},
@@ -21,19 +19,16 @@ use super::output_limit::{ClientClass, OutputLimit};
 use super::resp::{self, Proto, Value};
 use crate::config::Live;
 
-/// How often a client past its soft limit is checked again while nothing
-/// is published to it, as Redis' `clientsCron` checks each client: every
-/// run, at the default `hz` of 10, while there are few clients. Only a
-/// client past its soft limit has this timer, so idle ones cost none.
+/// How often a client past its soft limit is checked again while nothing is
+/// published to it: the period of Redis' `clientsCron` at its default
+/// `hz`. Only such a client has this timer, so idle ones cost none.
 const SOFT_LIMIT_CHECK: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub struct PubSub {
-    /// Keyed by name, which may be any bytes, as in Redis.
     channels: RefCell<HashMap<Vec<u8>, Vec<Rc<Outbox>>>>,
-    /// Those of the clients in `MONITOR` mode, in the order they entered it.
+    /// In the order the clients entered the mode.
     monitors: RefCell<Vec<Rc<Outbox>>>,
-    /// Where each client's output limits are read.
     live: Arc<Live>,
 }
 
@@ -47,8 +42,6 @@ impl std::fmt::Debug for PubSub {
 }
 
 impl PubSub {
-    /// Channels and monitors whose clients' output limits are read in
-    /// `live`.
     #[must_use]
     pub fn new(live: Arc<Live>) -> Self {
         Self {
@@ -57,10 +50,8 @@ impl PubSub {
         }
     }
 
-    /// Check every subscriber and monitor against its limits now, as
-    /// Redis' `clientsCron` does, so limits just lowered close one that
-    /// is past them though nothing more is sent to it, or start the checks
-    /// of one past its soft limit.
+    /// Limits just lowered close a client that is past them though nothing more
+    /// is sent to it, or start the checks of one past its soft limit.
     pub fn check_limits(&self) {
         let now = Instant::now();
         let channels = self.channels.borrow();
@@ -73,15 +64,14 @@ impl PubSub {
         }
     }
 
-    /// The channels with a subscriber, as Redis' `pubsub_channels`.
+    /// Only those with a subscriber, as Redis' `pubsub_channels`.
     #[must_use]
     pub fn channels(&self) -> usize {
         self.channels.borrow().len()
     }
 
-    /// Queue `message` for every subscriber of `channel`, and return how
-    /// many there are. As in Redis, one closed for its output limit gets
-    /// nothing, but is counted until its connection has gone.
+    /// Returns the number of subscribers. As in Redis, one closed for its
+    /// output limit gets nothing, but is counted until its connection has gone.
     #[must_use]
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> usize {
         let channels = self.channels.borrow();
@@ -93,7 +83,6 @@ impl PubSub {
             Value::BufBulk(channel.to_vec()),
             Value::BufBulk(message.to_vec()),
         ]);
-        // Encoded once for each protocol its subscribers speak.
         let mut encoded: [Option<Bytes>; 2] = [None, None];
         let now = Instant::now();
         for outbox in outboxes {
@@ -110,15 +99,12 @@ impl PubSub {
         outboxes.len()
     }
 
-    /// Whether any client is in `MONITOR` mode, so commands are worth
-    /// showing.
     #[must_use]
     pub fn monitored(&self) -> bool {
         !self.monitors.borrow().is_empty()
     }
 
-    /// Queue `line`, a command as Redis' `replicationFeedMonitors` shows
-    /// it, for every client in `MONITOR` mode.
+    /// `line` is a command as Redis' `replicationFeedMonitors` shows it.
     pub fn feed_monitors(&self, line: &Bytes) {
         let now = Instant::now();
         for outbox in self.monitors.borrow().iter() {
@@ -147,56 +133,45 @@ impl PubSub {
     }
 }
 
-/// What a subscriber's connection should do next.
 pub enum Event {
-    /// Messages wait: see [`Subscriber::take`].
     Ready,
-    /// The subscriber passed its output limit, so it is closed at once,
-    /// without the messages still waiting, as Redis frees such a client.
+    /// The subscriber passed its output limit, so it is closed at once, without
+    /// the messages still waiting.
     Closed,
 }
 
-/// The messages waiting for one client, which every channel it is
-/// subscribed to shares, and its monitor, so they arrive in the order they
-/// were published.
+/// Shared by a client's channels and its monitor, so messages arrive in the
+/// order they were published.
 struct Outbox {
     queue: RefCell<VecDeque<Bytes>>,
-    /// Bytes in `queue`.
     queued: Cell<usize>,
     /// Bytes taken from `queue` into the replies of the batch being run.
     held: Cell<usize>,
     /// The bytes the connection has taken that its socket has not.
     unwritten: Option<Box<dyn Fn() -> usize>>,
-    /// When the output was first seen at or past the soft limit, since
-    /// which it has stayed there, as Redis' `obuf_soft_limit_reached_time`.
+    /// When the output reached the soft limit, if it has stayed there since.
     soft_since: Cell<Option<Instant>>,
-    /// The client is subscribed, so its output is held to the pubsub
-    /// limits. A monitor alone is a normal client, held to the normal
-    /// limits, which Redis sets none of by default.
+    /// The client is subscribed, so the pubsub limits apply. A monitor alone is
+    /// held to the normal limits, which Redis sets none of by default.
     limited: Cell<bool>,
-    /// Where the limits are read, as `CONFIG SET` changes them.
     live: Arc<Live>,
-    /// The client's output is dropped, by `CLIENT REPLY`, so its monitor
-    /// is fed nothing.
+    /// `CLIENT REPLY` drops the client's output, so its monitor is fed nothing.
     muted: Cell<bool>,
-    /// When the limit was last checked, from which the next check while
-    /// past the soft limit is due, however many waits end before it.
+    /// The next check while past the soft limit is due from this time, however
+    /// many waits end before it.
     checked: Cell<Instant>,
     closed: Cell<bool>,
     changed: Notify,
-    /// The protocol the client's messages are encoded in.
     proto: Cell<Proto>,
 }
 
 impl Outbox {
-    /// Output waiting for the subscriber: what its socket has not taken,
-    /// replies included.
+    /// Includes the replies the socket has not taken.
     fn pending(&self) -> usize {
         let unwritten = self.unwritten.as_ref().map_or(0, |unwritten| unwritten());
         self.queued.get() + self.held.get() + unwritten
     }
 
-    /// The limits of the client's class now: see `limited`.
     fn limit(&self) -> OutputLimit {
         let class = if self.limited.get() {
             ClientClass::Pubsub
@@ -206,7 +181,6 @@ impl Outbox {
         self.live.output_limit(class)
     }
 
-    /// Take every message waiting, encoded.
     fn drain(&self) -> Vec<Bytes> {
         self.queued.set(0);
         self.queue.borrow_mut().drain(..).collect()
@@ -223,15 +197,14 @@ impl Outbox {
         if self.check(now) {
             return;
         }
-        // Also once past the soft limit, so a wait under way starts the
-        // checks that close a subscriber that stays there.
+        // Also once past the soft limit, so a wait under way starts the checks
+        // that close a subscriber that stays there.
         if was_empty || self.soft_since.get().is_some() != was_soft {
             self.changed.notify_one();
         }
     }
 
-    /// Close the subscriber if its output is past the limit, as Redis'
-    /// `closeClientOnOutputBufferLimitReached`, and return whether it is.
+    /// Returns whether the client is closed.
     fn check(&self, now: Instant) -> bool {
         self.checked.set(now);
         if self
@@ -246,10 +219,8 @@ impl Outbox {
         self.closed.get()
     }
 
-    /// Wait for a message, a close, or, while the output is past the soft
-    /// limit, the next check of it, which closes the subscriber if it has
-    /// been there too long, or forgets when it got there if it no longer
-    /// is, even if nothing more is published.
+    /// Wait for a message, a close, or, while past the soft limit, the next
+    /// check of it, so the limit applies even if nothing more is published.
     async fn changed(&self) {
         if self.soft_since.get().is_some() {
             tokio::select! {
@@ -264,14 +235,11 @@ impl Outbox {
     }
 }
 
-/// The output waiting for one client, from the channels it is subscribed
-/// to and as a monitor.
 pub struct Output(Rc<Outbox>);
 
 impl Output {
-    /// Output for a client with nothing waiting yet. `unwritten` reports
-    /// the bytes its connection has taken that the socket has not, which
-    /// count toward its limit.
+    /// `unwritten` reports the bytes the connection has taken that its socket
+    /// has not, which count toward the limit.
     fn new(live: Arc<Live>, unwritten: Option<Box<dyn Fn() -> usize>>) -> Self {
         Self(Rc::new(Outbox {
             queue: RefCell::default(),
@@ -289,7 +257,6 @@ impl Output {
         }))
     }
 
-    /// The same client's output: `shared`, if it has one already.
     fn shared_or_new(
         pubsub: &PubSub,
         shared: Option<&Output>,
@@ -301,9 +268,9 @@ impl Output {
         )
     }
 
-    /// Output for a client that speaks RESP3, to which invalidation
-    /// messages are pushed, joining `shared`, its output as a subscriber or
-    /// monitor, if it has one. See [`Output::new`] for `unwritten`.
+    /// For a client to which RESP3 invalidation messages are pushed. Joins
+    /// `shared`, its output as a subscriber or monitor, if it has one. See
+    /// [`Output::new`] for `unwritten`.
     #[must_use]
     pub fn for_pushes(
         pubsub: &PubSub,
@@ -313,24 +280,23 @@ impl Output {
         Self::shared_or_new(pubsub, shared, unwritten)
     }
 
-    /// The same output, for the registry to reach the client by.
+    /// For the registry to reach the client by.
     #[must_use]
     pub fn share(&self) -> Self {
         Self(Rc::clone(&self.0))
     }
 
-    /// Whether `other` is this same output.
     #[must_use]
     pub fn same_as(&self, other: &Output) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Queue `message`, encoded, as `PUBLISH` queues one.
+    /// `message` must be encoded already.
     pub fn push(&self, message: Bytes) {
         self.0.push(message, Instant::now());
     }
 
-    /// Wait until messages wait, or the client is closed. Cancel-safe.
+    /// Cancel-safe.
     pub async fn next(&self) -> Event {
         loop {
             if self.0.closed.get() {
@@ -343,35 +309,31 @@ impl Output {
         }
     }
 
-    /// Encode the client's messages in `proto` from now on, as `HELLO`
-    /// switched it.
     pub fn set_proto(&self, proto: Proto) {
         self.0.proto.set(proto);
     }
 
-    /// Whether the client was closed for its output limit.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.0.closed.get()
     }
 
-    /// Complete once the client is closed. Cancel-safe.
+    /// Cancel-safe.
     pub async fn closed(&self) {
         while !self.0.closed.get() {
             self.0.changed().await;
         }
     }
 
-    /// Take every message waiting, encoded, to be handed to the
-    /// connection at once, which counts them until its socket takes them.
+    /// For messages handed to the connection at once, which counts them until
+    /// its socket takes them.
     #[must_use]
     pub fn take(&self) -> Vec<Bytes> {
         self.0.drain()
     }
 
-    /// Take every message waiting, encoded, to go out with the replies of
-    /// the batch being run. They count toward the limit until
-    /// [`Output::replies_written`].
+    /// For messages that go out with the replies of the batch being run. They
+    /// count toward the limit until [`Output::replies_written`].
     #[must_use]
     pub fn take_all(&self) -> Vec<u8> {
         let bytes = self.0.drain().concat();
@@ -380,30 +342,28 @@ impl Output {
         bytes
     }
 
-    /// Count `bytes` that an earlier output of the same client took into
-    /// the replies of the batch being run toward the limit, as if this one
-    /// had taken them, until [`Output::replies_written`].
+    /// Count `bytes` that an earlier output of the same client took into the
+    /// replies of the batch being run, until [`Output::replies_written`].
     pub fn hold(&self, bytes: usize) {
         let held = &self.0.held;
         held.set(held.get() + bytes);
     }
 
-    /// The replies of the batch, and the messages taken into them, have
+    /// Call once the batch's replies, and the messages taken into them, have
     /// been handed to the connection.
     pub fn replies_written(&self) {
         self.0.held.set(0);
     }
 
-    /// Close the client if its output is past the limit, as Redis checks
-    /// once it adds replies, and return whether it is closed.
+    /// Call once replies are added. Returns whether the client is closed.
     pub fn check(&self) -> bool {
         self.0.check(Instant::now())
     }
 
-    /// Leave the limit to the next periodic check, as Redis' `clientsCron`
-    /// is the first to hold output added before the client subscribed to
-    /// the pubsub limits: by then the client may have read it. Return
-    /// whether the client is closed.
+    /// Leave the limit to the next periodic check. As in Redis, output added
+    /// before the client subscribed is not held to the pubsub limits until
+    /// then, when the client may have read it. Returns whether the client is
+    /// closed.
     pub fn check_later(&self) -> bool {
         let outbox = &self.0;
         let limit = outbox.limit();
@@ -419,13 +379,12 @@ impl Output {
         outbox.closed.get()
     }
 
-    /// Set whether the client, as a monitor, is fed nothing.
     pub fn set_muted(&self, muted: bool) {
         self.0.muted.set(muted);
     }
 }
 
-/// One client's subscriptions. Dropping it unsubscribes it from all.
+/// Dropping it unsubscribes the client from every channel.
 pub struct Subscriber {
     pubsub: Rc<PubSub>,
     output: Output,
@@ -434,9 +393,8 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
-    /// A subscriber to no channel yet, whose messages join `shared`, the
-    /// output of the same client as a monitor, if it is one. See
-    /// [`Output::new`] for `unwritten`.
+    /// Messages join `shared`, the client's output as a monitor, if it is one.
+    /// See [`Output::new`] for `unwritten`.
     #[must_use]
     pub fn new(
         pubsub: Rc<PubSub>,
@@ -452,7 +410,6 @@ impl Subscriber {
         }
     }
 
-    /// Subscribe to `channel`, unless already subscribed.
     pub fn subscribe(&mut self, channel: &[u8]) {
         if !self.channels.iter().any(|c| c == channel) {
             self.pubsub.subscribe(channel, &self.output.0);
@@ -492,16 +449,15 @@ impl Drop for Subscriber {
     }
 }
 
-/// A client in `MONITOR` mode. Dropping it ends the mode.
+/// Dropping it ends the mode.
 pub struct Monitor {
     pubsub: Rc<PubSub>,
     output: Output,
 }
 
 impl Monitor {
-    /// Start showing commands to a client, after any messages waiting in
-    /// `shared`, its output as a subscriber, if it is one. See
-    /// [`Output::new`] for `unwritten`.
+    /// Commands follow any messages waiting in `shared`, the client's output as
+    /// a subscriber, if it is one. See [`Output::new`] for `unwritten`.
     #[must_use]
     pub fn new(
         pubsub: Rc<PubSub>,
@@ -545,7 +501,6 @@ mod tests {
     const HARD_LIMIT: usize = LIMIT.hard;
     const SOFT_LIMIT: usize = LIMIT.soft;
 
-    /// Whether output of `pending` bytes is past the default pubsub limits.
     fn over_limit(pending: usize, soft_since: &Cell<Option<Instant>>, now: Instant) -> bool {
         LIMIT.exceeded(pending, soft_since, || now)
     }
@@ -586,8 +541,6 @@ mod tests {
         assert!(over_limit(SOFT_LIMIT, &since, later(101)));
     }
 
-    /// A subscriber to `ch` whose connection reports `unwritten` bytes
-    /// handed over and not yet written.
     fn subscriber(pubsub: &Rc<PubSub>, unwritten: &Rc<Cell<usize>>) -> Subscriber {
         let unwritten = Rc::clone(unwritten);
         let mut subscriber = Subscriber::new(
@@ -605,9 +558,8 @@ mod tests {
         let unwritten = Rc::new(Cell::new(0));
         let subscriber = subscriber(&pubsub, &unwritten);
         let mut closed = Box::pin(subscriber.closed());
-        // Already waiting, as a connection whose write is stuck is, when a
-        // message arrives below the soft limit, and then one past it,
-        // while the first still waits: nothing more is published.
+        // The client is already waiting, as a connection whose write is stuck
+        // is, when a message takes it past the soft limit.
         assert!(time::timeout(Duration::from_millis(1), &mut closed)
             .await
             .is_err());
@@ -638,8 +590,8 @@ mod tests {
         let subscriber = subscriber(&pubsub, &unwritten);
         assert_eq!(pubsub.publish(b"ch", b"a"), 1);
         let start = Instant::now();
-        // Each wait ends before a check is due, as one does when a write
-        // completes, and nothing more is published.
+        // Waits end early, as when a write completes, and nothing more is
+        // published.
         while !subscriber.is_closed() {
             assert!(start.elapsed() < Duration::from_secs(62), "never closed");
             let _ = time::timeout(Duration::from_millis(900), subscriber.closed()).await;
@@ -658,8 +610,8 @@ mod tests {
         assert!(time::timeout(Duration::from_secs(30), &mut closed)
             .await
             .is_err());
-        // Drained, with nothing published since: a check forgets when it
-        // passed the limit, so passing it again later starts afresh.
+        // Drained with nothing published since: a check forgets when it passed
+        // the limit, so passing it again later starts afresh.
         unwritten.set(0);
         assert!(time::timeout(Duration::from_secs(5), &mut closed)
             .await
@@ -744,7 +696,6 @@ mod tests {
         assert_eq!(pubsub.publish(b"ch", half.as_bytes()), 1);
         assert!(second.is_closed());
         drop(second);
-        // Once the batch is written, they no longer count.
         let third = subscriber(&pubsub, &unwritten);
         third.hold(held);
         third.replies_written();

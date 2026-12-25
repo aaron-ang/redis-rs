@@ -1,5 +1,5 @@
-//! The latency monitor, as Redis' `latency.c`: the latest latency spikes of
-//! each event class, and a histogram of every command's latency.
+//! The latency monitor: recent latency spikes by event class, and a histogram
+//! of each command's latency.
 
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
@@ -18,14 +18,11 @@ use super::by_name::ByName;
 use super::settings;
 use super::slowlog::{self, SlowLog};
 
-/// How many samples each event class keeps, as Redis' `LATENCY_TS_LEN`.
+/// Redis' `LATENCY_TS_LEN`.
 const SAMPLES: usize = 160;
-/// The width of `LATENCY GRAPH`.
 const GRAPH_COLUMNS: usize = 80;
-/// The height of `LATENCY GRAPH`'s curve.
 const GRAPH_ROWS: usize = 4;
 
-/// The latency, in milliseconds, of an event at a time.
 #[derive(Clone, Copy, Default)]
 struct Sample {
     /// Unix time, in seconds, or 0 for a slot not yet used.
@@ -33,11 +30,10 @@ struct Sample {
     latency: u64,
 }
 
-/// The latest samples of an event class, in a ring.
+/// A ring of the latest samples of an event class.
 struct Series {
-    /// Where the next sample goes.
     next: usize,
-    /// The highest latency since the class was reset.
+    /// Since the class was reset, so it may exceed every sample kept.
     max: u64,
     samples: [Sample; SAMPLES],
 }
@@ -51,8 +47,7 @@ impl Series {
         }
     }
 
-    /// As Redis' `latencyAddSample`: a sample in the same second as the
-    /// one before it only raises that one.
+    /// A sample in the same second as the one before it only raises that one.
     fn add(&mut self, latency: u64, now: i64) {
         self.max = self.max.max(latency);
         let prev = &mut self.samples[(self.next + SAMPLES - 1) % SAMPLES];
@@ -68,7 +63,7 @@ impl Series {
         self.samples[(self.next + SAMPLES - 1) % SAMPLES]
     }
 
-    /// The samples, oldest first.
+    /// Oldest first.
     fn history(&self) -> impl Iterator<Item = Sample> + '_ {
         (0..SAMPLES)
             .map(|j| self.samples[(self.next + j) % SAMPLES])
@@ -102,9 +97,8 @@ const HISTOGRAM_MIN: u64 = 1;
 const HISTOGRAM_MAX: u64 = 1_000_000_000;
 
 impl Histogram {
-    /// The index of the power-of-two bucket that holds `value`: with two
-    /// significant digits a bucket has 256 slots, of which those after the
-    /// first bucket use the upper half.
+    /// The power-of-two bucket that holds `value`. Two significant digits take
+    /// 256 slots a bucket, of which those after the first use the upper half.
     fn bucket(value: u64) -> u32 {
         64 - (value | 255).leading_zeros() - 8
     }
@@ -114,13 +108,13 @@ impl Histogram {
         usize::try_from(u64::from(bucket) * 128 + (value >> bucket)).unwrap_or(usize::MAX)
     }
 
-    /// The lowest value counted as `value`.
+    /// The lowest value that shares a slot with `value`.
     fn lowest_equivalent(value: u64) -> u64 {
         let bucket = Self::bucket(value);
         (value >> bucket) << bucket
     }
 
-    /// The highest value counted as `value`.
+    /// The highest value that shares a slot with `value`.
     fn highest_equivalent(value: u64) -> u64 {
         Self::lowest_equivalent(value) + (1 << Self::bucket(value)) - 1
     }
@@ -131,12 +125,11 @@ impl Histogram {
         self.total += 1;
     }
 
-    /// As Redis' `fillCommandCDF`: the calls, and how many took at most
-    /// each power of two from 1024 nanoseconds, in microseconds, where that
-    /// count grows.
+    /// How many calls took at most each power of two from 1024 nanoseconds.
+    /// Levels are shown in microseconds, and only where the count grows.
     fn reply(&self) -> Value {
-        // The values past the last level, which the histogram's last
-        // bucket ends, as Redis' iterator reports them.
+        // The end of the histogram's last bucket, which Redis' iterator reports
+        // for values past the last level.
         const LAST: u64 = (256 << 22) - 1;
         let mut cdf = Vec::new();
         let mut previous = 0;
@@ -169,18 +162,16 @@ fn integer(n: u64) -> Value {
 }
 
 pub struct Latency {
-    /// `latency-monitor-threshold`, in milliseconds, or 0 for off.
+    /// In milliseconds, or 0 for off.
     threshold: Cell<i64>,
-    /// `latency-tracking`, whether the histograms are kept.
     tracking: Cell<bool>,
-    /// The event classes, in the order they were first seen.
+    /// In the order they were first seen.
     events: RefCell<Vec<(&'static str, Series)>>,
     /// By the command's full name.
     histograms: RefCell<ByName<Histogram>>,
 }
 
 impl Default for Latency {
-    /// Redis' defaults.
     fn default() -> Self {
         Latency {
             threshold: Cell::new(0),
@@ -213,8 +204,6 @@ impl Latency {
         threshold != 0 && latency.as_millis() >= u128::from(threshold.unsigned_abs())
     }
 
-    /// Note that `event` took `latency`, if that is at least the threshold,
-    /// as Redis' `latencyAddSampleIfNeeded`.
     pub fn add_sample_if_needed(&self, event: &'static str, latency: Duration) {
         if !self.is_slow(latency) {
             return;
@@ -231,13 +220,10 @@ impl Latency {
         }
     }
 
-    /// Drop every command's histogram, as `CONFIG RESETSTAT` does.
     pub fn reset_histograms(&self) {
         self.histograms.take();
     }
 
-    /// Add a call of the command named `name` to its histogram, if
-    /// `latency-tracking` is on.
     pub fn record_call(&self, name: &'static str, duration: Duration) {
         if !self.tracking.get() {
             return;
@@ -246,8 +232,6 @@ impl Latency {
         self.histograms.borrow_mut().entry(name).record(nanos);
     }
 
-    // LATENCY DOCTOR | GRAPH event | HISTOGRAM [command ...] | HISTORY event
-    //     | LATEST | RESET [event ...] | HELP
     /// The arity of each subcommand is already checked.
     pub(crate) fn handle(&self, args: &[Bytes], slowlog: &SlowLog) -> Result<Value> {
         let subcommand = args.bulk(0)?.to_ascii_lowercase();
@@ -331,9 +315,8 @@ impl Latency {
         })
     }
 
-    /// As Redis' `latencyAllCommandsFillCDF` and
-    /// `latencySpecificCommandsFillCDF`: each command named, or every one,
-    /// then its subcommands, if it was called. Unknown names are skipped.
+    /// Each command is followed by its subcommands. Those never called and
+    /// unknown names are skipped.
     fn histogram(&self, names: &[Bytes]) -> Value {
         let specs: Vec<&'static CommandSpec> = if names.is_empty() {
             Command::VARIANTS
@@ -449,7 +432,6 @@ impl Latency {
     }
 }
 
-/// An event class's samples summed up, as Redis' `analyzeLatencyForEvent`.
 struct Stats {
     samples: u64,
     avg: u64,
@@ -477,8 +459,7 @@ impl Stats {
     }
 }
 
-/// The bytes of transparent huge pages the process uses, as Redis'
-/// `THPGetAnonHugePagesSize`, or 0 if that cannot be read.
+/// In bytes, or 0 if that cannot be read.
 fn anon_huge_pages() -> u64 {
     let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
         return 0;
@@ -497,8 +478,7 @@ fn anon_huge_pages() -> u64 {
         * 1024
 }
 
-/// As Redis' `latencyCommandGenSparkeline`: a heading, then the samples
-/// drawn as a filled sparkline, each labelled with how long ago it was.
+/// The samples as a filled sparkline, each labelled with its age.
 fn graph(event: &str, series: &Series) -> String {
     let now = slowlog::unix_time();
     let samples: Vec<Sample> = series.history().collect();
@@ -538,8 +518,8 @@ fn graph(event: &str, series: &Series) -> String {
     graph
 }
 
-/// As Redis' `sparklineRenderRange` with `SPARKLINE_FILL`: the curve over
-/// `GRAPH_ROWS` rows, then, after a blank row, the labels read downwards.
+/// As Redis' `sparklineRenderRange` with `SPARKLINE_FILL`. The labels read
+/// downwards below the curve.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -571,7 +551,6 @@ fn sparkline(out: &mut String, values: &[u64], labels: &[String], min: u64, max:
         out.push_str(&line);
         out.push('\n');
     }
-    // A blank row, then one for each character of the longest label.
     out.push_str(&" ".repeat(values.len()));
     out.push('\n');
     let longest = labels.iter().map(String::len).max().unwrap_or(0);
@@ -657,8 +636,8 @@ mod tests {
                 _ => panic!(),
             })
             .collect();
-        // 1024 ns holds the first, 2048 the next two, 2^22 the next, and
-        // the last bucket the one clamped to a second.
+        // 1024 ns holds the first, 2048 the next two, 2^22 the next, and the
+        // last bucket the one clamped to a second.
         assert_eq!(cdf, [1, 1, 2, 3, 4227, 4, 1_073_741, 5]);
     }
 

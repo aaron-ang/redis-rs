@@ -1,5 +1,4 @@
-//! The transaction commands, as Redis' `multi.c` runs them: `MULTI`'s
-//! queue, `EXEC`, and the keys `WATCH` follows.
+//! `MULTI`'s queue, `EXEC`, and the keys `WATCH` follows.
 
 use std::rc::Rc;
 
@@ -19,7 +18,6 @@ use super::connection_commands;
 use super::{Call, ClientMode, Response, Server, StoreCommands};
 
 impl Server {
-    /// Run a command of Redis' `transactions` group.
     pub(super) fn transactions_command(
         &mut self,
         command: TransactionsCommand,
@@ -52,8 +50,7 @@ impl Server {
 
     // WATCH key [key ...]
     fn handle_watch(&mut self, args: &[Bytes]) -> Result<Value> {
-        // A key already watched is not watched again, as in Redis'
-        // `watchForKey`, so `EXEC` checks each once.
+        // A key already watched is not watched again, so `EXEC` checks it once.
         for key in args.keys_from(0)? {
             if self.watched_keys.insert((self.db_index(), Key::from(key))) {
                 self.store().add_watcher(key, Rc::clone(&self.dirty));
@@ -62,25 +59,21 @@ impl Server {
         Ok(Value::String("OK".into()))
     }
 
-    /// What follows the reply of an `EXEC` that has run its commands: the
-    /// messages a `SUBSCRIBE` in it let in, as Redis sends them after the
-    /// reply.
     fn exec_ended(&mut self) -> Vec<u8> {
         let mut messages = std::mem::take(&mut self.exec_messages);
         if let Some(subscriber) = &self.subscriber {
             messages.extend(subscriber.take_all());
-            // As Redis checks the limit as it adds the `EXEC` header, once
-            // a `SUBSCRIBE` in it made the client a subscriber, against
-            // every reply of the `EXEC`.
+            // Redis adds the `EXEC` header once a `SUBSCRIBE` in it has made
+            // the client a subscriber, and so checks the limit against every
+            // reply.
             subscriber.check();
         }
         self.exec_reply_bytes += messages.len();
         messages
     }
 
-    /// As Redis encodes each reply as it is made: a `HELLO` in the
-    /// transaction changes the protocol of the replies after it, each
-    /// made in `protos`.
+    /// A `HELLO` in the transaction changes the protocol of only the replies
+    /// after it.
     fn in_their_protocols(&self, replies: Vec<Response>, protos: Vec<Proto>) -> Vec<Response> {
         let proto = self.client.proto();
         if protos.iter().all(|&p| p == proto) {
@@ -100,8 +93,8 @@ impl Server {
     ) -> Result<Response> {
         match command {
             Command::Exec => {
-                // Its time counts from here, as Redis times all of
-                // `execCommand`, its watched-key checks included.
+                // Redis times all of `execCommand`, its watched-key checks
+                // included.
                 self.accepted.set(Some(Ticks::now()));
                 let ClientMode::Transaction {
                     queued_commands,
@@ -112,8 +105,8 @@ impl Server {
                     bail!("Expected transaction mode")
                 };
                 let aborted = *aborted;
-                // As Redis' `isWatchedKeyExpired`, a key watched live that
-                // has expired since counts as changed.
+                // As Redis' `isWatchedKeyExpired`, a key that was live when
+                // watched and has expired since counts as changed.
                 let watch_violated = self.dirty.get()
                     || self.watched_keys.iter().any(|(db, key)| {
                         self.config
@@ -126,9 +119,9 @@ impl Server {
                 self.conn.set_queued(0);
                 self.clear_watches();
 
-                // Its queued writes were checked before, as Redis refuses
-                // them before `EXEC` runs, so before it checks for errors
-                // while queueing or a changed key.
+                // The `EXEC` counts as run even if it aborts here. Its queued
+                // writes were checked before, which would have refused it
+                // uncounted.
                 self.ran += 1;
                 if aborted {
                     bail!(RedisError::ExecAbort);
@@ -136,17 +129,16 @@ impl Server {
                 if watch_violated {
                     return Ok(Value::NullArray.into());
                 }
-                // The `EXEC` counts once it is done, but each command in it
-                // as it ends, as Redis' `call` counts them, so a later one
-                // sees the earlier ones.
+                // Each command counts as it ends, so a later one sees the
+                // earlier ones.
                 let exec_ran = std::mem::take(&mut self.ran);
                 let mut replies = Vec::with_capacity(commands.len());
                 self.in_exec = true;
-                // What `begin_exec` sends for others, before the block,
-                // marks no reply: none of the commands below made it.
+                // What `begin_exec` sends for others marks no reply, as none of
+                // the commands below made it.
                 self.log.begin_exec(&self.config);
-                // As Redis adds the header before the replies, so drops it
-                // if `CLIENT REPLY` drops replies as the `EXEC` begins.
+                // Redis adds the header before the replies, so it drops it if
+                // `CLIENT REPLY` drops replies as the `EXEC` begins.
                 let framed = !self.reply_mode.silenced();
                 let mut any_logged = false;
                 let mut protos = Vec::with_capacity(commands.len());
@@ -157,9 +149,9 @@ impl Server {
                     protos.push(self.client.proto());
                 }
                 let replies = self.in_their_protocols(replies, protos);
-                // The `EXEC` reply waits on the block, which `end_exec`
-                // appends; if that is not written, only the marked replies
-                // in it get the error (see `release_replies`).
+                // The `EXEC` reply waits on the block `end_exec` appends. If
+                // that is not written, only the marked replies in it get the
+                // error (see `release_replies`).
                 self.log.logged = any_logged;
                 self.log.end_exec(&self.config);
                 self.in_exec = false;
@@ -184,7 +176,6 @@ impl Server {
                 self.clear_watches();
                 Ok(Value::String("OK".into()).into())
             }
-            // Refused as they run, so counted.
             Command::Watch => {
                 self.accept(Ticks::now());
                 bail!(RedisError::WatchInsideMulti)
@@ -193,8 +184,8 @@ impl Server {
                 self.accept(Ticks::now());
                 bail!("ERR MULTI calls can not be nested")
             }
-            // A write refused for the disk or on a replica was refused
-            // before, which marked the transaction to fail.
+            // A write refused for the disk or on a replica never gets here: it
+            // has already marked the transaction to fail.
             _ => {
                 if let ClientMode::Transaction {
                     queued_commands,
@@ -203,20 +194,17 @@ impl Server {
                 } = &mut self.mode
                 {
                     if !*aborted && !self.dirty.get() {
-                        // As in Redis, a transaction that cannot run keeps nothing.
                         queued_commands.push(request.detach());
                         *queued_bytes += request.name().len()
                             + request.args().iter().map(Bytes::len).sum::<usize>();
                         self.conn.set_queued(*queued_bytes);
-                        // The connection checks the queue with its buffer on
-                        // each read, as Redis does; this also catches requests
-                        // already read, so the queue never passes the limit.
+                        // The connection checks this on each read, but not
+                        // requests already read.
                         if *queued_bytes > self.config.live.input_limits().query_buffer {
                             eprintln!("Closing client that reached max query buffer length");
                             self.hung_up = true;
-                            // As Redis frees the client, without writing
-                            // replies still queued for a peer that does not
-                            // read them.
+                            // Replies still queued are not written, as the peer
+                            // may not read them.
                             self.conn.abort();
                         }
                     }
@@ -226,57 +214,50 @@ impl Server {
         }
     }
 
-    /// Run a command `EXEC` queued, counting it as it ends. Return its
-    /// reply, none if `CLIENT REPLY` drops it, and whether it appended to
-    /// the AOF. A refusal of the last command counts against the `EXEC`
-    /// (see `late_error`), as no `call()` of a later command counts it.
+    /// Returns the reply and whether the command appended to the AOF. A refusal
+    /// of the last command counts against the `EXEC` (see `late_error`), as no
+    /// `call()` of a later command counts it.
     fn run_queued(&mut self, cmd: &Request) -> (Response, bool) {
         self.log.logged = false;
         let command = server::extract_command(cmd);
         let pubsub = matches!(command, Ok(Command::Subscribe | Command::Unsubscribe));
         let subscribed_before = self.subscriber.is_some();
         let reply = self.run(command, cmd, None);
-        // Each command runs or is refused with an error.
         self.late_error.set(self.ran == 0 && reply.is_error());
         self.client.count_commands(std::mem::take(&mut self.ran));
-        // So the commands after it in `EXEC` see the subscriptions it
-        // changed, as Redis' do.
+        // The commands after it in `EXEC` see the subscriptions it changed.
         if pubsub {
             self.client.set_channels(self.subscriptions());
         }
-        // So a `HELLO` in it lets the invalidations of those after it in.
         self.sync_output();
         let reply = match reply {
             Response::Value(Value::Error(_)) => reply,
             reply if pubsub => Response::Pushed(Box::new(reply)),
             reply => reply,
         };
-        // As Redis checks the mode as it adds each reply, so a
-        // `CLIENT REPLY` in `EXEC` applies to the replies after it.
+        // A `CLIENT REPLY` in `EXEC` applies to the replies after it.
         let sent = !self.reply_mode.silenced() || matches!(reply, Response::Pushed(_));
         let logged = self.log.logged;
         if !sent {
             return (connection_commands::no_reply(), logged);
         }
-        // As Redis adds the reply to the output buffer, and checks the
-        // limit of a subscribed client then, before a later command in
-        // `EXEC` can end the subscription. One made while not subscribed
-        // counts toward a subscription later in this batch, as Redis
-        // still has it in the output buffer then.
+        // Redis checks a subscriber's limit as it adds each reply, before a
+        // later command in `EXEC` can end the subscription. A reply made while
+        // not subscribed counts toward a subscription later in this batch, as
+        // it is still in Redis' output buffer.
         if let Some(subscriber) = &self.subscriber {
             let bytes = reply.encoded_len(self.client.proto());
             self.exec_reply_bytes += bytes;
             subscriber.hold(bytes);
-            // Not for the replies of the `SUBSCRIBE` that made it a
-            // subscriber, which Redis marks as one only after them.
+            // Not for the `SUBSCRIBE` that made it a subscriber, which Redis
+            // marks as one only after its replies.
             if subscribed_before {
                 subscriber.check();
             }
         } else {
             self.unheld_reply_bytes += reply.encoded_len(self.client.proto());
         }
-        // Marked per command, so a failed AOF flush errors only the
-        // replies of the commands that appended to it.
+        // A failed AOF flush errors only the replies of these commands.
         if logged {
             (Response::Logged(Box::new(reply)), true)
         } else {

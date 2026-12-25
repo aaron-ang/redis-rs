@@ -1,5 +1,4 @@
-//! `MONITOR`: the commands every client runs, shown to the clients that
-//! asked, as Redis' `replicationFeedMonitors` shows them.
+//! `MONITOR`: the commands every client runs, shown to the clients that asked.
 
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,20 +14,16 @@ use crate::network::pubsub::{Monitor, PubSub};
 use crate::network::request::Request;
 use crate::types::Command;
 
-/// What a redacted argument shows instead.
 const REDACTED: &[u8] = b"(redacted)";
 
 impl Server {
     // MONITOR
-    /// As Redis' `monitorCommand`. A monitor stays one until `RESET`, or
-    /// until it closes.
     pub(super) fn handle_monitor(&mut self) -> Result<Response> {
-        // As Redis' `CLIENT_DENY_BLOCKING`, which `EXEC` sets: its reply
-        // must be one per command.
+        // `EXEC` needs one reply per command, so Redis denies this there.
         if self.in_exec {
             bail!("ERR MONITOR isn't allowed for DENY BLOCKING client")
         }
-        // As Redis, which ignores it from a monitor.
+        // Redis ignores it from a monitor, without a reply.
         if self.monitor.is_some() {
             return Ok(connection_commands::no_reply());
         }
@@ -42,19 +37,17 @@ impl Server {
         Ok(Response::Static(b"+OK\r\n"))
     }
 
-    /// Drop what this monitor is shown while `CLIENT REPLY` drops its
-    /// output, as Redis drops every reply to such a client. Messages from
-    /// channels still go, as Redis sends them as pushes.
+    /// `CLIENT REPLY` drops what a monitor is shown, but not messages from
+    /// channels, which Redis sends as pushes.
     pub(super) fn mute_monitor(&self) {
         if let Some(monitor) = &self.monitor {
             monitor.set_muted(self.reply_mode.silenced());
         }
     }
 
-    /// Put what a monitor was shown while its command ran, such as that
-    /// command, after its reply, as Redis adds both to its output in turn.
-    /// So too the messages a subscriber was sent, such as one it published
-    /// to itself: Redis sends them after the reply, before the next.
+    /// What a monitor was shown while its command ran, such as that command,
+    /// goes after its reply and before the next. So do the messages a
+    /// subscriber was sent, such as one it published to itself.
     pub(super) fn hold_queued_output(&mut self) {
         let Some(output) = self.output.as_ref() else {
             return;
@@ -69,15 +62,13 @@ impl Server {
         }
     }
 
-    /// End `MONITOR` mode, as `RESET` does.
     pub(super) fn stop_monitoring(&mut self) {
         self.monitor = None;
         self.client.set_flag(flag::MONITOR, false);
     }
 
-    /// Whether the command is one a monitor may not run, as Redis refuses
-    /// a replica, which it marks a monitor as, any that reads or writes
-    /// the keyspace.
+    /// Redis marks a monitor as a replica, and refuses a replica any command
+    /// that reads or writes the keyspace.
     pub(super) fn refused_to_monitor(&self, command: Command, args: &[Bytes]) -> bool {
         if self.monitor.is_none() {
             return false;
@@ -90,10 +81,8 @@ impl Server {
         spec.has_flag("readonly") || connection_commands::may_replicate(command, args)
     }
 
-    /// Show the command that ran, or started to block, to every monitor,
-    /// with the database the client has selected after it, as Redis'
-    /// `call` does. Not for administrative commands, nor for the scripts
-    /// Redis shows command by command instead.
+    /// Called once the command ran, or started to block, so the line names the
+    /// database selected after it.
     pub(super) fn feed_monitors(&self, command: Command, request: &Request) {
         // TODO(#12): a Unix-socket client shows as `[0 /tmp/x/r.sock:0]`, its `CLIENT LIST`
         // address, where Redis shows `[0 unix:/tmp/x/r.sock]`. Fix: pass `unix:<path>` when
@@ -113,9 +102,8 @@ impl Server {
     }
 }
 
-/// Show `request`, a `command` that the client at `addr` ran, to every
-/// monitor in `pubsub`, with `db`, the database selected after it, unless
-/// the command is administrative or one Redis does not show.
+/// `db` is the database selected after the command ran. Administrative commands
+/// are not shown, nor those Redis flags `skip_monitor`.
 pub(in crate::network) fn feed(
     pubsub: &PubSub,
     db: usize,
@@ -146,10 +134,8 @@ pub(in crate::network) fn feed(
     pubsub.feed_monitors(&line);
 }
 
-/// The line a monitor shows for a command: when it ran, the database and
-/// client, and each argument quoted, with those at the indexes in
-/// `redacted` (0 for the name, in ascending order) hidden. A simple
-/// string, as Redis sends it.
+/// `redacted` holds the indexes of the words to hide, in ascending order, with
+/// 0 for the name.
 fn monitor_line(
     now: SystemTime,
     db: usize,
@@ -166,8 +152,7 @@ fn monitor_line(
     )
     .into_bytes();
     let words = std::iter::once(name).chain(args.iter().map(|arg| &arg[..]));
-    // A cursor, as `redacted` is in ascending order and may be as long as
-    // the request.
+    // A cursor, as `redacted` may be as long as the request.
     let mut hidden = redacted.iter().peekable();
     for (i, word) in words.enumerate() {
         line.push(b' ');
@@ -182,7 +167,7 @@ fn monitor_line(
     Bytes::from(line)
 }
 
-/// Append `bytes` quoted and escaped, as Redis' `sdscatrepr`.
+/// As Redis' `sdscatrepr`.
 fn push_repr(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
     for &b in bytes {
@@ -200,11 +185,10 @@ fn push_repr(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
 }
 
-/// The indexes, in ascending order and counting the name as 0, of the
-/// arguments a monitor or the slow log must not show, as Redis' commands
-/// redact them with `redactClientCommandArgument`: passwords, and the
-/// users and rules `ACL` is given. Each as far as the command parses its
-/// arguments before it fails, as Redis does.
+/// The indexes, in ascending order and counting the name as 0, of the arguments
+/// a monitor or the slow log must not show: passwords, and the users and rules
+/// `ACL` is given. As in Redis, a command that fails to parse hides only the
+/// arguments it reached.
 pub(super) fn redacted(command: Command, args: &[Bytes]) -> Vec<usize> {
     match command {
         // ACL SETUSER username [rule ...] | ACL DELUSER username [...] |
@@ -259,7 +243,6 @@ fn hello_redacted(args: &[Bytes]) -> Vec<usize> {
 
 // MIGRATE host port key destination-db timeout [COPY] [REPLACE]
 //     [AUTH password | AUTH2 username password] [KEYS key [key ...]]
-/// As Redis' `migrateCommand`.
 fn migrate_redacted(args: &[Bytes]) -> Vec<usize> {
     let mut redacted = Vec::new();
     // Counting the name, as the indexes do.

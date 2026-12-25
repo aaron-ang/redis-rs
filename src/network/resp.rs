@@ -2,9 +2,6 @@
 //! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
 //! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
-/// The protocol a client speaks, as `HELLO` sets it: RESP2, the default,
-/// or RESP3. Each reply is encoded in it, as Redis' `addReply*` functions
-/// read `c->resp`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Proto {
     #[default]
@@ -13,7 +10,6 @@ pub enum Proto {
 }
 
 impl Proto {
-    /// The version `HELLO` and `CLIENT LIST` show.
     #[must_use]
     pub fn version(self) -> i64 {
         match self {
@@ -23,42 +19,38 @@ impl Proto {
     }
 }
 
-/// A reply, as Redis builds one with its `addReply*` functions. The RESP3
-/// types are sent as RESP2 ones to a client that speaks RESP2, as Redis
-/// does.
+/// The RESP3 types take the RESP2 form noted here for a client that speaks
+/// RESP2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
-    /// `addReplyNull`: `$-1` in RESP2.
+    /// `$-1` in RESP2.
     Null,
-    /// `addReplyNullArray`: `*-1` in RESP2.
+    /// `*-1` in RESP2.
     NullArray,
-    /// A simple string.
     String(String),
     Error(String),
     Integer(i64),
     Bulk(String),
     BufBulk(Vec<u8>),
     Array(Vec<Value>),
-    /// `addReplyMapLen`, its keys and values in turn: in RESP2, an array
-    /// of both.
+    /// Keys and values in turn. An array of both in RESP2.
     Map(Vec<Value>),
-    /// `addReplySetLen`: an array in RESP2.
+    /// An array in RESP2.
     Set(Vec<Value>),
-    /// `addReplyDouble` or `addReplyHumanLongDouble`, as formatted: a bulk
-    /// string in RESP2.
+    /// The number as formatted. A bulk string in RESP2.
     Double(String),
-    /// `addReplyBool`: 1 or 0 in RESP2.
+    /// 1 or 0 in RESP2.
     Bool(bool),
-    /// `addReplyBigNum`: a bulk string in RESP2.
+    /// A bulk string in RESP2.
     BigNumber(String),
-    /// `addReplyVerbatim` with the `txt` format: a bulk string in RESP2.
+    /// With the `txt` format. A bulk string in RESP2.
     Verbatim(Vec<u8>),
-    /// `addReplyPushLen`, as for a pub/sub message: an array in RESP2.
+    /// As for a pub/sub message. An array in RESP2.
     Push(Vec<Value>),
 }
 
 impl Value {
-    /// The value in RESP2, as a command sent to a replica or the AOF is.
+    /// In RESP2, as a command sent to a replica or the AOF is.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(encoded_len(self, Proto::Resp2));
@@ -67,7 +59,6 @@ impl Value {
     }
 }
 
-/// Encode a `<prefix><len>\r\n` header, e.g. `$5\r\n` or `*2\r\n`.
 pub fn encode_header(prefix: u8, len: usize, out: &mut Vec<u8>) {
     out.push(prefix);
     out.extend_from_slice(itoa::Buffer::new().format(len).as_bytes());
@@ -85,7 +76,6 @@ pub fn header_len(len: usize) -> usize {
     3 + len.checked_ilog10().map_or(1, |tens| tens as usize + 1)
 }
 
-/// The length of `value` encoded in `proto`, without encoding it.
 pub fn encoded_len(value: &Value, proto: Proto) -> usize {
     let resp3 = proto == Proto::Resp3;
     let all = |items: &[Value]| items.iter().map(|v| encoded_len(v, proto)).sum::<usize>();
@@ -109,7 +99,6 @@ pub fn encoded_len(value: &Value, proto: Proto) -> usize {
     }
 }
 
-/// Encode `value` in `proto`.
 pub fn encode_into(value: &Value, proto: Proto, out: &mut Vec<u8>) {
     let resp3 = proto == Proto::Resp3;
     let line = |prefix: u8, text: &[u8], out: &mut Vec<u8>| {
@@ -156,10 +145,10 @@ pub fn encode_into(value: &Value, proto: Proto, out: &mut Vec<u8>) {
 
 /// Most digits a length may have: enough for any limit a server could set.
 const MAX_LEN_DIGITS: usize = 18;
-/// Lowest length Redis' `string2ll` accepts: a `long long`'s minimum.
+/// The lowest length Redis' `string2ll` accepts: a `long long`'s minimum.
 const MIN_LEN: &[u8] = b"-9223372036854775808";
-/// Longest valid `*<len>\r\n` / `$<len>\r\n` line with a length of zero
-/// or more. Longer input without a CRLF can never parse.
+/// Longest valid header line with a length of zero or more. Longer input
+/// without a CRLF can never parse.
 pub(super) const MAX_HEADER_LEN: usize = 1 + MAX_LEN_DIGITS + 2;
 /// Longest valid header line with a negative length, set by the lowest.
 pub(super) const MAX_NEGATIVE_HEADER_LEN: usize = 1 + MIN_LEN.len() + 2;
@@ -168,7 +157,6 @@ pub(super) const MAX_NEGATIVE_HEADER_LEN: usize = 1 + MIN_LEN.len() + 2;
 #[error("Protocol error: {0}")]
 pub struct ParseError(pub &'static str);
 
-/// Index of the `\r` in the first `\r\n` of `buf`.
 pub(super) fn find_crlf(buf: &[u8]) -> Option<usize> {
     let mut from = 0;
     while let Some(i) = buf[from..].iter().position(|&b| b == b'\r') {
@@ -182,12 +170,9 @@ pub(super) fn find_crlf(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Parse a bulk/array length. A negative length returns `Ok(None)`: Redis
-/// reads `-1` as null and, for an array, any count below one as empty.
-/// Fails for anything else that is not a decimal number up to `max`, or,
-/// if negative, down to a `long long`'s minimum, and, if `canonical`, for
-/// leading zeros and `-0`, as Redis' `string2ll` does. A bulk caller must
-/// reject `None` itself, since Redis takes no negative bulk length but `-1`.
+/// A negative length returns `Ok(None)`: Redis reads any negative array count
+/// as empty. A bulk caller must reject it. If `canonical`, leading zeros and
+/// `-0` fail, as in Redis' `string2ll`.
 pub(super) fn parse_len(bytes: &[u8], max: usize, canonical: bool) -> Result<Option<usize>, ()> {
     if let Some(digits) = bytes.strip_prefix(b"-") {
         let magnitude = parse_digits(digits, MIN_LEN.len() - 1, canonical)?;
@@ -203,8 +188,6 @@ pub(super) fn parse_len(bytes: &[u8], max: usize, canonical: bool) -> Result<Opt
     }
 }
 
-/// Parse up to `max_digits` decimal digits, which may not have a leading
-/// zero if `canonical`.
 fn parse_digits(digits: &[u8], max_digits: usize, canonical: bool) -> Result<u64, ()> {
     if digits.is_empty()
         || digits.len() > max_digits
@@ -265,7 +248,6 @@ mod tests {
         }
     }
 
-    /// As Redis' `addReply*` functions encode each type in each protocol.
     #[test]
     fn each_type_encodes_as_redis_does_in_each_protocol() {
         let encode = |proto| {

@@ -1,8 +1,7 @@
 //! Outgoing reply buffer.
 //!
-//! Small replies are encoded into one contiguous buffer. Large stored values
-//! are held by reference instead and sent with a vectored write, so a GET
-//! never copies the value in user space.
+//! Large stored values are held by reference and sent with a vectored write, so
+//! a GET never copies the value in user space.
 
 use std::io::IoSlice;
 use std::sync::Arc;
@@ -12,21 +11,18 @@ use smallvec::SmallVec;
 
 use super::resp::{self, Proto, Value};
 
-/// Values at least this long are sent by reference rather than copied.
-/// Below it, a copy is cheaper than an extra `iovec` entry.
+/// Below this, a copy is cheaper than an extra `iovec` entry.
 ///
-/// Redis and Valkey share only from 16 KiB (64 KiB with I/O threads), but
-/// their reference path costs more than one reference-count update, and
-/// with I/O threads a copy makes the command thread read the whole value.
+/// Redis and Valkey share only from 16 KiB (64 KiB with I/O threads), but their
+/// reference path costs more than one reference-count update, and with I/O
+/// threads a copy makes the command thread read the whole value.
 const SHARE_MIN_LEN: usize = 512;
 
 /// The size of Redis' reply blocks, which it frees as each is written.
 pub const PROTO_REPLY_CHUNK_BYTES: usize = 16 * 1024;
 
-/// RESP-encoded replies for one batch of requests.
 #[derive(Default)]
 pub struct Reply {
-    /// Encoded bytes, excluding shared values.
     buf: Vec<u8>,
     /// Shared values, each sent just before `buf[offset..]`.
     shared: Vec<(usize, Arc<[u8]>)>,
@@ -38,7 +34,6 @@ impl Reply {
         self.buf.is_empty() && self.shared.is_empty()
     }
 
-    /// Bytes this sends, shared values included.
     #[must_use]
     pub fn len(&self) -> usize {
         self.buf.len()
@@ -54,7 +49,7 @@ impl Reply {
         self.shared.clear();
     }
 
-    /// Enough room if they are short or shared.
+    /// Enough room if the replies are short or shared.
     pub fn reserve(&mut self, replies: usize) {
         const HEADER: usize = 32;
         self.buf.reserve(replies * HEADER);
@@ -73,7 +68,6 @@ impl Reply {
         resp::encode_header(b'*', len, &mut self.buf);
     }
 
-    /// Append `value` as a bulk string, by reference if it is large.
     pub fn push_bulk_shared(&mut self, value: Arc<[u8]>) {
         if value.len() < SHARE_MIN_LEN {
             resp::encode_bulk_bytes(&value, &mut self.buf);
@@ -89,11 +83,9 @@ impl Reply {
         self.shared.is_empty().then_some(self.buf.as_slice())
     }
 
-    /// The lengths of the parts of [`Reply::io_slices`] an output buffer
-    /// counts in full until all of each is written, in order: as Redis
-    /// holds encoded replies in blocks of `PROTO_REPLY_CHUNK_BYTES`, and a
-    /// large value by reference, which it counts until the whole value is
-    /// written.
+    /// The lengths of the parts an output buffer counts in full until all of
+    /// each is written: Redis' blocks of encoded bytes, and each shared value
+    /// whole.
     #[must_use]
     pub fn counted_parts(&self) -> Vec<usize> {
         let mut parts = Vec::new();
@@ -107,8 +99,8 @@ impl Reply {
         parts
     }
 
-    /// The bytes of [`Reply::io_slices`] after the first `skip`, to be
-    /// kept: encoded bytes copied, shared values by reference.
+    /// What follows the first `skip` bytes. Encoded bytes are copied, shared
+    /// values held by reference.
     #[must_use]
     pub fn chunks_after(&self, mut skip: usize) -> Vec<Bytes> {
         let mut chunks = Vec::new();
@@ -151,7 +143,6 @@ impl Reply {
     }
 }
 
-/// Push `len` encoded bytes to `parts` as Redis' reply blocks hold them.
 fn push_chunked(parts: &mut Vec<usize>, len: usize) {
     let mut left = len;
     while left > 0 {
@@ -204,7 +195,6 @@ mod tests {
         }
         let chunks = reply.chunks_after(12);
         reply.clear();
-        // The value is held by reference, not copied.
         assert_eq!(Arc::strong_count(&big), 2);
         drop(chunks);
         assert_eq!(Arc::strong_count(&big), 1);

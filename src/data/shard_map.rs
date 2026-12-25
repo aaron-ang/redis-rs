@@ -1,59 +1,51 @@
-//! A hash map from strings, split into shared shards so a clone costs a
-//! pointer per group of shards and a write to it copies only one group's
-//! pointers and the shard written. With shared keys, such as `Arc<str>`,
-//! copying a shard copies pointers to its keys, not their bytes.
-//!
-//! The pointers per group make a clone grow with the map, but slowly: a
-//! group covers thousands of entries.
+//! A hash map split into shared shards, so a clone copies a pointer per group
+//! of shards, and a write to it copies only one group's pointers and the shard
+//! written. With shared keys, such as `Arc<str>`, copying a shard does not copy
+//! the keys' bytes.
 //!
 //! The map grows and shrinks one shard at a time by linear hashing, so no
-//! single write rehashes the whole map. A write that grows or shrinks it
-//! also copies the shard split or merged and its group, so it copies at
+//! single write rehashes the whole map; one that resizes a shared map copies at
 //! most two shards and two groups.
 //!
-//! A key's place in [`ShardMap::scan`]'s order comes from its hash alone,
-//! and each shard holds one contiguous run of that order, so a scan can
-//! resume from a cursor however the map grew or shrank in between.
+//! A key's place in [`ShardMap::scan`]'s order comes from its hash alone, and
+//! each shard holds one contiguous run of that order, so a scan can resume from
+//! a cursor however the map grew or shrank in between.
 
 use std::{borrow::Borrow, hash::Hash, sync::Arc};
 
 use ahash::RandomState;
 use hashbrown::HashTable;
 
-/// The mean number of entries per shard the map grows at. A write to a
-/// shared map copies the entries of one shard.
+/// The mean number of entries per shard the map grows at. A write to a shared
+/// map copies the entries of one shard.
 const SHARD: usize = 128;
 
-/// The number of shards in a group. A write to a shared map copies a
-/// pointer per group and the pointers of one group, so this keeps both
-/// short for any map that fits in memory.
+/// The number of shards in a group. A write to a shared map copies a pointer
+/// per group and the pointers of one group, so this keeps both short for any
+/// map that fits in memory.
 const GROUP: usize = 64;
 
-/// The entries of one shard. A table rather than a map, so a key is
-/// hashed once to find both its shard and its bucket in it.
+/// A table rather than a map, so a key is hashed once to find both its shard
+/// and its bucket in it.
 type Shard<K, V> = HashTable<(K, V)>;
 
-/// [`GROUP`] shards, shared between copies of a map until one writes.
 type Group<K, V> = Arc<Vec<Arc<Shard<K, V>>>>;
 
-/// The bits of a key's hash that pick its shard: the upper half, as the
-/// lower bits pick a bucket within the shard, so the keys of one shard
-/// still spread over its buckets.
+/// The bits of a key's hash that pick its shard: the upper half, as the lower
+/// bits pick a bucket within the shard, so the keys of one shard still spread
+/// over its buckets.
 fn spread(hash: u64) -> usize {
     usize::try_from(hash >> 32).unwrap_or(usize::MAX)
 }
 
-/// A key's place in [`ShardMap::scan`]'s order, from its hash: the bits
-/// [`spread`] takes, reversed, then the rest. The shard a key is in
-/// depends only on the low bits of `spread`, which reversed are the high
-/// bits here, so every shard holds one contiguous run of this order, as
-/// each of Redis' buckets holds one run of its reverse binary cursor.
+/// A key's place in [`ShardMap::scan`]'s order. The shard a key is in depends
+/// only on the low bits of [`spread`], which reversed are the high bits here,
+/// so every shard holds one contiguous run of this order.
 fn scan_order(hash: u64) -> u64 {
     hash.reverse_bits() << 32 | hash & u64::from(u32::MAX)
 }
 
-/// Shard `i` of `groups`, for writing, after copying it and its group if
-/// a clone shares them.
+/// Copies the shard and its group first if a clone shares them.
 fn shard_in<K: Clone, V: Clone>(groups: &mut [Group<K, V>], i: usize) -> &mut Shard<K, V> {
     let group = Arc::make_mut(&mut groups[i / GROUP]);
     Arc::make_mut(&mut group[i % GROUP])
@@ -75,7 +67,6 @@ fn prefetch_for_read(at: *const u8) {
     let _ = at;
 }
 
-/// Where a key belongs in a [`ShardMap`], whether or not it is there.
 pub struct Place<'a, K, V> {
     hash: u64,
     shard: &'a Shard<K, V>,
@@ -93,7 +84,6 @@ impl<'a, K, V> Place<'a, K, V> {
         }
     }
 
-    /// `key` must be the one this place was made for.
     pub fn get<Q>(&self, key: &Q) -> Option<&'a V>
     where
         K: Borrow<Q>,
@@ -107,12 +97,11 @@ impl<'a, K, V> Place<'a, K, V> {
 
 #[derive(Clone)]
 pub struct ShardMap<K, V> {
-    /// Shard `i` is `groups[i / GROUP][i % GROUP]`. With `n` shards and
-    /// `high` the next power of two at or above `n`, a key hashing to `x`
-    /// lives in shard `x % high`, or in shard `x % (high / 2)` when the
-    /// former does not exist yet.
+    /// Shard `i` is `groups[i / GROUP][i % GROUP]`. With `n` shards and `high`
+    /// the next power of two at or above `n`, a key hashing to `x` lives in
+    /// shard `x % high`, or in shard `x % (high / 2)` when the former does not
+    /// exist yet.
     groups: Vec<Group<K, V>>,
-    /// The number of shards.
     shards: usize,
     len: usize,
     hasher: RandomState,
@@ -158,8 +147,6 @@ where
         &self.groups[i / GROUP][i % GROUP]
     }
 
-    /// Shard `i`, for writing, after copying it and its group if a clone
-    /// shares them.
     fn shard_mut(&mut self, i: usize) -> &mut Shard<K, V> {
         shard_in(&mut self.groups, i)
     }
@@ -194,8 +181,7 @@ where
         Place { hash, shard }
     }
 
-    /// The value at `key`, for writing, after copying its shard and group
-    /// if a clone shares them and the key is there.
+    /// Copies nothing if the key is absent.
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -210,10 +196,9 @@ where
         Some(self.found_mut(i, at, hash, key))
     }
 
-    /// The value at `key`, which was found at bucket `at` of shard `i`,
-    /// for writing, after copying the shard and its group if a clone
-    /// shares them. A copy of a table keeps each entry in its bucket; if
-    /// one ever did not, the key is looked up again.
+    /// The value found at bucket `at` of shard `i`. A copy of a table keeps
+    /// each entry in its bucket; if one ever did not, the key is looked up
+    /// again.
     fn found_mut<Q>(&mut self, i: usize, at: usize, hash: u64, key: &Q) -> &mut V
     where
         K: Borrow<Q>,
@@ -229,9 +214,6 @@ where
         &mut found.expect("the key was just found").1
     }
 
-    /// The value at `key`, for writing, inserting `make()` first if the
-    /// key is absent, and whether it did. Copies the key's shard and group
-    /// if a clone shares them, either way.
     pub fn get_or_insert_with<Q>(&mut self, key: &Q, make: impl FnOnce() -> V) -> (&mut V, bool)
     where
         K: Borrow<Q> + for<'a> From<&'a Q>,
@@ -266,9 +248,8 @@ where
         self.len
     }
 
-    /// The bytes of the map's own tables, apart from what its keys and
-    /// values point to: its shards' buckets with their control bytes, then
-    /// the shards' headers and the table of shards and groups.
+    /// Returns the bytes of the shards' buckets, then of the shards' headers
+    /// and the table of shards and groups.
     pub fn table_bytes(&self) -> (usize, usize) {
         let buckets: usize = self
             .groups
@@ -296,11 +277,9 @@ where
             .flat_map(|shard| shard.iter().map(|(k, v)| (k, v)))
     }
 
-    /// Visits entries from a place `random` picks, a shard and an entry in
-    /// it, through the rest of that shard and the shards after it,
-    /// wrapping around, until `visit` returns false or every entry was
-    /// visited once. Neighbours in a shard come in turn, as Redis'
-    /// `dictGetSomeKeys` takes keys from neighbouring buckets.
+    /// Visits entries from a shard and an entry in it that `random` picks,
+    /// wrapping around, until `visit` returns false or every entry was visited
+    /// once.
     pub fn walk_from(&self, random: u64, mut visit: impl FnMut(&K, &V) -> bool) {
         if self.len == 0 {
             return;
@@ -328,8 +307,7 @@ where
         }
     }
 
-    /// Inserts `value` under `key`. A key already present keeps its
-    /// original pointer.
+    /// A key already present keeps its original pointer.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let hash = self.hash(&key);
         let i = self.shard_of(hash);
@@ -343,8 +321,6 @@ where
         None
     }
 
-    /// Inserts `key`, which is absent and has `hash`, growing the map if
-    /// it is now full.
     fn insert_new(&mut self, hash: u64, key: K, value: V) {
         let i = self.shard_of(hash);
         let hasher = &self.hasher;
@@ -353,7 +329,6 @@ where
         self.added();
     }
 
-    /// Counts an entry just inserted, growing the map if it is now full.
     fn added(&mut self) {
         self.len += 1;
         if self.len > self.shards * SHARD {
@@ -389,8 +364,7 @@ where
         Some(old)
     }
 
-    /// Adds shard `n`, taking the keys that now belong to it from the one
-    /// shard they all came from.
+    /// All the keys that now belong to the new shard come from one shard.
     fn grow(&mut self) {
         let n = self.shards;
         let high = (n + 1).next_power_of_two();
@@ -411,8 +385,6 @@ where
         self.shards += 1;
     }
 
-    /// Removes the last shard, returning its keys to the shard they came
-    /// from.
     fn shrink(&mut self) {
         let n = self.shards;
         let group = self.groups.last_mut().expect("a map has a group");
@@ -430,13 +402,13 @@ where
         }
     }
 
-    /// The shard that holds the keys at `at` in [`scan_order`], and where
-    /// its run of that order ends, exclusive: `2^64` for the last run.
+    /// The shard that holds the keys at `at` in [`scan_order`], and where its
+    /// run of that order ends, exclusive: `2^64` for the last run.
     fn shard_at(&self, at: u64) -> (usize, u128) {
         let spread = usize::try_from((at >> 32).reverse_bits() >> 32).unwrap_or(usize::MAX);
         let i = self.shard_of_spread(spread);
-        // How many low bits of `spread` pick the shard: those below
-        // `high` if the shard was split at that level, one fewer if not.
+        // How many low bits of `spread` pick the shard: those below `high` if
+        // the shard was split at that level, one fewer if not.
         let n = self.shards;
         let high = n.next_power_of_two();
         let split = i >= high / 2 || i + high / 2 < n;
@@ -447,17 +419,13 @@ where
         (i, end)
     }
 
-    /// Visits keys in [`scan_order`] from `cursor` on, as Redis' `SCAN`
-    /// walks its buckets in reverse binary order: the keys of one shard at
-    /// or past the cursor at a time, until `visit` has seen at least
-    /// `count` keys or `shards` shards were walked. Keys at the same place
-    /// in the order are never split between calls. Returns the cursor to
-    /// resume from, or 0 once the order is exhausted.
+    /// Visits keys in [`scan_order`] from `cursor` on, a shard at a time, until
+    /// `visit` has seen at least `count` keys or `shards` shards were walked.
+    /// Returns the cursor to resume from, or 0 once the order is exhausted.
     ///
-    /// The order depends on the hash alone, not on how many shards there
-    /// are, so a series of calls from 0 back to 0 visits every key that was
-    /// in the map throughout, and visits it once, whatever was added or
-    /// removed in between.
+    /// Keys at the same place in the order are never split between calls. So a
+    /// series of calls from 0 back to 0 visits every key that was in the map
+    /// throughout exactly once, whatever was added or removed in between.
     pub fn scan(
         &self,
         cursor: u64,
@@ -488,7 +456,6 @@ where
                 }
             }
             walked += 1;
-            // Past the last run: the scan is done.
             let Ok(next) = u64::try_from(end) else {
                 return 0;
             };
@@ -518,7 +485,7 @@ impl<K: Clone + 'static, V: Clone + 'static> IntoIterator for ShardMap<K, V> {
     type Item = (K, V);
     type IntoIter = Box<dyn Iterator<Item = (K, V)>>;
 
-    /// The entries, copying only the shards and groups a clone shares.
+    /// Copies only the shards and groups a clone shares.
     fn into_iter(self) -> Self::IntoIter {
         Box::new(
             self.groups
@@ -552,8 +519,6 @@ where
         self.groups.iter().flat_map(|group| group.iter())
     }
 
-    /// The number of shards and groups in this map that `other` does not
-    /// share.
     pub fn parts_not_shared_with(&self, other: &Self) -> usize {
         let groups = self
             .groups
@@ -575,9 +540,6 @@ mod tests {
 
     use super::*;
 
-    /// Every key is in the shard `shard_of` picks, each shard holds the run
-    /// of the scan order `shard_at` finds for its keys, and the counts add
-    /// up.
     fn check(map: &ShardMap<Arc<str>, u32>) {
         assert_eq!(map.all_shards().count(), map.shards);
         for (i, shard) in map.all_shards().enumerate() {
@@ -611,8 +573,8 @@ mod tests {
     fn behaves_like_a_hash_map() {
         let mut map: ShardMap<Arc<str>, u32> = ShardMap::default();
         let mut model = HashMap::new();
-        // Grows through many shard and group counts, then shrinks back to
-        // one shard.
+        // Grows through many shard and group counts, then shrinks back to one
+        // shard.
         let mut seed: u32 = 3;
         for step in 0..120_000u32 {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -657,10 +619,9 @@ mod tests {
         map.insert("new".into(), 0);
         map.remove_entry("5");
         map.insert("6".into(), 1);
-        // Three shards and their groups at most, plus a shard that an
-        // insert split off.
+        // Three shards and their groups at most, plus a shard that an insert
+        // split off.
         assert!(map.parts_not_shared_with(&shared) <= 7);
-        // A key found in the shared shard is written in the copy.
         let mut map = shared.clone();
         *map.get_mut("7").unwrap() = 70;
         *map.get_or_insert_with("8", || 0).0 = 80;
@@ -676,8 +637,6 @@ mod tests {
         assert_eq!(map.get("5"), None);
     }
 
-    /// Scans `map` from `cursor` with `count`, returning the keys visited
-    /// and the next cursor.
     fn scan_once(map: &ShardMap<Arc<str>, u32>, cursor: u64, count: usize) -> (Vec<String>, u64) {
         let mut keys = Vec::new();
         let next = map.scan(cursor, count, usize::MAX, |key, _| {
@@ -713,9 +672,6 @@ mod tests {
         }
     }
 
-    /// The guarantee Redis gives: a key there for the whole scan is
-    /// visited, though the map grows and shrinks through many shard counts
-    /// between the calls.
     #[test]
     fn a_scan_finds_every_key_kept_while_the_map_resizes() {
         let mut map: ShardMap<Arc<str>, u32> = ShardMap::default();
@@ -728,8 +684,8 @@ mod tests {
         loop {
             let (keys, next) = scan_once(&map, cursor, 7);
             seen.extend(keys);
-            // Grow to tens of thousands of keys, then shrink back below
-            // the start, so shards split and merge under the cursor.
+            // Grow to tens of thousands of keys, then shrink back below the
+            // start, so shards split and merge under the cursor.
             for _ in 0..40 {
                 if step < 30_000 {
                     map.insert(format!("tmp{step}").into(), step);
@@ -760,7 +716,6 @@ mod tests {
         assert_ne!(next, 0);
     }
 
-    /// A walk from any place visits each key once, and stops when told.
     #[test]
     fn walk_from_visits_each_key_once_from_anywhere() {
         let mut map: ShardMap<Arc<str>, u32> = ShardMap::default();

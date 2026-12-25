@@ -1,10 +1,7 @@
-//! The active expire cycle, as Redis' `activeExpireCycle` runs it: a slow
-//! cycle `hz` times a second, from `serverCron`, and a fast one at the end
-//! of a client's batch, as Redis runs one in `beforeSleep`. Each samples
-//! the keys with an expiry of a few databases, drops those that have
-//! expired, and sends a `DEL` for each to replicas and the AOF, as Redis'
-//! `deleteExpiredKeyAndPropagate` does. Only a leader whose expiry is not
-//! held runs it: a replica waits for its leader's `DEL`s.
+//! The active expire cycle, as Redis' `activeExpireCycle`: a slow one `hz`
+//! times a second, and a fast one at the end of a client's batch. Each samples
+//! the keys with an expiry of a few databases, and sends a `DEL` for each that
+//! expired. A replica waits for its leader's `DEL`s instead.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -19,11 +16,11 @@ use super::server;
 
 /// Redis' `CONFIG_DEFAULT_HZ`.
 pub const DEFAULT_HZ: u32 = 10;
-/// Redis' `CONFIG_MIN_HZ` and `CONFIG_MAX_HZ`, which `hz` is clamped to.
+/// Redis' `CONFIG_MIN_HZ` and `CONFIG_MAX_HZ`.
 const HZ_RANGE: (u32, u32) = (1, 500);
 /// Redis' `ACTIVE_EXPIRE_CYCLE_KEYS_PER_LOOP`.
 const KEYS_PER_LOOP: usize = 20;
-/// Redis' `ACTIVE_EXPIRE_CYCLE_FAST_DURATION`, in microseconds.
+/// Redis' `ACTIVE_EXPIRE_CYCLE_FAST_DURATION`.
 const FAST_DURATION_US: u64 = 1000;
 /// Redis' `ACTIVE_EXPIRE_CYCLE_SLOW_TIME_PERC`.
 const SLOW_TIME_PERC: u64 = 25;
@@ -37,39 +34,32 @@ const AVG_TTL_FACTOR: [f64; 16] = [
     0.817_073, 0.800_731, 0.784_717, 0.769_022, 0.753_642, 0.738_569, 0.723_798,
 ];
 
-/// Which cycle runs, as Redis' `ACTIVE_EXPIRE_CYCLE_SLOW` and `_FAST`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Cycle {
     Slow,
     Fast,
 }
 
-/// The cycle's settings, the state it keeps between runs, and its stats.
 pub struct ActiveExpire {
-    /// `hz`, clamped as Redis' `updateHZ` clamps it. Redis' `dynamic-hz`,
-    /// which raises it while many clients are connected, is not modelled.
+    /// Redis' `dynamic-hz`, which raises it while many clients are connected,
+    /// is not modelled.
     hz: Cell<u32>,
-    /// `active-expire-effort`, from 1 to 10.
+    /// From 1 to 10.
     effort: Cell<u32>,
-    /// Off after `DEBUG SET-ACTIVE-EXPIRE 0`, as Redis'
-    /// `active_expire_enabled`.
+    /// Off after `DEBUG SET-ACTIVE-EXPIRE 0`.
     enabled: Cell<bool>,
-    /// The next database to sample, as the static `current_db` of
-    /// `activeExpireCycle`.
+    /// The next database to sample.
     current_db: Cell<usize>,
     /// Whether the last cycle ran out of time.
     timelimit_exit: Cell<bool>,
-    /// When the last fast cycle began.
     last_fast_cycle: Cell<Option<Instant>>,
-    /// The running estimate of the share of keys with an expiry that have
-    /// expired, as Redis' `stat_expired_stale_perc`.
+    /// A running estimate of the share of keys with an expiry that have
+    /// expired.
     stale_perc: Cell<f64>,
-    /// How many cycles ran out of time, as Redis'
-    /// `stat_expired_time_cap_reached_count`.
+    /// How many cycles ran out of time.
     time_cap_reached: Cell<u64>,
-    /// The time spent in cycles, as Redis' `stat_expire_cycle_time_used`.
     time_used: Cell<Duration>,
-    /// Keys the cycle dropped, as Redis' `stat_expiredkeys_active`.
+    /// Keys the cycle dropped.
     expired: Cell<u64>,
 }
 
@@ -90,8 +80,7 @@ impl Default for ActiveExpire {
     }
 }
 
-/// The cycle's settings for an `active-expire-effort`, as
-/// `activeExpireCycle` scales them.
+/// The cycle's settings, scaled by `active-expire-effort`.
 struct Effort {
     keys_per_loop: usize,
     fast_duration: Duration,
@@ -119,7 +108,7 @@ impl ActiveExpire {
         self.hz.get()
     }
 
-    /// Set `hz`, clamped from 1 to 500 as Redis' `updateHZ` clamps it.
+    /// Out-of-range values are clamped, as Redis does.
     pub fn set_hz(&self, hz: i64) {
         let (min, max) = HZ_RANGE;
         let hz = u32::try_from(hz.clamp(i64::from(min), i64::from(max))).unwrap_or(min);
@@ -131,35 +120,29 @@ impl ActiveExpire {
         self.effort.get()
     }
 
-    /// Set `active-expire-effort`, which `CONFIG SET` keeps from 1 to 10.
     pub fn set_effort(&self, effort: i64) {
         self.effort
             .set(u32::try_from(effort.clamp(1, 10)).unwrap_or(1));
     }
 
-    /// Turn the cycle on or off, as `DEBUG SET-ACTIVE-EXPIRE` does.
     pub fn set_enabled(&self, on: bool) {
         self.enabled.set(on);
     }
 
-    /// How long the slow cycle waits between runs: a tick of `hz`.
     #[must_use]
     pub fn period(&self) -> Duration {
         Duration::from_secs(1) / self.hz()
     }
 }
 
-/// Run a cycle of `kind`, as Redis' `activeExpireCycle`, if this server
-/// may expire keys now: it is a leader, the cycle is on, and expiry is
-/// not held, as Redis pauses it (`PAUSE_ACTION_EXPIRE`) during a
-/// `CLIENT PAUSE`, a failover or a shutdown. Nor does it run while an
-/// `EXEC` runs or another client has changes still to send, whose
-/// `DEL`s and pops must reach replicas and the AOF before any it sends.
-/// On a replica the slow cycle expires instead the keys its own clients
-/// gave an expiry (see [`expire_replica_keys`]).
+/// Run a cycle, unless expiry is held by a pause or another client has changes
+/// still to send: those must reach replicas and the AOF before any `DEL` sent
+/// here.
+///
+/// On a replica the slow cycle instead expires the keys its own clients gave an
+/// expiry (see [`expire_replica_keys`]).
 pub fn run(config: &Config, kind: Cycle) {
     let state = &config.active_expire;
-    // Nor while a dataset loads, as Redis runs no cycle then.
     if !state.enabled.get() || config.loading.active() {
         return;
     }
@@ -186,7 +169,6 @@ pub fn run(config: &Config, kind: Cycle) {
         state.last_fast_cycle.set(Some(start));
     }
     let count = dbs.len();
-    // All databases if the last cycle ran out of time.
     let dbs_per_call = if state.timelimit_exit.get() {
         count
     } else {
@@ -212,8 +194,8 @@ pub fn run(config: &Config, kind: Cycle) {
     while dbs_performed < dbs_per_call && !state.timelimit_exit.get() && tried < count {
         tried += 1;
         let index = state.current_db.get() % count;
-        // On to the next now, so a database that takes all the time does
-        // not keep the others waiting.
+        // Move on now, so a database that takes all the time does not keep the
+        // others waiting.
         state.current_db.set(index + 1);
         if dbs.db(index).volatile_count() > 0 {
             dbs_performed += 1;
@@ -223,21 +205,19 @@ pub fn run(config: &Config, kind: Cycle) {
     state.finish(config, &pass);
 }
 
-/// One cycle under way: its settings and limit, and what it found so far.
 struct Pass {
     effort: Effort,
     start: Instant,
     timelimit: Duration,
-    /// Samples taken, in every database, as Redis' `iteration`.
+    /// Samples taken, across databases.
     iteration: u64,
     sampled: usize,
     expired: usize,
 }
 
 impl Pass {
-    /// Sample database `index` while many of the keys sampled had expired,
-    /// as the inner loop of Redis' `activeExpireCycle`, keeping its average
-    /// TTL, and stop once out of time.
+    /// Sample the database again while many of the sampled keys had expired and
+    /// time is left.
     fn expire_db(&mut self, config: &Config, index: usize) {
         let state = &config.active_expire;
         let store = config.dbs.db(index);
@@ -285,29 +265,27 @@ impl Pass {
 }
 
 impl ActiveExpire {
-    /// As in Redis, not again within twice a fast cycle's duration.
+    /// Not again within twice a fast cycle's duration.
     fn fast_cycle_due(&self, effort: &Effort, now: Instant) -> bool {
         self.last_fast_cycle
             .get()
             .is_none_or(|last| now >= last + effort.fast_duration * 2)
     }
 
-    /// As in Redis, a fast cycle runs only if the last cycle ran out of time or
-    /// many keys may have expired.
+    /// A fast cycle runs only if the last cycle ran out of time or many keys
+    /// may have expired.
     fn may_be_stale(&self, effort: &Effort) -> bool {
         #[allow(clippy::cast_precision_loss)]
         let acceptable = effort.acceptable_stale as f64;
         self.timelimit_exit.get() || self.stale_perc.get() * 100.0 >= acceptable
     }
 
-    /// Account for the cycle `pass` once it ends.
     fn finish(&self, config: &Config, pass: &Pass) {
         if pass.expired > 0 {
             self.expired.set(self.expired.get() + pass.expired as u64);
-            // The `DEL`s are written now, as Redis writes the AOF before it
-            // sleeps, so no reply that saw a key gone goes out before them.
-            // A failure is left to the AOF's retry, and refuses writes
-            // meanwhile.
+            // The `DEL`s are written now, so no reply that saw a key gone goes
+            // out before them. A failure is left to the AOF's retry, and writes
+            // are refused meanwhile.
             if let Some(aof) = config.aof.writer() {
                 let _ = aof.flush();
             }
@@ -326,12 +304,9 @@ impl ActiveExpire {
     }
 }
 
-/// Expire the keys a writable replica's own clients gave an expiry, as
-/// Redis' `expireSlaveKeys`: its leader never sends their `DEL`s, as it
-/// never had them. Not while the replica holds expiry back otherwise, as
-/// while it loads, nor while an `EXEC` runs or another client has changes
-/// still to log. Each `DEL` goes to the AOF only: a replica sends nothing
-/// to its own replicas, as in Redis.
+/// Expire the keys a writable replica's own clients gave an expiry, as its
+/// leader never sends their `DEL`s. Each `DEL` goes to the AOF only: a replica
+/// sends nothing of its own to its replicas.
 fn expire_replica_keys(config: &Config) {
     let state = &config.active_expire;
     let dbs = &config.dbs;
@@ -355,8 +330,7 @@ fn expire_replica_keys(config: &Config) {
     }
 }
 
-/// Run the slow cycle `hz` times a second, as Redis' `databasesCron`, until
-/// aborted. `hz` is read again each tick, as `CONFIG SET` may change it.
+/// `hz` is read again each tick, as `CONFIG SET` may change it.
 pub(super) fn spawn_cron(config: Config) -> AbortHandle {
     tokio::task::spawn_local(async move {
         loop {
@@ -369,9 +343,7 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
     .abort_handle()
 }
 
-/// Send the `DEL` for `key`, dropped from database `db`, to replicas and
-/// the AOF, as Redis' `propagateDeletion` does with `lazyfree-lazy-expire`
-/// off, its default.
+/// Always a `DEL`, as Redis sends with `lazyfree-lazy-expire` off, its default.
 fn send_del(config: &Config, db: usize, key: &[u8]) {
     let frame = server::del_frame([key]);
     config.replication.publish_in(db, &frame);
@@ -380,7 +352,6 @@ fn send_del(config: &Config, db: usize, key: &[u8]) {
     }
 }
 
-/// Count expiries from zero again, as `CONFIG RESETSTAT` does.
 pub(crate) fn reset_stats(config: &Config) {
     let state = &config.active_expire;
     config.dbs.reset_expired_keys();
@@ -390,9 +361,7 @@ pub(crate) fn reset_stats(config: &Config) {
     state.time_used.set(Duration::ZERO);
 }
 
-/// The expiry fields of `INFO`'s stats section, in the order Redis 8.12
-/// gives them. Fields expire only with their keys here, so the subkey
-/// counts stay 0.
+/// Hash fields expire only with their keys here, so the subkey counts stay 0.
 pub(super) fn info(config: &Config, info: &mut Info) {
     let state = &config.active_expire;
     info.field("expired_subkeys", 0);

@@ -1,6 +1,4 @@
-//! The `Store` operations behind the string commands. Each looks its key
-//! up as Redis' `lookupKeyWrite` does, so a leader drops an expired key
-//! first and propagates its `DEL` (see [`Store::take_list_effects`]).
+//! The `Store` operations behind the string commands.
 //!
 //! Parts are ported from Redis' `util.c`:
 //! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
@@ -17,24 +15,17 @@ use super::list;
 use super::notify::Classes;
 use super::stream;
 
-/// What writing a string does to its key's time to live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ttl {
-    /// The key no longer expires.
     Clear,
-    /// The key keeps the expiry it had, if it existed.
     Keep,
-    /// The key expires then.
     At(SystemTime),
 }
 
-/// Redis' error for a string that would pass `proto-max-bulk-len`.
 pub const TOO_LONG: &str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
 
-/// The length a string has after writing `added` bytes at `offset`, or
-/// an error if it would pass `max_len`, as Redis' `checkStringLength`.
-/// Without a limit, as for writes from the leader or the AOF, only a
-/// length no allocation can hold is an error.
+/// Without a limit, as for writes from the leader or the AOF, only a length no
+/// allocation can hold is an error.
 fn check_length(offset: usize, added: usize, max_len: Option<usize>) -> Result<usize> {
     let max = max_len.unwrap_or(isize::MAX.unsigned_abs());
     match offset.checked_add(added) {
@@ -43,10 +34,9 @@ fn check_length(offset: usize, added: usize, max_len: Option<usize>) -> Result<u
     }
 }
 
-/// An empty buffer for a string of `len` bytes, or an error if it cannot
-/// be allocated, so a write from the AOF or the leader fails instead of
-/// stopping the server. The error names the allocation, which Redis would
-/// abort on, so a skipped replayed write is not read as a length limit.
+/// Fails if the buffer cannot be allocated, so a write from the AOF or the
+/// leader does not stop the server. The error names the allocation, so a
+/// skipped replayed write is not read as a length limit.
 fn buffer(len: usize) -> Result<Vec<u8>> {
     let mut value = Vec::new();
     value
@@ -55,34 +45,27 @@ fn buffer(len: usize) -> Result<Vec<u8>> {
     Ok(value)
 }
 
-/// What a key held when a write looked it up.
 #[derive(Debug)]
 pub enum Current {
     Missing,
     String(Arc<[u8]>),
-    /// A value of another type.
     Other,
 }
 
-/// The decimal integer in `value`, as Redis' `string2ll` reads it.
 fn integer(value: &[u8]) -> Option<i64> {
     std::str::from_utf8(value).ok().and_then(stream::string2ll)
 }
 
 impl Store {
-    /// The string at `key`, or `None` if it is missing.
-    ///
     /// # Errors
-    /// Returns `WrongType` if the key holds another type.
+    /// `WrongType` if the key holds another type.
     pub fn get_string(&self, key: &[u8]) -> Result<Option<Arc<[u8]>>> {
         self.with_string(key, |value| value.map(Arc::clone))
     }
 
-    /// Look `key` up for a write, as Redis' `lookupKeyWrite`: a leader
-    /// drops it if it has expired, and a key found counts as accessed for
-    /// `OBJECT IDLETIME`, even if the write then declines. A write that
-    /// decides on what this returns then stores with
-    /// [`Store::store_string`], which does not look again, so the key
+    /// Look `key` up for a write, which counts as an access even if the write
+    /// then declines. A write that decides on what this returns then stores
+    /// with [`Store::store_string`], which does not look again, so the key
     /// cannot expire between the two.
     pub fn current(&self, key: &[u8]) -> Current {
         let Some(entry) = self.live(key) else {
@@ -94,37 +77,30 @@ impl Store {
         }
     }
 
-    /// [`Store::current`] without taking the value.
     pub fn is_held(&self, key: &[u8]) -> bool {
         self.live(key).is_some()
     }
 
-    /// Count a second lookup of `key`, as Redis makes when a write looks a
-    /// key up once to decide and again to store: an access for its LRU or
-    /// LFU clock, which expires nothing, so a key the write itself just
-    /// stored with an expiry already past is not dropped.
+    /// Count a second lookup of `key`, as Redis makes when a write looks a key
+    /// up once to decide and again to store. It expires nothing, so a key the
+    /// write itself just stored with an expiry already past is not dropped.
     pub fn looked_up_again(&self, key: &[u8]) {
         if let Some(entry) = self.entries.borrow().get(key) {
             self.accessed(entry);
         }
     }
 
-    /// Store `value` at `key`, replacing whatever it held, with its time
-    /// to live as `ttl` says.
     pub fn set_string(&self, key: &[u8], value: Arc<[u8]>, ttl: Ttl) {
-        // As Redis' `setKey`, which looks the key up first.
+        // Redis' `setKey` looks the key up first, which counts as an access.
         self.current(key);
         self.store_string(key, value, ttl);
     }
 
-    /// `DEBUG POPULATE`: add `count` keys named `prefix:<n>` holding
-    /// `value:<n>`, each cut or zero-padded to `size` bytes if `size` is
-    /// not 0, as Redis does. A key that exists is left as it is, and a name
-    /// is cut to 127 bytes, as Redis' buffer cuts it. The prefix ends at
-    /// its first NUL, as Redis formats it as a C string.
+    /// `DEBUG POPULATE`: values are cut or zero-padded to `size` bytes if it is
+    /// not 0. As Redis formats the name as a C string in a fixed buffer, it is
+    /// cut to 127 bytes and the prefix ends at its first NUL.
     pub fn populate(&self, count: u64, prefix: &[u8], size: usize) {
         let prefix = prefix.split(|&b| b == 0).next().unwrap_or_default();
-        // Only these bytes can reach a name.
         let prefix = &prefix[..prefix.len().min(127)];
         for n in 0..count {
             let mut name = prefix.to_vec();
@@ -144,16 +120,14 @@ impl Store {
         }
     }
 
-    /// [`Store::set_string`] for a write that has already looked the key
-    /// up with [`Store::current`]. With `Ttl::Keep`, the key keeps the
-    /// expiry it had then, even one that has passed since. Returns the type
-    /// of the value it replaced, if any, for the caller to report the
-    /// write as its command does (see [`Store::notify_stored`]).
+    /// [`Store::set_string`] for a write that has already looked the key up.
+    /// With `Ttl::Keep`, the key keeps the expiry it had then, even one that
+    /// has passed since. Returns the type of the value it replaced, for
+    /// [`Store::notify_stored`].
     pub fn store_string(&self, key: &[u8], value: Arc<[u8]>, ttl: Ttl) -> Option<&'static str> {
         self.replace_string(key, value, ttl).0
     }
 
-    /// Returns the string it replaced, for the caller to drop where it likes.
     pub fn replace_string(
         &self,
         key: &[u8],
@@ -193,19 +167,17 @@ impl Store {
         old.map(|old| old.value)
     }
 
-    /// `INCRBY`: add `delta` to the integer at `key`, which counts as 0 if
-    /// missing, and return the result. The key keeps its expiry.
+    /// A missing key counts as 0. The key keeps its expiry.
     ///
     /// # Errors
-    /// Returns `WrongType` if the key holds another type, `InvalidInteger`
-    /// if its value is not an integer, and an error if the sum overflows.
+    /// If the key holds another type or not an integer, or the sum overflows.
     pub fn incr_by(&self, key: &[u8], delta: i64) -> Result<i64> {
         self.add(key, delta, integer)
     }
 
     /// [`Store::incr_by`] for a write from the AOF or the leader. Older
-    /// versions read the value with `str::parse`, so took `+1` or `01`
-    /// for integers, and logged an `INCR` of such a value.
+    /// versions read the value with `str::parse`, so took `+1` or `01` for
+    /// integers, and logged an `INCR` of such a value.
     ///
     /// # Errors
     /// As [`Store::incr_by`].
@@ -228,7 +200,7 @@ impl Store {
                 Ok((n, true))
             },
         )?;
-        // As Redis, which stores the sum as a new integer string.
+        // Redis stores the sum as a new integer string.
         if let Some(entry) = self.entries.borrow_mut().get_mut(key) {
             entry.raw = false;
         }
@@ -236,18 +208,16 @@ impl Store {
         Ok(n)
     }
 
-    /// `APPEND`: add `tail` to the end of the string at `key`, creating it
-    /// if missing, and return its new length. The key keeps its expiry.
+    /// Returns the new length. The key keeps its expiry.
     ///
     /// # Errors
-    /// Returns `WrongType` if the key holds another type, and an error if
-    /// the string would be longer than `max_len`.
+    /// If the key holds another type, or the string would pass `max_len`.
     pub fn append(&self, key: &[u8], tail: &[u8], max_len: Option<usize>) -> Result<usize> {
         let current = match self.current(key) {
             Current::String(current) => current,
             Current::Other => bail!(RedisError::WrongType),
             Current::Missing => {
-                // Redis checks only a string that grows.
+                // Redis checks the length only of a string that grows.
                 self.store_string(key, Arc::from(tail), Ttl::Clear);
                 self.notify(Classes::NEW, "new", key);
                 self.notify(Classes::STRING, "append", key);
@@ -263,14 +233,12 @@ impl Store {
         Ok(total)
     }
 
-    /// `SETRANGE`: write `bytes` into the string at `key` from `offset`,
-    /// padding it with zero bytes as needed, and return its new length. An
-    /// empty `bytes` writes nothing, and a missing key stays missing. The
-    /// key keeps its expiry.
+    /// Pads with zero bytes up to `offset`, and returns the new length. An
+    /// empty `bytes` writes nothing, and a missing key stays missing. The key
+    /// keeps its expiry.
     ///
     /// # Errors
-    /// Returns `WrongType` if the key holds another type, and an error if
-    /// the string would be longer than `max_len`.
+    /// If the key holds another type, or the string would pass `max_len`.
     pub fn set_range(
         &self,
         key: &[u8],
@@ -302,7 +270,7 @@ impl Store {
         } else {
             Ttl::Clear
         };
-        // As Redis, which makes a new string `raw` too.
+        // Redis makes a new string `raw` too, unlike in `APPEND`.
         self.put_string(key, value.into(), ttl, true);
         if current.is_none() {
             self.notify(Classes::NEW, "new", key);
@@ -312,23 +280,19 @@ impl Store {
     }
 }
 
-/// The most bytes Redis' `int` encoding holds: no longer string spells an
-/// `i64`.
+/// No longer string spells an `i64`.
 const INT_ENCODING_MAX: usize = 20;
 
-/// The most bytes Redis' `embstr` encoding holds (`OBJ_ENCODING_EMBSTR_SIZE_LIMIT`).
+/// Redis' `OBJ_ENCODING_EMBSTR_SIZE_LIMIT`.
 const EMBSTR_MAX: usize = 44;
 
-/// What Redis' `kvobjSet` counts to embed a string with its key: the
-/// object header, the key's and the value's string headers and NULs, which
-/// must fit in a cache line with the key and value bytes.
+/// What Redis' `kvobjSet` counts to embed a string with its key: the object
+/// header, and the key's and the value's string headers and NULs. They must fit
+/// in a cache line with the key and value bytes.
 const EMBSTR_OVERHEAD: usize = 16 + 1 + 2 + 4;
 
 impl Entry {
-    /// Redis' encoding of the string at `key`: `int` if it spells an
-    /// integer, else `embstr` if it fits one cache line with its key, as
-    /// Redis' `tryObjectEncoding` and `kvobjSet` decide, else `raw`. A
-    /// string Redis made `raw` stays so (see [`Entry::raw`]).
+    /// As Redis' `tryObjectEncoding` and `kvobjSet` decide.
     pub(super) fn string_encoding(&self, key: &[u8]) -> &'static str {
         let Value::String(value) = &self.value else {
             return "";
@@ -346,10 +310,10 @@ impl Entry {
 }
 
 impl Store {
-    /// Bring the entries for `keys`, and the counters of the strings they
-    /// hold, into cache before a batch that uses them runs. The lookups here are
-    /// independent, so the CPU overlaps their memory accesses; done one
-    /// command at a time, each miss would wait for the last.
+    /// Bring the entries for `keys`, and the counters of the strings they hold,
+    /// into cache before a batch that uses them runs. The lookups here are
+    /// independent, so the CPU overlaps their memory accesses; done one command
+    /// at a time, each miss would wait for the last.
     pub fn prefetch_strings<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
         let entries = self.entries.borrow();
         let places: smallvec::SmallVec<[_; 16]> = keys
@@ -371,11 +335,10 @@ impl Store {
         }
     }
 
-    /// Run `f` on the string at `key`, or on `None` if the key is missing.
-    /// `f` must not touch the store.
+    /// `f` gets `None` if the key is missing. It must not touch the store.
     ///
     /// # Errors
-    /// Returns `WrongType` if the key holds another type.
+    /// `WrongType` if the key holds another type.
     pub fn with_string<R>(&self, key: &[u8], f: impl FnOnce(Option<&Arc<[u8]>>) -> R) -> Result<R> {
         let Some(entry) = self.read(key) else {
             return Ok(f(None));
@@ -409,8 +372,6 @@ impl Store {
     }
 }
 
-/// Hint that the cache line holding an `Arc`'s reference counts, just
-/// before its data at `data`, will be written soon.
 #[inline]
 fn prefetch_for_write(data: *const u8) {
     // The counts are the two words before the data.
@@ -435,8 +396,7 @@ mod tests {
 
     use super::*;
 
-    /// A write's lookup counts as an access even when the write then
-    /// declines, as `SET ... NX` does on a live key.
+    /// As `SET ... NX` declines on a live key.
     #[test]
     fn a_write_lookup_counts_as_an_access() {
         let store = Store::default();
@@ -473,7 +433,6 @@ mod tests {
         assert_eq!(string(&store, b"k").as_deref(), Some(&b"b"[..]));
         store.set_string(b"k", Arc::from(&b"c"[..]), Ttl::Clear);
         assert_eq!(expiry(&store, b"k"), None);
-        // Keeping the TTL of a missing key leaves it without one.
         store.set_string(b"new", Arc::from(&b"d"[..]), Ttl::Keep);
         assert_eq!(expiry(&store, b"new"), None);
     }
@@ -524,8 +483,6 @@ mod tests {
         assert!(store.replay_incr_by(b"s", 1).is_err());
     }
 
-    /// Replay has no length limit, but a length no allocation can hold is
-    /// still an error rather than a panic.
     #[test]
     fn writes_without_a_limit_refuse_lengths_no_allocation_holds() {
         let store = Store::default();

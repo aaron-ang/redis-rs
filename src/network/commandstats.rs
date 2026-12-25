@@ -1,9 +1,5 @@
-//! `INFO commandstats` and `unexpected_error_replies`: how often each
-//! command ran, how long it took, and how often it was refused or failed,
-//! as Redis' `call()` and `rejectCommand` count them; and `INFO errorstats`
-//! and `total_error_replies`: the error replies, by code, as Redis'
-//! `afterErrorReply` counts them; and the `slowlog_commands_` fields: the
-//! commands put in the slow log, server-wide.
+//! The counts behind `INFO commandstats` and `INFO errorstats`, and the error
+//! and slow log totals of `INFO stats`.
 
 use std::{
     cell::{Cell, RefCell},
@@ -15,13 +11,12 @@ use super::aof::Replayed;
 use super::by_name::ByName;
 use super::info::{self, Info};
 
-/// The most error codes counted, as Redis' `ERROR_STATS_NUMBER`. One more
-/// stops the counting by code until `CONFIG RESETSTAT`.
+/// Redis' `ERROR_STATS_NUMBER`. One more code stops the counting by code until
+/// `CONFIG RESETSTAT`.
 const ERROR_CODES: usize = 128;
 
-/// The code an error reply counts under, as Redis' `afterErrorReply` reads
-/// it from the reply: its first word, if a space ends it within the first
-/// 32 bytes of the reply, its `-` included, or else `ERR`.
+/// The reply's first word, if a space ends it within the first 32 bytes, or
+/// else `ERR`. Redis counts the reply's `-`, which `message` lacks.
 fn error_code(message: &str) -> &str {
     match message.bytes().take(31).position(|b| b == b' ') {
         Some(end) => &message[..end],
@@ -29,49 +24,39 @@ fn error_code(message: &str) -> &str {
     }
 }
 
-/// One command's counts, as Redis keeps them in its `redisCommand`.
 #[derive(Clone, Copy, Default)]
 struct Stat {
     calls: u64,
     usec: u64,
     rejected: u64,
     failed: u64,
-    /// Calls put in the slow log, their total and longest time.
     slowlog: Slowlogged,
 }
 
-/// Whole microseconds, as Redis adds `ustime()` differences.
 fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Microseconds as milliseconds with two decimals.
 #[allow(clippy::cast_precision_loss)]
 fn millis(usec: u64) -> String {
     format!("{:.2}", usec as f64 / 1000.0)
 }
 
-/// The counts of each command, by its full name, such as `config|get`.
+/// Keyed by the command's full name, such as `config|get`.
 #[derive(Default)]
 pub struct CommandStats {
     stats: RefCell<ByName<Stat>>,
-    /// Errors replied to the leader's link, or to commands loaded from
-    /// the AOF, as Redis' `stat_unexpected_error_replies`.
+    /// Errors replied to the leader's link or to commands loaded from the AOF.
     unexpected_errors: Cell<u64>,
-    /// Every error replied, as Redis' `stat_total_error_replies`.
     total_errors: Cell<u64>,
-    /// The errors replied by code, ordered by its bytes, as Redis' radix
-    /// tree orders them.
+    /// By code.
     errors: RefCell<BTreeMap<String, u64>>,
-    /// Whether more than [`ERROR_CODES`] codes stopped the counting by
-    /// code, as Redis' `errors_enabled` cleared.
+    /// Set once more than [`ERROR_CODES`] codes were seen.
     errors_disabled: Cell<bool>,
-    /// Every command put in the slow log, as Redis' `stat_slowlog_count`,
-    /// `stat_slowlog_time_us_sum` and `stat_slowlog_time_us_max`.
+    /// Server-wide.
     slowlogged: Cell<Slowlogged>,
 }
 
-/// Commands put in the slow log: how many, their total and longest time.
 #[derive(Clone, Copy, Default)]
 struct Slowlogged {
     count: u64,
@@ -88,8 +73,6 @@ impl Slowlogged {
 }
 
 impl CommandStats {
-    /// The command named `name` ran for `duration`, and `failed` if it
-    /// replied with an error, as Redis' `call()` counts it.
     pub fn called(&self, name: &'static str, duration: Duration, failed: bool) {
         let mut stats = self.stats.borrow_mut();
         let stat = stats.entry(name);
@@ -100,15 +83,11 @@ impl CommandStats {
         }
     }
 
-    /// The command named `name` was refused before it ran, as Redis'
-    /// `rejectCommand` counts it.
+    /// The command was refused before it ran.
     pub fn rejected(&self, name: &'static str) {
         self.stats.borrow_mut().entry(name).rejected += 1;
     }
 
-    /// The command named `name` was put in the slow log, taking
-    /// `duration`, as Redis' `slowlogPushCurrentCommand` counts it, for
-    /// the command and the whole server.
     pub fn slowlogged(&self, name: &'static str, duration: Duration) {
         let usec = micros(duration);
         let mut stats = self.stats.borrow_mut();
@@ -118,22 +97,18 @@ impl CommandStats {
         self.slowlogged.set(all);
     }
 
-    /// The command named `name` failed without this counting it as
-    /// called: its call was counted already (a sync refused late), or
-    /// never is (a command of a block in the AOF, as Redis' `call()`
-    /// counts it).
+    /// Count a failure without a call: the call was counted already (a sync
+    /// refused late), or never is (a command of a block in the AOF).
     pub fn failed_uncalled(&self, name: &'static str) {
         self.stats.borrow_mut().entry(name).failed += 1;
     }
 
-    /// The error `message` was replied, as Redis' `afterErrorReply` counts
-    /// it.
     pub fn error_replied(&self, message: &str) {
         self.total_errors.set(self.total_errors.get() + 1);
         let code = error_code(message);
         let mut errors = self.errors.borrow_mut();
-        // Looked up first, as Redis does: a reply whose code is
-        // `ERRORSTATS_DISABLED` counts under it while disabled.
+        // Looked up before checking `errors_disabled`, as Redis does: a reply
+        // whose code is `ERRORSTATS_DISABLED` still counts.
         if let Some(count) = errors.get_mut(code) {
             *count += 1;
             return;
@@ -157,15 +132,13 @@ impl CommandStats {
         errors.insert(code.to_owned(), 1);
     }
 
-    /// The error `message` was replied to the leader's link, or to a
-    /// command loaded from the AOF, which Redis counts as unexpected.
+    /// For an error replied to the leader's link or to a command loaded from
+    /// the AOF.
     pub fn unexpected_error(&self, message: &str) {
         self.unexpected_errors.set(self.unexpected_errors.get() + 1);
         self.error_replied(message);
     }
 
-    /// Count what loading commands from the AOF `replayed`: each error as
-    /// unexpected, and each command of a block that failed as failed.
     pub fn loaded(&self, replayed: &Replayed) {
         for message in &replayed.errors {
             self.unexpected_error(message);
@@ -175,7 +148,6 @@ impl CommandStats {
         }
     }
 
-    /// Every error replied: `total_error_replies`.
     #[must_use]
     pub fn total_errors(&self) -> u64 {
         self.total_errors.get()
@@ -186,7 +158,6 @@ impl CommandStats {
         self.unexpected_errors.get()
     }
 
-    /// Forget every count, as `CONFIG RESETSTAT` does.
     pub fn reset(&self) {
         self.stats.take();
         self.unexpected_errors.set(0);
@@ -196,8 +167,6 @@ impl CommandStats {
         self.slowlogged.take();
     }
 
-    /// The `slowlog_commands_` fields of `INFO stats`, as Redis'
-    /// `genRedisInfoString` writes them.
     pub(super) fn slowlog_info(&self, info: &mut Info) {
         let all = self.slowlogged.get();
         info.field("slowlog_commands_count", all.count);
@@ -205,27 +174,24 @@ impl CommandStats {
         info.field("slowlog_commands_time_ms_sum", millis(all.usec_sum));
     }
 
-    /// The `errorstat_` fields, one for each code counted, as Redis'
-    /// `genRedisInfoString` writes them.
     pub(super) fn errors_info(&self, info: &mut Info) {
         for (code, count) in self.errors.borrow().iter() {
             info.field(&format!("errorstat_{code}"), format_args!("count={count}"));
         }
     }
 
-    /// The `cmdstat_` fields, one for each command counted, as Redis'
-    /// `genRedisInfoString` writes them. Redis lists them in its command
-    /// table's hash order, which changes with each start; here by name.
+    /// Listed by name. Redis' order follows a hash that changes with each
+    /// start.
     pub(super) fn info(&self, info: &mut Info) {
         for (name, stat) in self.stats.borrow().iter() {
             #[allow(clippy::cast_precision_loss)]
             let per_call = if stat.calls == 0 {
                 0.0
             } else {
-                // As Redis divides in `float`.
+                // Redis divides in `float`.
                 stat.usec as f32 / stat.calls as f32
             };
-            // The slow log counts only once one is logged, as Redis.
+            // As in Redis, shown only once a call is in the slow log.
             let slowlog = if stat.slowlog.count == 0 {
                 String::new()
             } else {
@@ -298,7 +264,7 @@ mod tests {
         stats.error_replied("ERR still counted in the total");
         stats.error_replied("NEWER not by code");
         assert_eq!(codes(&stats), [("ERRORSTATS_DISABLED".to_owned(), 1)]);
-        // As Redis finds the code before it checks that counting is off.
+        // Redis finds the code before it checks that counting is off.
         stats.error_replied("ERRORSTATS_DISABLED as a code");
         assert_eq!(codes(&stats), [("ERRORSTATS_DISABLED".to_owned(), 2)]);
         assert_eq!(stats.total_errors(), 133);
