@@ -3,6 +3,10 @@ name = "redis-rs"
 version = "0.1.0"
 authors = ["Aaron Ang"]
 edition = "2021"
+rust-version = "1.98"
+description = "Redis clone"
+repository = "https://github.com/aaron-ang/redis-rs"
+publish = false
 
 [dependencies]
 ahash = "0.8.12"
