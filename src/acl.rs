@@ -1408,12 +1408,9 @@ pub(crate) fn exec_denial_message(reason: Reason) -> String {
 /// GENPASS` makes them.
 #[must_use]
 pub(crate) fn random_hex(bits: usize) -> String {
-    use std::io::Read;
     let digits = bits.div_ceil(4);
     let mut bytes = vec![0; digits.div_ceil(2)];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
-        .expect("/dev/urandom is readable");
+    getrandom::fill(&mut bytes).expect("the system has a random source");
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(out, "{byte:02x}");

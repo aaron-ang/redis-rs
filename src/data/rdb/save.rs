@@ -13,7 +13,7 @@ use std::io::Write;
 
 use anyhow::{Context, Result};
 
-use super::crc64;
+use super::crc64::CRC64;
 use super::lzf;
 use super::{
     AUX, ENC_INT16, ENC_INT32, ENC_INT8, ENC_LZF, EOF, EXPIRETIME_MS, FREQ, IDLE, KEY_NOEVICT,
@@ -167,7 +167,7 @@ pub(in crate::data) fn dump(value: &Value, compress: bool) -> Result<Vec<u8>> {
         value,
     )?;
     payload.extend_from_slice(&RDB_VERSION.to_le_bytes());
-    let crc = crc64::crc64(&payload);
+    let crc = CRC64.checksum(&payload);
     payload.extend_from_slice(&crc.to_le_bytes());
     Ok(payload)
 }
