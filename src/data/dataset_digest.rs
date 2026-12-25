@@ -9,7 +9,7 @@
 
 use sha1::{Digest, Sha1};
 
-use crate::fpconv::fpconv_dtoa;
+use crate::fpconv;
 
 use super::db::{Entry, Store, Value};
 
@@ -58,7 +58,7 @@ pub(super) fn mix_value(digest: &mut Sha, entry: &Entry) {
             for (member, score) in set.entries() {
                 let mut element = Sha::default();
                 mix(&mut element, member);
-                mix(&mut element, fpconv_dtoa(score).as_bytes());
+                mix(&mut element, fpconv::fpconv_dtoa(score).as_bytes());
                 xor(digest, &element);
             }
         }

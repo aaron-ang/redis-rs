@@ -10,14 +10,14 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use strum::Display;
 use tokio::sync::{mpsc, watch, Notify};
-use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
+use tokio::time::{self, MissedTickBehavior};
 
 use crate::alloc;
-use crate::data::{string2ll, Snapshot};
+use crate::data::{self, Snapshot};
 
 use super::appendonly::AppendOnly;
-use super::block::{select_frame, Block};
-use super::io_threads::{clock, ClientConn, ConnWriter};
+use super::block::{self, Block};
+use super::io_threads::{self, ClientConn, ConnWriter};
 use super::output_limit::{ClientClass, OutputLimit};
 use super::request::Request;
 
@@ -578,7 +578,7 @@ impl ReplicationHub {
         const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
         // At least a millisecond, so a zero period cannot stop the task.
         let period = self.ping_period.max(Duration::from_millis(1));
-        let mut ticks = interval(period.min(Duration::from_secs(1)));
+        let mut ticks = time::interval(period.min(Duration::from_secs(1)));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_io = ticks.tick().await;
         let mut seen = self.offset();
@@ -798,7 +798,7 @@ impl ReplicationHub {
         const PIECE: usize = 64 * 1024;
         for piece in bytes.chunks(PIECE) {
             let limit = self.timeout();
-            let Ok(written) = timeout(limit, conn.write_all(piece)).await else {
+            let Ok(written) = time::timeout(limit, conn.write_all(piece)).await else {
                 bail!("Replica timed out: it took nothing for {limit:?}");
             };
             written?;
@@ -892,7 +892,7 @@ impl ReplicationHub {
     /// starts at.
     pub fn publish_in(&self, db: usize, frame: &[u8]) -> usize {
         if self.stream_db.get() != Some(db) {
-            self.publish(&select_frame(db));
+            self.publish(&block::select_frame(db));
             self.stream_db.set(Some(db));
         }
         let start = self.offset.get();
@@ -1442,7 +1442,7 @@ impl ReplicationHub {
     fn record_acks(&self, id: usize, requests: &[Request]) {
         // Read as Redis' `getLongLongFromObject` reads them. A negative
         // offset is read, but is behind any offset already acknowledged.
-        let parse = |offset: &[u8]| std::str::from_utf8(offset).ok().and_then(string2ll);
+        let parse = |offset: &[u8]| std::str::from_utf8(offset).ok().and_then(data::string2ll);
         let mut acked = None;
         let mut aof_acked = None;
         for request in requests {
@@ -1474,7 +1474,7 @@ impl ReplicationHub {
 }
 
 /// Complete once nothing has been heard for the time `limit` gives, with
-/// that time: `heard` holds the [`clock`] time bytes last arrived on the
+/// that time: `heard` holds the [`io_threads::clock`] time bytes last arrived on the
 /// link. The limit is read again at least once a second, as Redis' cron
 /// reads `repl-timeout`, so a new one applies to a link already waiting.
 ///
@@ -1491,16 +1491,16 @@ impl ReplicationHub {
 /// runtime's limit of events, unlike Redis, which takes every one, so a
 /// stall with more sockets ready than that can still miss the link's.
 pub(super) async fn silence(heard: &AtomicU64, limit: impl Fn() -> Duration) -> Duration {
-    let silent = || clock().saturating_sub(heard.load(Ordering::Relaxed));
+    let silent = || io_threads::clock().saturating_sub(heard.load(Ordering::Relaxed));
     loop {
         let timeout = limit();
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let left = nanos.saturating_sub(silent());
         if left > 0 {
-            sleep(Duration::from_nanos(left).min(Duration::from_secs(1))).await;
+            time::sleep(Duration::from_nanos(left).min(Duration::from_secs(1))).await;
             continue;
         }
-        sleep(Duration::from_millis(1)).await;
+        time::sleep(Duration::from_millis(1)).await;
         if silent() >= nanos {
             return timeout;
         }
@@ -1524,7 +1524,7 @@ mod tests {
             .await
             .unwrap();
         let (link, _) = listener.accept().await.unwrap();
-        let heard = Arc::new(AtomicU64::new(clock()));
+        let heard = Arc::new(AtomicU64::new(io_threads::clock()));
         let wake = Arc::new(Notify::new());
         let nudge = Arc::new(AtomicBool::new(false));
         let limit = Duration::from_millis(100);
@@ -2115,9 +2115,9 @@ mod tests {
                 for _ in 0..64 {
                     hub.publish(&write);
                 }
-                sleep(REPLICA_LIMIT.soft_time).await;
+                time::sleep(REPLICA_LIMIT.soft_time).await;
                 assert_eq!(hub.num_replicas(), 1, "dropped before its time ran out");
-                sleep(Duration::from_secs(2)).await;
+                time::sleep(Duration::from_secs(2)).await;
                 assert_eq!(hub.num_replicas(), 0, "kept until the next PING");
                 drop(feed);
             })
@@ -2136,21 +2136,21 @@ mod tests {
         local.spawn_local(async move { pinger.ping_replicas().await });
         local
             .run_until(async {
-                sleep(period * 3).await;
+                time::sleep(period * 3).await;
                 assert_eq!(hub.offset(), 0, "pinged with no replica");
 
                 let (_, mut feed) = hub.register([], 0);
-                sleep(Duration::from_secs(2)).await;
+                time::sleep(Duration::from_secs(2)).await;
                 assert_eq!(queued(&mut feed), PING, "no prompt PING after idling");
                 // Writes more often than the period hold the pings off.
                 for _ in 0..6 {
-                    sleep(period / 2).await;
+                    time::sleep(period / 2).await;
                     hub.publish(b"write");
                 }
                 assert_eq!(queued(&mut feed), b"write".repeat(6));
-                sleep(period + Duration::from_secs(2)).await;
+                time::sleep(period + Duration::from_secs(2)).await;
                 assert_eq!(queued(&mut feed), PING);
-                sleep(period).await;
+                time::sleep(period).await;
                 assert_eq!(queued(&mut feed), PING);
                 assert_eq!(hub.offset(), 6 * b"write".len() + 3 * PING.len());
             })

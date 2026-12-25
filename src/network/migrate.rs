@@ -21,9 +21,9 @@ use bytes::Bytes;
 use crate::data::Store;
 use crate::types::RedisError;
 
-use super::args::is_option;
-use super::dump::{now_ms, parse_ll};
-use super::resp::{encode_into, Proto, Value};
+use super::args;
+use super::dump;
+use super::resp::{self, Proto, Value};
 use super::tls::NoContext;
 
 /// The most connections kept for later calls, as Redis'
@@ -211,24 +211,24 @@ fn migrate_options(args: &[Bytes]) -> Result<MigrateOptions<'_>> {
     while i < args.len() {
         let word = &args[i][..];
         let more = args.len() - 1 - i;
-        if is_option(word, b"copy") {
+        if args::is_option(word, b"copy") {
             options.copy = true;
-        } else if is_option(word, b"replace") {
+        } else if args::is_option(word, b"replace") {
             options.replace = true;
-        } else if is_option(word, b"auth") {
+        } else if args::is_option(word, b"auth") {
             if more < 1 {
                 bail!(RedisError::SyntaxError);
             }
             options.password = Some(&args[i + 1]);
             i += 1;
-        } else if is_option(word, b"auth2") {
+        } else if args::is_option(word, b"auth2") {
             if more < 2 {
                 bail!(RedisError::SyntaxError);
             }
             options.username = Some(&args[i + 1]);
             options.password = Some(&args[i + 2]);
             i += 2;
-        } else if is_option(word, b"keys") {
+        } else if args::is_option(word, b"keys") {
             if !args[2].is_empty() {
                 bail!(
                     "ERR When using MIGRATE KEYS option, the key argument must be set to the \
@@ -375,7 +375,7 @@ fn read_line(stream: &mut Target) -> io::Result<Vec<u8>> {
 
 fn push_command(cmd: &mut Vec<u8>, parts: &[&[u8]]) {
     let parts = parts.iter().map(|part| Value::BufBulk(part.to_vec()));
-    encode_into(&Value::Array(parts.collect()), Proto::Resp2, cmd);
+    resp::encode_into(&Value::Array(parts.collect()), Proto::Resp2, cmd);
 }
 
 /// The keys to send, with their payloads and remaining TTLs.
@@ -394,8 +394,8 @@ pub(super) fn handle_migrate(
     tls: TlsConfig<'_>,
 ) -> Result<Migrated> {
     let options = migrate_options(args)?;
-    let timeout = parse_ll(&args[4])?;
-    let db = parse_ll(&args[3])?;
+    let timeout = dump::parse_ll(&args[4])?;
+    let db = dump::parse_ll(&args[3])?;
     let timeout = Duration::from_millis(
         u64::try_from(timeout)
             .ok()
@@ -421,7 +421,7 @@ pub(super) fn handle_migrate(
             deleted: Vec::new(),
         });
     }
-    let now = now_ms(store);
+    let now = dump::now_ms(store);
     let payloads: Vec<Payload> = found
         .into_iter()
         .filter_map(|(key, dump, expiry)| {

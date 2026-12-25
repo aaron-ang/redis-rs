@@ -161,7 +161,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
-    use crate::data::db::tests::expired_keys;
+    use crate::data::db::tests;
     use crate::data::Databases;
 
     fn store_with(keys: usize, expiring_at: impl Fn(usize) -> Option<i64>) -> Store {
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(store.db_size(), 11);
         // Not left for a client's command to propagate: the cycle sends
         // its own `DEL`s.
-        assert_eq!(expired_keys(store), Vec::<String>::new());
+        assert_eq!(tests::expired_keys(store), Vec::<String>::new());
         assert_eq!(dbs.expired_keys(), 10);
     }
 

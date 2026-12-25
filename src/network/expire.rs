@@ -7,11 +7,11 @@ use std::cmp::Ordering;
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::data::{string2ll, until_nul, Store};
+use crate::data::{self, Store};
 use crate::types::{Command, RedisError};
 
 use super::args::Args;
-use super::resp::{encode_bulk_bytes, encode_header};
+use super::resp;
 
 /// What an `EXPIRE` or one of its kin did.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +45,7 @@ impl Conditions {
         for option in options {
             // As Redis' `strcasecmp` and `%s`, the option ends at a NUL.
             let option = String::from_utf8_lossy(option);
-            let option = until_nul(&option);
+            let option = data::until_nul(&option);
             let flag = match option.to_ascii_lowercase().as_str() {
                 "nx" => &mut nx,
                 "xx" => &mut xx,
@@ -118,7 +118,7 @@ pub(super) fn expire(
     let conditions = Conditions::parse(&args[2..])?;
     let when = std::str::from_utf8(&args[1])
         .ok()
-        .and_then(string2ll)
+        .and_then(data::string2ll)
         .ok_or(RedisError::InvalidInteger)?;
     let (relative, seconds) = match command {
         Command::Expire => (true, true),
@@ -166,12 +166,12 @@ pub(super) fn expire(
 pub(super) fn pexpireat_frame(args: &[Bytes], when: i64) -> Vec<u8> {
     let when = itoa::Buffer::new().format(when).as_bytes().to_vec();
     let mut frame = Vec::with_capacity(32 + args.iter().map(|arg| arg.len() + 16).sum::<usize>());
-    encode_header(b'*', 1 + args.len(), &mut frame);
-    encode_bulk_bytes(b"PEXPIREAT", &mut frame);
-    encode_bulk_bytes(&args[0], &mut frame);
-    encode_bulk_bytes(&when, &mut frame);
+    resp::encode_header(b'*', 1 + args.len(), &mut frame);
+    resp::encode_bulk_bytes(b"PEXPIREAT", &mut frame);
+    resp::encode_bulk_bytes(&args[0], &mut frame);
+    resp::encode_bulk_bytes(&when, &mut frame);
     for option in &args[2..] {
-        encode_bulk_bytes(option, &mut frame);
+        resp::encode_bulk_bytes(option, &mut frame);
     }
     frame
 }

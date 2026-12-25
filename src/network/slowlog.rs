@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::data::string2ll;
+use crate::data;
 use crate::network::resp::Value;
 
 use super::args::Args;
-use super::settings::{self, help_reply};
+use super::settings;
 
 /// Commands shorter than this are not measured for CPU time, as in Redis,
 /// whose estimate could not tell their time off the CPU from none.
@@ -260,11 +260,15 @@ impl SlowLog {
                 let len = self.entries.borrow().len();
                 let count = match args.get(1) {
                     None => 10,
-                    Some(count) => match std::str::from_utf8(count).ok().and_then(string2ll) {
-                        Some(-1) => len,
-                        Some(count) if count >= 0 => usize::try_from(count).unwrap_or(usize::MAX),
-                        _ => bail!("ERR count should be greater than or equal to -1"),
-                    },
+                    Some(count) => {
+                        match std::str::from_utf8(count).ok().and_then(data::string2ll) {
+                            Some(-1) => len,
+                            Some(count) if count >= 0 => {
+                                usize::try_from(count).unwrap_or(usize::MAX)
+                            }
+                            _ => bail!("ERR count should be greater than or equal to -1"),
+                        }
+                    }
                 };
                 Value::Array(
                     self.entries
@@ -280,7 +284,7 @@ impl SlowLog {
                 self.entries.borrow_mut().clear();
                 Value::String("OK".to_owned())
             }
-            _ => help_reply(
+            _ => settings::help_reply(
                 "SLOWLOG",
                 &[
                     "GET [<count>]",

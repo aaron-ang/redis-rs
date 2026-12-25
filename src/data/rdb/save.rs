@@ -13,7 +13,7 @@ use std::io::Write;
 
 use anyhow::{Context, Result};
 
-use super::crc64::crc64;
+use super::crc64;
 use super::lzf;
 use super::{
     AUX, ENC_INT16, ENC_INT32, ENC_INT8, ENC_LZF, EOF, EXPIRETIME_MS, FREQ, IDLE, KEY_NOEVICT,
@@ -21,14 +21,14 @@ use super::{
     STREAM_ITEM_SAMEFIELDS, TYPE_LIST_QUICKLIST_2, TYPE_STREAM_LISTPACKS, TYPE_STREAM_LISTPACKS_4,
     TYPE_STRING, TYPE_ZSET_2, TYPE_ZSET_LISTPACK,
 };
+use crate::data;
 use crate::data::evict::Usage;
 use crate::data::idmp::Idmp;
-use crate::data::list::{as_integer, ListRecord};
+use crate::data::list::{self, ListRecord};
 use crate::data::sorted_set::SortedSetRecord;
 use crate::data::stream::{StreamEntryId, StreamFields, StreamRecord};
-use crate::data::string2ll;
 use crate::data::{Entry, Value};
-use crate::fpconv::d2string;
+use crate::fpconv;
 
 /// Version 11 is the newest that every type written here belongs to, but
 /// for a stream with idempotent-producer state, which needs a type that
@@ -167,7 +167,7 @@ pub(in crate::data) fn dump(value: &Value, compress: bool) -> Result<Vec<u8>> {
         value,
     )?;
     payload.extend_from_slice(&RDB_VERSION.to_le_bytes());
-    let crc = crc64(&payload);
+    let crc = crc64::crc64(&payload);
     payload.extend_from_slice(&crc.to_le_bytes());
     Ok(payload)
 }
@@ -226,7 +226,7 @@ fn write_u64(w: &mut impl Write, len: u64) -> Result<()> {
 /// length, then the compressed bytes.
 fn write_string(w: &mut Out<impl Write>, bytes: &[u8]) -> Result<()> {
     if bytes.len() <= 11 {
-        if let Some(n) = std::str::from_utf8(bytes).ok().and_then(string2ll) {
+        if let Some(n) = std::str::from_utf8(bytes).ok().and_then(data::string2ll) {
             if let Ok(n) = i8::try_from(n) {
                 w.write_all(&[ENC_INT8])?;
                 w.write_all(&n.to_le_bytes())?;
@@ -278,7 +278,7 @@ fn write_list(w: &mut Out<impl Write>, list: &ListRecord) -> Result<()> {
         for element in elements.by_ref().take(count) {
             // As Redis' `lpAppend`, a string that reads as an integer is
             // stored as one.
-            match as_integer(element) {
+            match list::as_integer(element) {
                 Some(n) => lp.int(n),
                 None => lp.string(element),
             }
@@ -300,8 +300,8 @@ fn write_sorted_set(w: &mut Out<impl Write>, set: &SortedSetRecord) -> Result<()
     if set.encoding() == "listpack" {
         let mut lp = Listpack::default();
         for (member, score) in set.entries() {
-            for element in [member, d2string(score).as_bytes()] {
-                match as_integer(element) {
+            for element in [member, fpconv::d2string(score).as_bytes()] {
+                match list::as_integer(element) {
                     Some(n) => lp.int(n),
                     None => lp.string(element),
                 }
@@ -539,9 +539,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::super::{load, load_dbs, packed};
+    use super::super::packed;
     use super::*;
     use crate::data::list::ListRecord;
+    use crate::data::rdb;
     use crate::data::Key;
 
     fn fields(kv: &[(&str, &str)]) -> StreamFields {
@@ -553,7 +554,7 @@ mod tests {
     fn round_trip(entries: &HashMap<Key, Entry>) -> HashMap<Key, Entry> {
         let mut rdb = Vec::new();
         save(&mut rdb, entries.iter(), None).unwrap();
-        load(&rdb[..]).unwrap()
+        rdb::load(&rdb[..]).unwrap()
     }
 
     /// An expiry past the largest signed millisecond, which Redis cannot
@@ -593,7 +594,7 @@ mod tests {
             save_dbs(&mut rdb, [(0, [("k", &entry)])], None, usage, true).unwrap();
             let mut hints = Vec::new();
             let stamp = |_: &Entry, idle, freq| hints.push((idle, freq));
-            load_dbs(&rdb[..], stamp).unwrap();
+            rdb::load_dbs(&rdb[..], stamp).unwrap();
             let start = rdb.iter().position(|&b| b == EXPIRETIME_MS).unwrap() + 9;
             (rdb[start..rdb.len() - 9].to_vec(), hints)
         };
@@ -625,7 +626,7 @@ mod tests {
         for stream_db in [None, Some(0), Some(3), Some(1000)] {
             let mut rdb = Vec::new();
             save(&mut rdb, entries.iter(), stream_db).unwrap();
-            let (loaded, loaded_db) = load_dbs(&rdb[..], |_, _, _| {}).unwrap();
+            let (loaded, loaded_db) = rdb::load_dbs(&rdb[..], |_, _, _| {}).unwrap();
             assert_eq!(loaded_db, stream_db);
             assert_eq!(loaded[&0].len(), 1);
         }
@@ -635,37 +636,35 @@ mod tests {
     /// integers are written as Redis writes them.
     #[test]
     fn dump_writes_redis_payloads_and_restores_them() {
-        use super::super::{check_dump, restore};
-
         let int = dump(&Value::String(b"-129"[..].into()), true).unwrap();
         assert_eq!(int[..4], [0, ENC_INT16, 0x7f, 0xff]);
         // Not canonical, so kept as text.
         let text = dump(&Value::String(b"012"[..].into()), true).unwrap();
         assert_eq!(text[..5], [0, 3, b'0', b'1', b'2']);
         for payload in [&int, &text] {
-            check_dump(payload).unwrap();
+            rdb::check_dump(payload).unwrap();
         }
-        let Value::String(value) = restore(&int).unwrap() else {
+        let Value::String(value) = rdb::restore(&int).unwrap() else {
             panic!("not a string");
         };
         assert_eq!(&value[..], b"-129");
 
         let list: ListRecord = ["a", "b"].iter().map(|s| (*s).to_owned()).collect();
         let payload = dump(&Value::List(Arc::new(list)), true).unwrap();
-        let Value::List(list) = restore(&payload).unwrap() else {
+        let Value::List(list) = rdb::restore(&payload).unwrap() else {
             panic!("not a list");
         };
         assert!(list.iter().eq([&b"a"[..], b"b"]));
 
         let mut bad = payload.clone();
         bad[0] ^= 1;
-        assert!(check_dump(&bad).is_err());
-        assert!(check_dump(&payload[..9]).is_err());
+        assert!(rdb::check_dump(&bad).is_err());
+        assert!(rdb::check_dump(&payload[..9]).is_err());
         // A newer RDB version is refused.
         let mut newer = payload.clone();
         let at = newer.len() - 10;
         newer[at] = 0xff;
-        assert!(check_dump(&newer).is_err());
+        assert!(rdb::check_dump(&newer).is_err());
     }
 
     #[test]

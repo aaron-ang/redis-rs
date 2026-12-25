@@ -12,7 +12,7 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fs;
-use std::future::poll_fn;
+use std::future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::rc::Rc;
@@ -425,7 +425,7 @@ impl Tls {
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         loop {
             let changed = self.changed.notified();
-            let accepted = poll_fn(|cx| match &*self.listener.borrow() {
+            let accepted = future::poll_fn(|cx| match &*self.listener.borrow() {
                 Some(listener) => listener.poll_accept(cx),
                 None => Poll::Pending,
             });

@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use anyhow::Result;
 use tokio::{net::TcpListener, task::LocalSet};
 
-use redis_rs::{load_at_startup, serve, shut_down_on_signals, start_following, Config};
+use redis_rs::Config;
 
 /// Like Redis, one thread runs every command, so the keyspace needs no locks.
 /// Once `SHUTDOWN` succeeds, exit at once, as Redis does, rather than
@@ -35,19 +35,20 @@ async fn run() -> Result<()> {
 
     println!("Server listening on {addr}");
 
-    let mut serving = tokio::task::spawn_local(serve(listener, config.clone(), io_threads));
+    let mut serving =
+        tokio::task::spawn_local(redis_rs::serve(listener, config.clone(), io_threads));
     // As Redis, which shuts down without saving on a signal while it
     // loads.
-    shut_down_on_signals(&config)?;
+    redis_rs::shut_down_on_signals(&config)?;
     tokio::select! {
         served = &mut serving => return served?,
-        loaded = load_at_startup(&config) => loaded?,
+        loaded = redis_rs::load_at_startup(&config) => loaded?,
     }
     // Once the dataset is loaded, as Redis' replication cron, which does
     // not run while it loads. It connects in the background and keeps
     // reconnecting, so the server starts even while the leader is down,
     // as Redis does.
-    start_following(&config)?;
+    redis_rs::start_following(&config)?;
 
     serving.await?
 }

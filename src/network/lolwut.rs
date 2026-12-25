@@ -11,8 +11,8 @@ use anyhow::Result;
 use bytes::Bytes;
 
 use super::clients::REDIS_VERSION;
-use crate::data::string2ll;
-use crate::network::args::is_option;
+use crate::data;
+use crate::network::args;
 use crate::types::RedisError;
 
 /// The largest number C's `rand()` returns with glibc.
@@ -129,7 +129,7 @@ impl Canvas {
 pub(super) fn lolwut(args: &[Bytes]) -> Result<Vec<u8>> {
     let mut args = args;
     let mut version = None;
-    if args.len() >= 2 && is_option(&args[0], b"version") {
+    if args.len() >= 2 && args::is_option(&args[0], b"version") {
         // As Redis prints it with `%u`.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let major = number(&args[1])? as u32;
@@ -150,7 +150,7 @@ pub(super) fn lolwut(args: &[Bytes]) -> Result<Vec<u8>> {
 fn number(arg: &[u8]) -> Result<i64> {
     std::str::from_utf8(arg)
         .ok()
-        .and_then(string2ll)
+        .and_then(data::string2ll)
         .ok_or_else(|| RedisError::InvalidInteger.into())
 }
 
@@ -523,7 +523,7 @@ const STANZA_MAX: usize = 10;
 /// A stanza of TAPE MARK I, as Redis' `lolwut8Command`, in English, or
 /// with `IT` in Balestrini's Italian.
 fn poem(args: &[Bytes], rand: &mut Rand) -> String {
-    let english = !args.first().is_some_and(|arg| is_option(arg, b"it"));
+    let english = !args.first().is_some_and(|arg| args::is_option(arg, b"it"));
     let mut verses: Vec<&Verse> = VERSES.iter().collect();
     // Fisher-Yates, as Redis shuffles them.
     for i in (1..verses.len()).rev() {

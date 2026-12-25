@@ -5,8 +5,8 @@
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::data::string2ll;
-use crate::types::{quotable, Command, RedisError};
+use crate::data;
+use crate::types::{self, Command, RedisError};
 
 /// A float argument, such as a sorted set score, as Redis'
 /// `getDoubleFromObjectOrReply` reads it. NaN is rejected, as Redis does,
@@ -47,7 +47,10 @@ pub(crate) fn check_arity(command: Command, args: &[Bytes]) -> Result<()> {
     let arity = match args.first() {
         Some(name) if command.has_subcommands() => match command.subcommand(name) {
             Some(sub) => sub.arity,
-            None => bail!(RedisError::UnknownSubcommand(quotable(name), command)),
+            None => bail!(RedisError::UnknownSubcommand(
+                types::quotable(name),
+                command
+            )),
         },
         _ => command.arity(),
     };
@@ -80,7 +83,7 @@ pub(crate) fn name_arity_error(
 pub(crate) fn integer_arg(word: &[u8]) -> Result<i64> {
     std::str::from_utf8(word)
         .ok()
-        .and_then(string2ll)
+        .and_then(data::string2ll)
         .ok_or_else(|| RedisError::InvalidInteger.into())
 }
 

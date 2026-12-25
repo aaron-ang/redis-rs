@@ -5,8 +5,8 @@ use std::cell::Cell;
 
 use tokio::time::{Duration, Instant};
 
-use super::replication::decide::raised_limit;
-use super::settings::memtoull;
+use super::replication::decide;
+use super::settings;
 
 /// A class of client that `client-output-buffer-limit` sets limits for,
 /// in Redis' order.
@@ -86,8 +86,8 @@ pub fn parse_output_limits(
                 .ok_or("Invalid client class specified in buffer limit configuration.")?;
             let limit = (|| {
                 Some(OutputLimit {
-                    hard: usize::try_from(memtoull(hard)?).unwrap_or(usize::MAX),
-                    soft: usize::try_from(memtoull(soft)?).unwrap_or(usize::MAX),
+                    hard: usize::try_from(settings::memtoull(hard)?).unwrap_or(usize::MAX),
+                    soft: usize::try_from(settings::memtoull(soft)?).unwrap_or(usize::MAX),
                     soft_time: Duration::from_secs(soft_seconds(seconds)?),
                 })
             })()
@@ -155,8 +155,8 @@ impl OutputLimit {
     /// left as it is.
     pub const fn at_least(self, floor: usize) -> Self {
         Self {
-            hard: raised_limit(self.hard, floor),
-            soft: raised_limit(self.soft, floor),
+            hard: decide::raised_limit(self.hard, floor),
+            soft: decide::raised_limit(self.soft, floor),
             soft_time: self.soft_time,
         }
     }

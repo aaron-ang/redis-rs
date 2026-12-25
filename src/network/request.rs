@@ -11,7 +11,7 @@
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 
-use super::resp::{find_crlf, parse_len, ParseError, MAX_HEADER_LEN, MAX_NEGATIVE_HEADER_LEN};
+use super::resp::{self, ParseError, MAX_HEADER_LEN, MAX_NEGATIVE_HEADER_LEN};
 
 /// Requests with up to this many arguments (including the command name)
 /// keep their argument list inline, without a heap allocation.
@@ -660,7 +660,7 @@ fn parse_header(
             }))
         }
     }
-    let Some(line_end) = find_crlf(&rest[1..]) else {
+    let Some(line_end) = resp::find_crlf(&rest[1..]) else {
         let max_len = if rest.get(1) == Some(&b'-') {
             MAX_NEGATIVE_HEADER_LEN
         } else {
@@ -674,7 +674,7 @@ fn parse_header(
         }
         return Ok(None);
     };
-    let len = parse_len(&rest[1..=line_end], max, canonical).map_err(|()| {
+    let len = resp::parse_len(&rest[1..=line_end], max, canonical).map_err(|()| {
         ParseError(if prefix == b'*' {
             "invalid multibulk length"
         } else {

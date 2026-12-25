@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use super::connection_commands::{may_replicate, no_reply, parse_ll, valid_name};
+use super::connection_commands;
 use super::{Response, Server, StoreCommands};
-use crate::network::args::is_option;
+use crate::network::args;
 use crate::network::clients::flag;
 use crate::network::pubsub::{Monitor, PubSub};
 use crate::network::request::Request;
@@ -30,7 +30,7 @@ impl Server {
         }
         // As Redis, which ignores it from a monitor.
         if self.monitor.is_some() {
-            return Ok(no_reply());
+            return Ok(connection_commands::no_reply());
         }
         let monitor = Monitor::new(
             Rc::clone(&self.config.pubsub),
@@ -62,7 +62,7 @@ impl Server {
         let lines = output.take_all();
         if !lines.is_empty() {
             self.held.push((
-                Response::Messages(lines, Box::new(no_reply())),
+                Response::Messages(lines, Box::new(connection_commands::no_reply())),
                 None,
                 self.client.proto(),
             ));
@@ -87,7 +87,7 @@ impl Server {
             .first()
             .and_then(|name| spec.subcommand(name))
             .unwrap_or(spec);
-        spec.has_flag("readonly") || may_replicate(command, args)
+        spec.has_flag("readonly") || connection_commands::may_replicate(command, args)
     }
 
     /// Show the command that ran, or started to block, to every monitor,
@@ -208,11 +208,12 @@ pub(super) fn redacted(command: Command, args: &[Bytes]) -> Vec<usize> {
         // ACL GETUSER username
         Command::Acl
             if args.len() >= 2
-                && (is_option(&args[0], b"setuser") || is_option(&args[0], b"deluser")) =>
+                && (args::is_option(&args[0], b"setuser")
+                    || args::is_option(&args[0], b"deluser")) =>
         {
             (2..=args.len()).collect()
         }
-        Command::Acl if args.len() == 2 && is_option(&args[0], b"getuser") => vec![2],
+        Command::Acl if args.len() == 2 && args::is_option(&args[0], b"getuser") => vec![2],
         // AUTH [username] password
         Command::Auth => match args.len() {
             1 => vec![1],
@@ -231,17 +232,20 @@ fn hello_redacted(args: &[Bytes]) -> Vec<usize> {
     let Some(version) = args.first() else {
         return redacted;
     };
-    if !parse_ll(version).is_some_and(|version| (2..=3).contains(&version)) {
+    if !connection_commands::parse_ll(version).is_some_and(|version| (2..=3).contains(&version)) {
         return redacted;
     }
     let mut j = 1;
     while j < args.len() {
         let more = args.len() - 1 - j;
         // The indexes count the name, as `args` does not.
-        if is_option(&args[j], b"auth") && more >= 2 {
+        if args::is_option(&args[j], b"auth") && more >= 2 {
             redacted.extend([j + 2, j + 3]);
             j += 3;
-        } else if is_option(&args[j], b"setname") && more >= 1 && valid_name(&args[j + 1]).is_ok() {
+        } else if args::is_option(&args[j], b"setname")
+            && more >= 1
+            && connection_commands::valid_name(&args[j + 1]).is_ok()
+        {
             j += 2;
         } else {
             break;
@@ -261,12 +265,12 @@ fn migrate_redacted(args: &[Bytes]) -> Vec<usize> {
     while j < words {
         let option = &args[j - 1];
         let more = words - 1 - j;
-        if is_option(option, b"copy") || is_option(option, b"replace") {
+        if args::is_option(option, b"copy") || args::is_option(option, b"replace") {
             j += 1;
-        } else if is_option(option, b"auth") && more >= 1 {
+        } else if args::is_option(option, b"auth") && more >= 1 {
             redacted.push(j + 1);
             j += 2;
-        } else if is_option(option, b"auth2") && more >= 2 {
+        } else if args::is_option(option, b"auth2") && more >= 2 {
             redacted.extend([j + 1, j + 2]);
             j += 3;
         } else {

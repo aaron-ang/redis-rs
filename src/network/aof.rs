@@ -23,9 +23,9 @@ use crate::alloc;
 use crate::data::{Databases, ExpiryMode, Snapshot};
 use crate::types::{Command, RedisError};
 
-use super::block::{encode_in, Block};
-use super::request::{split_requests, Request};
-use super::server::{extract_command, running_spec, StoreCommands};
+use super::block::{self, Block};
+use super::request::{self, Request};
+use super::server::{self, StoreCommands};
 
 /// When the AOF is fsynced, as Redis' `appendfsync`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1166,7 +1166,7 @@ impl AofWriter {
     /// the file is in another, as one frame.
     pub fn append_in(&self, db: usize, frame: &[u8]) {
         let mut selected = self.selected.get();
-        encode_in(db, frame, &mut selected, &mut self.pending.borrow_mut());
+        block::encode_in(db, frame, &mut selected, &mut self.pending.borrow_mut());
         self.selected.set(selected);
         self.appended.set(self.appended.get() + 1);
     }
@@ -1819,10 +1819,10 @@ fn read_resp_commands(incr_path: &Path) -> Result<(Vec<Request>, u64)> {
     }
     let mut buf = BytesMut::from(Bytes::from(fs::read(incr_path)?));
     let mut commands = Vec::new();
-    let mut valid = split_requests(&mut buf, &mut commands)?;
+    let mut valid = request::split_requests(&mut buf, &mut commands)?;
     let first = commands.len();
     // Any leftover bytes are a malformed frame (reported here) or a truncated one.
-    let rest = split_requests(&mut buf, &mut commands)?;
+    let rest = request::split_requests(&mut buf, &mut commands)?;
     for command in &mut commands[first..] {
         command.shift_offset(valid);
     }
@@ -1844,7 +1844,7 @@ fn read_resp_commands(incr_path: &Path) -> Result<(Vec<Request>, u64)> {
 fn open_multi(commands: &[Request]) -> Option<usize> {
     let mut open = None;
     for (i, command) in commands.iter().enumerate() {
-        match extract_command(command) {
+        match server::extract_command(command) {
             // TODO(#12): this keeps the first `MULTI` of an unclosed tail, where Redis reassigns
             // `valid_before_multi` at every `MULTI`, nested ones included, and truncates at the
             // last one. The loaded data is the same; the truncation offset differs. Fix: `open =
@@ -1915,7 +1915,7 @@ impl AofReplayer {
         // Loading drops a transaction cut short, so the ones left are
         // complete and their commands simply run in order.
         let result = commands.iter().try_for_each(|cmd| {
-            match extract_command(cmd)? {
+            match server::extract_command(cmd)? {
                 // As Redis queues one inside a block, which its `call()`
                 // at `EXEC` fails as nested.
                 Command::Multi if self.in_block.get() => {
@@ -1942,7 +1942,7 @@ impl AofReplayer {
                     }
                     if let Some(error) = error {
                         if in_block {
-                            let spec = running_spec(command, cmd.args());
+                            let spec = server::running_spec(command, cmd.args());
                             if spec.is_implemented() {
                                 replayed.failed_in_blocks.push(spec.name);
                             }
@@ -2416,18 +2416,16 @@ mod tests {
 
     #[test]
     fn a_raw_append_makes_the_next_write_select_again() {
-        use super::super::block::select_frame as select;
-
         let writer = AofWriter::with_sink(tempfile::tempfile().unwrap(), AppendFsync::No);
         writer.append_in(1, b"a");
-        writer.append(&select(0));
+        writer.append(&block::select_frame(0));
         writer.append_in(1, b"b");
         writer.append_in(1, b"c");
         let expected = [
-            select(1),
+            block::select_frame(1),
             b"a".to_vec(),
-            select(0),
-            select(1),
+            block::select_frame(0),
+            block::select_frame(1),
             b"bc".to_vec(),
         ]
         .concat();

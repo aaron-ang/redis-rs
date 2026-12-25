@@ -5,11 +5,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::data::{check_dump, load_dump, string2ll, Store};
+use crate::data::{self, Store};
 use crate::types::RedisError;
 
-use super::args::{is_option, Args};
-use super::resp::{encode_into, Proto, Value};
+use super::args::{self, Args};
+use super::resp::{self, Proto, Value};
 
 /// What a write sends to replicas and the AOF.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,18 +49,18 @@ fn restore_options(args: &[Bytes]) -> Result<RestoreOptions> {
     while i < args.len() {
         let word = &args[i][..];
         let has_value = i + 1 < args.len();
-        if is_option(word, b"replace") {
+        if args::is_option(word, b"replace") {
             options.replace = true;
-        } else if is_option(word, b"absttl") {
+        } else if args::is_option(word, b"absttl") {
             options.absttl = true;
-        } else if is_option(word, b"idletime") && has_value && options.freq.is_none() {
+        } else if args::is_option(word, b"idletime") && has_value && options.freq.is_none() {
             i += 1;
             let idle = parse_ll(&args[i])?;
             if idle < 0 {
                 bail!("ERR Invalid IDLETIME value, must be >= 0");
             }
             options.idle = Some(idle);
-        } else if is_option(word, b"freq") && has_value && options.idle.is_none() {
+        } else if args::is_option(word, b"freq") && has_value && options.idle.is_none() {
             i += 1;
             let Ok(freq) = u8::try_from(parse_ll(&args[i])?) else {
                 bail!("ERR Invalid FREQ value, must be >= 0 and <= 255");
@@ -78,7 +78,7 @@ fn restore_options(args: &[Bytes]) -> Result<RestoreOptions> {
 pub(super) fn parse_ll(arg: &Bytes) -> Result<i64> {
     std::str::from_utf8(arg)
         .ok()
-        .and_then(string2ll)
+        .and_then(data::string2ll)
         .ok_or_else(|| RedisError::InvalidInteger.into())
 }
 
@@ -102,7 +102,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
         bail!("ERR Invalid TTL value, must be >= 0");
     }
     let payload = &args[2][..];
-    check_dump(payload)?;
+    data::check_dump(payload)?;
     let expire_at = match ttl {
         0 => None,
         ttl if options.absttl => Some(ttl),
@@ -112,7 +112,7 @@ pub(super) fn handle_restore(store: &Store, args: &[Bytes], obey: bool) -> Resul
                 .ok_or_else(|| anyhow::anyhow!("ERR invalid expire time in 'restore' command"))?,
         ),
     };
-    let value = load_dump(payload)?;
+    let value = data::load_dump(payload)?;
     let replaced = options.replace && store.object_exists(key);
     if expire_at.is_some_and(|at| !obey && at <= now_ms(store)) {
         // As Redis, which stores nothing, deleting the key it replaces,
@@ -149,6 +149,6 @@ pub(super) fn now_ms(store: &Store) -> i64 {
 pub(super) fn frame(parts: &[&[u8]]) -> Vec<u8> {
     let parts = parts.iter().map(|part| Value::BufBulk(part.to_vec()));
     let mut out = Vec::new();
-    encode_into(&Value::Array(parts.collect()), Proto::Resp2, &mut out);
+    resp::encode_into(&Value::Array(parts.collect()), Proto::Resp2, &mut out);
     out
 }

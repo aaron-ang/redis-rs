@@ -14,11 +14,11 @@ use std::{
 use bytes::Bytes;
 use tokio::{
     sync::Notify,
-    time::{sleep_until, Duration, Instant},
+    time::{self, Duration, Instant},
 };
 
 use super::output_limit::{ClientClass, OutputLimit};
-use super::resp::{encode_into, Proto, Value};
+use super::resp::{self, Proto, Value};
 use crate::config::Live;
 
 /// How often a client past its soft limit is checked again while nothing
@@ -101,7 +101,7 @@ impl PubSub {
             let bytes = encoded[usize::from(proto == Proto::Resp3)]
                 .get_or_insert_with(|| {
                     let mut buf = Vec::new();
-                    encode_into(&reply, proto, &mut buf);
+                    resp::encode_into(&reply, proto, &mut buf);
                     Bytes::from(buf)
                 })
                 .clone();
@@ -251,7 +251,7 @@ impl Outbox {
         if self.soft_since.get().is_some() {
             tokio::select! {
                 () = self.changed.notified() => {}
-                () = sleep_until(self.checked.get() + SOFT_LIMIT_CHECK) => {
+                () = time::sleep_until(self.checked.get() + SOFT_LIMIT_CHECK) => {
                     self.check(Instant::now());
                 }
             }
@@ -532,7 +532,7 @@ impl Drop for Monitor {
 mod tests {
     use std::{cell::Cell, rc::Rc};
 
-    use tokio::time::{timeout, Duration, Instant};
+    use tokio::time::{self, Duration, Instant};
 
     use bytes::Bytes;
 
@@ -605,17 +605,17 @@ mod tests {
         // Already waiting, as a connection whose write is stuck is, when a
         // message arrives below the soft limit, and then one past it,
         // while the first still waits: nothing more is published.
-        assert!(timeout(Duration::from_millis(1), &mut closed)
+        assert!(time::timeout(Duration::from_millis(1), &mut closed)
             .await
             .is_err());
         assert_eq!(pubsub.publish(b"ch", b"a"), 1);
-        assert!(timeout(Duration::from_millis(1), &mut closed)
+        assert!(time::timeout(Duration::from_millis(1), &mut closed)
             .await
             .is_err());
         unwritten.set(SOFT_LIMIT);
         assert_eq!(pubsub.publish(b"ch", b"b"), 1);
         let start = Instant::now();
-        timeout(Duration::from_secs(62), &mut closed)
+        time::timeout(Duration::from_secs(62), &mut closed)
             .await
             .expect("closed past the soft limit");
         assert!(start.elapsed() > Duration::from_secs(60));
@@ -639,7 +639,7 @@ mod tests {
         // completes, and nothing more is published.
         while !subscriber.is_closed() {
             assert!(start.elapsed() < Duration::from_secs(62), "never closed");
-            let _ = timeout(Duration::from_millis(900), subscriber.closed()).await;
+            let _ = time::timeout(Duration::from_millis(900), subscriber.closed()).await;
         }
         assert!(start.elapsed() > Duration::from_secs(60));
     }
@@ -652,14 +652,20 @@ mod tests {
         assert_eq!(pubsub.publish(b"ch", b"a"), 1);
         let closed = subscriber.closed();
         tokio::pin!(closed);
-        assert!(timeout(Duration::from_secs(30), &mut closed).await.is_err());
+        assert!(time::timeout(Duration::from_secs(30), &mut closed)
+            .await
+            .is_err());
         // Drained, with nothing published since: a check forgets when it
         // passed the limit, so passing it again later starts afresh.
         unwritten.set(0);
-        assert!(timeout(Duration::from_secs(5), &mut closed).await.is_err());
+        assert!(time::timeout(Duration::from_secs(5), &mut closed)
+            .await
+            .is_err());
         unwritten.set(SOFT_LIMIT);
         assert_eq!(pubsub.publish(b"ch", b"b"), 1);
-        assert!(timeout(Duration::from_secs(50), &mut closed).await.is_err());
+        assert!(time::timeout(Duration::from_secs(50), &mut closed)
+            .await
+            .is_err());
         assert!(!subscriber.is_closed());
     }
 

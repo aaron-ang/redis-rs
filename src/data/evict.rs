@@ -8,8 +8,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use super::databases::Databases;
-use super::db::{snapshots_alive, Entry, Key, Store, Value};
-use super::memory::entry_size;
+use super::db::{self, Entry, Key, Store, Value};
+use super::memory;
 
 /// The eviction policies `maxmemory-policy` names, in the order Redis
 /// lists them.
@@ -425,11 +425,11 @@ impl Store {
         // nor does one a snapshot holds until the snapshot is done. Only
         // the latter is kept track of: the former stays in the keyspace.
         let shared = is_shared(&entry.value);
-        let held = shared && snapshots_alive();
+        let held = shared && db::snapshots_alive();
         // Measuring a value walks it, so only one that the allocator will
         // not see freed at once is measured.
         let size = if (lazy && !shared) || held {
-            entry_size(key, &entry, 5)
+            memory::entry_size(key, &entry, 5)
         } else {
             0
         };
@@ -856,7 +856,7 @@ mod tests {
         let store = dbs.db(0);
         store.set(b"k", Arc::from(vec![b'v'; 1000]), None);
         let snapshot = dbs.snapshot();
-        assert!(snapshots_alive());
+        assert!(db::snapshots_alive());
         let evicted = store.evict(b"k", false).unwrap();
         assert!(evicted.size > 1000);
         assert!(evicted.held);

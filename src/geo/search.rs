@@ -7,10 +7,7 @@
 //! Copyright (c) 2013-2014 yinqiwen, Matt Stancliff, Redis Ltd.
 //! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
-use super::geocode::{
-    area, deg_rad, encode_step, get_distance, get_lat_distance, Area, DEG_TO_RAD,
-    EARTH_RADIUS_IN_METERS, GEO_STEP_MAX,
-};
+use super::geocode::{self, Area, DEG_TO_RAD, EARTH_RADIUS_IN_METERS, GEO_STEP_MAX};
 
 /// The area a GEOSEARCH looks in, as Redis' `GeoShape`: a circle or an
 /// axis-aligned box around a center, in a unit of `conversion` meters.
@@ -47,9 +44,9 @@ impl Shape {
         let latitude = self.latitude;
         let lat_delta = rad_deg(height / EARTH_RADIUS_IN_METERS);
         let long_delta_top =
-            rad_deg(width / EARTH_RADIUS_IN_METERS / deg_rad(latitude + lat_delta).cos());
+            rad_deg(width / EARTH_RADIUS_IN_METERS / geocode::deg_rad(latitude + lat_delta).cos());
         let long_delta_bottom =
-            rad_deg(width / EARTH_RADIUS_IN_METERS / deg_rad(latitude - lat_delta).cos());
+            rad_deg(width / EARTH_RADIUS_IN_METERS / geocode::deg_rad(latitude - lat_delta).cos());
         // The hemispheres take their widest longitudes on opposite sides.
         let long_delta = if latitude < 0.0 {
             long_delta_bottom
@@ -84,7 +81,7 @@ impl Shape {
         let (x1, y1) = (self.longitude, self.latitude);
         match self.extent {
             Extent::Radius(radius) => {
-                let distance = get_distance(x1, y1, longitude, latitude);
+                let distance = geocode::get_distance(x1, y1, longitude, latitude);
                 // As Redis' `distance > radius`, which a NaN passes.
                 #[allow(clippy::neg_cmp_op_on_partial_ord)]
                 let within = !(distance > radius * self.conversion);
@@ -93,13 +90,13 @@ impl Shape {
             Extent::Box { width, height } => {
                 // As Redis' `geohashGetDistanceIfInRectangle`.
                 let (width_m, height_m) = (width * self.conversion, height * self.conversion);
-                if get_lat_distance(latitude, y1) > height_m / 2.0 {
+                if geocode::get_lat_distance(latitude, y1) > height_m / 2.0 {
                     return None;
                 }
-                if get_distance(longitude, latitude, x1, latitude) > width_m / 2.0 {
+                if geocode::get_distance(longitude, latitude, x1, latitude) > width_m / 2.0 {
                     return None;
                 }
-                Some(get_distance(x1, y1, longitude, latitude))
+                Some(geocode::get_distance(x1, y1, longitude, latitude))
             }
         }
     }
@@ -162,7 +159,7 @@ impl GeoHash {
     }
 
     fn area(self) -> Area {
-        area(self.bits, self.step)
+        geocode::area(self.bits, self.step)
     }
 }
 
@@ -220,7 +217,7 @@ fn areas(shape: &Shape) -> [GeoHash; 9] {
     let (longitude, latitude) = (shape.longitude, shape.latitude);
     let mut step = estimate_steps(shape.radius_meters(), latitude);
     let center = |step: u8| GeoHash {
-        bits: encode_step(longitude, latitude, step),
+        bits: geocode::encode_step(longitude, latitude, step),
         step,
     };
     let mut hash = center(step);

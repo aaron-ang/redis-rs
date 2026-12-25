@@ -16,19 +16,20 @@ use crate::acl::{
     self, Access, ChannelAccess, Denial, KeyAccess, LogContext, LogEntry, LogReason, Reason,
     UserRef, CATEGORIES,
 };
-use crate::commands::{acl_commands, parse_command, CommandSpec};
-use crate::fpconv::d2string;
-use crate::network::aof::sync_dir;
-use crate::network::args::check_arity;
-use crate::network::command::find_keys;
+use crate::commands::{self, CommandSpec};
+use crate::fpconv;
+use crate::network;
+use crate::network::aof;
+use crate::network::args;
+use crate::network::command;
 use crate::network::request::Request;
 use crate::network::resp::Value;
-use crate::network::settings::{help_reply, one_line};
-use crate::network::strerror;
+use crate::network::server;
+use crate::network::settings;
 use crate::types::Command;
 
-use super::connection_commands::parse_ll;
-use super::{running_spec, ClientMode, Server};
+use super::connection_commands;
+use super::{ClientMode, Server};
 
 /// `ACL HELP`'s lines, as Redis has them.
 const HELP: &[&str] = &[
@@ -75,7 +76,7 @@ fn unix_ms() -> u64 {
 /// `getKeysFromCommandWithSpecs`, and its channels, as its
 /// `getChannelsFromCommand`.
 fn access<'a>(spec: &CommandSpec, argv: &'a [Bytes]) -> Access<'a> {
-    let keys = find_keys(spec, argv)
+    let keys = command::find_keys(spec, argv)
         .into_iter()
         .map(|(pos, flags)| {
             let mut perms = 0;
@@ -147,7 +148,12 @@ impl Server {
     /// `ACLCheckAllPerm`, without noting it.
     pub(super) fn acl_denies(&self, command: Command, request: &Request) -> bool {
         self.client.user().is_some_and(|user| {
-            denial(&user, running_spec(command, request.args()), request.argv()).is_some()
+            denial(
+                &user,
+                server::running_spec(command, request.args()),
+                request.argv(),
+            )
+            .is_some()
         })
     }
 
@@ -156,7 +162,7 @@ impl Server {
     /// its `execCommand`.
     pub(super) fn acl_refusal(&self, command: Command, request: &Request) -> Option<anyhow::Error> {
         let user = self.client.user()?;
-        let spec = running_spec(command, request.args());
+        let spec = server::running_spec(command, request.args());
         let argv = request.argv();
         let denial = denial(&user, spec, argv)?;
         let object = match denial.reason {
@@ -290,10 +296,10 @@ impl Server {
             (b"genpass", 0 | 1) => acl_genpass(rest.first())?,
             (b"log", 0 | 1) => self.acl_log(rest.first())?,
             (b"dryrun", 2..) => self.acl_dryrun(rest)?,
-            (b"help", 0) => help_reply("ACL", HELP),
+            (b"help", 0) => settings::help_reply("ACL", HELP),
             _ => bail!(
                 "ERR unknown subcommand or wrong number of arguments for '{}'. Try ACL HELP.",
-                one_line(&args[0])
+                settings::one_line(&args[0])
             ),
         })
     }
@@ -437,7 +443,7 @@ impl Server {
                 self.config.acl.reset_log();
                 return Ok(Value::String("OK".into()));
             }
-            let n = parse_ll(arg)
+            let n = connection_commands::parse_ll(arg)
                 .ok_or_else(|| anyhow!("ERR value is not an integer or out of range"))?;
             count = usize::try_from(n).unwrap_or(0);
         }
@@ -464,7 +470,7 @@ impl Server {
                         field("username"),
                         Value::BufBulk(entry.username),
                         field("age-seconds"),
-                        Value::Double(d2string(age)),
+                        Value::Double(fpconv::d2string(age)),
                         field("client-info"),
                         Value::Bulk(entry.client_info),
                         field("entry-id"),
@@ -483,18 +489,18 @@ impl Server {
     fn acl_dryrun(&self, args: &[Bytes]) -> Result<Value> {
         let username = &args[0];
         let Some(user) = self.find_user(username) else {
-            bail!("ERR User '{}' not found", one_line(username))
+            bail!("ERR User '{}' not found", settings::one_line(username))
         };
         let words = &args[1..];
-        let not_found = || anyhow!("ERR Command '{}' not found", one_line(&words[0]));
-        let command = parse_command(&words[0]).ok_or_else(not_found)?;
+        let not_found = || anyhow!("ERR Command '{}' not found", settings::one_line(&words[0]));
+        let command = commands::parse_command(&words[0]).ok_or_else(not_found)?;
         let spec = match words.get(1) {
             Some(sub) if command.has_subcommands() => {
                 command.subcommand(sub).ok_or_else(not_found)?
             }
             _ => command.spec(),
         };
-        if check_arity(command, &words[1..]).is_err() {
+        if args::check_arity(command, &words[1..]).is_err() {
             bail!("ERR wrong number of arguments for '{}' command", spec.name)
         }
         Ok(match denial(&user, spec, words) {
@@ -529,7 +535,8 @@ fn save_acl_file(path: &Path, text: &[u8]) -> std::result::Result<(), String> {
 }
 
 fn write_and_rename(tmp: &Path, path: &Path, text: &[u8]) -> std::result::Result<(), String> {
-    let step = |what: &'static str| move |e: io::Error| format!("{what}: {}", strerror(&e));
+    let step =
+        |what: &'static str| move |e: io::Error| format!("{what}: {}", network::strerror(&e));
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -547,7 +554,7 @@ fn write_and_rename(tmp: &Path, path: &Path, text: &[u8]) -> std::result::Result
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    sync_dir(dir).map_err(step("Syncing ACL directory for ACL SAVE"))
+    aof::sync_dir(dir).map_err(step("Syncing ACL directory for ACL SAVE"))
 }
 
 // ACL CAT category
@@ -561,7 +568,7 @@ fn acl_cat(name: &[u8]) -> Result<Value> {
         bail!("ERR Unknown category '{}'", name.replace(['\r', '\n'], " "))
     };
     Ok(Value::Array(
-        acl_commands()
+        commands::acl_commands()
             .iter()
             .filter(|(_, categories)| categories.contains(category))
             .map(|(name, _)| Value::Bulk((*name).to_owned()))
@@ -572,9 +579,8 @@ fn acl_cat(name: &[u8]) -> Result<Value> {
 // ACL GENPASS [bits]
 fn acl_genpass(bits: Option<&Bytes>) -> Result<Value> {
     let bits = match bits {
-        Some(bits) => {
-            parse_ll(bits).ok_or_else(|| anyhow!("ERR value is not an integer or out of range"))?
-        }
+        Some(bits) => connection_commands::parse_ll(bits)
+            .ok_or_else(|| anyhow!("ERR value is not an integer or out of range"))?,
         None => 256,
     };
     if bits <= 0 || bits > GENPASS_MAX_BITS {

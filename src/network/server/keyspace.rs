@@ -7,16 +7,17 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 
 use crate::commands::KeyspaceCommand;
-use crate::data::{self, bytes_until_nul};
-use crate::network::args::{arg_key, is_option, Args};
-use crate::network::dump::{handle_dump, handle_restore, Propagate};
-use crate::network::expire::{expire, pexpireat_frame, ttl, ExpireOutcome};
-use crate::network::migrate::handle_migrate;
+use crate::data;
+use crate::network::args::{self, Args};
+use crate::network::dump::{self, Propagate};
+use crate::network::expire::{self, ExpireOutcome};
+use crate::network::migrate;
 use crate::network::resp::Value;
-use crate::network::sort::handle_sort;
-use crate::types::{quotable, Command, RedisError};
+use crate::network::server;
+use crate::network::sort;
+use crate::types::{self, Command, RedisError};
 
-use super::{del_frame, parse_db_index, Call, Response, Server, StoreCommands};
+use super::{Call, Response, Server, StoreCommands};
 
 impl Server {
     /// Run a command of Redis' `generic` group.
@@ -52,7 +53,7 @@ impl Server {
                 }
                 reply.into()
             }
-            KeyspaceCommand::Dump => handle_dump(self.store(), args)?.into(),
+            KeyspaceCommand::Dump => dump::handle_dump(self.store(), args)?.into(),
             KeyspaceCommand::Exists | KeyspaceCommand::Touch => self
                 .handle_exists(args, command == KeyspaceCommand::Touch)?
                 .into(),
@@ -63,39 +64,39 @@ impl Server {
                 // As Redis' `checkAlreadyExpired`, only a leader
                 // deletes a key whose time has passed.
                 let delete_past = self.config.role.is_leader();
-                match expire(self.store(), call.command, args, delete_past)? {
+                match expire::expire(self.store(), call.command, args, delete_past)? {
                     ExpireOutcome::Unchanged => {
                         call.propagate = None;
                         Value::Integer(0).into()
                     }
                     ExpireOutcome::Deleted => {
                         let key = args.key(0)?;
-                        call.propagate = Some(Cow::Owned(del_frame([key])));
+                        call.propagate = Some(Cow::Owned(server::del_frame([key])));
                         Value::Integer(1).into()
                     }
                     ExpireOutcome::Set(when) => {
                         // A relative time would restart when replayed.
                         if command != KeyspaceCommand::PExpireAt {
-                            call.propagate = Some(Cow::Owned(pexpireat_frame(args, when)));
+                            call.propagate = Some(Cow::Owned(expire::pexpireat_frame(args, when)));
                         }
                         Value::Integer(1).into()
                     }
                 }
             }
             KeyspaceCommand::ExpireTime => {
-                Value::Integer(ttl(self.store(), args.key(0)?, false, true)).into()
+                Value::Integer(expire::ttl(self.store(), args.key(0)?, false, true)).into()
             }
             KeyspaceCommand::Keys => self.handle_keys(args)?.into(),
             KeyspaceCommand::Migrate => {
                 let tls = self.config.tls.migrate_config();
-                let migrated = handle_migrate(
+                let migrated = migrate::handle_migrate(
                     self.store(),
                     args,
                     tls.as_ref().map(Option::as_ref).map_err(|&e| e),
                 )?;
                 // As Redis, the keys moved are propagated as deleted.
                 call.propagate = (!migrated.deleted.is_empty())
-                    .then(|| Cow::Owned(del_frame(&migrated.deleted)));
+                    .then(|| Cow::Owned(server::del_frame(&migrated.deleted)));
                 migrated.reply.into()
             }
             KeyspaceCommand::Move => {
@@ -115,10 +116,10 @@ impl Server {
                 Value::Integer(removed.into()).into()
             }
             KeyspaceCommand::PExpireTime => {
-                Value::Integer(ttl(self.store(), args.key(0)?, true, true)).into()
+                Value::Integer(expire::ttl(self.store(), args.key(0)?, true, true)).into()
             }
             KeyspaceCommand::PTtl => {
-                Value::Integer(ttl(self.store(), args.key(0)?, true, false)).into()
+                Value::Integer(expire::ttl(self.store(), args.key(0)?, true, false)).into()
             }
             KeyspaceCommand::RandomKey => self
                 .store()
@@ -134,7 +135,7 @@ impl Server {
                 reply.into()
             }
             KeyspaceCommand::Restore => {
-                match handle_restore(self.store(), args, false)? {
+                match dump::handle_restore(self.store(), args, false)? {
                     Propagate::AsSent => {}
                     Propagate::As(frame) => call.propagate = Some(Cow::Owned(frame)),
                     Propagate::Nothing => call.propagate = None,
@@ -143,7 +144,8 @@ impl Server {
             }
             KeyspaceCommand::Scan => self.handle_scan(args)?.into(),
             KeyspaceCommand::Sort | KeyspaceCommand::SortRo => {
-                let sorted = handle_sort(self.store(), args, command == KeyspaceCommand::SortRo)?;
+                let sorted =
+                    sort::handle_sort(self.store(), args, command == KeyspaceCommand::SortRo)?;
                 // Only a `STORE` that changed something is replayed.
                 if !sorted.dirty {
                     call.propagate = None;
@@ -151,7 +153,7 @@ impl Server {
                 sorted.reply.into()
             }
             KeyspaceCommand::Ttl => {
-                Value::Integer(ttl(self.store(), args.key(0)?, false, false)).into()
+                Value::Integer(expire::ttl(self.store(), args.key(0)?, false, false)).into()
             }
             KeyspaceCommand::Type => self.handle_type(args)?.into(),
             KeyspaceCommand::Wait => self.handle_wait(args).await?.into(),
@@ -188,21 +190,21 @@ impl Server {
     fn handle_object(&self, args: &[Bytes]) -> Result<Value> {
         let store = self.store();
         let subcommand = &args[0];
-        if is_option(subcommand, b"help") && args.len() == 1 {
+        if args::is_option(subcommand, b"help") && args.len() == 1 {
             return Ok(object_help());
         }
         let Some(key) = args.get(1).filter(|_| args.len() == 2) else {
             bail!(RedisError::UnknownSubcommand(
-                quotable(subcommand),
+                types::quotable(subcommand),
                 Command::Object
             ));
         };
-        let key = arg_key(key);
-        Ok(if is_option(subcommand, b"encoding") {
+        let key = args::arg_key(key);
+        Ok(if args::is_option(subcommand, b"encoding") {
             store
                 .object_encoding(key)
                 .map_or(Value::Null, |encoding| Value::Bulk(encoding.to_owned()))
-        } else if is_option(subcommand, b"idletime") {
+        } else if args::is_option(subcommand, b"idletime") {
             let Some(idle) = store.object_idletime(key) else {
                 return Ok(Value::Null);
             };
@@ -212,14 +214,14 @@ impl Server {
                 );
             }
             Value::Integer(i64::try_from(idle).unwrap_or(i64::MAX))
-        } else if is_option(subcommand, b"refcount") {
+        } else if args::is_option(subcommand, b"refcount") {
             // Values are never shared between keys as Redis counts it.
             if store.object_exists(key) {
                 Value::Integer(1)
             } else {
                 Value::Null
             }
-        } else if is_option(subcommand, b"freq") {
+        } else if args::is_option(subcommand, b"freq") {
             match store.object_freq(key) {
                 Ok(freq) => freq.map_or(Value::Null, |freq| Value::Integer(freq.into())),
                 Err(()) => bail!(
@@ -228,7 +230,7 @@ impl Server {
             }
         } else {
             bail!(RedisError::UnknownSubcommand(
-                quotable(subcommand),
+                types::quotable(subcommand),
                 Command::Object
             ))
         })
@@ -245,7 +247,7 @@ impl Server {
             let option = &args[i];
             let value = args.get(i + 1);
             match value {
-                Some(value) if is_option(option, b"count") => {
+                Some(value) if args::is_option(option, b"count") => {
                     let n = std::str::from_utf8(value)
                         .ok()
                         .and_then(data::string2ll)
@@ -256,17 +258,17 @@ impl Server {
                         .ok_or(RedisError::SyntaxError)?;
                 }
                 // As Redis, `*` matches every key, so it filters nothing.
-                Some(value) if is_option(option, b"match") => {
+                Some(value) if args::is_option(option, b"match") => {
                     pattern = (&value[..] != b"*").then_some(&value[..]);
                 }
                 // Read up to a NUL, as Redis compares it as a C string. An
                 // unknown type matches no key, as in Redis, nor does one
                 // that is not even UTF-8.
-                Some(value) if is_option(option, b"type") => {
-                    let name = bytes_until_nul(value);
+                Some(value) if args::is_option(option, b"type") => {
+                    let name = data::bytes_until_nul(value);
                     type_ = Some(String::from_utf8_lossy(name).to_ascii_lowercase());
                 }
-                _ if is_option(option, b"novalues") => {
+                _ if args::is_option(option, b"novalues") => {
                     bail!("ERR NOVALUES option can only be used in HSCAN")
                 }
                 _ => bail!(RedisError::SyntaxError),
@@ -302,7 +304,7 @@ trait KeyspaceWrites: StoreCommands {
         let store = self.store();
         args.min_len(2)?;
         let subcommand = &args[0];
-        if is_option(subcommand, b"get") {
+        if args::is_option(subcommand, b"get") {
             let key = args.key(1)?;
             let blessed = store.blessed(key).ok_or(RedisError::NoSuchKey)?;
             let flags = if blessed {
@@ -313,18 +315,18 @@ trait KeyspaceWrites: StoreCommands {
             return Ok((Value::Array(flags), false));
         }
         args.min_len(3)?;
-        if is_option(subcommand, b"scan") {
+        if args::is_option(subcommand, b"scan") {
             let cursor =
                 parse_cursor(&args[1]).ok_or_else(|| anyhow::anyhow!("ERR invalid cursor"))?;
             // Only NO-EVICT is a flag today, and it must be named.
-            if !is_option(&args[2], b"no-evict") {
+            if !args::is_option(&args[2], b"no-evict") {
                 bail!(RedisError::SyntaxError);
             }
             // A ball-park default, as for `SCAN`'s own in Redis.
             let mut count = 1024;
             match &args[3..] {
                 [] => {}
-                [option, n] if is_option(option, b"count") => {
+                [option, n] if args::is_option(option, b"count") => {
                     let n = std::str::from_utf8(n)
                         .ok()
                         .and_then(data::string2ll)
@@ -350,11 +352,11 @@ trait KeyspaceWrites: StoreCommands {
             return Ok((reply, false));
         }
         // SET or CLEAR, the others the table knows.
-        let no_evict = is_option(subcommand, b"set");
-        if !no_evict && !is_option(subcommand, b"clear") {
+        let no_evict = args::is_option(subcommand, b"set");
+        if !no_evict && !args::is_option(subcommand, b"clear") {
             bail!("ERR unknown BLESS subcommand");
         }
-        if !is_option(&args[2], b"no-evict") {
+        if !args::is_option(&args[2], b"no-evict") {
             bail!(RedisError::SyntaxError);
         }
         let key = args.key(1)?;
@@ -392,11 +394,11 @@ trait KeyspaceWrites: StoreCommands {
         let mut db = None;
         let mut i = 2;
         while i < args.len() {
-            if is_option(&args[i], b"replace") {
+            if args::is_option(&args[i], b"replace") {
                 replace = true;
-            } else if is_option(&args[i], b"db") && i + 1 < args.len() {
+            } else if args::is_option(&args[i], b"db") && i + 1 < args.len() {
                 // Checked at once, as Redis selects each one as it reads it.
-                let index = parse_db_index(&args[i + 1], None)?;
+                let index = server::parse_db_index(&args[i + 1], None)?;
                 db = Some(self.db_at(index).context("ERR DB index is out of range")?);
                 i += 1;
             } else {
@@ -418,7 +420,7 @@ trait KeyspaceWrites: StoreCommands {
         args.exact_len(2)?;
         let key = args.key(0)?;
         // Checked in Redis' order: the index, then whether it is this one.
-        let index = parse_db_index(&args[1], None)?;
+        let index = server::parse_db_index(&args[1], None)?;
         let db = self.db_at(index).context("ERR DB index is out of range")?;
         if db == self.db_index() {
             bail!("ERR source and destination objects are the same");
@@ -461,7 +463,7 @@ fn object_help() -> Value {
 /// which allows leading spaces and a sign, a minus wrapping around.
 fn parse_cursor(arg: &[u8]) -> Option<u64> {
     // As C strings, which Redis parses, end at a NUL.
-    let text = std::str::from_utf8(bytes_until_nul(arg)).ok()?;
+    let text = std::str::from_utf8(data::bytes_until_nul(arg)).ok()?;
     if let Some(n) = data::string2ll(text) {
         return u64::try_from(n).ok();
     }
@@ -490,17 +492,17 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
             store.handle_del(args)?;
         }
         KeyspaceCommand::Restore => {
-            handle_restore(store.store(), args, true)?;
+            dump::handle_restore(store.store(), args, true)?;
         }
         KeyspaceCommand::Sort => {
-            handle_sort(store.store(), args, false)?;
+            sort::handle_sort(store.store(), args, false)?;
         }
         // A time that has passed is stored, for the leader's `DEL`.
         KeyspaceCommand::Expire
         | KeyspaceCommand::ExpireAt
         | KeyspaceCommand::PExpire
         | KeyspaceCommand::PExpireAt => {
-            expire(store.store(), command.into(), args, false)?;
+            expire::expire(store.store(), command.into(), args, false)?;
         }
         KeyspaceCommand::Persist => {
             store.store().persist(args.key(0)?);

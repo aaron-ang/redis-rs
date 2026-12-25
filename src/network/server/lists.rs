@@ -10,13 +10,14 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 
 use crate::commands::ListCommand;
-use crate::data::{string2ll, Element, Key};
+use crate::data::{self, Element, Key};
 use crate::long_double::{self, TimeoutError};
-use crate::network::args::{arg_key, arg_str, integer_arg, Args};
+use crate::network::args::{self, Args};
 use crate::network::resp::Value;
+use crate::network::server;
 use crate::types::RedisError;
 
-use super::{lpop_frame, unless_closed, Call, Response, Server, StoreCommands, Waiter};
+use super::{Call, Response, Server, StoreCommands, Waiter};
 
 impl Server {
     /// Run a command of Redis' `list` group.
@@ -34,7 +35,7 @@ impl Server {
                 call.propagate = popped
                     .as_ref()
                     .filter(|_| !served)
-                    .map(|(key, _)| Cow::Owned(lpop_frame(key)));
+                    .map(|(key, _)| Cow::Owned(server::lpop_frame(key)));
                 match popped {
                     Some((key, value)) => Value::Array(vec![
                         Value::BufBulk(key.into()),
@@ -76,8 +77,8 @@ impl Server {
     fn handle_lrange(&self, args: &[Bytes]) -> Result<Value> {
         args.exact_len(3)?;
         // Parsed before the key is looked up, as in Redis.
-        let start = integer_arg(&args[1])?;
-        let end = integer_arg(&args[2])?;
+        let start = args::integer_arg(&args[1])?;
+        let end = args::integer_arg(&args[2])?;
         let key = args.key(0)?;
 
         let values = self.store().lrange(key, start, end)?;
@@ -111,7 +112,7 @@ impl Server {
         // back for other clients. A RESP3 subscriber gets its messages
         // while it waits, as Redis sends them.
         let output = self.output.as_ref();
-        let popped = unless_closed(
+        let popped = server::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             Some(&client),
@@ -169,7 +170,7 @@ trait ListWrites: StoreCommands {
             Some(arg) => Some(
                 std::str::from_utf8(arg)
                     .ok()
-                    .and_then(string2ll)
+                    .and_then(data::string2ll)
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or(RedisError::NotPositive)?,
             ),
@@ -243,7 +244,7 @@ fn blpop_args(args: &[Bytes]) -> Result<(Vec<&[u8]>, f64)> {
     if ms > i64::MAX - now {
         bail!(RedisError::TimeoutOutOfRange);
     }
-    let keys = args[..args.len() - 1].iter().map(arg_key).collect();
+    let keys = args[..args.len() - 1].iter().map(args::arg_key).collect();
     #[allow(clippy::cast_precision_loss, reason = "a wait, not a count")]
     Ok((keys, ms as f64 / 1000.0))
 }
@@ -266,7 +267,9 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
             // Older versions accepted, and so logged and relayed, any
             // count `str::parse` takes, such as `+1` or `01`.
             let count = match args.get(1) {
-                Some(arg) => usize::try_from(arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX),
+                Some(arg) => {
+                    usize::try_from(args::arg_str(arg)?.parse::<u64>()?).unwrap_or(usize::MAX)
+                }
                 None => 1,
             };
             store.store().lpop(args.key(0)?, count)?;
@@ -275,7 +278,7 @@ pub(super) fn replay<S: StoreCommands + ?Sized>(
             // Older files and leaders sent BLPOP itself. Replaying must
             // not block, and must not reject a timeout they accepted.
             args.min_len(2)?;
-            let keys = args[..args.len() - 1].iter().map(arg_key);
+            let keys = args[..args.len() - 1].iter().map(args::arg_key);
             store.pop_first(keys.collect())?;
         }
         _ => return Ok(false),

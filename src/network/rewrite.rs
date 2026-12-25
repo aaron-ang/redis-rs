@@ -16,9 +16,9 @@ use tokio::task::AbortHandle;
 
 use crate::config::Config;
 
-use super::aof::{rewrite_without_aof, RestartedAof, RewriteCancelled};
+use super::aof::{self, RestartedAof, RewriteCancelled};
 use super::info::Info;
-use super::server::propagate_pending;
+use super::server;
 
 /// After this many rewrites in a row fail, as Redis'
 /// `AOF_REWRITE_LIMITE_THRESHOLD`, automatic and scheduled ones wait
@@ -260,7 +260,7 @@ pub(super) fn start(config: &Config) -> Result<()> {
     // Changes not yet propagated, as an element a cancelled `BLPOP` put
     // back, are in the snapshot, so they must not follow it in the new
     // incr file too.
-    propagate_pending(config);
+    server::propagate_pending(config);
     let snapshot = config.dbs.snapshot();
     if let Some(aof) = config.aof.writer() {
         // An AOF turned on while the server runs holds no base yet: its
@@ -324,7 +324,7 @@ pub(super) fn start(config: &Config) -> Result<()> {
         let cancelled = rewrites.begin();
         tokio::task::spawn_local(async move {
             let written = run_blocking(move || {
-                rewrite_without_aof(&dir, &dirname, &filename, snapshot, cancelled)
+                aof::rewrite_without_aof(&dir, &dirname, &filename, snapshot, cancelled)
             })
             .await;
             rewrites.finish(&written);

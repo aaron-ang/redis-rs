@@ -17,7 +17,7 @@ use std::{
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
-use crate::data::string2ll;
+use crate::data;
 use crate::network::resp::Value;
 
 /// The last slot, as Redis reports the slots of a server outside cluster
@@ -445,7 +445,7 @@ pub const HELP: &[&str] = &[
 fn range(arg: &[u8], min: i64, max: i64, message: &str) -> Result<i64> {
     std::str::from_utf8(arg)
         .ok()
-        .and_then(string2ll)
+        .and_then(data::string2ll)
         .filter(|n| (min..=max).contains(n))
         .ok_or_else(|| anyhow::anyhow!("{message}"))
 }

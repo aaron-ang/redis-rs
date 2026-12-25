@@ -20,16 +20,16 @@ use crate::types::{Command, RedisError};
 
 use super::aof::{AofWriter, AppendFsync};
 use super::appendonly;
-use super::args::check_arity;
+use super::args;
 use super::block::Block;
 use super::clients::{Blocked, Client, Peer};
 use super::connection::Connection;
 use super::failover;
-use super::io_threads::clock;
+use super::io_threads;
 use super::loading;
 use super::net_stats::NetClass;
 use super::persistence::{self, Persistence};
-use super::replication::{decide, silence, ReplicationHub};
+use super::replication::{self, decide, ReplicationHub};
 use super::reply::Reply;
 use super::request::Request;
 use super::rewrite;
@@ -269,14 +269,14 @@ impl Follower {
         // Any byte is progress, even the newlines a Redis leader sends
         // while it prepares a snapshot.
         let heard = Arc::clone(&self.link.heard);
-        heard.store(clock(), Ordering::Relaxed);
+        heard.store(io_threads::clock(), Ordering::Relaxed);
         leader.split().0.track_reads(Arc::clone(&heard));
         let resynced = tokio::select! {
             // What arrived is read before the deadline is checked, as in
             // the stream below.
             biased;
             synced = self.connect_to_leader(&mut leader) => synced?,
-            limit = silence(&heard, limit) => {
+            limit = replication::silence(&heard, limit) => {
                 bail!("Timed out syncing with the leader: nothing received for {limit:?}");
             }
         };
@@ -352,7 +352,9 @@ impl Follower {
         let hub = Rc::clone(&self.hub);
         // Loading the snapshot read nothing, so the timeout starts over
         // here. The AOF restart reads on.
-        self.link.heard.store(clock(), Ordering::Relaxed);
+        self.link
+            .heard
+            .store(io_threads::clock(), Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut ack = time::interval(ACK_INTERVAL);
         let client = Rc::clone(self.client.as_ref().expect("the link's client is open"));
@@ -449,7 +451,7 @@ impl Follower {
                     self.pass_on_skipped(start + consumed);
                 }
                 // Timed from the last bytes received, as Redis' `lastinteraction`.
-                limit = silence(&self.link.heard, || hub.timeout()) => {
+                limit = replication::silence(&self.link.heard, || hub.timeout()) => {
                     bail!("Leader timed out: nothing received for {limit:?}");
                 }
             }
@@ -641,7 +643,7 @@ impl Follower {
     /// a master's `SUBSCRIBE`. The reason is a fixed one, since the check's
     /// error may quote an argument, but under the code of Redis' error.
     fn refusal(&self, command: Command, request: &Request) -> Option<&'static str> {
-        if check_arity(command, request.args()).is_err() {
+        if args::check_arity(command, request.args()).is_err() {
             Some("ERR wrong number of arguments or unknown subcommand")
         } else if command == Command::PSync && self.transaction.is_some() {
             Some("ERR Command not allowed inside a transaction")
@@ -781,7 +783,7 @@ impl Follower {
                         }
                     }
                     read = leader.read_ahead() => read?,
-                    limit = silence(&self.link.heard, || hub.timeout()) => {
+                    limit = replication::silence(&self.link.heard, || hub.timeout()) => {
                         bail!("Leader timed out: nothing received for {limit:?}");
                     }
                 }
@@ -850,7 +852,7 @@ impl Follower {
         let sent = tokio::select! {
             biased;
             sent = send_ack(leader, offset, fsynced) => sent?,
-            limit = silence(&self.link.heard, || self.hub.timeout()) => {
+            limit = replication::silence(&self.link.heard, || self.hub.timeout()) => {
                 bail!("Leader timed out: nothing received for {limit:?}");
             }
         };
@@ -971,7 +973,7 @@ impl Follower {
     /// as Redis' `rejectCommand` does, but for an unknown subcommand,
     /// which Redis does not look up.
     fn count_rejected(&self, command: Command, request: &Request) {
-        let unknown = check_arity(command, request.args()).is_err_and(|e| {
+        let unknown = args::check_arity(command, request.args()).is_err_and(|e| {
             matches!(
                 e.downcast_ref::<RedisError>(),
                 Some(RedisError::UnknownSubcommand(..))
@@ -1257,7 +1259,7 @@ impl Follower {
                 biased;
                 () = &mut idle => return,
                 _ = ticks.tick() => {
-                    self.link.heard.store(clock(), Ordering::Relaxed);
+                    self.link.heard.store(io_threads::clock(), Ordering::Relaxed);
                     send_newline(leader);
                 }
             }
@@ -1277,7 +1279,7 @@ impl Follower {
     ) -> Result<Option<usize>> {
         let heard = &self.link.heard;
         let loaded = loading::read_rdb(&self.config, r, 0, || {
-            heard.store(clock(), Ordering::Relaxed);
+            heard.store(io_threads::clock(), Ordering::Relaxed);
             keepalive();
         })
         .await?;
@@ -1632,7 +1634,7 @@ mod tests {
 
     use rustls::pki_types::ServerName;
 
-    use super::{leader_name, PsyncRefused};
+    use super::PsyncRefused;
 
     /// A leader host TLS cannot name, as a scoped IPv6 address, is named
     /// by the address connected to, so the link still runs over TLS.
@@ -1640,11 +1642,11 @@ mod tests {
     fn a_leader_tls_cannot_name_is_named_by_its_address() {
         let peer = "fe80::1".parse().unwrap();
         assert_eq!(
-            leader_name("fe80::1%eth0", peer),
+            super::leader_name("fe80::1%eth0", peer),
             ServerName::IpAddress(peer.into())
         );
         assert_eq!(
-            leader_name("localhost", peer),
+            super::leader_name("localhost", peer),
             ServerName::try_from("localhost").unwrap()
         );
     }

@@ -2,7 +2,7 @@
 //! `DUMP` payload holds while `rdbcompression` is on, and decompresses it
 //! on load.
 
-use redis_rs::bench::{lzf_compress, lzf_decompress};
+use redis_rs::bench;
 
 fn main() {
     divan::main();
@@ -33,7 +33,7 @@ fn noise(len: usize) -> Vec<u8> {
 
 /// As a snapshot compresses a value: into at most its length less 4.
 fn compress(input: &[u8]) -> Option<Vec<u8>> {
-    lzf_compress(input, input.len() - 4)
+    bench::lzf_compress(input, input.len() - 4)
 }
 
 #[divan::bench(args = SIZES)]
@@ -56,5 +56,5 @@ fn compress_noise(bencher: divan::Bencher, len: usize) {
 #[divan::bench(args = SIZES)]
 fn decompress_text(bencher: divan::Bencher, len: usize) {
     let compressed = compress(&text(len)).unwrap();
-    bencher.bench_local(|| lzf_decompress(divan::black_box(&compressed), len).unwrap());
+    bencher.bench_local(|| bench::lzf_decompress(divan::black_box(&compressed), len).unwrap());
 }

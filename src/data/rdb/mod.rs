@@ -26,8 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 
-use self::encoding::{read_bytes, read_len, read_string, read_text_double, read_u64};
-use self::packed::{listpack, ziplist, Element};
+use self::packed::Element;
 use super::idmp::{self, Idmp};
 use super::list::ListRecord;
 use super::sorted_set::SortedSetRecord;
@@ -227,14 +226,14 @@ impl<R: Read> Loader<R> {
                 }
                 return Ok(Step::Done);
             }
-            SELECTDB => self.db = read_len(r)?,
+            SELECTDB => self.db = encoding::read_len(r)?,
             RESIZEDB => {
-                read_len(r)?;
-                read_len(r)?;
+                encoding::read_len(r)?;
+                encoding::read_len(r)?;
             }
             AUX => {
-                let key = read_bytes(r)?;
-                let value = read_bytes(r)?;
+                let key = encoding::read_bytes(r)?;
+                let value = encoding::read_bytes(r)?;
                 if key == REPL_STREAM_DB {
                     // Redis writes -1 when no stream database is known.
                     self.stream_db = std::str::from_utf8(&value)
@@ -248,7 +247,7 @@ impl<R: Read> Loader<R> {
             }
             SLOT_INFO => {
                 for _ in 0..3 {
-                    read_len(r)?;
+                    encoding::read_len(r)?;
                 }
             }
             // As in Redis, which reads both as signed, a time before 1970
@@ -264,7 +263,7 @@ impl<R: Read> Loader<R> {
             // Eviction hints, which apply to the next key. As in Redis,
             // which reads the idle time into a signed number, one past
             // its range counts as none.
-            IDLE => self.idle = i64::try_from(read_u64(r)?).ok(),
+            IDLE => self.idle = i64::try_from(encoding::read_u64(r)?).ok(),
             FREQ => self.freq = Some(r.read_u8()?),
             // `BLESS SET key NO-EVICT`, for the next key.
             KEY_NOEVICT => self.no_evict = true,
@@ -276,7 +275,7 @@ impl<R: Read> Loader<R> {
             }
             HASH_TEMPLATE => bail!("RDB holds hashes, which redis-rs does not support"),
             value_type => {
-                let key = Key::from(read_bytes(r)?);
+                let key = Key::from(encoding::read_bytes(r)?);
                 let value = read_value(r, value_type)
                     .with_context(|| format!("Failed to load RDB key {key:?}"))?;
                 let expiry = self.expiry.take();
@@ -391,30 +390,38 @@ pub(super) fn restore(payload: &[u8]) -> Result<Value> {
 
 fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
     Ok(match value_type {
-        TYPE_STRING => Value::String(read_string(r)?),
+        TYPE_STRING => Value::String(encoding::read_string(r)?),
         TYPE_LIST => Value::List(Arc::new(
-            (0..read_len(r)?)
-                .map(|_| Ok(Arc::<[u8]>::from(read_bytes(r)?)))
+            (0..encoding::read_len(r)?)
+                .map(|_| Ok(Arc::<[u8]>::from(encoding::read_bytes(r)?)))
                 .collect::<Result<_>>()?,
         )),
-        TYPE_LIST_ZIPLIST => Value::List(Arc::new(bytes_all(ziplist(&read_bytes(r)?)?))),
+        TYPE_LIST_ZIPLIST => Value::List(Arc::new(bytes_all(packed::ziplist(
+            &encoding::read_bytes(r)?,
+        )?))),
         TYPE_LIST_QUICKLIST => {
             let mut list = ListRecord::default();
-            for _ in 0..read_len(r)? {
-                list.push_loaded_node(bytes_all(ziplist(&read_bytes(r)?)?), false);
+            for _ in 0..encoding::read_len(r)? {
+                list.push_loaded_node(
+                    bytes_all(packed::ziplist(&encoding::read_bytes(r)?)?),
+                    false,
+                );
             }
             list.finish_load();
             Value::List(Arc::new(list))
         }
         TYPE_LIST_QUICKLIST_2 => {
             let mut list = ListRecord::default();
-            for _ in 0..read_len(r)? {
-                match read_len(r)? {
+            for _ in 0..encoding::read_len(r)? {
+                match encoding::read_len(r)? {
                     QUICKLIST_NODE_PLAIN => {
-                        list.push_loaded_node(vec![read_bytes(r)?.into()], true);
+                        list.push_loaded_node(vec![encoding::read_bytes(r)?.into()], true);
                     }
                     QUICKLIST_NODE_PACKED => {
-                        list.push_loaded_node(bytes_all(listpack(&read_bytes(r)?)?), false);
+                        list.push_loaded_node(
+                            bytes_all(packed::listpack(&encoding::read_bytes(r)?)?),
+                            false,
+                        );
                     }
                     other => bail!("Invalid quicklist node container: {other}"),
                 }
@@ -426,10 +433,10 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
             // As Redis, which decides on a listpack only once every member
             // is in, so a long member late in the file still keeps -0.
             let mut set = SortedSetRecord::loading();
-            for _ in 0..read_len(r)? {
-                let member = read_bytes(r)?;
+            for _ in 0..encoding::read_len(r)? {
+                let member = encoding::read_bytes(r)?;
                 let score = if value_type == TYPE_ZSET {
-                    read_text_double(r)?
+                    encoding::read_text_double(r)?
                 } else {
                     r.read_f64::<LittleEndian>()?
                 };
@@ -440,8 +447,12 @@ fn read_value<R: Read>(r: &mut R, value_type: u8) -> Result<Value> {
             set.finish_load();
             Value::SortedSet(Arc::new(set))
         }
-        TYPE_ZSET_ZIPLIST => Value::SortedSet(Arc::new(sorted_set(ziplist(&read_bytes(r)?)?)?)),
-        TYPE_ZSET_LISTPACK => Value::SortedSet(Arc::new(sorted_set(listpack(&read_bytes(r)?)?)?)),
+        TYPE_ZSET_ZIPLIST => Value::SortedSet(Arc::new(sorted_set(packed::ziplist(
+            &encoding::read_bytes(r)?,
+        )?)?)),
+        TYPE_ZSET_LISTPACK => Value::SortedSet(Arc::new(sorted_set(packed::listpack(
+            &encoding::read_bytes(r)?,
+        )?)?)),
         TYPE_STREAM_LISTPACKS
         | TYPE_STREAM_LISTPACKS_2
         | TYPE_STREAM_LISTPACKS_3
@@ -488,25 +499,29 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
     // Sorted here, since `from_entries` takes entries in ID order and a
     // file need not hold its nodes in order.
     let mut entries = BTreeMap::new();
-    for _ in 0..read_len(r)? {
-        let master = read_bytes(r)?;
+    for _ in 0..encoding::read_len(r)? {
+        let master = encoding::read_bytes(r)?;
         ensure!(master.len() == 16, "Stream node key is not a stream ID");
         let master = StreamEntryId::new(
             u64::from_be_bytes(master[..8].try_into()?),
             u64::from_be_bytes(master[8..].try_into()?),
         );
-        read_stream_node(master, listpack(&read_bytes(r)?)?, &mut entries)?;
+        read_stream_node(
+            master,
+            packed::listpack(&encoding::read_bytes(r)?)?,
+            &mut entries,
+        )?;
     }
 
-    let _length = read_u64(r)?;
+    let _length = encoding::read_u64(r)?;
     let last_id = read_stream_id(r)?;
     if value_type >= TYPE_STREAM_LISTPACKS_2 {
         let _first_id = read_stream_id(r)?;
         let _max_deleted_id = read_stream_id(r)?;
-        let _entries_added = read_u64(r)?;
+        let _entries_added = encoding::read_u64(r)?;
     }
     ensure!(
-        read_len(r)? == 0,
+        encoding::read_len(r)? == 0,
         "stream consumer groups are not supported"
     );
     let mut stream = StreamRecord::from_entries(entries, last_id)?;
@@ -521,8 +536,8 @@ fn read_stream<R: Read>(r: &mut R, value_type: u8) -> Result<StreamRecord> {
 }
 
 fn read_stream_id<R: Read>(r: &mut R) -> Result<StreamEntryId> {
-    let ms = read_u64(r)?;
-    let seq = read_u64(r)?;
+    let ms = encoding::read_u64(r)?;
+    let seq = encoding::read_u64(r)?;
     Ok(StreamEntryId::new(ms, seq))
 }
 
@@ -601,8 +616,8 @@ fn read_stream_node(
 /// leader still had then, however long the transfer took, or it would
 /// append an entry for a duplicate the leader then sends.
 fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
-    let duration = read_u64(r)?;
-    let max_size = read_u64(r)?;
+    let duration = encoding::read_u64(r)?;
+    let max_size = encoding::read_u64(r)?;
     ensure!(
         idmp::DURATION_RANGE.contains(&duration),
         "Stream IDMP duration {duration} out of range"
@@ -613,18 +628,18 @@ fn read_idmp<R: Read>(r: &mut R) -> Result<Idmp> {
     );
     let mut producers = Vec::new();
     let mut seen = HashSet::new();
-    for _ in 0..read_len(r)? {
-        let pid = read_bytes(r)?;
+    for _ in 0..encoding::read_len(r)? {
+        let pid = encoding::read_bytes(r)?;
         // As Redis, which fails to insert the producer a second time.
         ensure!(seen.insert(pid.clone()), "Stream IDMP producer repeated");
         let mut iids = Vec::new();
-        for _ in 0..read_len(r)? {
-            iids.push((read_bytes(r)?, read_stream_id(r)?));
+        for _ in 0..encoding::read_len(r)? {
+            iids.push((encoding::read_bytes(r)?, read_stream_id(r)?));
         }
         producers.push((pid, iids));
     }
-    let added = read_u64(r)?;
-    let duplicates = read_u64(r)?;
+    let added = encoding::read_u64(r)?;
+    let duplicates = encoding::read_u64(r)?;
     let mut idmp = Idmp::with_config(duration, max_size, added, duplicates);
     for (pid, iids) in producers {
         for (iid, id) in iids {

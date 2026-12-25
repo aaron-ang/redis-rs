@@ -10,13 +10,13 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use strum::VariantArray;
 
-use crate::commands::{lookup, CommandSpec};
+use crate::commands::{self, CommandSpec};
 use crate::network::resp::Value;
 use crate::types::Command;
 
 use super::args::Args;
-use super::settings::{self, help_reply};
-use super::slowlog::{unix_time, SlowLog};
+use super::settings;
+use super::slowlog::{self, SlowLog};
 
 /// How many samples each event class keeps, as Redis' `LATENCY_TS_LEN`.
 const SAMPLES: usize = 160;
@@ -204,7 +204,7 @@ impl Latency {
         if threshold == 0 || ms < threshold.unsigned_abs() {
             return;
         }
-        let now = unix_time();
+        let now = slowlog::unix_time();
         let mut events = self.events.borrow_mut();
         if let Some((_, series)) = events.iter_mut().find(|(name, _)| *name == event) {
             series.add(ms, now);
@@ -297,7 +297,7 @@ impl Latency {
                 }
                 Value::Integer(i64::try_from(before - events.len())?)
             }
-            _ => help_reply(
+            _ => settings::help_reply(
                 "LATENCY",
                 &[
                     "DOCTOR",
@@ -329,7 +329,10 @@ impl Latency {
                 .map(|command| command.spec())
                 .collect()
         } else {
-            names.iter().filter_map(|name| lookup(name)).collect()
+            names
+                .iter()
+                .filter_map(|name| commands::lookup(name))
+                .collect()
         };
         let histograms = self.histograms.borrow();
         let mut reply = Vec::new();
@@ -358,7 +361,7 @@ impl Latency {
         let mut slowlog_inspect = false;
         let mut scheduler = false;
         let mut large_objects = false;
-        let now = unix_time();
+        let now = slowlog::unix_time();
         for (n, (name, series)) in events.iter().enumerate() {
             if n == 0 {
                 report.push_str("Dave, I have observed latency spikes in this Redis instance. You don't mind talking about it, do you Dave?\n\n");
@@ -485,7 +488,7 @@ fn anon_huge_pages() -> u64 {
 /// As Redis' `latencyCommandGenSparkeline`: a heading, then the samples
 /// drawn as a filled sparkline, each labelled with how long ago it was.
 fn graph(event: &str, series: &Series) -> String {
-    let now = unix_time();
+    let now = slowlog::unix_time();
     let samples: Vec<Sample> = series.history().collect();
     let min = samples.iter().map(|s| s.latency).min().unwrap_or(0);
     let max = samples.iter().map(|s| s.latency).max().unwrap_or(0);

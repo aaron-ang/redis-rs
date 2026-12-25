@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::data::{idmp, ExpiryMode};
 
 use super::info::Info;
-use super::server::del_frame;
+use super::server;
 
 /// Redis' `CONFIG_DEFAULT_HZ`.
 pub const DEFAULT_HZ: u32 = 10;
@@ -364,7 +364,7 @@ fn expire_replica_keys(config: &Config) {
     let aof = config.aof.writer();
     let expired = dbs.expire_replica_keys(idmp::now_ms(), |db, key| {
         if let Some(aof) = &aof {
-            aof.append_in(db, &del_frame([key]));
+            aof.append_in(db, &server::del_frame([key]));
         }
     });
     if expired > 0 {
@@ -393,7 +393,7 @@ pub(super) fn spawn_cron(config: Config) -> AbortHandle {
 /// the AOF, as Redis' `propagateDeletion` does with `lazyfree-lazy-expire`
 /// off, its default.
 fn send_del(config: &Config, db: usize, key: &[u8]) {
-    let frame = del_frame([key]);
+    let frame = server::del_frame([key]);
     config.replication.publish_in(db, &frame);
     if let Some(aof) = config.aof.writer() {
         aof.append_in(db, &frame);

@@ -14,7 +14,7 @@ use anyhow::{bail, Result};
 use tokio::{sync::mpsc, time};
 
 use crate::data::stream::{
-    until_nul, StreamEntryId, StreamRecord, StreamValue, XReadBudget, XReadLimits,
+    self, StreamEntryId, StreamRecord, StreamValue, XReadBudget, XReadLimits,
 };
 use crate::types::{RedisError, XReadBlockType};
 
@@ -429,7 +429,7 @@ impl Store {
         newest: Option<StreamEntryId>,
     ) -> Result<StreamEntryId> {
         // Redis compares the ID as a C string, which ends at a NUL.
-        Ok(match until_nul(start_id) {
+        Ok(match stream::until_nul(start_id) {
             "$" => last,
             // The newest entry, which the last ID may be past once entries
             // were trimmed; with none, any entry, as after `0`.
@@ -597,7 +597,7 @@ mod tests {
 
     use tokio::time::Duration;
 
-    use super::super::tests::{entry_ids, expired_keys, read_after};
+    use super::super::tests;
     use super::*;
 
     #[tokio::test]
@@ -631,7 +631,7 @@ mod tests {
                 store.set(b"s", Arc::from(&b"v"[..]), past);
                 tokio::task::yield_now().await;
                 assert_eq!(waits.get(), 2);
-                assert_eq!(expired_keys(&store), ["s"]);
+                assert_eq!(tests::expired_keys(&store), ["s"]);
                 blocked.abort();
             })
             .await;
@@ -751,7 +751,7 @@ mod tests {
                     .await
                     .expect("XREAD still blocked")
                     .unwrap();
-                assert_eq!(entry_ids(&read, b"s"), ["6-1"]);
+                assert_eq!(tests::entry_ids(&read, b"s"), ["6-1"]);
             })
             .await;
     }
@@ -791,7 +791,7 @@ mod tests {
                     .await
                     .expect("XREAD still blocked")
                     .unwrap();
-                assert_eq!(entry_ids(&read, b"s"), ["1-1"]);
+                assert_eq!(tests::entry_ids(&read, b"s"), ["1-1"]);
             })
             .await;
     }
@@ -806,12 +806,12 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 // A stream that does not exist yet.
-                let read = read_after(&store, "new", "$", || add(b"new", "1-1")).await;
+                let read = tests::read_after(&store, "new", "$", || add(b"new", "1-1")).await;
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
 
                 // A stream deleted, then created again.
                 add(b"del", "1-1");
-                let read = read_after(&store, "del", "$", || {
+                let read = tests::read_after(&store, "del", "$", || {
                     store.del(&[b"del"]);
                     add(b"del", "2-1");
                 })
@@ -823,7 +823,7 @@ mod tests {
                 let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
                 store.entries.borrow_mut().get_mut(b"exp").unwrap().expiry =
                     Entry::new(Value::List(Arc::default()), past).expiry;
-                let read = read_after(&store, "exp", "0", || add(b"exp", "1-1")).await;
+                let read = tests::read_after(&store, "exp", "0", || add(b"exp", "1-1")).await;
                 assert_eq!(read, Some(vec!["1-1".to_owned()]));
 
                 // An entry appended to an expired stream, as a replica does
@@ -862,12 +862,13 @@ mod tests {
                 store.del(&[b"hidden"]);
                 add(b"hidden", "3-1");
                 let read = reader.await.unwrap();
-                let ids = entry_ids(&read, b"hidden");
+                let ids = tests::entry_ids(&read, b"hidden");
                 assert_eq!(ids, ["3-1"]);
                 store.set_expiry_mode(ExpiryMode::Drop);
 
                 // Only an entry after the start ID wakes the reader.
-                let read = read_after(&store, "strict", "5-0", || add(b"strict", "5-0")).await;
+                let read =
+                    tests::read_after(&store, "strict", "5-0", || add(b"strict", "5-0")).await;
                 assert_eq!(read, None);
                 tokio::task::yield_now().await;
 
@@ -893,7 +894,7 @@ mod tests {
                 let read = reader.await.unwrap();
                 // Only the first start has an entry after it.
                 assert_eq!(read.len(), 1);
-                assert_eq!(entry_ids(&read, b"dup"), ["1-0"]);
+                assert_eq!(tests::entry_ids(&read, b"dup"), ["1-0"]);
 
                 // Every read removed its waiters, woken or not.
                 assert!(store.stream_waiters.borrow().is_empty());
@@ -947,13 +948,13 @@ mod tests {
                 store.del(&[b"s"]);
                 add(b"s", "1-2");
                 let read = reader.await.unwrap();
-                assert_eq!(entry_ids(&read, b"s"), ["1-2"]);
+                assert_eq!(tests::entry_ids(&read, b"s"), ["1-2"]);
                 store.set_expiry_mode(ExpiryMode::Drop);
 
                 // It returns every entry after its start, not only the one
                 // that woke it, as Redis does.
                 add(b"many", "1-1");
-                let read = read_after(&store, "many", "$", || {
+                let read = tests::read_after(&store, "many", "$", || {
                     add(b"many", "2-1");
                     add(b"many", "3-1");
                 })
@@ -962,7 +963,7 @@ mod tests {
 
                 // A key that holds another type when the reader runs does
                 // not serve it.
-                let read = read_after(&store, "typed", "$", || {
+                let read = tests::read_after(&store, "typed", "$", || {
                     add(b"typed", "1-1");
                     store.del(&[b"typed"]);
                     store.set(b"typed", Arc::from(&b"v"[..]), None);
@@ -1110,7 +1111,7 @@ mod tests {
                 })
                 .await;
                 let read = reader.await.unwrap().unwrap();
-                assert_eq!(entry_ids(&read, b"o"), ["3-1"]);
+                assert_eq!(tests::entry_ids(&read, b"o"), ["3-1"]);
 
                 // A block that appends to the stream and then sets it to a
                 // string is checked after its last command, as Redis does
@@ -1145,7 +1146,7 @@ mod tests {
                 })
                 .await;
                 let read = reader.await.unwrap().unwrap();
-                assert_eq!(entry_ids(&read, b"t"), ["3-1"]);
+                assert_eq!(tests::entry_ids(&read, b"t"), ["3-1"]);
 
                 tokio::task::yield_now().await;
                 assert!(store.stream_waiters.borrow().is_empty());
@@ -1226,7 +1227,7 @@ mod tests {
                 store.serve_blocked_lists();
                 assert_eq!(store.object_idletime(b"t"), Some(0));
                 let read = read.await.unwrap();
-                assert_eq!(entry_ids(&read, b"s"), ["1-1"]);
+                assert_eq!(tests::entry_ids(&read, b"s"), ["1-1"]);
             })
             .await;
     }

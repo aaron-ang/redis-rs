@@ -11,13 +11,13 @@ use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 
 use crate::commands::StringCommand;
-use crate::data::{string2ll, Classes, Current, Store, Ttl};
+use crate::data::{self, Classes, Current, Store, Ttl};
 use crate::long_double::{self, Status};
 use crate::types::{Command, RedisError};
 
-use super::super::args::{arg_key, arg_str, integer_arg, is_option, Args};
+use super::super::args::{self, Args};
 use super::super::request::Request;
-use super::super::resp::{encode_bulk_bytes, encode_header, Value};
+use super::super::resp::{self, Value};
 use super::StoreCommands;
 use super::{Call, Response, Server};
 
@@ -46,9 +46,9 @@ impl Propagate {
 pub(super) fn frame<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let parts: Vec<&[u8]> = parts.into_iter().collect();
     let mut frame = Vec::with_capacity(16 + parts.iter().map(|p| p.len() + 16).sum::<usize>());
-    encode_header(b'*', parts.len(), &mut frame);
+    resp::encode_header(b'*', parts.len(), &mut frame);
     for part in parts {
-        encode_bulk_bytes(part, &mut frame);
+        resp::encode_bulk_bytes(part, &mut frame);
     }
     frame
 }
@@ -199,26 +199,26 @@ impl<'a> StringOptions<'a> {
             });
             free.then_some(condition)
         };
-        if getex && is_option(word, b"persist") {
+        if getex && args::is_option(word, b"persist") {
             if self.expire.is_some() {
                 return None;
             }
             self.persist = true;
             return Some(1);
         }
-        if !getex && is_option(word, b"nx") {
+        if !getex && args::is_option(word, b"nx") {
             self.condition = Some(condition(Condition::Nx)?);
             return Some(1);
         }
-        if !getex && is_option(word, b"xx") {
+        if !getex && args::is_option(word, b"xx") {
             self.condition = Some(condition(Condition::Xx)?);
             return Some(1);
         }
-        if set && is_option(word, b"get") {
+        if set && args::is_option(word, b"get") {
             self.get = true;
             return Some(1);
         }
-        if !getex && is_option(word, b"keepttl") {
+        if !getex && args::is_option(word, b"keepttl") {
             if self.expire.is_some() {
                 return None;
             }
@@ -232,7 +232,7 @@ impl<'a> StringOptions<'a> {
             (b"pxat", ExpireKind::PxAt),
         ]
         .into_iter()
-        .find(|(name, _)| is_option(word, name))
+        .find(|(name, _)| args::is_option(word, name))
         .map(|(_, kind)| kind);
         if let Some(kind) = kind {
             let free = !self.keep_ttl
@@ -245,13 +245,13 @@ impl<'a> StringOptions<'a> {
         if !set {
             return None;
         }
-        let value: fn(&'a [u8]) -> Condition<'a> = if is_option(word, b"ifeq") {
+        let value: fn(&'a [u8]) -> Condition<'a> = if args::is_option(word, b"ifeq") {
             Condition::IfEq
-        } else if is_option(word, b"ifne") {
+        } else if args::is_option(word, b"ifne") {
             Condition::IfNe
-        } else if is_option(word, b"ifdeq") {
+        } else if args::is_option(word, b"ifdeq") {
             Condition::IfDeq
-        } else if is_option(word, b"ifdne") {
+        } else if args::is_option(word, b"ifdne") {
             Condition::IfDne
         } else {
             return None;
@@ -283,11 +283,11 @@ fn expire_time(
     now_ms: u64,
 ) -> Result<SystemTime> {
     let n = if lenient {
-        arg_str(&Bytes::copy_from_slice(word))?
+        args::arg_str(&Bytes::copy_from_slice(word))?
             .parse::<i64>()
             .map_err(|_| RedisError::InvalidInteger)?
     } else {
-        integer_arg(word)?
+        args::integer_arg(word)?
     };
     let invalid = || anyhow!("ERR invalid expire time in '{name}' command");
     if n <= 0 || (kind.in_seconds() && n > i64::MAX / 1000) {
@@ -360,7 +360,7 @@ impl<'a> SetCommand<'a> {
         };
         Ok(SetCommand {
             command,
-            key: arg_key(key),
+            key: args::arg_key(key),
             value,
             options,
         })
@@ -483,14 +483,14 @@ fn without_get(request: &Request) -> Vec<u8> {
     let mut i = 2;
     while i < args.len() {
         let word = &args[i];
-        if is_option(word, b"get") {
+        if args::is_option(word, b"get") {
             i += 1;
             continue;
         }
         kept.push(word);
         let takes_value = ["ex", "px", "exat", "pxat", "ifeq", "ifne", "ifdeq", "ifdne"]
             .iter()
-            .any(|name| is_option(word, name.as_bytes()));
+            .any(|name| args::is_option(word, name.as_bytes()));
         if takes_value {
             if let Some(value) = args.get(i + 1) {
                 kept.push(value);
@@ -517,7 +517,7 @@ impl<'a> MSetEx<'a> {
         let count = args.first().ok_or(RedisError::InvalidArgument)?;
         let count = std::str::from_utf8(count)
             .ok()
-            .and_then(string2ll)
+            .and_then(data::string2ll)
             .filter(|n| (1..=i64::from(i32::MAX)).contains(n))
             .ok_or_else(|| anyhow!("ERR invalid numkeys value"))?;
         let words = usize::try_from(count)? * 2;
@@ -527,7 +527,7 @@ impl<'a> MSetEx<'a> {
         let options = StringOptions::parse(&args[words + 1..], OptionsFor::MSetEx, lenient)?;
         let pairs = args[1..=words]
             .chunks(2)
-            .map(|pair| (arg_key(&pair[0]), &pair[1][..]))
+            .map(|pair| (args::arg_key(&pair[0]), &pair[1][..]))
             .collect();
         Ok(MSetEx {
             pairs,
@@ -607,7 +607,7 @@ fn mset_pairs(args: &[Bytes]) -> Result<Vec<(&[u8], &[u8])>> {
     }
     Ok(args
         .chunks(2)
-        .map(|pair| (arg_key(&pair[0]), &pair[1][..]))
+        .map(|pair| (args::arg_key(&pair[0]), &pair[1][..]))
         .collect())
 }
 
@@ -658,9 +658,9 @@ pub(super) fn incr_decr(
     let delta = match command {
         Command::Incr => 1,
         Command::Decr => -1,
-        Command::IncrBy => integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)?,
+        Command::IncrBy => args::integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)?,
         Command::DecrBy => {
-            let n = integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)?;
+            let n = args::integer_arg(args.get(1).ok_or(RedisError::InvalidArgument)?)?;
             n.checked_neg()
                 .ok_or_else(|| anyhow!("ERR decrement would overflow"))?
         }
@@ -682,7 +682,7 @@ pub(super) fn set_range(
     // Replay reaches here without the arity check clients get.
     args.exact_len(3)?;
     let key = args.key(0)?;
-    let offset = integer_arg(&args[1])?;
+    let offset = args::integer_arg(&args[1])?;
     let offset = usize::try_from(offset).map_err(|_| anyhow!("ERR offset is out of range"))?;
     let bytes = &args[2];
     let len = store.set_range(key, offset, bytes, max_len)?;
@@ -705,13 +705,13 @@ pub(super) fn delex(store: &Store, args: &[Bytes]) -> Result<bool> {
         Err(_) => bail!("ERR Key should be of string type if conditions are specified"),
     };
     let (word, value) = (&args[1], &args[2][..]);
-    let condition = if is_option(word, b"ifeq") {
+    let condition = if args::is_option(word, b"ifeq") {
         Condition::IfEq(value)
-    } else if is_option(word, b"ifne") {
+    } else if args::is_option(word, b"ifne") {
         Condition::IfNe(value)
-    } else if is_option(word, b"ifdeq") {
+    } else if args::is_option(word, b"ifdeq") {
         Condition::IfDeq(value)
-    } else if is_option(word, b"ifdne") {
+    } else if args::is_option(word, b"ifdne") {
         Condition::IfDne(value)
     } else {
         bail!("ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE");
@@ -800,7 +800,7 @@ fn check_bounds(increment: Increment, lower: Option<&[u8]>, upper: Option<&[u8]>
         word.map_or(Ok(default), |word| {
             std::str::from_utf8(word)
                 .ok()
-                .and_then(string2ll)
+                .and_then(data::string2ll)
                 .ok_or_else(|| anyhow!("ERR {name} is not an integer or out of range"))
         })
     };
@@ -840,19 +840,19 @@ impl<'a> IncrEx<'a> {
                 (b"pxat", ExpireKind::PxAt),
             ]
             .into_iter()
-            .find(|(name, _)| is_option(word, name))
+            .find(|(name, _)| args::is_option(word, name))
             .map(|(_, kind)| kind);
             match next {
-                Some(next) if increment.is_none() && is_option(word, b"byint") => {
+                Some(next) if increment.is_none() && args::is_option(word, b"byint") => {
                     let n = std::str::from_utf8(next)
                         .ok()
-                        .and_then(string2ll)
+                        .and_then(data::string2ll)
                         .ok_or_else(|| {
                             anyhow!("ERR Increment is not an integer or out of range")
                         })?;
                     increment = Some(Increment::Int(n));
                 }
-                Some(next) if increment.is_none() && is_option(word, b"byfloat") => {
+                Some(next) if increment.is_none() && args::is_option(word, b"byfloat") => {
                     long_double::check_increx_args(Some(next), None, None).map_err(|status| {
                         match status {
                             Status::InvalidIncrement => {
@@ -863,22 +863,26 @@ impl<'a> IncrEx<'a> {
                     })?;
                     increment = Some(Increment::Float(next));
                 }
-                Some(next) if lower.is_none() && is_option(word, b"lbound") => lower = Some(next),
-                Some(next) if upper.is_none() && is_option(word, b"ubound") => upper = Some(next),
+                Some(next) if lower.is_none() && args::is_option(word, b"lbound") => {
+                    lower = Some(next);
+                }
+                Some(next) if upper.is_none() && args::is_option(word, b"ubound") => {
+                    upper = Some(next);
+                }
                 Some(next) if expiry_free && kind.is_some() => {
                     expire_option = kind.map(|kind| (kind, next));
                 }
-                _ if !saturate && is_option(word, b"saturate") => {
+                _ if !saturate && args::is_option(word, b"saturate") => {
                     saturate = true;
                     i += 1;
                     continue;
                 }
-                _ if !enx && !persist && is_option(word, b"enx") => {
+                _ if !enx && !persist && args::is_option(word, b"enx") => {
                     enx = true;
                     i += 1;
                     continue;
                 }
-                _ if expiry_free && !enx && is_option(word, b"persist") => {
+                _ if expiry_free && !enx && args::is_option(word, b"persist") => {
                     persist = true;
                     i += 1;
                     continue;
@@ -914,7 +918,7 @@ impl<'a> IncrEx<'a> {
     /// The integer bounds, which `parse` has checked.
     fn int_bounds(&self) -> (i64, i64) {
         let read = |word: Option<&[u8]>, default| {
-            word.and_then(|word| std::str::from_utf8(word).ok().and_then(string2ll))
+            word.and_then(|word| std::str::from_utf8(word).ok().and_then(data::string2ll))
                 .unwrap_or(default)
         };
         (read(self.lower, i64::MIN), read(self.upper, i64::MAX))
@@ -940,7 +944,7 @@ impl<'a> IncrEx<'a> {
                 let old = match current {
                     Some(value) => std::str::from_utf8(value)
                         .ok()
-                        .and_then(string2ll)
+                        .and_then(data::string2ll)
                         .ok_or(RedisError::InvalidInteger)?,
                     None => 0,
                 };
@@ -1101,15 +1105,15 @@ impl LcsOptions {
         let mut i = 0;
         while i < words.len() {
             let word = &words[i];
-            if is_option(word, b"idx") {
+            if args::is_option(word, b"idx") {
                 options.idx = true;
-            } else if is_option(word, b"len") {
+            } else if args::is_option(word, b"len") {
                 options.len = true;
-            } else if is_option(word, b"withmatchlen") {
+            } else if args::is_option(word, b"withmatchlen") {
                 options.with_match_len = true;
-            } else if is_option(word, b"minmatchlen") && i + 1 < words.len() {
+            } else if args::is_option(word, b"minmatchlen") && i + 1 < words.len() {
                 // As Redis, a negative length counts as 0.
-                let n = integer_arg(&words[i + 1])?;
+                let n = args::integer_arg(&words[i + 1])?;
                 options.min_match_len = u64::try_from(n).unwrap_or(0);
                 i += 1;
             } else {
@@ -1138,7 +1142,7 @@ const LCS_NO_MEMORY: &str = "ERR Insufficient memory, failed allocating transien
 pub(super) fn lcs(store: &Store, args: &[Bytes], max_table: usize) -> Result<Value> {
     args.min_len(2)?;
     let string = |key: &Bytes| -> Result<Arc<[u8]>> {
-        match store.get_string(arg_key(key)) {
+        match store.get_string(args::arg_key(key)) {
             Ok(value) => Ok(value.unwrap_or_else(|| Arc::from(&b""[..]))),
             Err(_) => bail!("ERR The specified keys must contain string values"),
         }
@@ -1285,7 +1289,7 @@ fn substring(value: &[u8], start: i64, end: i64) -> &[u8] {
 fn mget(store: &Store, args: &[Bytes]) -> Result<Value> {
     args.iter()
         .map(|key| {
-            let key = arg_key(key);
+            let key = args::arg_key(key);
             Ok(match store.get_string(key) {
                 Ok(Some(value)) => Value::BufBulk(value.to_vec()),
                 _ => Value::Null,
@@ -1433,8 +1437,8 @@ impl Server {
     /// `GETRANGE key start end`, or the deprecated `SUBSTR`.
     fn handle_getrange(&self, args: &[Bytes]) -> Result<Response> {
         let key = args.key(0)?;
-        let start = integer_arg(&args[1])?;
-        let end = integer_arg(&args[2])?;
+        let start = args::integer_arg(&args[1])?;
+        let end = args::integer_arg(&args[2])?;
         let part = self.store().with_string(key, |value| {
             value.map(|value| substring(value, start, end).to_vec())
         })?;
@@ -1538,7 +1542,7 @@ pub(super) fn replay_string_write(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::request::split_requests;
+    use super::super::super::request;
     use super::*;
 
     fn now() -> u64 {
@@ -1679,7 +1683,7 @@ mod tests {
     fn without_get_keeps_option_values() {
         let raw = frame(["set", "k", "v", "GET", "IFEQ", "get", "get"].map(str::as_bytes));
         let mut requests = Vec::new();
-        split_requests(&mut bytes::BytesMut::from(&raw[..]), &mut requests).unwrap();
+        request::split_requests(&mut bytes::BytesMut::from(&raw[..]), &mut requests).unwrap();
         let request = requests.pop().unwrap();
         assert_eq!(
             without_get(&request),

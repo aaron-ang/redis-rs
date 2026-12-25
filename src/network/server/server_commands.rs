@@ -10,20 +10,21 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 
 use crate::commands::ServerCommand;
-use crate::network::args::{is_option, Args};
-use crate::network::backup::backup_command;
+use crate::network::args::{self, Args};
+use crate::network::backup;
 use crate::network::clients::Blocked;
-use crate::network::command::handle_command;
-use crate::network::failover::failover_command;
+use crate::network::command;
+use crate::network::failover;
 use crate::network::info::{self, Info, Section, Sections};
-use crate::network::lolwut::lolwut;
+use crate::network::lolwut;
 use crate::network::persistence::ShutdownFlags;
 use crate::network::resp::Value;
 use crate::network::role::LinkState;
+use crate::network::server;
 use crate::network::{memory, rewrite, settings};
 use crate::types::RedisError;
 
-use super::{parse_db_index, unless_closed, Call, Response, Server, StoreCommands};
+use super::{Call, Response, Server, StoreCommands};
 
 const OK: Response = Response::Static(b"+OK\r\n");
 const IN_PROGRESS: &str = "ERR Background save already in progress";
@@ -112,7 +113,7 @@ impl Server {
         // the server exits, it never replies.
         let config = self.config.clone();
         self.client.set_blocked(Some(Blocked::Shutdown));
-        let waited = unless_closed(
+        let waited = server::unless_closed(
             &mut self.conn,
             &mut self.hung_up,
             None,
@@ -185,12 +186,14 @@ impl Server {
         let args = call.args;
         Ok(match command {
             ServerCommand::Acl => self.handle_acl(args)?.into(),
-            ServerCommand::Backup => backup_command(&self.config, args, self.in_exec)?.into(),
+            ServerCommand::Backup => {
+                backup::backup_command(&self.config, args, self.in_exec)?.into()
+            }
             ServerCommand::BgSave => self.handle_bgsave(args)?.into(),
             ServerCommand::BgRewriteAof => {
                 Value::String(rewrite::bgrewriteaof(&self.config, self.in_exec)?.into()).into()
             }
-            ServerCommand::Cmd => handle_command(args)?.into(),
+            ServerCommand::Cmd => command::handle_command(args)?.into(),
             ServerCommand::Config => {
                 settings::handle_config(&self.config, args, self.in_exec)?.into()
             }
@@ -198,7 +201,7 @@ impl Server {
             ServerCommand::Debug => self.handle_debug(args).await?,
             ServerCommand::Hotkeys => self.handle_hotkeys(args)?.into(),
             ServerCommand::Failover => {
-                failover_command(&self.config, args)?;
+                failover::failover_command(&self.config, args)?;
                 Response::Static(b"+OK\r\n")
             }
             ServerCommand::FlushAll => {
@@ -214,10 +217,10 @@ impl Server {
                 .latency
                 .handle(args, &self.config.slowlog)?
                 .into(),
-            ServerCommand::Lolwut => Value::Verbatim(lolwut(args)?).into(),
+            ServerCommand::Lolwut => Value::Verbatim(lolwut::lolwut(args)?).into(),
             ServerCommand::Memory => {
                 // `MEMORY STATS` counts keys; `MEMORY USAGE` is a read.
-                if is_option(&args[0], b"stats") {
+                if args::is_option(&args[0], b"stats") {
                     self.key_counts_barrier()?;
                 }
                 memory::memory(&self.config, self.store(), args)?.into()
@@ -268,8 +271,8 @@ trait ServerWrites: StoreCommands {
     // SWAPDB index1 index2
     fn handle_swapdb(&self, args: &[Bytes]) -> Result<()> {
         args.exact_len(2)?;
-        let first = parse_db_index(&args[0], Some("invalid first DB index"))?;
-        let second = parse_db_index(&args[1], Some("invalid second DB index"))?;
+        let first = server::parse_db_index(&args[0], Some("invalid first DB index"))?;
+        let second = server::parse_db_index(&args[1], Some("invalid second DB index"))?;
         let (Some(first), Some(second)) = (self.db_at(first), self.db_at(second)) else {
             bail!("ERR DB index is out of range");
         };

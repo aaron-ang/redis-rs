@@ -5,7 +5,6 @@
 mod common;
 
 use bytes::BytesMut;
-use common::encode;
 use redis_rs::bench::RequestParser;
 
 fn main() {
@@ -21,7 +20,7 @@ const PIPELINE: usize = 100;
 /// `SET key:<n> value:<n>` for each `n` under `count`, in RESP.
 fn sets(count: usize) -> Vec<u8> {
     (0..count)
-        .flat_map(|n| encode(&["SET", &format!("key:{n}"), &format!("value:{n}")]))
+        .flat_map(|n| common::encode(&["SET", &format!("key:{n}"), &format!("value:{n}")]))
         .collect()
 }
 
@@ -42,7 +41,7 @@ fn split(bencher: divan::Bencher, input: &[u8], requests: usize) {
 /// One `GET`, as a client that waits for each reply sends it.
 #[divan::bench]
 fn single(bencher: divan::Bencher) {
-    split(bencher, &encode(&["GET", "key:1"]), 1);
+    split(bencher, &common::encode(&["GET", "key:1"]), 1);
 }
 
 /// A pipeline of `SET`s read at once.
@@ -64,7 +63,7 @@ fn inline(bencher: divan::Bencher) {
 #[divan::bench]
 fn large_bulk(bencher: divan::Bencher) {
     let value = "v".repeat(64 * 1024);
-    split(bencher, &encode(&["SET", "key", &value]), 1);
+    split(bencher, &common::encode(&["SET", "key", &value]), 1);
 }
 
 /// The pipeline arriving in reads that end partway through frames, as

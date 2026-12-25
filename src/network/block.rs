@@ -4,15 +4,15 @@
 //! `feedAppendOnlyFile` emit one when `slaveseldb` or `aof_selected_db`
 //! differs.
 
-use super::resp::{encode_bulk_bytes, encode_header};
+use super::resp;
 use super::server::{EXEC_FRAME, MULTI_FRAME};
 
 /// `SELECT db`, RESP-encoded.
 pub(super) fn select_frame(db: usize) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32);
-    encode_header(b'*', 2, &mut frame);
-    encode_bulk_bytes(b"SELECT", &mut frame);
-    encode_bulk_bytes(itoa::Buffer::new().format(db).as_bytes(), &mut frame);
+    resp::encode_header(b'*', 2, &mut frame);
+    resp::encode_bulk_bytes(b"SELECT", &mut frame);
+    resp::encode_bulk_bytes(itoa::Buffer::new().format(db).as_bytes(), &mut frame);
     frame
 }
 

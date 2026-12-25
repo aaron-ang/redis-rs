@@ -15,7 +15,7 @@ use crate::config::Config;
 
 use super::clients::{Client, Clients, Peer, Unblock};
 use super::failover::Failover;
-use super::follower::{spawn_aof_restart, Follower};
+use super::follower::{self, Follower};
 use super::replication::ReplicaType;
 
 /// A replica's link to its leader, as `INFO` reports it.
@@ -473,7 +473,7 @@ pub(super) fn restart_stale_aof(config: &Config) {
         return;
     }
     let snapshot = config.dbs.snapshot();
-    if let Err(e) = spawn_aof_restart(aof, snapshot, Rc::clone(role)) {
+    if let Err(e) = follower::spawn_aof_restart(aof, snapshot, Rc::clone(role)) {
         eprintln!("{e:?}; retrying");
     }
 }
@@ -527,7 +527,6 @@ fn parse_replicaof(replicaof: &str) -> Result<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_replicaof;
 
     #[test]
     fn replicaof_takes_a_host_and_a_port() {
@@ -537,10 +536,10 @@ mod tests {
             ("::1 6379", "::1"),
             ("[::1] 6379", "::1"),
         ] {
-            let parsed = parse_replicaof(replicaof).unwrap();
+            let parsed = super::parse_replicaof(replicaof).unwrap();
             assert_eq!(parsed, (host.to_owned(), 6379), "{replicaof}");
         }
-        assert!(parse_replicaof("localhost").is_err());
-        assert!(parse_replicaof("localhost port").is_err());
+        assert!(super::parse_replicaof("localhost").is_err());
+        assert!(super::parse_replicaof("localhost port").is_err());
     }
 }
