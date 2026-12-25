@@ -1,4 +1,8 @@
 //! The geo commands, as Redis' `geo.c` runs them.
+//!
+//! Parts are ported from Redis' `geo.c`:
+//! Copyright (c) 2014 Matt Stancliff, Redis Ltd.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use std::borrow::Cow;
 

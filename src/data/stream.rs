@@ -1,6 +1,10 @@
 //! A stream stored in shared chunks, so that copying it on write (see
 //! `ValueVariant::from_value_mut`) costs a pointer per chunk plus the last
 //! chunk, not the whole stream, as with `ListRecord`.
+//!
+//! Parts are ported from Redis' `util.c`:
+//! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use std::{cell::Cell, cmp::Ordering, collections::VecDeque, fmt, str::FromStr, sync::Arc};
 

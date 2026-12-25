@@ -3,6 +3,10 @@
 //! `qsort`, a stable merge sort in glibc (except in 2.37 and 2.38, which
 //! use an introsort), or only the first few with Redis' own `pqsort.c`, a
 //! partial quicksort that is not stable.
+//!
+//! Parts are ported from Redis' `pqsort.c`:
+//! Copyright (c) 1992, 1993 The Regents of the University of California.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use std::cmp::Ordering;
 

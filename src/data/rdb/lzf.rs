@@ -6,6 +6,10 @@
 //! `ULTRA_FAST` off. Redis leaves the table uninitialized (`INIT_HTAB` is
 //! 0), and this starts from an empty one, which finds the same matches
 //! unless a stale entry of Redis' happens to point inside the input.
+//!
+//! Parts are ported from Redis' `lzf_c.c` and `lzf_d.c`:
+//! Copyright (c) 2000-2010 Marc Alexander Lehmann.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use std::cell::RefCell;
 

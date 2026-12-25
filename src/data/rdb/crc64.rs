@@ -1,6 +1,10 @@
 //! The CRC-64 that Redis puts at the end of `DUMP` payloads: the Jones
 //! polynomial, reflected, starting from zero, without a final XOR. See
 //! `crc64.c` in the Redis source.
+//!
+//! Parts are ported from Redis' `crc64.c`:
+//! Copyright (c) 2014 Matt Stancliff, Amazon Web Services, Valkey contributors.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 /// The Jones polynomial `0xad93d23594c935a9`, bit-reversed for the
 /// reflected, least significant bit first form.

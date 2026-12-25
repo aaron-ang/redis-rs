@@ -1,6 +1,10 @@
 //! The `Store` operations behind the string commands. Each looks its key
 //! up as Redis' `lookupKeyWrite` does, so a leader drops an expired key
 //! first and propagates its `DEL` (see [`Store::take_list_effects`]).
+//!
+//! Parts are ported from Redis' `util.c`:
+//! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use std::{sync::Arc, time::SystemTime};
 

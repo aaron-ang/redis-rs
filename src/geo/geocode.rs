@@ -1,3 +1,7 @@
+//! Parts are ported from Redis' `geohash.c` and `geohash_helper.c`:
+//! Copyright (c) 2013-2014 yinqiwen, Matt Stancliff, Redis Ltd.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
+
 // Constants for EPSG:3857 (Web Mercator projection) coordinate ranges
 pub(super) const MIN_LATITUDE: f64 = -85.051_128_78;
 pub(super) const MAX_LATITUDE: f64 = 85.051_128_78;

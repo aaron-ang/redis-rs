@@ -2,6 +2,10 @@
 //! Redis' `geohash_helper.c` and `geohash.c` find them, in the order
 //! `membersOfAllNeighbors` scans them, which is the order of GEOSEARCH's
 //! reply before any sorting.
+//!
+//! Parts are ported from Redis' `geohash.c` and `geohash_helper.c`:
+//! Copyright (c) 2013-2014 yinqiwen, Matt Stancliff, Redis Ltd.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use super::geocode::{
     area, deg_rad, encode_step, get_distance, get_lat_distance, Area, DEG_TO_RAD,

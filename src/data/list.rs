@@ -2,6 +2,10 @@
 //! `ValueVariant::from_value_mut`) costs a pointer per chunk plus the one
 //! chunk written, not the whole list, much as Redis's quicklist and fork's
 //! per-page copy-on-write do.
+//!
+//! Parts are ported from Redis' `util.c`:
+//! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
 
 use std::{
     collections::VecDeque,

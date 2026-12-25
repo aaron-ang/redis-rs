@@ -1,3 +1,7 @@
+//! Parts are ported from Redis' `util.c`:
+//! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
+//! BSD licence: see `THIRD_PARTY_NOTICES.md`.
+
 /// The protocol a client speaks, as `HELLO` sets it: RESP2, the default,
 /// or RESP3. Each reply is encoded in it, as Redis' `addReply*` functions
 /// read `c->resp`.
