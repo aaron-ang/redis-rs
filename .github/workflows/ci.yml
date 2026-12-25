@@ -54,30 +54,22 @@ jobs:
         io-threads: [1, 4]
     env:
       REDIS_RS_TEST_IO_THREADS: ${{ matrix.io-threads }}
-      # tests/differential_fuzz.rs compares replies with this Redis. A fixed
-      # seed runs the same sequences every time, rather than ones the clock
-      # picks.
-      REDIS_RS_REFERENCE_SERVER: /usr/bin/redis-server
-      REDIS_RS_FUZZ_SEED: 1
     steps:
       - uses: actions/checkout@v7
-      - name: Install the reference Redis 8.12
-        run: |
-          curl -fsSL https://packages.redis.io/keys/deb | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          # Fail if the URL serves any key but Redis' current one.
-          test "$(gpg --show-keys --with-colons /usr/share/keyrings/redis-archive-keyring.gpg | grep -c '^pub:')" = 1
-          gpg --show-keys --with-colons /usr/share/keyrings/redis-archive-keyring.gpg \
-            | grep -q '^fpr:::::::::7D18B3118601AE8E7164060C1DAFBC586C45B649:'
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" \
-            | sudo tee /etc/apt/sources.list.d/redis.list
-          sudo apt-get update -qq
-          version=$(apt-cache madison redis-server | awk '$3 ~ /^6:8\.12\./ { print $3; exit }')
-          test -n "$version"
-          sudo apt-get install -qq -y --no-install-recommends "redis-server=$version" "redis-tools=$version"
-          redis-server --version
+      # The reference Redis, which tests/differential_fuzz.rs starts itself to compare replies.
+      - id: redis
+        uses: shogo82148/actions-setup-redis@v1.66.0
+        with:
+          redis-version: "8.12"
+          auto-start: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref_name == github.event.repository.default_branch }}
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run
+        env:
+          # A fixed seed runs the same sequences every time, rather
+          # than ones the clock picks.
+          REDIS_RS_REFERENCE_SERVER: ${{ steps.redis.outputs.redis-path }}/redis-server
+          REDIS_RS_FUZZ_SEED: 1
