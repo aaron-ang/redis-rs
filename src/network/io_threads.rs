@@ -6,6 +6,19 @@
 //!
 //! Messages for one thread cross in batches, so it is woken once per batch
 //! rather than once per request.
+//!
+//! ```text
+//! I/O threads                       command thread
+//! own the client sockets            owns the keyspace
+//!
+//! read, parse     --- Batch ---->
+//!                 <--- Credit ---
+//!                                   run the commands
+//! write           <--- Reply ----
+//! ```
+//!
+//! A socket reads one batch ahead: `Credit` lets it read the next while the
+//! command thread runs this one.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};

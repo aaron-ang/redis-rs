@@ -2,6 +2,17 @@
 //! `ValueVariant::from_value_mut`) costs a pointer per chunk plus the last
 //! chunk, not the whole stream, as with `ListRecord`.
 //!
+//! ```text
+//! chunks      [ Arc  | Arc  | ... | Arc  | Arc  ]
+//!                |      |            |      |
+//!                v      v            v      v
+//! entries     [ <= C ][  C  ] ... [  C  ][ <= C ]        C = CHUNK
+//!                ^                          ^
+//!          trims remove                XADD appends
+//!
+//! IDs         increasing ----------------------->
+//! ```
+//!
 //! Parts are ported from Redis' `util.c`:
 //! Copyright (c) 2009-current Redis Ltd., 2012 Twitter, Inc.
 //! BSD licence: see `THIRD_PARTY_NOTICES.md`.

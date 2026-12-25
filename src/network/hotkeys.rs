@@ -6,6 +6,18 @@
 //! Cuckoo Heavy Keeper sketch of `10 * COUNT` keys; here it is a Space
 //! Saving summary of as many keys. Both are exact while the session sees
 //! no more keys than that, and both bound the memory a session takes.
+//!
+//! ```text
+//! weights    { key -> weight, ... }       at most `capacity` keys
+//!
+//! add(key, w)
+//!   held               weight += w
+//!   not held, room     weight  = w
+//!   not held, full     weight  = lightest + w, and the lightest key is dropped
+//! ```
+//!
+//! So a held key's weight may be too high, by at most the weight it took over, but
+//! never too low. Any key with more than `total / capacity` of the weight is held.
 
 use std::{
     cell::{Cell, RefCell},

@@ -1,5 +1,27 @@
 //! Decoders for the packed blobs Redis embeds in RDB values: listpacks
 //! (Redis 7+) and ziplists (older files).
+//!
+//! ```text
+//! listpack   | bytes u32 | count u16 | entry ... | ff |
+//!            entry: | encoding and data | backlen |
+//!
+//! ziplist    | bytes u32 | tail u32 | count u16 | entry ... | ff |
+//!            entry: | prevlen | encoding | data |
+//! ```
+//!
+//! Both can be walked backwards: a listpack entry ends with its own length, and a
+//! ziplist entry starts with the length of the one before. The first byte of a
+//! listpack entry gives its encoding:
+//!
+//! ```text
+//! 0xxxxxxx                  integer of 7 bits, unsigned
+//! 10LLLLLL                  string of L bytes
+//! 110xxxxx xxxxxxxx         integer of 13 bits
+//! 1110LLLL LLLLLLLL         string of L bytes
+//! f0  length u32            longer string
+//! f1, f2, f3, f4            integer of 2, 3, 4 or 8 bytes
+//! ff                        end of the listpack
+//! ```
 
 use anyhow::{bail, ensure, Result};
 
@@ -80,9 +102,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Layout: `<total-bytes u32><count u16> <entry>* 0xff`, where each entry is
-/// `<encoding+data><backlen>` and `backlen` stores the entry's length again
-/// so the list can be walked backwards.
 pub(super) fn listpack(blob: &[u8]) -> Result<Vec<Element>> {
     let mut c = Cursor { buf: blob };
     ensure!(c.u32_le()? == blob.len(), "Listpack size mismatch");
@@ -143,9 +162,6 @@ fn backlen_width(len: usize, next: Option<u8>) -> usize {
 }
 
 /// Decode a ziplist, the listpack's predecessor.
-///
-/// Layout: `<total-bytes u32><tail-offset u32><count u16> <entry>* 0xff`,
-/// where each entry is `<prevlen><encoding><data>`.
 pub(super) fn ziplist(blob: &[u8]) -> Result<Vec<Element>> {
     let mut c = Cursor { buf: blob };
     ensure!(c.u32_le()? == blob.len(), "Ziplist size mismatch");
