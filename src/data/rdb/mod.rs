@@ -25,7 +25,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
+use crc::{Digest, Table};
 
+use self::crc64::CRC64;
 use self::packed::Element;
 use super::idmp::{self, Idmp};
 use super::list::ListRecord;
@@ -154,7 +156,7 @@ impl<R: Read> Loader<R> {
     pub(crate) fn new(r: R) -> Result<Self> {
         let mut r = Checksummed {
             inner: r,
-            crc: 0,
+            crc: CRC64.digest(),
             read: 0,
         };
         let mut header = [0; 9];
@@ -213,7 +215,7 @@ impl<R: Read> Loader<R> {
             // writes zero for none.
             EOF => {
                 if self.version >= 5 {
-                    let expected = r.crc;
+                    let expected = r.crc.clone().finalize();
                     let stored = r.inner.read_u64::<LittleEndian>()?;
                     r.read += 8;
                     if stored != 0 && stored != expected {
@@ -325,7 +327,7 @@ pub struct Corrupt(&'static str);
 /// `rdbLoadProgressCallback` does.
 struct Checksummed<R> {
     inner: R,
-    crc: u64,
+    crc: Digest<'static, u64, Table<16>>,
     /// The bytes read through it.
     read: u64,
 }
@@ -333,7 +335,7 @@ struct Checksummed<R> {
 impl<R: Read> Read for Checksummed<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.crc = crc64::update(self.crc, &buf[..n]);
+        self.crc.update(&buf[..n]);
         self.read += n as u64;
         Ok(n)
     }
@@ -359,7 +361,7 @@ pub(super) fn check_dump(payload: &[u8]) -> Result<()> {
     let footer = &payload[body_len..];
     let version = u16::from_le_bytes([footer[0], footer[1]]);
     let crc = u64::from_le_bytes(footer[2..].try_into()?);
-    if version > RDB_VERSION || (crc != 0 && crc != crc64::crc64(&payload[..body_len + 2])) {
+    if version > RDB_VERSION || (crc != 0 && crc != CRC64.checksum(&payload[..body_len + 2])) {
         bail!(RedisError::DumpPayload);
     }
     Ok(())
@@ -685,7 +687,7 @@ mod tests {
     fn the_checksum_is_verified_from_version_5() {
         let rdb = |version: &[u8], crc: u64| {
             let body = [&b"REDIS"[..], version, &[EOF]].concat();
-            let crc = if crc == 1 { crc64::crc64(&body) } else { crc };
+            let crc = if crc == 1 { CRC64.checksum(&body) } else { crc };
             [body, crc.to_le_bytes().to_vec()].concat()
         };
         assert!(load(&rdb(b"0011", 1)[..]).is_ok());
