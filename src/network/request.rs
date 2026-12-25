@@ -8,8 +8,14 @@
 //! Redis' `sdssplitargs` splits them. Such a request is encoded as a RESP
 //! array of its own, so the frame passed on to the AOF and replicas is RESP.
 
+use std::cell::Cell;
+use std::fmt;
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
+
+use crate::commands::{self, Command};
 
 use super::resp::{self, ParseError, MAX_HEADER_LEN, MAX_NEGATIVE_HEADER_LEN};
 
@@ -46,6 +52,14 @@ const INLINE_SEARCH_LEN: usize = (PROTO_INLINE_MAX_SIZE / PROTO_IOBUF_LEN + 1) *
 /// within a frame that is buffered here in full.
 const LOOKAHEAD: usize = 16;
 
+/// Shorter values are cheaper to copy when stored.
+const VALUE_COPY_MIN: usize = 64;
+
+/// Bytes of values after which the rest of a batch is copied when stored.
+/// Copies, and the values they replace, use memory until the batch ends, which
+/// counts toward `maxmemory`.
+const BATCH_COPY_MAX: usize = 64 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// The complete RESP frame, as received. Forwarded as-is to the AOF and
@@ -55,17 +69,80 @@ pub struct Request {
     /// Bytes the request took in the read buffer, which differ from
     /// `raw`'s length where it was encoded anew.
     wire_len: usize,
+    command: Option<Command>,
     /// Command name followed by its arguments.
     parts: SmallVec<[Bytes; INLINE_ARGS]>,
     /// Where the frame starts among the bytes consumed by its batch,
     /// counting skipped empty arrays. A replica uses it for its offset.
     offset: usize,
+    value: ValueCopy,
 }
 
+/// A copy of the value a request stores, then, once its command takes it,
+/// the value it replaced. Repeats the arguments, so clones and comparisons
+/// leave it out.
+#[derive(Default)]
+struct ValueCopy(Cell<Option<Arc<[u8]>>>);
+
+impl Clone for ValueCopy {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for ValueCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ValueCopy")
+    }
+}
+
+impl PartialEq for ValueCopy {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ValueCopy {}
+
 impl Request {
+    /// The value of a `SET`, if it was copied as the request was parsed and not
+    /// yet taken.
+    ///
+    /// Like Redis, this copies on the I/O thread rather than the command
+    /// thread. It also groups a batch's copies before its key lookups, so the
+    /// CPU finishes the writes while it waits for the keys.
+    pub(super) fn take_value(&self) -> Option<Arc<[u8]>> {
+        self.value.0.take()
+    }
+
+    /// Drop `replaced` along with this request, which is on the client's own
+    /// I/O thread: allocators are slow to take back memory on one thread that
+    /// they gave to another.
+    pub(super) fn drop_with(&self, replaced: Arc<[u8]>) {
+        self.value.0.set(Some(replaced));
+    }
+
+    /// Returns how many bytes it copied.
+    fn copy_value(&self) -> usize {
+        if self.command != Some(Command::Set) {
+            return 0;
+        }
+        let Some(value) = self.parts.get(2).filter(|v| v.len() >= VALUE_COPY_MIN) else {
+            return 0;
+        };
+        self.value.0.set(Some(value[..].into()));
+        value.len()
+    }
+
     #[must_use]
     pub fn name(&self) -> &[u8] {
         &self.parts[0]
+    }
+
+    /// Looked up during parsing, which as in Redis may be on an I/O thread.
+    #[must_use]
+    pub fn command(&self) -> Option<Command> {
+        self.command
     }
 
     #[must_use]
@@ -82,6 +159,11 @@ impl Request {
     #[must_use]
     pub fn raw(&self) -> &Bytes {
         &self.raw
+    }
+
+    #[must_use]
+    pub fn end(&self) -> usize {
+        self.offset + self.wire_len
     }
 
     /// Where the frame starts among the bytes its batch consumed.
@@ -228,6 +310,18 @@ impl Default for RequestParser {
     }
 }
 
+/// The commonest names are constants, which saves two updates of the
+/// buffer's reference count per request.
+fn name_of(raw: &Bytes, from: usize, to: usize) -> Bytes {
+    match &raw[from..to] {
+        b"GET" => Bytes::from_static(b"GET"),
+        b"SET" => Bytes::from_static(b"SET"),
+        b"get" => Bytes::from_static(b"get"),
+        b"set" => Bytes::from_static(b"set"),
+        _ => raw.slice(from..to),
+    }
+}
+
 /// Most frames expected in one read; larger pipelines spill to the heap.
 const INLINE_FRAMES: usize = 16;
 
@@ -325,24 +419,45 @@ impl RequestParser {
             }
         }
 
+        let made = out.len();
+        out.reserve(frames.len());
         let chunk = buf.split_to(consumed).freeze();
         let mut start = 0;
         for frame in frames {
             let end = start + frame.len;
             if !frame.parts.is_empty() {
                 let raw = frame.encoded.unwrap_or_else(|| chunk.slice(start..end));
+                let mut parts = frame.parts.iter();
+                let name = parts.next().map(|&(from, to)| name_of(&raw, from, to));
+                let named = name.as_deref().unwrap_or_default();
+                let command = match out.last() {
+                    Some(before) if before.name() == named => before.command,
+                    _ => commands::parse_command(named),
+                };
                 out.push(Request {
-                    parts: frame
-                        .parts
-                        .iter()
-                        .map(|&(from, to)| raw.slice(from..to))
+                    command,
+                    parts: name
+                        .into_iter()
+                        .chain(parts.map(|&(from, to)| raw.slice(from..to)))
                         .collect(),
                     raw,
                     wire_len: frame.len,
                     offset: start,
+                    value: ValueCopy::default(),
                 });
             }
             start = end;
+        }
+        if self.rules.client {
+            // After all the slices are made: each reference count update would wait for
+            // the copy before it.
+            let mut copied = 0;
+            for request in &out[made..] {
+                if copied >= BATCH_COPY_MAX {
+                    break;
+                }
+                copied += request.copy_value();
+            }
         }
         Ok(consumed)
     }
@@ -363,7 +478,7 @@ impl RequestParser {
     /// change the limits: see [`limits_may_change`](Self::limits_may_change).
     fn note_limit_changes(&mut self, raw: &[u8], frame: &Frame) {
         let part = |i: usize| frame.parts.get(i).map(|&(from, to)| &raw[from..to]);
-        let Some(name) = part(0) else {
+        let Some(name) = part(0).filter(|name| (4..=7).contains(&name.len())) else {
             return;
         };
         if name.eq_ignore_ascii_case(b"config") {
@@ -693,6 +808,23 @@ mod tests {
         let mut out = Vec::new();
         let result = split_requests(&mut buf, &mut out);
         (result, out, buf)
+    }
+
+    #[test]
+    fn copies_values_up_to_a_limit_in_each_batch() {
+        let value = "x".repeat(10_000);
+        let set = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$10000\r\n{value}\r\n");
+        let mut buf = BytesMut::from(set.repeat(100).as_bytes());
+        let mut requests = Vec::new();
+        RequestParser::new(usize::MAX)
+            .split(&mut buf, &mut requests)
+            .unwrap();
+        assert_eq!(requests.len(), 100);
+        let copies: Vec<_> = requests.iter().map_while(Request::take_value).collect();
+        assert_eq!(copies.len(), BATCH_COPY_MAX.div_ceil(value.len()));
+        assert!(requests[copies.len()..]
+            .iter()
+            .all(|request| request.take_value().is_none()));
     }
 
     #[test]

@@ -59,7 +59,8 @@ fn inline(bencher: divan::Bencher) {
     split(bencher, &input, PIPELINE);
 }
 
-/// One `SET` of a large value, which the parser skips over by length.
+/// One `SET` of a large value, which the parser finds the end of by length, then
+/// copies for the store to keep.
 #[divan::bench]
 fn large_bulk(bencher: divan::Bencher) {
     let value = "v".repeat(64 * 1024);

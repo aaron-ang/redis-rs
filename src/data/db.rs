@@ -760,10 +760,13 @@ impl Store {
     /// [`Store::live`] without counting an access, as Redis' lookups with
     /// `LOOKUP_NOTOUCH`, such as `TYPE`'s and `EXISTS`'s.
     pub(super) fn live_untouched(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
-        if self.expire_if_needed(key) {
-            return None;
+        let entry = Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()?;
+        if !self.expired(&entry) {
+            return Some(entry);
         }
-        Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()
+        drop(entry);
+        self.expire_if_needed(key);
+        None
     }
 
     /// [`Store::live`] for a read, which reports a missing key, as Redis'
@@ -869,8 +872,10 @@ impl Store {
         self.changed();
         self.modified(key);
         self.list_changed(key);
-        let gone = !self.entries.borrow().contains_key(key);
-        self.touch_watchers(key, gone);
+        if !self.watchers.borrow().is_empty() {
+            let gone = !self.entries.borrow().contains_key(key);
+            self.touch_watchers(key, gone);
+        }
         self.shared.notifier.invalidate(Invalidation::Written(key));
     }
 
