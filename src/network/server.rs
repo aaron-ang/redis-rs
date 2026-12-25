@@ -1206,6 +1206,7 @@ impl Server {
         let aof = aof.as_deref();
         let aof_error = aof.and_then(|aof| aof.flush_to(owed).err());
         let aof_error = aof_error.map(|e| Value::Error(e.to_string()));
+        out.reserve(self.held.len());
         for (response, mark, proto) in self.held.drain(..) {
             let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {

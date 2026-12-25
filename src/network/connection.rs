@@ -335,7 +335,6 @@ struct Input {
     /// Bytes of empty arrays consumed by a `read_requests` call that has not
     /// returned yet. Kept here so cancelling the call loses no count.
     skipped: usize,
-    /// Set to [`io_threads::clock`] whenever bytes arrive, once tracked.
     heard: Option<Arc<AtomicU64>>,
     /// Counts the bytes that arrive, once counted.
     read_count: Option<Arc<AtomicU64>>,
@@ -1228,8 +1227,8 @@ impl Reader<'_> {
         self.input.count_reply(reply)
     }
 
-    /// From now on, set `heard` to [`io_threads::clock`] whenever bytes arrive, even
-    /// ones that make no request, such as a keepalive newline.
+    /// Set `heard` to [`io_threads::clock`] whenever bytes arrive, even ones
+    /// that make no request, such as a keepalive newline.
     pub fn track_reads(&mut self, heard: Arc<AtomicU64>) {
         self.input.heard = Some(heard);
     }
@@ -1270,8 +1269,8 @@ impl Writer<'_> {
         write_reply(&mut Touching::new(&mut self.stream, &self.state), reply).await
     }
 
-    /// Write `reply`, telling `written` the length of each of its
-    /// [counted parts](Reply::counted_parts) once all of it is written.
+    /// If the socket takes only part of `reply`, tells `written` the length of
+    /// each [counted part](Reply::counted_parts) as it is finished.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -1286,12 +1285,10 @@ impl Writer<'_> {
             if bytes.len() <= PROTO_REPLY_CHUNK_BYTES {
                 stream.write_all(bytes).await?;
                 stream.flush().await?;
-                written(bytes.len());
                 return Ok(());
             }
         }
-        let parts = reply.counted_parts();
-        let mut parts = parts.iter().copied().peekable();
+        let mut parts = None;
         // The bytes written past the parts already told.
         let mut sent = 0;
         let mut slices = reply.io_slices();
@@ -1302,7 +1299,11 @@ impl Writer<'_> {
                 bail!("Connection closed while writing");
             }
             IoSlice::advance_slices(&mut remaining, n);
+            if remaining.is_empty() {
+                break;
+            }
             sent += n;
+            let parts = parts.get_or_insert_with(|| reply.counted_parts().into_iter().peekable());
             while let Some(part) = parts.next_if(|&part| part <= sent) {
                 sent -= part;
                 written(part);
