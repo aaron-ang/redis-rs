@@ -1,4 +1,5 @@
-//! A client or replica connection, over TCP or a Unix socket: buffered request reads and reply writes.
+//! A client, replica or leader connection: buffered request reads and reply
+//! writes.
 
 use std::collections::VecDeque;
 use std::io::IoSlice;
@@ -23,44 +24,34 @@ use super::request::{Request, RequestParser};
 use super::resp::{self, Proto, Value};
 use super::socket::{self, Stream};
 
-/// Unparsed bytes read ahead of the requests being run, beyond which
-/// `read_ahead` stops reading, so a client that pipelines faster than its
-/// requests run, or does not read its replies, waits on the socket rather
-/// than making the server buffer for it. A blocked or paused client is
-/// read on past this: see `Input::read_ahead_limit`.
+/// Unparsed bytes beyond which `read_ahead` stops reading, so a client that
+/// pipelines faster than its requests run waits on the socket. A blocked or
+/// paused client is read on past this: see `Input::read_ahead_limit`.
 pub const MAX_READ_AHEAD: usize = 16 * 1024 * 1024;
 
-/// `MAX_READ_AHEAD` for a client that has not authenticated, which only
-/// one request is parsed for at a time. Far enough below
-/// `UNAUTHENTICATED_QUERY_BUFFER` that a read which starts below it cannot
-/// pass that limit, so a client is not closed for sending small requests
-/// faster than they are answered, which Redis allows. One that does not
-/// read its replies is still parsed for, so it is closed once they pass
-/// `UNAUTHENTICATED_OUTPUT_BUFFER`.
+/// `MAX_READ_AHEAD` before the client authenticates. Far enough below
+/// `UNAUTHENTICATED_QUERY_BUFFER` that a read which starts below it cannot pass
+/// that limit, so a client is not closed for sending small requests faster than
+/// they are answered.
 const UNAUTHENTICATED_READ_AHEAD: usize = 256 * 1024;
 
-/// A connection passed its query buffer limit, so it is closed at once,
-/// without a reply and without running the requests it had buffered.
+/// The client is closed without a reply, and the requests it had buffered do
+/// not run.
 #[derive(Debug, thiserror::Error)]
 #[error("Closing client that reached max query buffer length")]
 pub struct QueryBufferLimit;
 
-/// Caps on what a peer may make the server buffer, as Redis'
-/// `proto-max-bulk-len` and `client-query-buffer-limit`.
+/// Redis' `proto-max-bulk-len` and `client-query-buffer-limit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputLimits {
-    /// Longest argument a request may declare. A longer one is a protocol
-    /// error, reported before its bytes arrive.
+    /// A longer argument is refused as soon as its length arrives.
     pub max_bulk_len: usize,
-    /// Most bytes a connection may hold unparsed, plus the arguments of
-    /// the commands it has queued in `MULTI`. The connection is closed,
-    /// without a reply, once a read takes it past this.
+    /// Covers the unparsed bytes and the arguments queued in `MULTI`.
     pub query_buffer: usize,
 }
 
 impl InputLimits {
-    /// No limits, for a link the server trusts, such as a replica's link
-    /// to its leader. Redis exempts that link too.
+    /// For a link the server trusts, such as a replica's to its leader.
     pub const UNLIMITED: Self = Self {
         max_bulk_len: usize::MAX,
         query_buffer: usize::MAX,
@@ -68,7 +59,6 @@ impl InputLimits {
 }
 
 impl Default for InputLimits {
-    /// Redis' defaults.
     fn default() -> Self {
         Self {
             max_bulk_len: 512 * 1024 * 1024,
@@ -77,46 +67,36 @@ impl Default for InputLimits {
     }
 }
 
-/// Most bytes a client that has not authenticated may hold unparsed,
-/// whatever [`InputLimits::query_buffer`] is, as in Redis'
-/// `readQueryFromClient`.
+/// Caps [`InputLimits::query_buffer`] before the client authenticates, as in
+/// Redis' `readQueryFromClient`.
 const UNAUTHENTICATED_QUERY_BUFFER: usize = 1024 * 1024;
 
-/// Reply bytes a client that has not authenticated may have waiting at
-/// once, as Redis' 16 KiB reply buffer: the first reply that does not fit
-/// goes to its reply list, and `checkClientOutputBufferLimits` closes such
-/// a client once that list holds more than 1024 bytes, which its first
-/// block of at least 16 KiB always does. The buffer empties only once the
-/// socket has taken all of it, so the replies to a client that does not
-/// read add up across reads.
+/// Reply bytes that may wait before the client authenticates: Redis' 16 KiB
+/// reply buffer. A reply that does not fit goes to Redis' reply list, whose
+/// first block is already past the 1024 bytes `checkClientOutputBufferLimits`
+/// allows. The buffer empties only once the socket has taken all of it, so
+/// replies add up across reads.
 const UNAUTHENTICATED_OUTPUT_BUFFER: usize = 16 * 1024;
 
-/// A client that has not authenticated passed
-/// [`UNAUTHENTICATED_OUTPUT_BUFFER`], so it is closed at once, without the
+/// A client passed [`UNAUTHENTICATED_OUTPUT_BUFFER`]. It is closed without the
 /// reply that passed it.
 #[derive(Debug, thiserror::Error)]
 #[error("Client closed for overcoming of output buffer limits")]
 pub struct OutputBufferLimit;
 
-/// What the command thread tells the reader of a client connection, which
+/// Shared by the command thread and the reader of a client connection, which
 /// may run on an I/O thread.
 #[derive(Debug)]
 pub struct ClientState {
-    /// Bytes of the arguments the client has queued in `MULTI`. They
-    /// count against the query buffer limit.
+    /// Argument bytes queued in `MULTI`, which count against the query buffer
+    /// limit.
     queued: AtomicUsize,
-    /// The client has authenticated, or need not. Until it has, its input
-    /// is held to Redis' tighter limits.
+    /// True also if the client need not authenticate.
     authenticated: AtomicBool,
-    /// When bytes last came from or went to the socket, by [`io_threads::clock`], as
-    /// Redis' `readQueryFromClient` and `writeToClient` set
-    /// `lastinteraction`, even for part of a request or reply.
+    /// By [`io_threads::clock`]. Even part of a request or reply counts.
     last_io: AtomicU64,
-    /// Where the bytes read and written are counted, once they are.
     net: OnceLock<Arc<NetCounts>>,
-    /// How the bytes read count there.
     reads: AtomicNetClass,
-    /// How the bytes written count there.
     writes: AtomicNetClass,
 }
 
@@ -133,8 +113,7 @@ impl ClientState {
         }
     }
 
-    /// Count the bytes read and written in `counts` from now on, as
-    /// `class`, unless they are counted already.
+    /// Does nothing if the bytes are counted already.
     pub fn count_net(&self, counts: Arc<NetCounts>, class: NetClass) {
         if self.net.set(counts).is_ok() {
             self.reads.replace(class);
@@ -142,13 +121,11 @@ impl ClientState {
         }
     }
 
-    /// Count the bytes written from now on as `class`.
     pub fn count_writes_as(&self, class: NetClass) {
         self.writes.replace(class);
     }
 
-    /// Count the bytes read from now on as `class`, and the `buffered`
-    /// ones read before that are not consumed yet too.
+    /// Also moves the `buffered` bytes, read but not yet consumed, to `class`.
     fn count_reads_as(&self, class: NetClass, buffered: usize) {
         let was = self.reads.replace(class);
         if let Some(counts) = self.net.get() {
@@ -156,7 +133,6 @@ impl ClientState {
         }
     }
 
-    /// `bytes` came from the socket now.
     fn read(&self, bytes: usize) {
         self.touch();
         if let Some(counts) = self.net.get() {
@@ -164,7 +140,6 @@ impl ClientState {
         }
     }
 
-    /// `bytes` went to the socket now.
     fn wrote(&self, bytes: usize) {
         self.touch();
         if let Some(counts) = self.net.get() {
@@ -172,20 +147,18 @@ impl ClientState {
         }
     }
 
-    /// Bytes last came from or went to the socket `ago`, as for a TLS
-    /// client whose handshake, which counts for nothing, began then.
+    /// For a TLS client whose handshake began `ago`, as the handshake does not
+    /// count as activity.
     pub fn idle_for(&self, ago: Duration) {
         let ago = u64::try_from(ago.as_nanos()).unwrap_or(u64::MAX);
         self.last_io
             .store(io_threads::clock().saturating_sub(ago), Ordering::Relaxed);
     }
 
-    /// Bytes came from or went to the socket now.
     fn touch(&self) {
         self.last_io.store(io_threads::clock(), Ordering::Relaxed);
     }
 
-    /// How long since bytes last came from or went to the socket.
     #[must_use]
     pub fn since_io(&self) -> Duration {
         Duration::from_nanos(
@@ -193,7 +166,6 @@ impl ClientState {
         )
     }
 
-    /// Set the bytes of the arguments queued in `MULTI`.
     pub fn set_queued(&self, bytes: usize) {
         self.queued.store(bytes, Ordering::Relaxed);
     }
@@ -202,9 +174,8 @@ impl ClientState {
         self.queued.load(Ordering::Relaxed)
     }
 
-    /// Set whether the client has authenticated, before the reply that
-    /// ends the batch which did so is sent, so the reader sees it before
-    /// it parses the next batch.
+    /// Call before sending the reply that ends the batch which authenticated
+    /// the client, so the reader sees it before it parses the next batch.
     pub fn set_authenticated(&self, authenticated: bool) {
         self.authenticated.store(authenticated, Ordering::Relaxed);
     }
@@ -218,41 +189,32 @@ impl ClientState {
 pub struct Connection {
     stream: Stream,
     input: Input,
-    /// Bytes the socket would not take yet. A client's output is written
-    /// without waiting, as Redis keeps reading and running a client while
-    /// its output waits: a normal client is held to no limit, as in Redis,
-    /// and a subscriber, or one that has not authenticated, is closed once
-    /// that output passes its limit. Sent before any other write, and
-    /// while reading.
+    /// Output the socket would not take yet, sent before any other write and
+    /// while reading. Writes do not wait, as Redis keeps running a client whose
+    /// output waits.
     unsent: Unsent,
 }
 
 impl Drop for Connection {
-    /// Send a TLS client `close_notify` before its socket closes, as
-    /// Redis' `connTLSClose` does.
     fn drop(&mut self) {
         self.stream.close_notify();
     }
 }
 
-/// The output of a [`Connection`] the socket would not take yet.
 #[derive(Default)]
 struct Unsent {
-    /// The bytes, by reference where the reply held them so, as Redis
-    /// holds a large value it sends, so a client that does not read the
-    /// value it asked for many times holds no copies of it.
+    /// Held by reference where the reply did so, so a client that asks for a
+    /// large value many times without reading it holds no copies.
     chunks: VecDeque<Bytes>,
-    /// The length of each part of the output in `chunks`, in order: the
-    /// first in full, though the socket may have taken some of it.
+    /// The length of each part in `chunks`: the first in full, though the
+    /// socket may have taken some of it.
     parts: VecDeque<usize>,
-    /// The bytes of the first of `parts` the socket has taken.
+    /// Bytes of the first of `parts` the socket has taken.
     head_sent: usize,
     /// The sum of `parts`.
     total: usize,
-    /// `total`, for a subscriber's limit and `CLIENT LIST`
-    /// to count: as Redis counts a reply in full until all of it is
-    /// written, whether it holds it in a reply block of its own or as a
-    /// reference to the string it sends.
+    /// `total`, for output limits and `CLIENT LIST`. As in Redis, a part counts
+    /// in full until all of it is written.
     counted: Arc<AtomicUsize>,
 }
 
@@ -261,10 +223,8 @@ impl Unsent {
         self.chunks.is_empty()
     }
 
-    /// Keep `chunks`, what the socket did not take of output of which it
-    /// took the first `sent` bytes, behind what is already kept. `parts`
-    /// are the lengths of the parts of that output counted in full until
-    /// all of each is written.
+    /// Keep `chunks`, what is left of some output after the socket took its
+    /// first `sent` bytes. `parts` covers that output from its start.
     fn keep(&mut self, chunks: Vec<Bytes>, parts: &[usize], sent: usize) {
         self.chunks
             .extend(chunks.into_iter().filter(|chunk| !chunk.is_empty()));
@@ -284,7 +244,6 @@ impl Unsent {
         self.publish();
     }
 
-    /// The socket took the first `n` bytes.
     fn advance(&mut self, mut n: usize) {
         let mut taken = n;
         while let Some(chunk) = self.chunks.front_mut() {
@@ -314,7 +273,6 @@ impl Unsent {
     }
 }
 
-/// `chunks` without their first `skip` bytes.
 fn skip_chunks(chunks: impl IntoIterator<Item = Bytes>, mut skip: usize) -> Vec<Bytes> {
     let mut kept = Vec::new();
     for chunk in chunks {
@@ -328,84 +286,66 @@ fn skip_chunks(chunks: impl IntoIterator<Item = Bytes>, mut skip: usize) -> Vec<
     kept
 }
 
-/// What a connection has read but not yet returned.
 struct Input {
     buffer: BytesMut,
     parser: RequestParser,
-    /// Bytes of empty arrays consumed by a `read_requests` call that has not
-    /// returned yet. Kept here so cancelling the call loses no count.
+    /// Bytes of empty arrays consumed by a `read_requests` call still under
+    /// way. Kept here so cancelling the call loses no count.
     skipped: usize,
     heard: Option<Arc<AtomicU64>>,
-    /// Counts the bytes that arrive, once counted.
     read_count: Option<Arc<AtomicU64>>,
-    /// See [`InputLimits::query_buffer`].
     query_buffer: usize,
-    /// Where `proto-max-bulk-len` is read before each parse, for a
-    /// client connection.
+    /// Set for a client: `proto-max-bulk-len` is read here before each parse.
     live: Option<Arc<Live>>,
-    /// Set by the command thread. The bytes queued in `MULTI` count
-    /// against `query_buffer`.
     state: Arc<ClientState>,
-    /// A read went past `query_buffer`, so no more requests are returned.
+    /// Once set, every read fails.
     over_limit: bool,
-    /// The bytes of each batch an I/O thread has handed to the command
-    /// thread that has not finished running, oldest first. While any are
-    /// out and the client is not waiting, the bytes queued may be about to
-    /// drop (for `EXEC`), so only the buffer is checked; the command
-    /// thread checks the queue itself as it grows.
+    /// The bytes of each batch the command thread has not finished, oldest
+    /// first. While any are out and the client is not waiting, an `EXEC` may be
+    /// about to empty the `MULTI` queue, so only the buffer is checked. The
+    /// command thread checks the queue itself as it grows.
     batches_out: VecDeque<usize>,
-    /// The latest batch out holds a request that may change the limits
-    /// the next is parsed with, so it waits for the batches out to finish.
+    /// The latest batch out may change the limits, so the next is not parsed
+    /// until it finishes.
     limits_may_change: bool,
-    /// While the client has not authenticated: the bytes left of the
-    /// input Redis would have read in one go with the request being
-    /// answered. Redis writes replies only between reads, so the replies
-    /// to all the requests of one read wait together.
+    /// Before the client authenticates: the bytes left of the input Redis would
+    /// have read in one go with the request being answered. Redis writes only
+    /// between reads, so the replies to one read wait together.
     read_left: usize,
-    /// While the client has not authenticated: the reads Redis would have
-    /// made after that one, from the bytes buffered behind it. Each is
-    /// what one read from the socket took, in parts of at most
-    /// `READ_BUFFER_SIZE`, as Redis' `readlen`, so requests that arrived
-    /// apart are not counted as read together, though they wait to be
-    /// parsed together.
+    /// The reads Redis would have made after that one, each of at most
+    /// `READ_BUFFER_SIZE`, as Redis' `readlen`. Requests that arrived apart are
+    /// thus not counted as read together, though they wait to be parsed
+    /// together.
     later_reads: VecDeque<usize>,
-    /// Reply bytes to the requests parsed from that read so far, and to
-    /// those before while replies wait for the socket, which may not pass
-    /// [`UNAUTHENTICATED_OUTPUT_BUFFER`].
+    /// Reply bytes to the requests of that read, and to earlier ones while
+    /// replies wait for the socket. Held to [`UNAUTHENTICATED_OUTPUT_BUFFER`].
     read_replies: usize,
-    /// Replies wait for the socket to take them. Set by the writer.
     output_pending: bool,
-    /// While the client is blocked or paused, the bytes of the requests
-    /// after the waiting one in its batch, which have not run: see
-    /// `Input::read_ahead_limit` and `Input::update_limit`.
+    /// While the client is blocked or paused, the bytes of the requests after
+    /// the waiting one in its batch: see `Input::unrun_held`.
     waiting: Option<usize>,
-    /// On the direct path, those bytes for the request about to run, as
-    /// noted by the command thread, taken if it waits.
+    /// On the direct path, those bytes for the request about to run, used if it
+    /// waits.
     unrun: usize,
 }
 
-/// Whether `request` may authenticate the client, so that the requests
-/// after it must be parsed with the limits that follow.
+/// The requests after such a one must be parsed with the limits it leaves.
 fn may_authenticate(request: &Request) -> bool {
     let name = request.name();
     name.eq_ignore_ascii_case(b"auth") || name.eq_ignore_ascii_case(b"hello")
 }
 
-/// The reading end of a [`Connection`], which can read while its
-/// [`Writer`] writes.
 pub struct Reader<'a> {
     stream: socket::ReadHalf<'a>,
     input: &'a mut Input,
 }
 
-/// The writing end of a [`Connection`].
 pub struct Writer<'a> {
     stream: socket::WriteHalf<'a>,
     state: Arc<ClientState>,
 }
 
-/// A writing end that notes in `state` each write that takes bytes, as
-/// Redis' `writeToClient` sets `lastinteraction`.
+/// Records in `state` each write that takes bytes.
 struct Touching<'a, W> {
     write: &'a mut W,
     state: &'a ClientState,
@@ -449,9 +389,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Touching<'_, W> {
         self.write.is_write_vectored()
     }
 
-    /// Noted too once done, as for TLS it writes what the stream held. It
-    /// runs only next to a write, or while the stream holds bytes, so it
-    /// notes no time the socket was idle.
+    /// Counts as activity, as for TLS it writes what the stream held. It runs
+    /// only next to a write, or while the stream holds bytes, so it never hides
+    /// that the socket was idle.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let flushed = Pin::new(&mut *this.write).poll_flush(cx);
@@ -466,9 +406,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Touching<'_, W> {
     }
 }
 
-/// Write `unsent` as the socket takes it, keeping what it counts up to
-/// date, then what a TLS stream holds of it. Cancel-safe: what was
-/// written is gone from `unsent`.
+/// Cancel-safe: what was written is gone from `unsent`. The flush sends what a
+/// TLS stream holds.
 async fn write_unsent(write: &mut (impl AsyncWrite + Unpin), unsent: &mut Unsent) -> Result<()> {
     while !unsent.is_empty() {
         let slices: SmallVec<[IoSlice<'_>; 64]> = unsent
@@ -489,7 +428,7 @@ async fn write_unsent(write: &mut (impl AsyncWrite + Unpin), unsent: &mut Unsent
 }
 
 impl Connection {
-    /// A connection without input limits, such as a replica's link to its leader.
+    /// Without input limits, as for a replica's link to its leader.
     pub fn new(stream: impl Into<Stream>) -> Self {
         Self::build(
             stream.into(),
@@ -499,11 +438,9 @@ impl Connection {
         )
     }
 
-    /// A client connection that enforces the input limits `live` holds,
-    /// and Redis' tighter ones while `state` says the client has not
-    /// authenticated, counting the bytes queued in `state` against its
-    /// query buffer limit. A new `proto-max-bulk-len` applies as in Redis:
-    /// see [`RequestParser::split`].
+    /// For a client: enforces the limits in `live`, and tighter ones while
+    /// `state` says it has not authenticated. For when a new
+    /// `proto-max-bulk-len` applies, see [`RequestParser::split`].
     pub fn with_limits(
         stream: impl Into<Stream>,
         live: Arc<Live>,
@@ -547,26 +484,21 @@ impl Connection {
         }
     }
 
-    /// What the command thread tells this connection's reader.
     pub fn state(&self) -> &ClientState {
         &self.input.state
     }
 
-    /// The same, shared.
     #[must_use]
     pub fn shared_state(&self) -> Arc<ClientState> {
         Arc::clone(&self.input.state)
     }
 
-    /// The bytes of those written without waiting that the socket has
-    /// not taken yet, each part counted in full until it has taken all of
-    /// it, kept current as it takes them.
+    /// Each part counts in full until the socket has taken all of it.
     #[must_use]
     pub fn unsent_len(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.unsent.counted)
     }
 
-    /// Split into ends that can read and write at the same time.
     pub fn split(&mut self) -> (Reader<'_>, Writer<'_>) {
         let state = Arc::clone(&self.input.state);
         let (read, write) = self.stream.split();
@@ -587,9 +519,9 @@ impl Connection {
         self.input.fill(&mut self.stream).await
     }
 
-    /// Read more bytes into the buffer, for `read_requests` to parse later,
-    /// so a close is noticed while earlier requests still run. Never
-    /// completes once the buffer is full. Cancel-safe.
+    /// Buffer more bytes for `read_requests`, so a close is noticed while
+    /// earlier requests still run. Never completes once the buffer is full.
+    /// Cancel-safe.
     ///
     /// # Errors
     /// Returns an error once the peer closes the connection or it fails.
@@ -597,39 +529,32 @@ impl Connection {
         self.input.read_ahead(&mut self.stream).await
     }
 
-    /// Whether `read_ahead` has stopped reading: see
-    /// `Input::read_ahead_limit`.
     pub fn read_ahead_full(&self) -> bool {
         self.input.full()
     }
 
-    /// Note whether the client is blocked or paused, which lifts the
-    /// read-ahead limit and counts the requests of its batch that have
-    /// not run against the query buffer limit: see
-    /// `Input::read_ahead_limit`.
+    /// Whether the client is blocked or paused, which changes how far it is
+    /// read and what counts against its limit: see `Input::read_ahead_limit`.
     pub fn set_waiting(&mut self, waiting: bool) {
         let unrun = self.input.unrun;
         self.input.set_waiting(waiting.then_some(unrun));
     }
 
-    /// Note the bytes of the requests after the one about to run in its
-    /// batch, for [`set_waiting`](Self::set_waiting) to count.
+    /// The bytes of the requests after the one about to run in its batch, for
+    /// [`set_waiting`](Self::set_waiting) to count.
     pub fn set_unrun(&mut self, unrun: usize) {
         self.input.unrun = unrun;
     }
 
-    /// The bytes read and not yet returned by `read_requests`.
     #[must_use]
     pub fn buffered(&self) -> usize {
         self.input.buffer.len() + self.input.skipped
     }
 
-    /// Complete once the peer closes the connection or it fails, keeping
-    /// what it sends meanwhile for `read_requests`, or once the buffer is
-    /// full, which it never is while the client is waiting (see
-    /// `Input::read_ahead_limit`). Meanwhile
-    /// writes the replies the socket did not take before, as Redis keeps
-    /// writing to a client that is blocked or paused. Cancel-safe.
+    /// Complete once the peer closes the connection, it fails, or the buffer
+    /// fills, which it never does while the client is waiting (see
+    /// `Input::read_ahead_limit`). Meanwhile keeps what the peer sends for
+    /// `read_requests`, and writes `unsent`. Cancel-safe.
     pub async fn closed(&mut self) {
         while self.has_unsent() && !self.read_ahead_full() {
             let state = Arc::clone(&self.input.state);
@@ -648,16 +573,14 @@ impl Connection {
         while !self.read_ahead_full() && self.read_ahead().await.is_ok() {}
     }
 
-    /// Replace `out` with the complete requests currently buffered, as
-    /// [`RequestParser::split`] splits them off, reading from the socket
-    /// until at least one is available, and return the bytes consumed,
-    /// including skipped empty arrays. Each request's `offset` is relative
-    /// to the start of those bytes. Cancel-safe: the buffer only changes
-    /// after a read completes.
+    /// Replace `out` with the requests [`RequestParser::split`] splits off,
+    /// waiting for at least one, and return the bytes consumed, including
+    /// skipped empty arrays. Each `offset` counts from the start of those
+    /// bytes. Cancel-safe: the buffer only changes after a read completes.
     ///
     /// # Errors
     /// Returns an error if the connection closes or fails, or for malformed
-    /// RESP (after the requests before it have been returned).
+    /// RESP, once the requests before it have been returned.
     pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
         while self.has_unsent() {
             let state = Arc::clone(&self.input.state);
@@ -667,7 +590,7 @@ impl Connection {
             let written = write_unsent(&mut write, &mut self.unsent);
             tokio::select! {
                 // Writes first, so replies the socket can take now are not
-                // counted as waiting, as Redis writes before it reads again.
+                // counted as waiting.
                 biased;
                 written = written => written?,
                 read = self.input.read_requests(&mut read, out) => return read,
@@ -677,22 +600,18 @@ impl Connection {
         self.input.read_requests(&mut self.stream, out).await
     }
 
-    /// Whether replies wait for the socket: in `unsent`, or encrypted and
-    /// held by a TLS stream, which only a write or flush sends.
+    /// A TLS stream may hold encrypted replies, which only a write or flush
+    /// sends.
     fn has_unsent(&self) -> bool {
         !self.unsent.is_empty() || self.stream.tls_pending()
     }
 
-    /// Write the replies the socket did not take before, waiting as long
-    /// as the client does not read.
     async fn flush_unsent(&mut self) -> Result<()> {
-        // Counted down as the socket takes it, for `CLIENT LIST`.
         let mut write = Touching::new(&mut self.stream, &self.input.state);
         write_unsent(&mut write, &mut self.unsent).await
     }
 
-    /// Write `parts` without waiting, keeping what the socket does not
-    /// take in `unsent`, behind what is already there.
+    /// Does not wait: what the socket does not take is kept in `unsent`.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -705,8 +624,6 @@ impl Connection {
         )
     }
 
-    /// Write `reply` without waiting, keeping what the socket does not take
-    /// in `unsent`, behind what is already there.
     fn write_reply_now(&mut self, reply: &Reply) -> Result<()> {
         self.write_slices_now(
             &reply.io_slices(),
@@ -715,17 +632,14 @@ impl Connection {
         )
     }
 
-    /// Write `slices` without waiting, keeping what the socket does not
-    /// take, from `chunks` given the bytes it took, and counting it by
-    /// `parts`, both only made then: see [`Unsent::keep`].
+    /// `chunks` is given the bytes the socket took. It and `parts` are called
+    /// only if some are left: see [`Unsent::keep`].
     fn write_slices_now(
         &mut self,
         slices: &[IoSlice<'_>],
         chunks: impl FnOnce(usize) -> Vec<Bytes>,
         parts: impl FnOnce() -> Vec<usize>,
     ) -> Result<()> {
-        // Advanced on a copy, as that shortens the slices it takes from,
-        // and what is kept is counted by the parts in full.
         let mut copy = slices.to_vec();
         let mut remaining = &mut copy[..];
         let mut sent = 0;
@@ -747,10 +661,9 @@ impl Connection {
         Ok(())
     }
 
-    /// Read one CRLF-terminated line, such as a handshake reply, without the
-    /// CRLF. Bytes after it stay buffered for the next read. Leading `\n`s
-    /// are skipped: a Redis leader sends them to keep the link alive while
-    /// it prepares a snapshot.
+    /// Read one line without its CRLF, such as a handshake reply. Leading `\n`s
+    /// are skipped: a Redis leader sends them to keep the link alive while it
+    /// prepares a snapshot.
     ///
     /// # Errors
     /// Returns an error if the connection closes, or the line is not UTF-8.
@@ -771,9 +684,8 @@ impl Connection {
         }
     }
 
-    /// Read the header of an RDB transfer from a leader, `$<len>\r\n`, and
-    /// return `len`, the bytes of the snapshot that follow it, with no
-    /// trailing CRLF.
+    /// Read the `$<len>\r\n` header of an RDB transfer from a leader. The
+    /// snapshot that follows has no trailing CRLF.
     ///
     /// # Errors
     /// Returns an error if the connection closes or the header is invalid.
@@ -789,10 +701,9 @@ impl Connection {
         len.parse().context("Invalid RDB transfer length")
     }
 
-    /// Read the `len` bytes of an RDB transfer whose header
-    /// [`Connection::read_rdb_len`] read. Bytes after it stay buffered.
-    /// `progress` is given the connection, `len` and the bytes of the
-    /// transfer read, at once and after each read from the socket.
+    /// Read the snapshot that follows [`Connection::read_rdb_len`]. `progress`
+    /// is given the connection, `len` and the bytes read so far, at once and
+    /// after each read from the socket.
     ///
     /// # Errors
     /// Returns an error if the connection closes first.
@@ -814,11 +725,8 @@ impl Connection {
         Ok(self.input.buffer.split_to(len).freeze())
     }
 
-    /// Write the `len` bytes of an RDB transfer whose header
-    /// [`Connection::read_rdb_len`] read to `file` as they arrive, as
-    /// Redis' `readSyncBulkPayload` writes them to its temporary file.
-    /// Bytes after it stay buffered. `progress` is told as by
-    /// [`Connection::read_rdb`].
+    /// As [`Connection::read_rdb`], but writes the snapshot to `file` as it
+    /// arrives.
     ///
     /// # Errors
     /// Returns an error if the connection closes first, or a write fails.
@@ -843,12 +751,11 @@ impl Connection {
         }
     }
 
-    /// Send a bare newline if the socket takes it now, as a Redis
-    /// replica's `replicationSendNewlineToMaster` keeps its link alive
-    /// while it loads a snapshot. Best effort, as there: a newline the
-    /// socket does not take now is dropped, and a failure is left for the
-    /// next read or write to find. Nothing is sent behind output that
-    /// waits, which it would overtake.
+    /// Keep the link to a leader alive while a snapshot loads, as Redis'
+    /// `replicationSendNewlineToMaster` does. Best effort: a newline the socket
+    /// does not take is dropped, and a failure is left for the next read or
+    /// write to find. Nothing is sent while output waits, which the newline
+    /// would overtake.
     pub fn try_send_newline(&mut self) {
         if self.has_unsent() {
             return;
@@ -866,21 +773,19 @@ impl Connection {
         Ok(())
     }
 
-    /// Write `reply` without waiting for the socket to take it: see
-    /// `unsent`.
+    /// Does not wait: what the socket does not take is kept in `unsent`.
     ///
     /// # Errors
-    /// Returns [`OutputBufferLimit`], writing nothing, if a client that
-    /// has not authenticated passes its limit; otherwise an error if the
-    /// connection fails.
+    /// Returns [`OutputBufferLimit`], writing nothing, if a client that has not
+    /// authenticated passes its limit; otherwise an error if the connection
+    /// fails.
     pub fn write_reply(&mut self, reply: &Reply) -> Result<()> {
         self.input.count_reply(reply)?;
         self.write_reply_now(reply)
     }
 
-    /// Write `reply` once the socket has taken what waits before it,
-    /// waiting for it to take the reply too, as before a sync, whose
-    /// snapshot is written past `unsent`.
+    /// Wait for the socket to take `reply` and the output before it, as before
+    /// a sync, whose snapshot is written past `unsent`.
     ///
     /// # Errors
     /// Returns an error if the connection fails.
@@ -894,18 +799,13 @@ impl Connection {
         .await
     }
 
-    /// Wait for the socket to take what waits for it, as before the
-    /// connection closes after a reply.
-    ///
     /// # Errors
     /// Returns an error if the connection fails.
     pub async fn flush(&mut self) -> Result<()> {
         self.flush_unsent().await
     }
 
-    /// Write `value` in RESP2, after the replies the socket did not take
-    /// before, as Redis writes a client's output before closing it after an
-    /// error. An error or a command is the same in either protocol.
+    /// In RESP2 always: an error or a command is the same in either protocol.
     pub async fn write_value(&mut self, value: &Value) -> Result<()> {
         let mut reply = Reply::default();
         reply.push_value(value, Proto::Resp2);
@@ -919,16 +819,12 @@ impl Connection {
 }
 
 impl Input {
-    /// Cancel-safe.
-    ///
-    /// # Errors
-    /// Fails, as every later call does, once the bytes held pass the query
-    /// buffer limit, as Redis checks after each read.
+    /// Cancel-safe. Once a read passes the query buffer limit, this and every
+    /// later call fail.
     async fn fill(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
         self.check_limit()?;
         let mut read = match read_buffer::fill(stream, &mut self.buffer).await {
-            // A TLS peer that closes without a `close_notify`, as most do,
-            // has closed as any other.
+            // Most TLS peers close without a `close_notify`.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
             read => read?,
         };
@@ -953,13 +849,9 @@ impl Input {
         self.check_limit()
     }
 
-    /// Set `over_limit` if the bytes held pass the query buffer limit, or,
-    /// for a client that has not authenticated, Redis' tighter one.
     fn update_limit(&mut self) {
-        // Both may change while a batch runs: the queue may empty, and the
-        // client may authenticate, so neither is held against it then.
-        // Not while it waits: the batch out is held, as Redis holds the
-        // client with what it has queued and before it authenticates.
+        // A running batch may empty the queue or authenticate the client, so
+        // neither is held against it then. A waiting batch can do neither.
         let (queued, limit) = if self.batches_out.is_empty() || self.waiting.is_some() {
             let limit = if self.state.authenticated() {
                 self.query_buffer
@@ -978,10 +870,9 @@ impl Input {
         self.over_limit |= held > limit;
     }
 
-    /// While the client waits, the bytes of the requests split from the
-    /// buffer that have not run, which Redis would still hold in its query
-    /// buffer: those after the waiting one in its batch, and the batches
-    /// parsed ahead of it on the I/O-thread path.
+    /// The bytes of the requests a waiting client has had split off but not
+    /// run, which Redis would still hold in its query buffer: the rest of its
+    /// batch, and the batches parsed ahead of it on the I/O-thread path.
     fn unrun_held(&self) -> usize {
         self.waiting.map_or(0, |unrun| {
             self.batches_out
@@ -991,8 +882,6 @@ impl Input {
         })
     }
 
-    /// See [`Connection::set_waiting`]. Checks the limit at once, with the
-    /// requests that have not run.
     fn set_waiting(&mut self, waiting: Option<usize>) {
         self.waiting = waiting;
         self.update_limit();
@@ -1005,10 +894,9 @@ impl Input {
         Ok(())
     }
 
-    /// See [`Connection::read_ahead`].
     async fn read_ahead(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<()> {
-        // Before waiting on a full buffer, so a limit passed while a batch
-        // ran is still reported.
+        // Before waiting on a full buffer, so a limit passed while a batch ran
+        // is still reported.
         self.check_limit()?;
         if self.full() {
             std::future::pending::<()>().await;
@@ -1016,18 +904,9 @@ impl Input {
         self.fill(stream).await
     }
 
-    /// The unparsed bytes `read_ahead` reads up to, or `None` if it reads
-    /// on until the query buffer limit closes the client. The one place
-    /// that decides how far any client is read ahead of what it runs.
-    ///
-    /// A client is normally read up to `MAX_READ_AHEAD`, or, before it
-    /// authenticates, `UNAUTHENTICATED_READ_AHEAD`. A client that is
-    /// blocked or paused is read on, as Redis reads such a client into
-    /// its query buffer and closes it only past `client-query-buffer-limit`,
-    /// so a close behind what it sends is still seen. Meanwhile
-    /// `update_limit` holds it to the limit it has as it waits, the
-    /// tighter one if it has not authenticated, counting the requests
-    /// split from the buffer that have not run.
+    /// The unparsed bytes `read_ahead` reads up to. `None` for a blocked or
+    /// paused client, which is read on until it passes its query buffer limit,
+    /// as in Redis, so a close behind what it sends is still seen.
     fn read_ahead_limit(&self) -> Option<usize> {
         if self.waiting.is_some() {
             None
@@ -1038,13 +917,11 @@ impl Input {
         }
     }
 
-    /// Whether `read_ahead` has stopped reading: see `read_ahead_limit`.
     fn full(&self) -> bool {
         self.read_ahead_limit()
             .is_some_and(|max| self.buffer.len() >= max)
     }
 
-    /// See [`Connection::read_requests`].
     async fn read_requests(
         &mut self,
         stream: &mut (impl AsyncRead + Unpin),
@@ -1058,7 +935,7 @@ impl Input {
         self.parser.set_authenticated(authenticated);
         loop {
             // Read again after each wait, so a `CONFIG SET` made meanwhile
-            // applies to the headers in the bytes that ended it.
+            // applies to the bytes that ended it.
             if let Some(live) = &self.live {
                 self.parser.set_max_bulk_len(live.max_bulk_len());
             }
@@ -1080,20 +957,17 @@ impl Input {
             }
             self.skipped += consumed;
             // Redis' last read ends with what is buffered, the start of a
-            // request at most, and it would have written every reply
-            // before the next.
+            // request at most, and it writes every reply before the next read.
             self.read_left = self.buffer.len();
             self.later_reads.clear();
             self.fill(stream).await?;
         }
     }
 
-    /// For a client that has not authenticated, after its first request,
-    /// split off those that Redis would have read with it and run in the
-    /// same pass, up to one that may authenticate, which those after it
-    /// wait for, as the parser splits off one at a time. Their offsets
-    /// follow the `before` bytes already consumed. Return the bytes these
-    /// take. A malformed request among them is reported on the next call.
+    /// Before the client authenticates, split off the requests Redis would have
+    /// read with the first one and run in the same pass, up to one that may
+    /// authenticate. Their offsets follow the `before` bytes already consumed.
+    /// A malformed request among them is reported on the next call.
     fn split_same_read(&mut self, before: usize, out: &mut Vec<Request>) -> usize {
         let mut consumed = 0;
         while self.read_left > 0 && !out.last().is_some_and(may_authenticate) {
@@ -1118,18 +992,14 @@ impl Input {
         consumed
     }
 
-    /// Note that a client that has not authenticated sent a request of
-    /// `consumed` bytes, from the front of the buffer. Once the bytes of
-    /// Redis' last read are used up, or the request runs past them, so
-    /// that Redis would have read its end later, the request ends in a
-    /// later read, and the replies before it count as written. The reads
-    /// are those in `later_reads`.
+    /// Follow a request of `consumed` bytes through the reads Redis would have
+    /// made. If it ends in a later read, Redis would have written the replies
+    /// before it first.
     fn count_request(&mut self, consumed: usize) {
         if consumed <= self.read_left {
             self.read_left -= consumed;
             return;
         }
-        // The bytes of the request after the last read.
         let mut rest = consumed - self.read_left;
         self.read_left = 0;
         while let Some(read) = self.later_reads.pop_front() {
@@ -1145,9 +1015,8 @@ impl Input {
         }
     }
 
-    /// Count `reply` against the limit of a client that has not
-    /// authenticated. One that has, by the request it answers too, has no
-    /// such limit, as Redis checks after the command has run.
+    /// A client that the request itself authenticated has no limit either, as
+    /// Redis checks after the command has run.
     fn count_reply(&mut self, reply: &Reply) -> Result<()> {
         if self.state.authenticated() {
             return Ok(());
@@ -1164,7 +1033,8 @@ impl Reader<'_> {
     /// See [`Connection::read_requests`]. Cancel-safe.
     ///
     /// # Errors
-    /// Returns an error if the connection closes or fails, or for malformed RESP.
+    /// Returns an error if the connection closes or fails, or for malformed
+    /// RESP.
     pub async fn read_requests(&mut self, out: &mut Vec<Request>) -> Result<usize> {
         self.input.read_requests(&mut self.stream, out).await
     }
@@ -1177,52 +1047,49 @@ impl Reader<'_> {
         self.input.read_ahead(&mut self.stream).await
     }
 
-    /// See [`Connection::set_waiting`]: `waiting` holds the bytes of the
-    /// requests after the waiting one in the oldest batch out.
+    /// See [`Connection::set_waiting`]. `waiting` is the bytes of the requests
+    /// after the waiting one in the oldest batch out.
     pub fn set_waiting(&mut self, waiting: Option<usize>) {
         self.input.set_waiting(waiting);
     }
 
-    /// Whether the next batch may be parsed now. For a client that has not
-    /// authenticated, only once the batches out have finished: Redis
-    /// parses one request at a time for it, so a pipelined `AUTH` lifts
-    /// the limits before the requests after it are parsed. Likewise after
-    /// a batch that may change the limits, such as with `CONFIG SET`.
+    /// A client that has not authenticated waits for the batches out, so a
+    /// pipelined `AUTH` lifts the limits before the requests after it are
+    /// parsed. So does one whose latest batch may change the limits, as with
+    /// `CONFIG SET`.
     pub fn may_parse(&self) -> bool {
         self.input.batches_out.is_empty()
             || (self.input.state.authenticated() && !self.input.limits_may_change)
     }
 
-    /// Note that a batch of `consumed` bytes went to the command thread,
-    /// which may change the bytes queued in `MULTI` while it runs.
+    /// Until the batch finishes, the bytes queued in `MULTI` may change.
     pub fn batch_sent(&mut self, consumed: usize) {
         self.input.batches_out.push_back(consumed);
     }
 
-    /// Note that the command thread finished a batch, so the bytes queued
-    /// in `MULTI` it set are current once no other batch is out. Checks
-    /// them with the buffer again then. Fails, as every later read does,
-    /// if they pass the query buffer limit.
+    /// Check the limit again, as the bytes queued in `MULTI` are current once
+    /// no other batch is out.
     ///
     /// # Errors
-    /// Returns [`QueryBufferLimit`] once the limit is passed.
+    /// Returns [`QueryBufferLimit`], as every later read does, once the limit
+    /// is passed.
     pub fn batch_finished(&mut self) -> Result<()> {
         self.input.batches_out.pop_front();
         self.input.update_limit();
         self.input.check_limit()
     }
 
-    /// Note whether replies wait for the socket to take them, so a read
-    /// that starts meanwhile does not empty the count of them.
+    /// While replies wait for the socket, a new read does not reset the count
+    /// of their bytes.
     pub fn set_output_pending(&mut self, pending: bool) {
         self.input.output_pending = pending;
     }
 
-    /// Count `reply`, before it is written, against the limit of a client
-    /// that has not authenticated.
+    /// Call before writing `reply`.
     ///
     /// # Errors
-    /// Returns [`OutputBufferLimit`] if the reply takes the client past it.
+    /// Returns [`OutputBufferLimit`] if a client that has not authenticated
+    /// passes its limit.
     pub fn count_reply(&mut self, reply: &Reply) -> Result<()> {
         self.input.count_reply(reply)
     }
@@ -1233,14 +1100,12 @@ impl Reader<'_> {
         self.input.heard = Some(heard);
     }
 
-    /// From now on, add to `count` the bytes that arrive.
     pub fn count_reads(&mut self, count: Arc<AtomicU64>) {
         self.input.read_count = Some(count);
     }
 
-    /// Count the bytes read from now on as `class` in `INFO stats`, and
-    /// those buffered but not consumed yet too, as Redis counts what it
-    /// reads past a reply it read on its own.
+    /// Includes the bytes buffered but not consumed yet, as Redis counts what
+    /// it reads past a reply it read on its own.
     pub fn count_reads_as(&mut self, class: NetClass) {
         self.input
             .state
@@ -1249,7 +1114,6 @@ impl Reader<'_> {
 }
 
 impl Writer<'_> {
-    /// Count the bytes written from now on as `class` in `INFO stats`.
     pub fn count_writes_as(&self, class: NetClass) {
         self.state.count_writes_as(class);
     }
@@ -1289,7 +1153,7 @@ impl Writer<'_> {
             }
         }
         let mut parts = None;
-        // The bytes written past the parts already told.
+        // Bytes written past the parts already told.
         let mut sent = 0;
         let mut slices = reply.io_slices();
         let mut remaining = &mut slices[..];
@@ -1314,7 +1178,7 @@ impl Writer<'_> {
     }
 }
 
-/// Write `reply`, then flush what a TLS stream holds of it.
+/// The flush sends what a TLS stream holds.
 async fn write_reply(stream: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<()> {
     if let Some(bytes) = reply.as_contiguous() {
         stream.write_all(bytes).await?;
@@ -1369,7 +1233,7 @@ mod tests {
         assert!(unsent.is_empty());
     }
 
-    /// Make `stream`'s socket buffer small, so a test fills it quickly.
+    /// Small, so a test fills it quickly.
     fn shrink(stream: &TcpStream, option: libc::c_int) {
         use std::os::fd::AsRawFd;
         let size: libc::c_int = 4096;
@@ -1386,8 +1250,7 @@ mod tests {
         assert_eq!(set, 0);
     }
 
-    /// A TLS connection, its socket's buffers small, and the TLS client
-    /// to it.
+    /// With small socket buffers.
     async fn tls_pair() -> (Connection, tokio_rustls::client::TlsStream<TcpStream>) {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
         let key = rcgen::KeyPair::generate().unwrap();
@@ -1428,9 +1291,7 @@ mod tests {
         (Connection::new(stream), peer.unwrap())
     }
 
-    /// Replies a TLS stream encrypted and holds, as the socket took none
-    /// of them, are written while the connection reads, as those in
-    /// `unsent` are: the client waits for them before it sends more.
+    /// The client waits for the held replies before it sends more.
     #[tokio::test]
     async fn replies_a_tls_stream_holds_are_written_while_it_reads() {
         use tokio::io::AsyncReadExt;
@@ -1459,8 +1320,6 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
-    /// A write through the writing end, as an I/O thread writes, is done
-    /// only once the TLS stream holds none of it.
     #[tokio::test]
     async fn a_write_flushes_what_the_tls_stream_holds() {
         use tokio::io::AsyncReadExt;
@@ -1483,11 +1342,8 @@ mod tests {
         read.unwrap();
     }
 
-    /// Parse the next request of a client that has not authenticated, and
-    /// count a `NOAUTH` reply to it.
-    /// Answer at least `n` requests, or until a reply passes the limit,
-    /// counting one reply to each as the command thread does, and return
-    /// how many replies stayed within it.
+    /// Answer at least `n` requests, or until a reply passes the limit, and
+    /// return how many replies stayed within it.
     async fn answer(conn: &mut Connection, n: usize) -> usize {
         let mut answered = 0;
         while answered < n {
@@ -1508,8 +1364,6 @@ mod tests {
 
     const LIMIT: usize = 1024 * 1024;
 
-    /// A connection limited to `query_buffer`, the peer writing to it, and
-    /// the state the command thread sets.
     async fn limited_to(
         query_buffer: usize,
         authenticated: bool,
@@ -1529,12 +1383,10 @@ mod tests {
         (conn, peer, state)
     }
 
-    /// A connection limited to `LIMIT`, for a client that has authenticated.
     async fn limited() -> (Connection, TcpStream, Arc<ClientState>) {
         limited_to(LIMIT, true).await
     }
 
-    /// Read ahead until `len` bytes are buffered, or a read fails.
     async fn buffer(conn: &mut Connection, len: usize) -> anyhow::Result<()> {
         while conn.input.buffer.len() < len {
             conn.split().0.read_ahead().await?;
@@ -1552,7 +1404,7 @@ mod tests {
         peer.write_all(partial).await.unwrap();
         peer.write_all(&[b'x'; 2000]).await.unwrap();
         buffer(&mut conn, partial.len() + 2000).await.unwrap();
-        // It did: the queue is empty once the batch finishes.
+        // It did run `EXEC`.
         state.set_queued(0);
         conn.split().0.batch_finished().unwrap();
         peer.write_all(&[b'x'; 1000]).await.unwrap();
@@ -1565,7 +1417,6 @@ mod tests {
         conn.split().0.batch_sent(0);
         peer.write_all(&[b'*'; 2000]).await.unwrap();
         buffer(&mut conn, 2000).await.unwrap();
-        // The batch queued commands that, with the buffer, pass the limit.
         state.set_queued(LIMIT - 1000);
         assert!(conn.split().0.batch_finished().is_err());
         let mut out = Vec::new();
@@ -1577,15 +1428,14 @@ mod tests {
         for waiting in [false, true] {
             let (mut conn, mut peer, _state) = limited().await;
             let (mut reader, _) = conn.split();
-            // The batch out holds the waiting request and those after it,
-            // and the next was parsed ahead of it.
+            // The second batch was parsed ahead of the waiting one.
             reader.batch_sent(LIMIT / 2);
             reader.batch_sent(LIMIT / 2 - 2000);
             if waiting {
                 reader.set_waiting(Some(LIMIT / 2 - 1000));
             }
             peer.write_all(&[b'*'; 4000]).await.unwrap();
-            // As Redis, which has them in the query buffer still.
+            // Redis would still hold them in its query buffer.
             assert_eq!(buffer(&mut conn, 4000).await.is_err(), waiting);
         }
     }
@@ -1608,8 +1458,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_unauthenticated_client_is_held_to_one_mib() {
-        // With its held batch out, as on the I/O-thread path: that batch
-        // cannot authenticate it while it waits.
+        // As on the I/O-thread path, where the held batch cannot authenticate
+        // the client while it waits.
         let (mut conn, mut peer, _state) = limited_to(4 * LIMIT, false).await;
         let (mut reader, _) = conn.split();
         reader.batch_sent(100);
@@ -1660,7 +1510,6 @@ mod tests {
         assert!(!reader.may_parse());
         reader.batch_finished().unwrap();
         assert!(reader.may_parse());
-        // Once authenticated, the next batch is parsed while one runs.
         state.set_authenticated(true);
         reader.batch_sent(0);
         assert!(reader.may_parse());
@@ -1672,7 +1521,6 @@ mod tests {
         let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
         let bytes = PING.repeat(482);
         peer.write_all(&bytes).await.unwrap();
-        // All buffered before the first is parsed, as one read.
         buffer(&mut conn, bytes.len()).await.unwrap();
         assert_eq!(answer(&mut conn, 482).await, 481);
     }
@@ -1691,7 +1539,6 @@ mod tests {
         assert_eq!(names, [&b"PING"[..], b"PING", b"auth"]);
         assert_eq!(out[2].offset(), 2 * PING.len());
         assert_eq!(consumed, bytes.len() - PING.len());
-        // The rest waits until the AUTH has run.
         conn.read_requests(&mut out).await.unwrap();
         assert_eq!(out.len(), 1);
     }
@@ -1704,8 +1551,7 @@ mod tests {
         peer.write_all(&bytes).await.unwrap();
         buffer(&mut conn, bytes.len()).await.unwrap();
         assert_eq!(answer(&mut conn, 481).await, 481);
-        // Its end arrives while the last reply is out, as an I/O thread
-        // reads ahead, but Redis would have written the replies first.
+        // Redis would have written the replies before this read.
         peer.write_all(&PING[6..]).await.unwrap();
         buffer(&mut conn, PING.len()).await.unwrap();
         assert_eq!(answer(&mut conn, 1).await, 1);
@@ -1719,9 +1565,8 @@ mod tests {
         peer.write_all(&bytes).await.unwrap();
         buffer(&mut conn, bytes.len()).await.unwrap();
         assert_eq!(answer(&mut conn, 481).await, 481);
-        // As before, but the replies still wait for the socket, as an I/O
-        // thread notes: Redis' reply buffer empties only once it is all
-        // written, so the next reply passes the limit.
+        // The replies still wait for the socket, and Redis' reply buffer
+        // empties only once it is all written.
         peer.write_all(&PING[6..]).await.unwrap();
         let (mut reader, _) = conn.split();
         reader.set_output_pending(true);
@@ -1758,9 +1603,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_read_in_parts_starts_the_read_that_ends_it() {
-        // The first 15000 bytes of a request are read before its end, so
-        // the next read holds its last 1000 and 481 PINGs: 482 replies
-        // pass 16384 bytes.
+        // The next read holds the last 1000 bytes of the request and 481 PINGs:
+        // 482 replies pass 16384 bytes.
         let (mut conn, mut peer, _state) = limited_to(LIMIT, false).await;
         let mut bytes = echo(16000);
         let rest = bytes.split_off(15000);
@@ -1773,7 +1617,6 @@ mod tests {
             rest.extend(PING.repeat(481));
             peer.write_all(&rest).await.unwrap();
         };
-        // Its end and the PINGs arrive in one read, run in one pass.
         let (answered, ()) = tokio::join!(answer(&mut conn, 482), send_rest);
         assert_eq!(answered, 481);
     }
@@ -1806,7 +1649,6 @@ mod tests {
         }
         let held = conn.input.buffer.len();
         assert!((UNAUTHENTICATED_READ_AHEAD..UNAUTHENTICATED_QUERY_BUFFER).contains(&held));
-        // Once authenticated, it reads on.
         state.set_authenticated(true);
         assert!(!conn.read_ahead_full());
         buffer(&mut conn, 2 * LIMIT).await.unwrap();

@@ -1,6 +1,5 @@
-//! `MEMORY`: what a key costs, as Redis 8.12 would count it (see
-//! `Store::memory_usage`), and how this process uses memory, read from the
-//! jemalloc allocator it runs with, laid out as Redis lays out its own.
+//! `MEMORY` and `INFO memory`. A key's cost is what Redis 8.12 would count (see
+//! `Store::memory_usage`); the process's use is read from jemalloc.
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -26,16 +25,16 @@ use crate::{
     types::{self, Command, RedisError},
 };
 
-/// `MEMORY USAGE`'s default for `SAMPLES` (`OBJ_COMPUTE_SIZE_DEF_SAMPLES`).
+/// Redis' `OBJ_COMPUTE_SIZE_DEF_SAMPLES`.
 const DEFAULT_SAMPLES: usize = 5;
 
-/// The allocator `MEMORY DOCTOR` and `INFO` name, as Redis' `ZMALLOC_LIB`.
+/// Redis' `ZMALLOC_LIB`.
 const ALLOCATOR: &str = "jemalloc-5.3.0";
 
 /// jemalloc's `MALLCTL_ARENAS_ALL`: all arenas at once.
 const ALL_ARENAS: &str = "4096";
 
-/// Below this much allocated, `MEMORY DOCTOR` reports nothing but that.
+/// Below this much allocated, `MEMORY DOCTOR` judges nothing.
 const DOCTOR_EMPTY: usize = 5 << 20;
 
 /// How far past their ratio `MEMORY DOCTOR`'s overheads must also be.
@@ -47,17 +46,14 @@ const DOCTOR_CLIENT: usize = 200 << 10;
 /// The most bytes in all replica buffers `MEMORY DOCTOR` lets pass.
 const DOCTOR_REPLICAS: usize = 10 << 20;
 
-/// The most bytes this process had allocated when `MEMORY` last looked.
+/// Raised only when the memory use is read; see [`note_startup`].
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
-/// The bytes allocated once the first server was set up.
 static STARTUP: OnceLock<usize> = OnceLock::new();
 
-/// What jemalloc reports, and the process's resident set.
 struct Allocator {
-    /// What the server has allocated, as `used_memory`: the count the
-    /// counting allocator keeps, which `maxmemory` is checked against, or
-    /// jemalloc's own where that is not installed.
+    /// The counting allocator's figure, which `maxmemory` is checked against,
+    /// or jemalloc's where that is not installed.
     used: usize,
     allocated: usize,
     active: usize,
@@ -67,7 +63,6 @@ struct Allocator {
 }
 
 impl Allocator {
-    /// Read now, raising [`PEAK`] to what is used.
     fn read() -> Self {
         // jemalloc's statistics are a snapshot taken at each epoch.
         let _ = epoch::advance();
@@ -94,8 +89,7 @@ impl Allocator {
     }
 }
 
-/// The process's resident set, in bytes, where the OS tells it. Read in
-/// kilobytes, since jemalloc's page need not be the OS's.
+/// Read in kilobytes, since jemalloc's page need not be the OS's.
 fn process_rss() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status
@@ -105,17 +99,16 @@ fn process_rss() -> Option<usize> {
     Some(kb * 1024)
 }
 
-/// Note what is allocated once the first server is set up, for
-/// `startup.allocated`.
+/// Only the first server of the process sets it.
 ///
 /// Unlike Redis' `serverCron`, nothing samples the peak in the background:
 /// refreshing jemalloc's statistics locks every arena, which can stall the
-/// thread a server runs on, so the peak is raised only when read.
+/// thread a server runs on.
 pub(super) fn note_startup() {
     STARTUP.get_or_init(|| Allocator::read().used);
 }
 
-/// `MEMORY <subcommand> ...`, its arity already checked.
+/// The arity is already checked.
 pub(super) fn memory(config: &Config, store: &Store, args: &[Bytes]) -> Result<Value> {
     let subcommand = &args[0];
     if args::is_option(subcommand, b"usage") {
@@ -143,8 +136,8 @@ pub(super) fn memory(config: &Config, store: &Store, args: &[Bytes]) -> Result<V
     }
 }
 
-/// `MEMORY USAGE key [SAMPLES count]`, as Redis reads it: every option is
-/// checked before the key is looked up, and a later `SAMPLES` wins.
+/// Every option is checked before the key is looked up, and a later `SAMPLES`
+/// wins.
 fn usage(store: &Store, args: &[Bytes]) -> Result<Value> {
     let mut samples = DEFAULT_SAMPLES;
     let mut options = args[1..].iter();
@@ -164,7 +157,7 @@ fn usage(store: &Store, args: &[Bytes]) -> Result<Value> {
         .map_or(Value::Null, int))
 }
 
-/// What Redis' `getMemoryOverheadData` gathers, from this server.
+/// What Redis' `getMemoryOverheadData` gathers.
 struct Overhead {
     allocator: Allocator,
     peak: usize,
@@ -175,7 +168,7 @@ struct Overhead {
     unshared: usize,
     clients: usize,
     aof: usize,
-    /// The index of each database that holds keys, and its key table.
+    /// The index of each database that holds keys, and its key table's size.
     dbs: Vec<(usize, usize)>,
     lut: usize,
     keys: usize,
@@ -185,11 +178,10 @@ impl Overhead {
     fn read(config: &Config) -> Self {
         let allocator = Allocator::read();
         let (mut replicas, mut normal, mut unshared, mut clients) = (0, 0, 0, 0);
-        // The stream queued for replicas is mostly one copy they all share,
-        // as Redis' replication buffer is: counted once, as the most any
-        // replica has yet to take. Approximate, as what a replica starts
-        // with comes from the backlog, shared with it, or from the writes
-        // kept for a snapshot, which only the replicas joining it share.
+        // Replicas mostly share one copy of the stream queued for them, so it
+        // is counted once, as the most any replica has yet to take. This is
+        // approximate: a replica starts from the backlog, or from writes kept
+        // for a snapshot, which only the replicas joining it share.
         let mut stream = 0;
         for client in config.clients.all() {
             let memory = client.memory();
@@ -205,7 +197,7 @@ impl Overhead {
         replicas += stream;
         let (mut dbs, mut lut, mut keys) = (Vec::new(), 0, 0);
         // Redis lists a database while its table is allocated, which can
-        // outlast its keys; here only one holding keys is listed.
+        // outlast its keys.
         for store in config.dbs.iter() {
             let len = store.db_size();
             if len > 0 {
@@ -235,10 +227,9 @@ impl Overhead {
         self.allocator.used
     }
 
-    /// What is not the dataset, as Redis' `overhead_total`, whose
-    /// `overhead.hashtable.main` holds each table's headers and bucket
-    /// arrays. Here `main` holds only the buckets, so the shard headers
-    /// and tables reported as `lut` are added too.
+    /// Redis' `overhead.hashtable.main` counts each table's headers and
+    /// buckets. Here it holds only the buckets, so the shard headers and tables
+    /// reported as `lut` are added too.
     fn overhead(&self) -> usize {
         self.startup
             + self.backlog
@@ -254,8 +245,7 @@ impl Overhead {
     }
 }
 
-/// `a / b` as Redis computes its ratios: as a `float`, so `inf` or `nan`
-/// when `b` is 0.
+/// A `float`, as in Redis, so `inf` or `nan` when `b` is 0.
 #[allow(clippy::cast_precision_loss)]
 fn ratio(a: usize, b: usize) -> f32 {
     a as f32 / b as f32
@@ -265,20 +255,18 @@ fn int(n: usize) -> Value {
     Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
-/// `a - b`, which may be negative.
 fn difference(a: usize, b: usize) -> i64 {
     i64::try_from(a)
         .unwrap_or(i64::MAX)
         .saturating_sub(i64::try_from(b).unwrap_or(i64::MAX))
 }
 
-/// A double as Redis' `addReplyDouble` sends it.
 fn double(value: f32) -> Value {
     Value::Double(fpconv::d2string(f64::from(value)))
 }
 
-/// `MEMORY STATS`' map, its names and values in turn, in Redis' order. What this server has no counterpart for, such as
-/// scripts, cluster links or a separate table of expiries, is 0.
+/// Names and values in turn, in Redis' order. What this server has no
+/// counterpart for, such as scripts or cluster links, is 0.
 fn stats(o: &Overhead) -> Vec<Value> {
     let a = &o.allocator;
     let total = o.total();
@@ -364,7 +352,7 @@ fn stats(o: &Overhead) -> Vec<Value> {
         .collect()
 }
 
-/// `n` bytes as Redis' `bytesToHuman` writes them for `INFO`.
+/// As Redis' `bytesToHuman`.
 #[allow(clippy::cast_precision_loss)]
 fn human(n: usize) -> String {
     const UNITS: [char; 5] = ['K', 'M', 'G', 'T', 'P'];
@@ -381,8 +369,7 @@ fn human(n: usize) -> String {
     format!("{n}B")
 }
 
-/// `INFO memory`, from the figures `MEMORY STATS` gives, as Redis lays
-/// out the section. What this server has no counterpart for is left out.
+/// What this server has no counterpart for is left out.
 pub(super) fn info(config: &Config, info: &mut Info) {
     let o = Overhead::read(config);
     let a = &o.allocator;
@@ -439,8 +426,8 @@ pub(super) fn info(config: &Config, info: &mut Info) {
     info.field("mem_allocator", ALLOCATOR);
 }
 
-/// `MEMORY DOCTOR`, as Redis' `getMemoryDoctorReport` judges the same
-/// figures. This server caches no scripts, so it never reports many.
+/// As Redis' `getMemoryDoctorReport`. This server caches no scripts, so it
+/// never reports many.
 fn doctor(config: &Config) -> String {
     let o = Overhead::read(config);
     let a = &o.allocator;
@@ -488,7 +475,6 @@ fn doctor(config: &Config) -> String {
             CLIENT_BUFFERS_REPORT.to_owned(),
         ),
     ];
-    // Redis lists the replica buffers before the client buffers.
     let found: Vec<&String> = reports
         .iter()
         .filter(|(on, _)| *on)
@@ -523,8 +509,7 @@ const REPLICA_BUFFERS_REPORT: &str = " * Big replica buffers: The replica output
 
 const CLIENT_BUFFERS_REPORT: &str = " * Big client buffers: The clients output buffers in this instance are greater than 200K per client (on average). This may result from different causes, like Pub/Sub clients subscribed to channels bot not receiving data fast enough, so that data piles on the Redis instance output buffer, or clients sending commands with large replies or very large sequences of commands in the same pipeline. Please use the CLIENT LIST command in order to investigate the issue if it causes problems in your instance, or to understand better why certain clients are using a big amount of memory.\n\n";
 
-/// `MEMORY PURGE`, as Redis' `jemalloc_purge`: hand every arena's dirty
-/// pages back to the OS.
+/// Hand every arena's dirty pages back to the OS.
 fn purge() -> Result<()> {
     let name = format!("arena.{ALL_ARENAS}.purge\0");
     // SAFETY: the name is NUL-terminated, and the control neither reads

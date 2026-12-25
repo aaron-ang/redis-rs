@@ -1,5 +1,4 @@
-//! The connected clients, as Redis' `server.clients`: what `CLIENT LIST`
-//! and `CLIENT KILL` see, and the pause that `CLIENT PAUSE` sets.
+//! The connected clients, and the pauses that hold their commands.
 
 use std::{
     cell::{Cell, RefCell},
@@ -18,36 +17,28 @@ use crate::acl::UserRef;
 use crate::data::{Databases, ExpiryMode};
 use crate::network::resp::{Proto, Value};
 
-/// The Redis release whose replies this server gives, as `HELLO` reports.
 pub const REDIS_VERSION: &str = "8.12.0";
 
-/// Where a client connected from and to, fixed when it is accepted, or,
-/// for a replica's leader, each time the link connects.
+/// For a replica's link to its leader, replaced each time the link connects.
 #[derive(Debug, Clone, Default)]
 pub struct Peer {
-    /// The client's address, as `ip:port`, or `[ip]:port` for IPv6.
+    /// `ip:port`, `[ip]:port` for IPv6, or the socket's path and `:0`.
     pub addr: String,
-    /// The server's address the client connected to.
     pub laddr: String,
-    /// The socket's file descriptor, or -1 if it has none.
     pub fd: i32,
-    /// Whether the client connected on the Unix socket, as Redis'
-    /// `CLIENT_UNIX_SOCKET`.
     pub unix: bool,
 }
 
 impl Peer {
-    /// Whether the client connected on the Unix socket or over the
-    /// loopback address, as Redis' `islocalClient` decides who `local`
-    /// lets run a protected command.
+    /// As Redis' `islocalClient`, which decides who `local` lets run a
+    /// protected command.
     #[must_use]
     pub fn is_local(&self) -> bool {
         self.unix || self.addr.starts_with("127.") || self.addr.starts_with("[::1]:")
     }
 }
 
-/// How a client reads in `CLIENT LIST TYPE` and `CLIENT KILL TYPE`, as
-/// Redis' `getClientType`.
+/// How `CLIENT LIST TYPE` and `CLIENT KILL TYPE` class a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientType {
     Normal,
@@ -57,8 +48,6 @@ pub enum ClientType {
 }
 
 impl ClientType {
-    /// The type named `name`, without regard to case, as Redis'
-    /// `getClientTypeByName`, which also takes `slave`.
     #[must_use]
     pub fn parse(name: &[u8]) -> Option<Self> {
         let types: [(&[u8], ClientType); 5] = [
@@ -75,36 +64,30 @@ impl ClientType {
     }
 }
 
-/// Why a blocked client stopped waiting before its command was done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unblock {
-    /// As if its timeout passed: the command gives its timeout reply.
+    /// The command gives its timeout reply.
     Timeout,
     /// The command fails with `UNBLOCKED`.
     Error,
-    /// The server became a replica: the command fails with `UNBLOCKED`, as
-    /// Redis' `disconnectAllBlockedClients` has it.
+    /// The server became a replica: the command fails with `UNBLOCKED`.
     RoleChange,
-    /// The server is a replica turned read only, and the command, woken
-    /// by its leader's write, would write: it fails with `READONLY`, as
-    /// Redis refuses a blocked command it runs again.
+    /// The replica is read only and the command, woken by its leader's write,
+    /// would write: it fails with `READONLY`.
     ReadOnly,
 }
 
-/// What a client is waiting for, as Redis' `CLIENT_BLOCKED` flag shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
-    /// A command such as `BLPOP`, `XREAD BLOCK` or `WAIT`, which has a
-    /// timeout, so `CLIENT UNBLOCK` may end it.
+    /// Has a timeout, so `CLIENT UNBLOCK` may end it.
     Command,
-    /// The end of a `CLIENT PAUSE`, which `CLIENT UNBLOCK` does not end.
+    /// Waiting for a pause to end, which `CLIENT UNBLOCK` does not cut short.
     Paused,
-    /// A `SHUTDOWN` waiting for replicas, which `CLIENT UNBLOCK` does not
-    /// end either.
+    /// A `SHUTDOWN` waiting for replicas, which `CLIENT UNBLOCK` does not end
+    /// either.
     Shutdown,
 }
 
-/// A client's flags that `CLIENT LIST` shows, as Redis' `CLIENT_*` bits.
 pub mod flag {
     pub const REPLICA: u32 = 1 << 0;
     pub const PUBSUB: u32 = 1 << 1;
@@ -112,31 +95,31 @@ pub mod flag {
     pub const NO_EVICT: u32 = 1 << 3;
     pub const NO_TOUCH: u32 = 1 << 4;
     pub const CLOSE_AFTER_REPLY: u32 = 1 << 5;
-    /// In `MONITOR` mode, which Redis also marks as a replica, but shows
-    /// as `O`, and counts as a normal client.
+    /// Redis also marks a monitor as a replica, but shows it as `O` and counts
+    /// it as a normal client.
     pub const MONITOR: u32 = 1 << 6;
-    /// A replica's link to its leader, as Redis' `CLIENT_MASTER`.
+    /// A replica's link to its leader.
     pub const MASTER: u32 = 1 << 7;
 }
 
-/// What a client's buffers hold, in bytes, as `CLIENT LIST` shows it.
+/// In bytes, as `CLIENT LIST` shows them.
 #[derive(Debug, Clone, Copy)]
 pub struct ClientMemory {
     pub qbuf: usize,
     pub qbuf_free: usize,
     pub argv_mem: usize,
     pub multi_mem: usize,
-    /// Its replies not yet written.
+    /// Replies not yet written, and `replica_queued`.
     pub omem: usize,
-    /// The part of `omem` that is the replication stream queued for it, if
-    /// it is a replica, mostly one copy shared with the other replicas.
+    /// The replication stream queued for a replica, mostly one copy shared with
+    /// the other replicas.
     pub replica_queued: usize,
-    /// All of it, with the client's own struct and reply buffer: `tot-mem`.
+    /// `tot-mem`: also counts the client's own struct and reply buffer.
     pub total: usize,
 }
 
-/// `CLIENT TRACKING`'s settings. The keys a client caches, and the
-/// messages that invalidate them, are the [`Tracker`](super::Tracker)'s.
+/// `CLIENT TRACKING`'s settings. The keys a client caches are the
+/// [`Tracker`](super::Tracker)'s.
 #[derive(Debug, Default, Clone)]
 // One for each of Redis' `CLIENT_TRACKING_*` flags.
 #[allow(clippy::struct_excessive_bools)]
@@ -150,18 +133,16 @@ pub struct Tracking {
     pub caching: bool,
     /// The client invalidations go to, or 0 for this one.
     pub redirect: i64,
-    /// The client `redirect` names is gone, as Redis'
-    /// `CLIENT_TRACKING_BROKEN_REDIR`.
+    /// The client `redirect` names is gone.
     pub broken_redirect: bool,
-    /// The `BCAST` prefixes, in byte order, as Redis' rax keeps them.
     pub prefixes: BTreeSet<Vec<u8>>,
 }
 
-/// One connected client, shared by its connection's task and the registry.
+/// Shared by the connection's task and the registry.
 pub struct Client {
     pub id: u64,
     peer: RefCell<Peer>,
-    /// The I/O thread that reads the client, or 0 for the command thread.
+    /// 0 for the command thread.
     io_thread: usize,
     created: Cell<Instant>,
     /// On [`io_threads::clock`].
@@ -170,45 +151,36 @@ pub struct Client {
     lib_name: RefCell<Option<String>>,
     lib_ver: RefCell<Option<String>>,
     flags: Cell<u32>,
-    /// The selected database, which `SELECT` is to set.
     db: Cell<usize>,
     blocked: Cell<Option<Blocked>>,
-    /// Set when a watched key changes, as Redis' `CLIENT_DIRTY_CAS`.
+    /// Set when a watched key changes.
     pub dirty: Rc<Cell<bool>>,
-    /// The channels it is subscribed to, which ACL rules are checked
-    /// against when they change.
+    /// Kept so that ACL rules can be checked against them when they change.
     channels: RefCell<Vec<Vec<u8>>>,
-    /// The commands queued in `MULTI`, while in it.
+    /// How many commands are queued.
     multi: Cell<usize>,
     multi_mem: Cell<usize>,
     watched: Cell<usize>,
-    /// The bytes of the requests read and not yet run, counting the one
-    /// running, while the client runs a batch.
+    /// Bytes of the batch's requests not yet done, counting the running one.
     qbuf: Cell<usize>,
-    /// The bytes of the running command's arguments.
     argv_mem: Cell<usize>,
     /// Bytes written or queued for the socket that it has not taken.
     unwritten: Box<dyn Fn() -> usize>,
-    /// When the output was first seen at or past the normal soft limit,
-    /// since which it has stayed there, as Redis'
-    /// `obuf_soft_limit_reached_time`.
+    /// Since when the output has stayed at or past the normal soft limit.
     output_soft_since: Cell<Option<Instant>>,
-    /// The full name of the last command looked up, as `client|list`.
+    /// The full name, as `client|list`.
     last_command: Cell<Option<&'static str>>,
     tracking: RefCell<Tracking>,
-    /// Where messages pushed to the client wait for its connection: its
-    /// output as a subscriber, monitor or RESP3 client, if it is one.
+    /// Where messages pushed to a subscriber, monitor or RESP3 client wait.
     output: RefCell<Option<Output>>,
-    /// The ACL user the client runs as, which a new client is given once
-    /// registered, and `AUTH` changes. A leader link has none.
+    /// Set once the client is registered, and by `AUTH`. A leader link has
+    /// none.
     user: RefCell<Option<UserRef>>,
-    /// The protocol `HELLO` chose.
     proto: Cell<Proto>,
     net_in: Cell<u64>,
     net_out: Cell<u64>,
     commands: Cell<u64>,
-    /// The commands every client has run, which this one's add to, for
-    /// `INFO`'s `total_commands_processed`.
+    /// Shared by every client, for `total_commands_processed`.
     all_commands: Rc<Cell<u64>>,
     read_events: Cell<u64>,
     pipeline_sum: Cell<u64>,
@@ -217,19 +189,16 @@ pub struct Client {
     kill: Notify,
     /// Drops the output queued for the client's socket.
     abort_output: RefCell<Option<Box<dyn Fn()>>>,
-    /// How long since bytes last came from or went to the socket, which
-    /// the thread that reads and writes it notes: see
-    /// [`idle`](Self::idle).
+    /// How long since the socket last moved bytes, which the thread that reads
+    /// and writes it notes.
     since_io: RefCell<Option<Box<dyn Fn() -> Duration>>>,
-    /// Removes the client from the replication hub, if it is a replica.
+    /// Removes a replica from the replication hub.
     unregister_replica: RefCell<Option<Box<dyn Fn()>>>,
-    /// A check of how many bytes of the replication stream queued for the
-    /// client, if it is a replica, are not yet written to its connection.
+    /// How much of the replication stream queued for a replica is unwritten.
     replica_queued: RefCell<Option<Box<dyn Fn() -> usize>>>,
     unblock: Cell<Option<Unblock>>,
     unblock_notify: Notify,
-    /// Whether the wait the client is in already has its result (see
-    /// [`set_ready_check`](Client::set_ready_check)).
+    /// See [`set_ready_check`](Client::set_ready_check).
     ready_check: RefCell<Option<Box<dyn Fn() -> bool>>>,
 }
 
@@ -239,18 +208,15 @@ impl Client {
         self.peer.borrow()
     }
 
-    /// Take up a replica's leader link again, over the connection at
-    /// `peer`, as Redis' `replicationResurrectCachedMaster` takes up its
-    /// cached master: the same client, with its ID, age and counters, no
-    /// longer killed.
+    /// Take up a leader link again over a new connection, as Redis'
+    /// `replicationResurrectCachedMaster` does: the client keeps its ID, age
+    /// and counters.
     pub fn relink(&self, peer: Peer) {
         *self.peer.borrow_mut() = peer;
         self.killed.set(false);
         self.touch();
     }
 
-    /// The type `CLIENT LIST TYPE` matches, as Redis' `getClientType`,
-    /// which tells the leader's link first.
     #[must_use]
     pub fn client_type(&self) -> ClientType {
         if self.has(flag::MASTER) {
@@ -280,12 +246,12 @@ impl Client {
         self.name.borrow().clone()
     }
 
-    /// Set the name, or clear it if empty, as Redis does.
+    /// An empty name clears it.
     pub fn set_name(&self, name: &str) {
         *self.name.borrow_mut() = (!name.is_empty()).then(|| name.to_owned());
     }
 
-    /// Set `CLIENT SETINFO`'s `lib-name` or `lib-ver`, or clear it if empty.
+    /// Sets `lib-ver` if `ver`, else `lib-name`. An empty value clears it.
     pub fn set_lib(&self, ver: bool, value: &str) {
         let field = if ver { &self.lib_ver } else { &self.lib_name };
         *field.borrow_mut() = (!value.is_empty()).then(|| value.to_owned());
@@ -296,8 +262,6 @@ impl Client {
         self.db.get()
     }
 
-    /// Select database `db`, as `SELECT` and `RESET` do
-    /// through the server's `StoreCommands::select`.
     pub fn set_db(&self, db: usize) {
         self.db.set(db);
     }
@@ -307,8 +271,6 @@ impl Client {
         self.created.get().elapsed().as_secs()
     }
 
-    /// Whether the client has been idle past `timeout` seconds at `now`:
-    /// see [`idle_past`].
     #[must_use]
     pub fn idle_past(&self, now: SystemTime, timeout: u32) -> bool {
         idle_past(
@@ -318,9 +280,8 @@ impl Client {
         )
     }
 
-    /// How long since the client last sent or was sent something, as
-    /// Redis' `lastinteraction` tells: since a command, a reply, or bytes
-    /// from or to its socket, even part of a request or reply.
+    /// Counts from the last command or reply, or the last bytes on the socket,
+    /// even part of a request or reply.
     #[must_use]
     pub fn idle(&self) -> Duration {
         let idle = io_threads::clock().saturating_sub(self.last_interaction.get());
@@ -331,9 +292,8 @@ impl Client {
         }
     }
 
-    /// The client's connection was accepted at `at`, before it was made, as
-    /// for a TLS client after its handshake: Redis makes the client at the
-    /// accept, so its age and idle time count from there.
+    /// Backdate the client to when its connection was accepted. A TLS client is
+    /// made only after its handshake, but Redis counts its age from the accept.
     pub fn accepted_at(&self, at: Instant) {
         self.created.set(at);
         let ago = u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -341,13 +301,10 @@ impl Client {
             .set(io_threads::clock().saturating_sub(ago));
     }
 
-    /// The client sent or was sent something now, as Redis'
-    /// `lastinteraction`.
     pub fn touch(&self) {
         self.last_interaction.set(io_threads::clock());
     }
 
-    /// A batch of `requests` requests was read, taking `bytes` bytes.
     pub fn batch_read(&self, requests: usize, bytes: usize) {
         self.touch();
         add(&self.read_events, 1);
@@ -358,9 +315,8 @@ impl Client {
         }
     }
 
-    /// A master client sent its leader `bytes` bytes, an ACK. They count
-    /// as output, but, as in Redis, not as an interaction, so the link
-    /// stays idle while only the replica sends.
+    /// A leader link sent an ACK. It counts as output but not as an
+    /// interaction, so the link stays idle while only the replica sends.
     pub fn acked(&self, bytes: usize) {
         add(&self.net_out, bytes);
     }
@@ -372,9 +328,8 @@ impl Client {
         }
     }
 
-    /// A command is about to run: `name` is its full name, if it exists,
-    /// `argv_mem` the bytes of its words, and `qbuf` those of it and the
-    /// requests after it in its batch.
+    /// `name` is `None` for an unknown command. `qbuf` counts the request and
+    /// those after it in its batch.
     pub fn start_command(&self, name: Option<&'static str>, argv_mem: usize, qbuf: usize) {
         self.last_command.set(name);
         self.argv_mem.set(argv_mem);
@@ -386,27 +341,23 @@ impl Client {
         self.count_commands(ran);
     }
 
-    /// The request is done, having run `ran` commands: none if it was
-    /// refused or queued, one otherwise. The commands an `EXEC` runs are
-    /// counted as each ends, with `count_commands`.
+    /// `ran` is 0 if the request was refused or queued. An `EXEC` counts its
+    /// commands as each ends, with `count_commands`.
     pub fn end_command(&self, ran: usize) {
         self.argv_mem.set(0);
         self.count_commands(ran);
     }
 
-    /// `ran` more commands ran, as each in an `EXEC` does.
     pub fn count_commands(&self, ran: usize) {
         add(&self.commands, ran);
         add(&self.all_commands, ran);
     }
 
-    /// The batch ran: no request is buffered.
     pub fn end_batch(&self) {
         self.qbuf.set(0);
         self.argv_mem.set(0);
     }
 
-    /// The ACL user the client runs as, if any.
     #[must_use]
     pub(crate) fn user(&self) -> Option<UserRef> {
         self.user.borrow().clone()
@@ -416,12 +367,9 @@ impl Client {
         *self.user.borrow_mut() = user;
     }
 
-    /// The name of the ACL user the client runs as, as `CLIENT LIST`
-    /// shows it.
     #[must_use]
     pub fn user_name(&self) -> String {
-        // The leader's link runs as no user, as Redis' master client,
-        // whose user is `NULL`.
+        // Redis' master client has no user, and is shown this way.
         if self.has(flag::MASTER) {
             return "(superuser)".to_owned();
         }
@@ -431,7 +379,6 @@ impl Client {
             .map_or_else(|| "default".to_owned(), |user| user.borrow().name.clone())
     }
 
-    /// Subscribed to `channels`, or to none.
     pub fn set_channels(&self, channels: &[Vec<u8>]) {
         if *self.channels.borrow() != channels {
             *self.channels.borrow_mut() = channels.to_vec();
@@ -439,12 +386,12 @@ impl Client {
         self.set_flag(flag::PUBSUB, !channels.is_empty());
     }
 
-    /// The channels it is subscribed to.
     pub fn channels(&self) -> Vec<Vec<u8>> {
         self.channels.borrow().clone()
     }
 
-    /// In `MULTI` with `queued` commands of `bytes` bytes, or not.
+    /// The number of commands queued and their bytes, or `None` outside
+    /// `MULTI`.
     pub fn set_multi(&self, multi: Option<(usize, usize)>) {
         self.set_flag(flag::MULTI, multi.is_some());
         let (queued, bytes) = multi.unwrap_or_default();
@@ -456,7 +403,7 @@ impl Client {
         self.watched.set(n);
     }
 
-    /// The keys the client watches.
+    /// How many keys the client watches.
     #[must_use]
     pub fn watched(&self) -> usize {
         self.watched.get()
@@ -467,7 +414,7 @@ impl Client {
         self.blocked.get()
     }
 
-    /// Start or end a wait. Ending it drops an `UNBLOCK` not yet seen.
+    /// Ending a wait drops an `UNBLOCK` not yet seen.
     pub fn set_blocked(&self, blocked: Option<Blocked>) {
         self.blocked.set(blocked);
         if blocked.is_none() {
@@ -476,21 +423,21 @@ impl Client {
         }
     }
 
-    /// How [`unblock`](Self::unblock) tells that the wait the client is
-    /// in already has its result, though the client has not run yet to
-    /// take it. Dropped when the wait ends.
+    /// `ready` tells [`unblock`](Self::unblock) that the wait already has its
+    /// result, though the client has not run yet to take it. Dropped when the
+    /// wait ends.
     pub fn set_ready_check(&self, ready: Box<dyn Fn() -> bool>) {
         *self.ready_check.borrow_mut() = Some(ready);
     }
 
-    /// End the client's wait in a command, as `CLIENT UNBLOCK` does, and
-    /// return whether it was waiting in one. As in Redis, the client is
-    /// unblocked at once, so a second `CLIENT UNBLOCK` finds it not
-    /// blocked and keeps the first reason. A wait that already has its
-    /// result, such as an `XREAD` woken by an earlier `XADD`, is left to
-    /// take it, since Redis serves a client right after the command that
-    /// readies it. It stays blocked until it runs, as a woken `XREAD` may
-    /// find nothing to read and wait again, to be unblocked later.
+    /// End the client's wait in a command, and return whether it was in one. It
+    /// counts as unblocked at once, so a second `CLIENT UNBLOCK` finds nothing
+    /// to end and the first reason stays.
+    ///
+    /// A wait that already has its result, such as an `XREAD` woken by an
+    /// earlier `XADD`, is left to take it, since Redis would have served it by
+    /// now. It stays blocked until it runs, as it may find nothing to read and
+    /// wait again.
     pub fn unblock(&self, reason: Unblock) -> bool {
         if self.blocked.get() != Some(Blocked::Command) {
             return false;
@@ -509,21 +456,19 @@ impl Client {
         true
     }
 
-    /// Whether a wait may hand the client its result: not once `CLIENT
-    /// UNBLOCK` has ended it.
+    /// False once `CLIENT UNBLOCK` has ended the wait, so it takes no result.
     #[must_use]
     pub fn may_serve(&self) -> bool {
         self.unblock.get().is_none()
     }
 
-    /// A wait has handed the client its result. The client is no longer
-    /// blocked, as Redis unblocks a client as it serves it, so a `CLIENT
-    /// UNBLOCK` that runs before the client does finds nothing to end.
+    /// A wait has handed the client its result. It is no longer blocked, so a
+    /// `CLIENT UNBLOCK` that runs before the client does finds nothing to end.
     pub fn served(&self) {
         self.blocked.set(None);
     }
 
-    /// Complete once [`unblock`](Self::unblock) is called. Cancel-safe.
+    /// Cancel-safe.
     pub async fn unblocked(&self) -> Unblock {
         loop {
             if let Some(reason) = self.unblock.take() {
@@ -533,9 +478,8 @@ impl Client {
         }
     }
 
-    /// Close the client, as `CLIENT KILL` does: what is queued for its
-    /// socket is dropped at once, as Redis frees its output, and its task
-    /// drops the connection once it runs.
+    /// Output queued for the socket is dropped at once. The connection closes
+    /// once the client's task runs.
     pub fn kill(&self) {
         self.killed.set(true);
         if let Some(abort) = &*self.abort_output.borrow() {
@@ -548,16 +492,13 @@ impl Client {
         self.kill.notify_one();
     }
 
-    /// Close the client if it is a normal one whose output, with `adding`
-    /// bytes of replies about to be handed to its connection, is past
-    /// `limit`, the normal class's, as Redis'
-    /// `closeClientOnOutputBufferLimitReached`, and return whether it is.
-    /// A subscriber or monitor is held to its limit with its messages, and
-    /// a replica by the replication hub. A leader link, which Redis holds
-    /// to the normal limit too, is sent no replies, so it is never past it.
-    /// As Redis checks a client's output
-    /// only once it outgrows the fixed reply buffer, output that fits in
-    /// it counts as none.
+    /// Kill a normal client whose output, with `adding` more bytes, is past
+    /// `limit`, and return whether it is killed.
+    ///
+    /// Subscribers and monitors are checked with their messages, and replicas
+    /// by the replication hub. A leader link is sent no replies. Redis checks
+    /// only output that outgrows the fixed reply buffer, so less counts as
+    /// none.
     pub fn check_output_limit(
         &self,
         limit: &OutputLimit,
@@ -589,24 +530,20 @@ impl Client {
         true
     }
 
-    /// How [`kill`](Self::kill) removes a replica from the replication
-    /// hub at once, as Redis frees it, rather than when its task runs.
+    /// Lets [`kill`](Self::kill) remove a replica at once, rather than when its
+    /// task runs.
     pub fn set_unregister_replica(&self, unregister: Box<dyn Fn()>) {
         *self.unregister_replica.borrow_mut() = Some(unregister);
     }
 
-    /// How [`memory`](Self::memory) reads the replication stream queued
-    /// for the client, once it is a replica.
     pub fn set_replica_queued(&self, queued: Box<dyn Fn() -> usize>) {
         *self.replica_queued.borrow_mut() = Some(queued);
     }
 
-    /// How [`kill`](Self::kill) drops the output queued for the socket.
     pub fn set_abort_output(&self, abort: Box<dyn Fn()>) {
         *self.abort_output.borrow_mut() = Some(abort);
     }
 
-    /// See [`idle`](Self::idle).
     pub fn set_since_io(&self, since_io: Box<dyn Fn() -> Duration>) {
         *self.since_io.borrow_mut() = Some(since_io);
     }
@@ -616,7 +553,7 @@ impl Client {
         self.killed.get()
     }
 
-    /// Complete once the client is killed. Cancel-safe.
+    /// Cancel-safe.
     pub async fn killed(&self) {
         while !self.killed.get() {
             self.kill.notified().await;
@@ -632,7 +569,6 @@ impl Client {
         self.tracking.borrow_mut()
     }
 
-    /// Where messages pushed to the client wait, if it takes any.
     #[must_use]
     pub fn output(&self) -> std::cell::Ref<'_, Option<Output>> {
         self.output.borrow()
@@ -642,7 +578,6 @@ impl Client {
         *self.output.borrow_mut() = output;
     }
 
-    /// The protocol the client's replies are encoded in.
     #[must_use]
     pub fn proto(&self) -> Proto {
         self.proto.get()
@@ -652,7 +587,6 @@ impl Client {
         self.proto.set(proto);
     }
 
-    /// The memory fields of [`Client::info_line`].
     #[must_use]
     pub fn memory(&self) -> ClientMemory {
         // TODO(#12): `qbuf` is set only while a command runs, so a partly read request counts 0:
@@ -660,15 +594,14 @@ impl Client {
         // `maxmemory-clients` cannot evict a client for a large partial query buffer. Fix: report
         // the bytes the connection has buffered for the unfinished request.
         let qbuf = self.qbuf.get();
-        // As Redis' query buffer, which starts at `PROTO_IOBUF_LEN` and
-        // grows greedily, so a small request leaves this much free.
+        // Redis' query buffer has a minimum size, so a small request leaves the
+        // rest of it free.
         let qbuf_free = if qbuf > 0 {
             QUERY_BUFFER_ALLOC.saturating_sub(qbuf)
         } else {
             0
         };
-        // A replica's `omem` also counts the replication stream queued for
-        // it, as Redis counts the part of the shared replication buffer the
+        // Redis also counts the part of the shared replication buffer that the
         // replica has not taken.
         let replica_queued = self
             .replica_queued
@@ -700,10 +633,9 @@ impl Client {
         }
     }
 
-    /// The line `CLIENT LIST` and `CLIENT INFO` show, without its newline,
-    /// field for field as Redis 8.12's `catClientInfoString`. Memory
-    /// fields are estimates from what this server buffers; Redis' fixed
-    /// buffer sizes are shown as Redis shows them.
+    /// The line `CLIENT LIST` shows, in the field order of Redis 8.12's
+    /// `catClientInfoString`. Memory fields are estimates from what this server
+    /// buffers, with Redis' fixed buffer sizes.
     #[must_use]
     pub fn info_line(&self) -> String {
         let flags = self.flags.get();
@@ -787,7 +719,7 @@ impl Client {
     }
 }
 
-/// Redis' `PROTO_REPLY_CHUNK_BYTES`: a client's reply buffer.
+/// Redis' `PROTO_REPLY_CHUNK_BYTES`.
 const REPLY_BUFFER_SIZE: usize = 16 * 1024;
 
 /// What Redis allocates for a query buffer that holds one small request.
@@ -803,15 +735,12 @@ fn add(cell: &Cell<u64>, n: usize) {
     );
 }
 
-/// Whether `value` may be a client name or `CLIENT SETINFO` value, as
-/// Redis' `validateClientAttr`: printable ASCII without spaces, so
-/// `CLIENT LIST` can be split on them.
+/// Only printable ASCII without spaces, so `CLIENT LIST` can be split on them.
 #[must_use]
 pub fn valid_attr(value: &[u8]) -> bool {
     value.iter().all(|&b| (b'!'..=b'~').contains(&b))
 }
 
-/// `CLIENT HELP`, as Redis' `addReplyHelp` gives it: status replies.
 #[must_use]
 pub fn help() -> Value {
     const LINES: &[&str] = &[
@@ -882,59 +811,46 @@ pub fn help() -> Value {
     )
 }
 
-/// A `CLIENT PAUSE` in effect.
 #[derive(Debug, Clone, Copy)]
 struct Pause {
-    /// When it ends, or `None` if that is too far to tell.
+    /// `None` if the end is too far off to represent.
     end: Option<Instant>,
     /// Every command waits, not only those that may write.
     all: bool,
 }
 
-/// The connected clients and the client pause.
 #[derive(Default)]
 pub struct Clients {
-    /// The ID of the last client.
     last_id: Cell<u64>,
-    /// The IDs given to a replica's links to its leader, which are not
-    /// connections it accepted.
+    /// How many IDs went to leader links, which are not accepted connections.
     link_ids: Cell<u64>,
     /// The connections counted before the last `CONFIG RESETSTAT`.
     connections_reset: Cell<u64>,
-    /// The commands run, counted as each client's `tot-cmds` is, by every
-    /// client, gone or not.
+    /// Run by every client, connected or gone.
     commands: Rc<Cell<u64>>,
     by_id: RefCell<BTreeMap<u64, Rc<Client>>>,
     pause: Cell<Option<Pause>>,
-    /// Writes wait for a `FAILOVER`, as Redis' `PAUSE_DURING_FAILOVER`:
-    /// a pause of its own, which `CLIENT UNPAUSE` does not end.
+    /// Writes wait for a `FAILOVER`. `CLIENT UNPAUSE` does not end this pause.
     failover: Cell<bool>,
-    /// Writes wait while a `SHUTDOWN` waits for replicas, as Redis'
-    /// `PAUSE_DURING_SHUTDOWN`: a pause of its own, which `CLIENT UNPAUSE`
-    /// does not end either.
+    /// Writes wait while a `SHUTDOWN` waits for replicas. `CLIENT UNPAUSE` does
+    /// not end this pause either.
     shutdown: Cell<bool>,
-    /// The pause ended, or now holds fewer commands.
+    /// Notified when a pause ends or holds fewer commands.
     pause_eased: Notify,
-    /// The databases whose expiry the pause held, to be restored.
+    /// The databases whose expiry a pause holds, to be restored.
     held_expiry: RefCell<Option<Rc<Databases>>>,
-    /// The task that ends the pause at its end, if it has one.
     timer: RefCell<Option<tokio::task::JoinHandle<()>>>,
-    /// `maxmemory-clients`, as Redis stores it: bytes, or a percentage of
-    /// `maxmemory` as its negative, or 0 for no limit.
+    /// `maxmemory-clients`: bytes, a percentage of `maxmemory` as a negative
+    /// number, or 0 for no limit.
     eviction_setting: Cell<i64>,
-    /// The clients evicted for `maxmemory-clients`: `evicted_clients`.
     evicted: Cell<u64>,
-    /// The connections refused past `maxclients`: `rejected_connections`.
+    /// Connections refused past `maxclients`.
     rejected: Cell<u64>,
-    /// TLS connections accepted whose handshake is not done: see
-    /// [`Handshake`].
+    /// TLS connections accepted whose handshake is not done.
     handshaking: Cell<usize>,
 }
 
-/// Whether something last active at `then` has been idle past `timeout`
-/// seconds at `now`, as Redis' `clientsCronHandleTimeout` tells: more
-/// whole seconds between the second of `then` and that of `now`, as Redis
-/// keeps both in whole seconds.
+/// Compares whole seconds, as Redis keeps both times in seconds.
 #[must_use]
 pub fn idle_past(then: SystemTime, now: SystemTime, timeout: u32) -> bool {
     let secs = |time: SystemTime| {
@@ -944,10 +860,8 @@ pub fn idle_past(then: SystemTime, now: SystemTime, timeout: u32) -> bool {
     secs(now).saturating_sub(secs(then)) > u64::from(timeout)
 }
 
-/// A TLS connection accepted whose handshake is not done yet, counted
-/// against `maxclients` until this drops, as Redis makes its client before
-/// the handshake. Dropped as the client is registered, or as the
-/// handshake fails.
+/// A TLS connection whose handshake is not done. It counts against `maxclients`
+/// until this drops, as Redis makes the client before the handshake.
 pub struct Handshake(Rc<Clients>);
 
 impl Drop for Handshake {
@@ -956,14 +870,10 @@ impl Drop for Handshake {
     }
 }
 
-/// The least `maxmemory-clients` is taken as, as Redis keeps a limit too
-/// small to talk to the server at all from cutting every client off.
+/// Redis' floor, so a tiny limit cannot cut off every client.
 const MIN_CLIENT_EVICTION_LIMIT: u64 = 128 * 1024;
 
-/// The bytes the clients may use before they are evicted, for the
-/// `maxmemory-clients` `setting` and the `maxmemory` limit, as Redis'
-/// `getClientEvictionLimit`, or 0 for no limit, as a percentage of no
-/// `maxmemory` is.
+/// In bytes, or 0 for no limit, which a percentage of no `maxmemory` also is.
 fn client_eviction_limit(setting: i64, maxmemory: u64) -> u64 {
     let limit = match setting {
         0 => return 0,
@@ -971,7 +881,7 @@ fn client_eviction_limit(setting: i64, maxmemory: u64) -> u64 {
             if maxmemory == 0 {
                 return 0;
             }
-            // As Redis computes it, in a `double`.
+            // Redis computes it in a `double`.
             #[allow(
                 clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
@@ -986,7 +896,6 @@ fn client_eviction_limit(setting: i64, maxmemory: u64) -> u64 {
 }
 
 impl Clients {
-    /// Add a client with the next ID, as Redis numbers them from 1.
     pub fn register(
         &self,
         peer: Peer,
@@ -998,18 +907,15 @@ impl Clients {
         client
     }
 
-    /// Add a replica's link to its leader, which runs on the command
-    /// thread and is sent no replies, as Redis' master client: it takes the
-    /// next ID, but is not a connection accepted.
+    /// A leader link runs on the command thread and is sent no replies.
     pub fn register_master(&self, peer: Peer) -> Rc<Client> {
         let client = self.new_master(peer);
         self.link(&client);
         client
     }
 
-    /// A leader link's client, not listed until [`link`](Self::link)ed,
-    /// as Redis' `replicationCacheMasterUsingMyself` makes one for a leader
-    /// made a replica, for the link to its leader to take up.
+    /// Not listed until [`link`](Self::link)ed. A leader turned replica makes
+    /// one for the link to its new leader to take up.
     pub fn new_master(&self, peer: Peer) -> Rc<Client> {
         let client = self.new_client(peer, 0, Box::new(|| 0));
         client.set_flag(flag::MASTER, true);
@@ -1017,7 +923,6 @@ impl Clients {
         client
     }
 
-    /// List `client` again, as a leader's link taken up again is.
     pub fn link(&self, client: &Rc<Client>) {
         self.by_id.borrow_mut().insert(client.id, Rc::clone(client));
     }
@@ -1076,8 +981,7 @@ impl Clients {
         })
     }
 
-    /// `maxmemory-clients`, as Redis stores it: see
-    /// [`client_eviction_limit`].
+    /// See `eviction_setting` for the encoding.
     #[must_use]
     pub fn maxmemory_clients(&self) -> i64 {
         self.eviction_setting.get()
@@ -1087,44 +991,34 @@ impl Clients {
         self.eviction_setting.set(setting);
     }
 
-    /// The clients evicted for `maxmemory-clients` since the server
-    /// started: `evicted_clients`.
     #[must_use]
     pub fn evicted(&self) -> u64 {
         self.evicted.get()
     }
 
-    /// A TLS connection was accepted, and its handshake starts.
     #[must_use]
     pub fn handshake(self: &Rc<Self>) -> Handshake {
         self.handshaking.set(self.handshaking.get() + 1);
         Handshake(Rc::clone(self))
     }
 
-    /// The connections that count against `maxclients`: the clients, and
-    /// the TLS connections whose handshake is not done.
+    /// The connections that count against `maxclients`.
     #[must_use]
     pub fn admitted(&self) -> usize {
         self.len() + self.handshaking.get()
     }
 
-    /// A connection was refused past `maxclients`.
     pub fn count_rejected(&self) {
         self.rejected.set(self.rejected.get() + 1);
     }
 
-    /// The connections refused past `maxclients`, as Redis'
-    /// `rejected_connections`.
     #[must_use]
     pub fn rejected(&self) -> u64 {
         self.rejected.get()
     }
 
-    /// Close each normal client idle for more than `timeout` seconds, as
-    /// Redis' `clientsCronHandleTimeout`, unless `timeout` is 0. Replicas
-    /// and monitors, the link to a leader, and blocked and subscribed
-    /// clients are never closed for it: a blocked one is held to its own
-    /// timeout.
+    /// A `timeout` of 0 closes none. A blocked client is exempt because its
+    /// command has its own timeout.
     pub fn close_idle(&self, timeout: u32) {
         if timeout == 0 {
             return;
@@ -1144,12 +1038,9 @@ impl Clients {
         }
     }
 
-    /// Evict clients, largest first, while the normal and pubsub clients
-    /// together use `maxmemory-clients` or more, with a `maxmemory` of
-    /// `maxmemory`, as Redis' `evictClients`. A client with `CLIENT
-    /// NO-EVICT` on counts toward the total but is not evicted, nor is a
-    /// replica or a leader's link. An evicted client is killed, as `CLIENT
-    /// KILL` kills it.
+    /// Kill clients, largest first, until normal and pubsub clients use less
+    /// than `maxmemory-clients`. A `CLIENT NO-EVICT` client counts toward the
+    /// total but is not evicted.
     pub fn evict(&self, maxmemory: u64) {
         let limit = client_eviction_limit(self.eviction_setting.get(), maxmemory);
         if limit == 0 {
@@ -1178,8 +1069,7 @@ impl Clients {
             .collect();
         // Not held while they are killed.
         drop(by_id);
-        // Largest first, and of those the oldest, as Redis walks its
-        // buckets of clients of about the same size.
+        // Of equal ones the oldest first.
         evictable.sort_by_key(|(memory, client)| (std::cmp::Reverse(*memory), client.id));
         for (memory, client) in evictable {
             eprintln!("Evicting client: {}", client.info_line());
@@ -1193,12 +1083,11 @@ impl Clients {
         eprintln!("Over client maxmemory after evicting all evictable clients");
     }
 
-    /// Check every normal client against `limit`, as Redis' `clientsCron`
-    /// does, so one that stays past the soft limit, or is past a limit just
-    /// lowered, is closed though it gets no more replies.
+    /// Run from the cron, so a client that stays past the soft limit, or is
+    /// past a limit just lowered, is closed though it gets no more replies.
     pub fn check_output_limits(&self, limit: &OutputLimit) {
         if limit.hard == 0 && limit.soft == 0 {
-            // No limit, so none is past one, should one be set later.
+            // Forget the times past the soft limit, should one be set later.
             for client in self.by_id.borrow().values() {
                 client.output_soft_since.set(None);
             }
@@ -1210,8 +1099,6 @@ impl Clients {
         }
     }
 
-    /// Remove a client that closed or was killed. Removing one already
-    /// gone does nothing.
     pub fn remove(&self, id: u64) {
         self.by_id.borrow_mut().remove(&id);
     }
@@ -1221,7 +1108,7 @@ impl Clients {
         self.by_id.borrow().get(&id).cloned()
     }
 
-    /// Every client, oldest first, as Redis lists them.
+    /// Oldest first.
     #[must_use]
     pub fn all(&self) -> Vec<Rc<Client>> {
         self.by_id.borrow().values().cloned().collect()
@@ -1232,16 +1119,12 @@ impl Clients {
         self.by_id.borrow().len()
     }
 
-    /// How many clients have connected, as Redis'
-    /// `total_connections_received`.
+    /// How many connections were accepted since the last `CONFIG RESETSTAT`.
     #[must_use]
     pub fn connections(&self) -> u64 {
         self.last_id.get() - self.link_ids.get() - self.connections_reset.get()
     }
 
-    /// Count connections, refused connections, commands and evictions
-    /// from zero again, as `CONFIG RESETSTAT` does with Redis'
-    /// `resetServerStats`.
     pub fn reset_stats(&self) {
         self.connections_reset
             .set(self.last_id.get() - self.link_ids.get());
@@ -1250,8 +1133,7 @@ impl Clients {
         self.rejected.set(0);
     }
 
-    /// The commands all clients have run, as Redis'
-    /// `total_commands_processed`, a replica's leader link among them.
+    /// Includes those of a replica's leader link.
     #[must_use]
     pub fn commands_processed(&self) -> u64 {
         self.commands.get()
@@ -1262,28 +1144,26 @@ impl Clients {
         self.len() == 0
     }
 
-    /// Pause clients until `end`, or for good if `None`, as Redis'
-    /// `pauseClientsByClient`: a pause already in effect keeps its later
-    /// end, and `ALL` stays once given. Writes and every command alike
-    /// also hold expiry, so a leader's databases keep expired keys, hidden,
-    /// rather than deleting them and sending a `DEL`.
+    /// Pause until `end`, or for good if `None`. A pause already in effect
+    /// keeps its later end, and `all` stays once given.
+    ///
+    /// Either kind also holds expiry: a leader hides expired keys rather than
+    /// deleting them, since that would send a `DEL`.
     pub fn pause(self: &Rc<Self>, end: Option<Instant>, all: bool, dbs: &Rc<Databases>) {
         let now = Instant::now();
         let current = self.current_pause(now);
         let all = all || current.is_some_and(|p| p.all);
-        // A later end, or none, wins; a pause that ends now starts none.
         let end = match (current, end) {
             (Some(Pause { end: None, .. }), _) | (_, None) => None,
             (Some(Pause { end: Some(old), .. }), Some(new)) => Some(old.max(new)),
             (None, Some(new)) => Some(new),
         };
         if end.is_some_and(|end| end <= now) {
-            // As Redis, whose pause with timeout 0 sets nothing.
+            // A `CLIENT PAUSE` with timeout 0 sets nothing.
             return;
         }
         self.pause.set(Some(Pause { end, all }));
         self.hold_expiry(dbs);
-        // One timer for the pause in effect, replaced when its end moves.
         let unchanged = current.is_some_and(|p| p.end == end);
         if !unchanged {
             self.stop_timer();
@@ -1298,7 +1178,7 @@ impl Clients {
         }
     }
 
-    /// Hold a leader's expiry while a pause is in effect.
+    /// A replica's mode is already `Hide`, and must stay so after the pause.
     fn hold_expiry(&self, dbs: &Rc<Databases>) {
         if dbs.expiry_mode() == ExpiryMode::Drop {
             dbs.set_expiry_mode(ExpiryMode::Hide);
@@ -1306,29 +1186,27 @@ impl Clients {
         }
     }
 
-    /// Hold writes, and expiry, until
-    /// [`end_failover_pause`](Self::end_failover_pause), as Redis pauses
-    /// them for a `FAILOVER`.
+    /// Hold writes and expiry for a `FAILOVER`.
     pub fn pause_for_failover(&self, dbs: &Rc<Databases>) {
         self.failover.set(true);
         self.hold_expiry(dbs);
     }
 
-    /// End the pause of a `FAILOVER`. A `CLIENT PAUSE` in effect stays.
+    /// A `CLIENT PAUSE` in effect stays.
     pub fn end_failover_pause(&self) {
         if self.failover.replace(false) {
             self.eased();
         }
     }
 
-    /// Hold writes, and expiry, while a `SHUTDOWN` waits for replicas.
+    /// Hold writes and expiry while a `SHUTDOWN` waits for replicas.
     pub fn pause_for_shutdown(&self, dbs: &Rc<Databases>) {
         self.shutdown.set(true);
         self.hold_expiry(dbs);
     }
 
-    /// End the pause of a `SHUTDOWN` that failed or was aborted. A `CLIENT
-    /// PAUSE` in effect stays.
+    /// For a `SHUTDOWN` that failed or was aborted. A `CLIENT PAUSE` in effect
+    /// stays.
     pub fn end_shutdown_pause(&self) {
         if self.shutdown.replace(false) {
             self.eased();
@@ -1341,14 +1219,12 @@ impl Clients {
         }
     }
 
-    /// End the pause, as `CLIENT UNPAUSE` does.
     pub fn unpause(&self) {
         self.pause.set(None);
         self.end_pause();
     }
 
-    /// The `CLIENT PAUSE` in effect at `now`, ending one whose time has
-    /// passed.
+    /// Ends a `CLIENT PAUSE` whose time has passed.
     fn current_pause(&self, now: Instant) -> Option<Pause> {
         let pause = self.pause.get()?;
         if pause.end.is_some_and(|end| end <= now) {
@@ -1359,10 +1235,8 @@ impl Clients {
         Some(pause)
     }
 
-    /// What waits at `now`, for `CLIENT PAUSE`, `FAILOVER` and `SHUTDOWN`
-    /// together, as Redis joins the actions each purpose pauses: writes
-    /// for good while a `FAILOVER` runs or a `SHUTDOWN` waits, and every
-    /// command while a `CLIENT PAUSE ALL` does.
+    /// `CLIENT PAUSE`, `FAILOVER` and `SHUTDOWN` combined: the last two hold
+    /// writes for as long as they run.
     fn effective_pause(&self, now: Instant) -> Option<Pause> {
         let pause = self.current_pause(now);
         if self.failover.get() || self.shutdown.get() {
@@ -1374,10 +1248,9 @@ impl Clients {
         pause
     }
 
-    /// Set the expiry mode for a role the server takes: a replica hides
-    /// expired keys until its leader deletes them, and a leader deletes
-    /// them, once a pause in effect ends. A pause that ends on a replica
-    /// leaves its keys alone.
+    /// Set the expiry mode for the role the server takes. A new leader starts
+    /// deleting expired keys only once no pause is in effect, and a pause that
+    /// ends on a replica leaves them hidden.
     pub fn set_role_expiry(&self, leader: bool, dbs: &Rc<Databases>) {
         let held = leader && self.effective_pause(Instant::now()).is_some();
         *self.held_expiry.borrow_mut() = held.then(|| Rc::clone(dbs));
@@ -1394,7 +1267,7 @@ impl Clients {
         self.eased();
     }
 
-    /// A pause ended: once none is left, a leader's expiry deletes again.
+    /// Once no pause is left, a leader's expiry deletes again.
     fn eased(&self) {
         if !self.failover.get() && !self.shutdown.get() && self.pause.get().is_none() {
             if let Some(dbs) = self.held_expiry.borrow_mut().take() {
@@ -1406,8 +1279,7 @@ impl Clients {
         self.pause_eased.notify_waiters();
     }
 
-    /// Whether a command waits for the pause: any while every command is
-    /// paused, else one that may write, as Redis' `processCommand`.
+    /// Whether a command must wait for a pause.
     #[must_use]
     pub fn holds(&self, may_replicate: bool) -> bool {
         if self.pause.get().is_none() {
@@ -1418,8 +1290,7 @@ impl Clients {
             .is_some_and(|pause| pause.all || may_replicate)
     }
 
-    /// Complete once a command that may write, or any if not
-    /// `may_replicate`, no longer waits for the pause.
+    /// Complete once [`holds`](Self::holds) would be false.
     pub async fn until_released(&self, may_replicate: bool) {
         loop {
             let eased = self.pause_eased.notified();
@@ -1550,8 +1421,7 @@ mod tests {
         assert_eq!(client.client_type(), ClientType::PubSub);
     }
 
-    /// As Redis 8.12 shows a client on the Unix socket: `U` after `c`
-    /// and before `e` and `T`, and it is local.
+    /// Redis 8.12 shows `U` after `c` and before `e` and `T`.
     #[test]
     fn a_unix_socket_client_shows_as_u() {
         let clients = clients();
@@ -1583,9 +1453,8 @@ mod tests {
         assert_eq!(client.client_type(), ClientType::Normal);
     }
 
-    /// As Redis' master client: shown as `M`, running as no user, with an
-    /// ID of the shared sequence but not counted as a connection, and
-    /// taken up again unchanged but for its connection.
+    /// Its ID is from the shared sequence, but it is not a connection received.
+    /// Taken up again, only its connection changes.
     #[test]
     fn a_leader_link_is_a_master_client() {
         let clients = clients();
@@ -1620,12 +1489,10 @@ mod tests {
         assert!(!client.unblock(Unblock::Timeout));
         client.set_blocked(Some(Blocked::Command));
         assert!(client.unblock(Unblock::Error));
-        // Only the first one counts, and keeps its reason.
         assert!(!client.unblock(Unblock::Timeout));
         assert_eq!(client.unblock.get(), Some(Unblock::Error));
         assert!(!client.may_serve());
         client.set_blocked(None);
-        // The reason is dropped with the wait.
         client.set_blocked(Some(Blocked::Command));
         assert!(client.unblock.get().is_none());
     }
@@ -1642,11 +1509,10 @@ mod tests {
         assert!(!client.unblock(Unblock::Error));
         assert_eq!(client.blocked(), Some(Blocked::Command));
         assert!(client.may_serve());
-        // A wait woken that finds nothing waits on, and is unblocked.
+        // A woken wait that finds nothing waits on, and can be unblocked.
         ready.set(false);
         assert!(client.unblock(Unblock::Error));
-        // The check ends with the wait, so a later wait without one is
-        // unblocked.
+        // The check ended with the earlier wait.
         client.set_blocked(None);
         client.set_blocked(Some(Blocked::Command));
         assert!(client.unblock(Unblock::Error));
@@ -1691,8 +1557,6 @@ mod tests {
             .await;
     }
 
-    /// Repeated pauses share one timer, which `CLIENT UNPAUSE` stops, and
-    /// which by itself restores expiry at the pause's end.
     #[tokio::test(start_paused = true)]
     async fn a_pause_keeps_one_timer() {
         let local = tokio::task::LocalSet::new();
@@ -1722,8 +1586,6 @@ mod tests {
             .await;
     }
 
-    /// A pause that ends after the server became a replica leaves expired
-    /// keys hidden, and one that ends after it was promoted lets them go.
     #[tokio::test(start_paused = true)]
     async fn a_pause_ends_with_the_expiry_of_the_role_taken_meanwhile() {
         let local = tokio::task::LocalSet::new();

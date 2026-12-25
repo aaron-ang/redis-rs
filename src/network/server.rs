@@ -65,56 +65,47 @@ enum ClientMode {
     Normal,
     Transaction {
         queued_commands: Vec<Request>,
-        /// Bytes of the queued commands' arguments, which count against
-        /// the query buffer limit, as Redis' `multi-mem`.
+        /// Argument bytes, which count against the query buffer limit, as
+        /// Redis' `multi-mem`.
         queued_bytes: usize,
         /// A command was rejected while queuing, so `EXEC` must abort.
         aborted: bool,
     },
 }
 
-/// A command's reply, encoded into the batch's `Reply` after the command
-/// (and its AOF/replication writes) succeed.
 enum Response {
     Value(Value),
-    /// A stored value as a bulk string, sent by reference when large.
+    /// Sent by reference when large.
     Bulk(Arc<[u8]>),
-    /// A pre-encoded reply, e.g. `+OK\r\n`.
     Static(&'static [u8]),
-    /// Several top-level replies, e.g. one per channel for SUBSCRIBE.
+    /// Several top-level replies, such as one per channel for `SUBSCRIBE`.
     Many(Vec<Value>),
-    /// Encoded messages a subscriber had waiting, then the reply that
-    /// ended some of its subscriptions.
+    /// Messages a subscriber had waiting, then the reply that ended some of its
+    /// subscriptions.
     Messages(Vec<u8>, Box<Response>),
-    /// One array of replies, for EXEC.
     Array(Vec<Response>),
-    /// The replies of an `EXEC` that began while `CLIENT REPLY` dropped
-    /// replies, without the array header Redis dropped then.
+    /// An `EXEC` that began while `CLIENT REPLY` dropped replies: Redis then
+    /// drops the array header too.
     Unframed(Vec<Response>),
-    /// The reply of a command inside EXEC that appended to the AOF.
+    /// The reply of a command inside `EXEC` that appended to the AOF.
     Logged(Box<Response>),
-    /// The reply of a `SUBSCRIBE` or `UNSUBSCRIBE` inside EXEC, which
-    /// Redis sends as a push even while `CLIENT REPLY` drops replies.
+    /// A `SUBSCRIBE` or `UNSUBSCRIBE` inside `EXEC`, which Redis sends as a
+    /// push even while `CLIENT REPLY` drops replies.
     Pushed(Box<Response>),
-    /// A reply, then encoded messages: those a subscriber got while an
-    /// `EXEC` ran, which Redis sends after its reply.
+    /// A reply, then the encoded messages a subscriber got while an `EXEC` ran.
     Then(Box<Response>, Vec<u8>),
-    /// No reply: the connection becomes a replication stream (PSYNC).
     Replicate(Psync),
-    /// A reply in `EXEC` encoded in the protocol of the client as it ran,
-    /// which a `HELLO` in the same `EXEC` changed.
+    /// A reply in `EXEC` made in another protocol than the client's last, as a
+    /// `HELLO` in the same `EXEC` changed it.
     In(Proto, Box<Response>),
 }
 
-/// A command as it runs: what its family's handler gets.
 struct Call<'a> {
     command: Command,
     request: &'a Request,
-    /// The request's arguments, after the command's name.
     args: &'a [Bytes],
-    /// What to send to replicas and the AOF once it succeeds: for a write,
-    /// the request as received, unless the handler changes it; for any
-    /// other command, nothing.
+    /// What to send to replicas and the AOF once it succeeds. Starts as the
+    /// request for a write, and `None` for any other command.
     propagate: Option<Cow<'a, [u8]>>,
     /// A read under `appendfsync always`, whose reply waits for the AOF.
     aof_read: bool,
@@ -127,8 +118,6 @@ impl From<Value> for Response {
 }
 
 impl Response {
-    /// Whether this is an `EXEC` reply, an array with or without its
-    /// header, perhaps with messages after it.
     fn is_array(&self) -> bool {
         match self {
             Response::Array(_) | Response::Unframed(_) => true,
@@ -137,8 +126,8 @@ impl Response {
         }
     }
 
-    /// Whether the command replied with an error, as Redis counts a failed
-    /// call. The replies in an `EXEC`'s count toward their own commands.
+    /// Whether Redis counts the call as failed. Errors inside an `EXEC` count
+    /// toward their own commands.
     fn is_error(&self) -> bool {
         match self {
             Response::Value(value) => matches!(value, Value::Error(_)),
@@ -156,9 +145,7 @@ impl Response {
         }
     }
 
-    /// The errors this reply holds, as Redis replies each with
-    /// `addReplyError`, but those of the commands an `EXEC` ran, which
-    /// were counted as each ended.
+    /// Leaves out those of the commands an `EXEC` ran, counted as each ended.
     fn errors(&self) -> Vec<&str> {
         match self {
             Response::Value(Value::Error(message)) => vec![message],
@@ -187,8 +174,6 @@ impl Response {
         }
     }
 
-    /// The length of the reply encoded in `proto`, which counts toward a
-    /// subscriber's output limit.
     fn encoded_len(&self, proto: Proto) -> usize {
         match self {
             Response::Value(value) => resp::encoded_len(value, proto),
@@ -212,9 +197,8 @@ impl Response {
         }
     }
 
-    /// Encode the reply in `proto`. With `aof_error`, the AOF bytes of the
-    /// commands in EXEC that appended to it could not be made durable, so
-    /// their replies, marked [`Response::Logged`], get the error.
+    /// With `aof_error`, the replies marked [`Response::Logged`] become that
+    /// error, as their AOF bytes could not be written.
     fn encode(self, out: &mut Reply, proto: Proto, aof_error: Option<&Value>) {
         match self {
             Response::Logged(reply) => match aof_error {
@@ -260,81 +244,62 @@ pub struct Server {
     config: Config,
     conn: ClientConn,
     mode: ClientMode,
-    /// Its subscriptions, if it has any. Apart from `mode`, as a RESP3
-    /// subscriber may open a transaction and stay subscribed.
+    /// Apart from `mode`, as a RESP3 subscriber may open a transaction and stay
+    /// subscribed.
     subscriber: Option<Subscriber>,
     authenticated: bool,
-    /// The keys this client watches, each with its database, once each.
+    /// Each key with its database.
     watched_keys: HashSet<(usize, Key)>,
     dirty: Rc<Cell<bool>>,
     response_buf: Reply,
-    /// Replies held until the AOF is flushed, each with the AOF mark its
-    /// command must see written, if it appended. They are encoded once the
-    /// bytes are written.
+    /// Replies held until the AOF is flushed, each with the AOF mark that must
+    /// be written first, if its command appended.
     held: Vec<(Response, Option<u64>, Proto)>,
-    /// What this client has sent to replicas and the AOF.
     log: Log,
-    /// `EXEC` is running the queued commands, so none may block.
     in_exec: bool,
     /// Messages an `UNSUBSCRIBE` inside `EXEC` took, sent after its reply.
     exec_messages: Vec<u8>,
-    /// The bytes of the replies of this batch held to a subscription, from
-    /// `EXEC`s or moved in by a `SUBSCRIBE`, and of the messages taken into
-    /// them, which Redis would have in the output buffer already: until
-    /// they are handed to the connection.
+    /// Bytes of this batch already charged to a subscription but not yet handed
+    /// to the connection.
     exec_reply_bytes: usize,
-    /// The bytes of the replies of this batch made while the client was
-    /// not subscribed, which a subscription later in the batch is charged,
-    /// as Redis has them in the output buffer then: until they are handed
-    /// to the connection, which counts them itself.
+    /// Bytes of this batch's replies made while not subscribed. A subscription
+    /// later in the batch is charged for them, as Redis still has them in the
+    /// output buffer.
     unheld_reply_bytes: usize,
-    /// The commands the current request ran, for `tot-cmds`: as Redis
-    /// counts in `call`, not one refused before it runs, nor one queued
-    /// in `MULTI`. While an `EXEC` runs, its own count is set aside and
-    /// each command in it is added to the client as it ends.
+    /// The commands the current request ran, for `tot-cmds`. One refused or
+    /// queued does not count. While an `EXEC` runs, its own count is set aside
+    /// and each command in it is added to the client as it ends.
     ran: usize,
-    /// When the running command passed the checks made before it runs,
-    /// so its time counts from then, as Redis times only `c->cmd->proc`.
+    /// When the running command passed the checks made before it runs. Its time
+    /// counts from then, as Redis times only `c->cmd->proc`.
     accepted: Rc<Cell<Option<Ticks>>>,
     ended: Ticks,
-    /// The connection is to close without another reply: the client closed
-    /// it while a command waited, or it queued more than the query buffer
-    /// limit in `MULTI`.
+    /// Close without another reply: the client hung up while a command waited,
+    /// or queued more than the query buffer limit in `MULTI`.
     hung_up: bool,
-    /// This client in the registry `CLIENT LIST` shows.
     client: Rc<Client>,
-    /// What `CLIENT REPLY` set.
     reply_mode: ReplyMode,
-    /// Why the pause check found the running command not writable.
+    /// The refusal the pause check gave, for [`writable`](Self::writable).
     refused: Option<anyhow::Error>,
-    /// The replica this connection feeds, once it is one, for `CLIENT
-    /// KILL` to drop.
+    /// Set once this connection feeds a replica, for `CLIENT KILL` to drop.
     replica_id: Option<usize>,
-    /// Set while the client is in `MONITOR` mode.
     monitor: Option<Monitor>,
-    /// What waits for the client's connection besides its replies: the
-    /// output `subscriber` and `monitor` share, or, for a client that
-    /// speaks RESP3, its own, for the messages pushed to it, such as
-    /// invalidations. Kept so by [`sync_output`](Self::sync_output) after
-    /// each command.
+    /// Shared by `subscriber` and `monitor`, or a RESP3 client's own, for
+    /// pushes such as invalidations. [`sync_output`](Self::sync_output) keeps
+    /// it right after each command.
     output: Option<Output>,
-    /// The address `REPLCONF ip-address` gave, and the port `REPLCONF
-    /// listening-port` gave, 0 until it does: how `FAILOVER TO` names the
-    /// replica this connection becomes.
+    /// From `REPLCONF ip-address` and `listening-port` (0 until given), by
+    /// which `FAILOVER TO` names the replica.
     replica_addr: (Option<String>, u16),
-    /// The running command passed the checks that would refuse it, as
-    /// Redis' `processCommand` does before `call`: `HOTKEYS` counts it.
+    /// The running command passed every check that could refuse it, so
+    /// `HOTKEYS` counts it.
     dispatched: bool,
-    /// An error was replied after the last command the running one ran,
-    /// which Redis' `call()` counts against the running one as failed: a
-    /// refusal, inside an `EXEC`, of a queued command after the last one
-    /// it ran, or a failure after the last block that `DEBUG LOADAOF`
-    /// loaded ran.
+    /// An error was replied after the last command the running one ran, so
+    /// Redis' `call()` counts the running one as failed. Only `EXEC` and `DEBUG
+    /// LOADAOF` run others.
     late_error: Cell<bool>,
 }
 
-/// The output waiting for a client, as a subscriber or as a monitor: one
-/// that is both has one, which both share.
 fn queued_output<'a>(
     subscriber: Option<&'a Subscriber>,
     monitor: Option<&'a Monitor>,
@@ -345,7 +310,6 @@ fn queued_output<'a>(
     }
 }
 
-/// Aborts a task once dropped, so it ends with the scope that started it.
 struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -354,11 +318,11 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Accept connections until the listener fails, or a `SHUTDOWN` succeeds,
-/// running every command on this thread. With `io_threads` above 1,
-/// sockets are read and written by `io_threads - 1` extra threads, as in
-/// Redis. Must run inside a
-/// [`tokio::task::LocalSet`], on the runtime from [`command_runtime`](super::command_runtime).
+/// Accept connections until the listener fails or a `SHUTDOWN` succeeds,
+/// running every command on this thread. With `io_threads` above 1, all but
+/// one of those threads read and write the sockets. Must run inside a
+/// [`tokio::task::LocalSet`], on the runtime from
+/// [`command_runtime`](super::command_runtime).
 ///
 /// # Errors
 /// Returns an error if the I/O threads cannot start or accepting fails, or
@@ -367,26 +331,21 @@ impl Drop for AbortOnDrop {
 // A list of independent background tasks, then the accept loop.
 #[allow(clippy::too_many_lines)]
 pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize) -> Result<()> {
-    // What `CONFIG GET io-threads` and `INFO` report.
     config.io_threads = io_threads;
     let threads = Rc::new(if io_threads > 1 {
         Some(IoThreads::start(io_threads - 1)?)
     } else {
         None
     });
-    // The AOF reaches the offsets of the stream, for `WAITAOF` and `FACK`.
-    // Set before any task runs, so no write goes untracked. The AOF of
-    // startup, set once loaded, is tracked by `load_at_startup`.
+    // For `WAITAOF` and `FACK`. Set before any task runs, so no write goes
+    // untracked. An AOF loaded at startup is tracked by `load_at_startup`.
     if let Some(aof) = config.aof.writer() {
         let hub = Rc::clone(&config.replication);
         aof.track_offset(move || hub.offset());
     }
-    // As Redis' serverCron: buffered AOF bytes land once the file can be
-    // written again, even if no command comes to retry them. Stopped when
-    // this returns or is dropped, so it writes nothing for a server gone.
-    // So does a promoted replica's AOF restart that failed.
-    // It runs with the AOF off too, which `CONFIG SET appendonly` may turn
-    // on.
+    // Buffered AOF bytes land once the file can be written again, even if no
+    // command comes to retry them. It runs with the AOF off too, as `CONFIG SET
+    // appendonly` may turn it on.
     let _aof_retry = {
         let config = config.clone();
         AbortOnDrop(
@@ -406,11 +365,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             .abort_handle(),
         )
     };
-    // As Redis' serverCron at its default `hz`: AOF rewrites that were
-    // scheduled, or that the AOF's growth calls for, start.
     let _aof_rewrite = AbortOnDrop(rewrite::spawn_cron(config.clone()));
-    // As Redis' serverCron, on leaders and replicas alike: expired IDMP
-    // IIDs go even from streams no one writes.
+    // Expired IDMP IIDs go even from streams no one writes, on replicas too.
     let (dbs, loading) = (Rc::clone(&config.dbs), Rc::clone(&config.loading));
     let _idmp_expiry = AbortOnDrop(
         tokio::task::spawn_local(async move {
@@ -425,23 +381,17 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         })
         .abort_handle(),
     );
-    // As Redis' serverCron at its default `hz`: the databases' key clock
-    // ticks, eviction catches up with a lowered `maxmemory`, normal
-    // clients are held to their output limit, as `clientsCron` holds
-    // them, and a `BGSAVE` a `save` rule asks for, or one scheduled,
-    // starts once it can.
+    // As Redis' `serverCron` at its default `hz` of 10.
     let cron = config.clone();
     let _cron = AbortOnDrop(
         tokio::task::spawn_local(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(100));
-            // Once after a stall, as Redis' `serverCron` runs, not once for
-            // each tick missed, which would sample the traffic rates over
-            // next to no time.
+            // One tick after a stall, not one for each missed, which would
+            // sample the traffic rates over next to no time.
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
-                // None of it while a dataset loads, as Redis' `serverCron`
-                // does not run then: no save of a dataset half loaded.
+                // A `BGSAVE` now would save a dataset half loaded.
                 if cron.loading.active() {
                     continue;
                 }
@@ -452,7 +402,6 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     .check_output_limits(&cron.live.output_limit(ClientClass::Normal));
                 cron.clients.close_idle(cron.live.timeout());
                 cron.clients.evict(cron.maxmemory.limit());
-                // What keys expired or were evicted reach `BCAST` clients.
                 cron.tracker.before_sleep();
                 let persistence = Rc::clone(&cron.persistence);
                 persistence.start_automatic(&cron);
@@ -462,8 +411,6 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
         .abort_handle(),
     );
     let _active_expire = AbortOnDrop(active_expire::spawn_cron(config.clone()));
-    // Keyspace notifications of the classes turned on go to the
-    // subscribers of their channels.
     let (live, pubsub) = (Arc::clone(&config.live), Rc::clone(&config.pubsub));
     config.dbs.set_notify_sink(Rc::new(
         move |class: Classes, event: &str, key: &[u8], db: usize| {
@@ -473,27 +420,24 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
             }
         },
     ));
-    // Changes to keys clients cache invalidate them.
     let tracker = Rc::clone(&config.tracker);
     config
         .dbs
         .set_tracking_sink(Rc::new(move |change| tracker.invalidate(change)));
-    // `MEMORY STATS` reports what was allocated once set up.
+    // The baseline `MEMORY STATS` reports as allocated at startup.
     memory::note_startup();
-    // A replica passes on its leader's pings rather than sending its own,
-    // so its replicas count the same offsets: the task pings only while
-    // the server is a leader. It checks its replicas' output limits
-    // either way.
+    // On a replica it sends no pings, as the leader's are passed on and its
+    // replicas must count the same offsets. It still checks their output
+    // limits.
     let hub = Rc::clone(&config.replication);
     let _ping_replicas = AbortOnDrop(
         tokio::task::spawn_local(async move { hub.ping_replicas().await }).abort_handle(),
     );
-    // As Redis' `initServer`, before it listens: the open files limit is
-    // raised for `maxclients`, which is lowered to what it allows.
+    // Before accepting: this may lower `maxclients` to what the open files
+    // limit allows.
     maxclients::at_startup(&config)?;
-    // Bound before the first client is accepted, as Redis listens on
-    // every socket before it serves any, TLS before the Unix socket, so a
-    // TLS that does not start leaves no socket file behind.
+    // Every socket is bound before any client is served. TLS goes before the
+    // Unix socket, so if it does not start, no socket file is left behind.
     config.tls.start()?;
     let unix = UnixSocket::bind(&config)?;
     let shutdown = Rc::clone(&config.shutdown);
@@ -513,15 +457,13 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     fd: std::os::fd::AsRawFd::as_raw_fd(&stream),
                     unix: false,
                 };
-                // Like Redis: a reply must not wait for the ACK of the
-                // previous one.
+                // A reply must not wait for the ACK of the previous one.
                 if let Err(e) = stream.set_nodelay(true) {
                     eprintln!("Cannot set TCP_NODELAY for {addr}: {e:?}");
                 }
                 (stream.into(), peer)
             }
             accepted = tls.accept() => {
-                // As Redis, which logs a failed accept and goes on.
                 let (stream, addr) = match accepted {
                     Ok(accepted) => accepted,
                     Err(e) => {
@@ -543,8 +485,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 let Some(acceptor) = tls.acceptor() else {
                     continue;
                 };
-                // Before the handshake, as Redis admits a TLS client, and
-                // counted from now on against `maxclients`.
+                // Counted against `maxclients` from before the handshake, as in
+                // Redis.
                 if !maxclients::admit(&config, None) {
                     continue;
                 }
@@ -553,10 +495,7 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 // 8.12 creates the client at accept, so it shows up and counts before the handshake
                 // completes.
                 let pending = config.clients.handshake();
-                // In its own task, so a slow client holds up no other, and
-                // within a deadline, so one that stalls holds no socket: see
-                // [`handshake_expired`]. A shutdown ends it, so no client is
-                // served once the server has stopped.
+                // In its own task, so a slow client holds up no other.
                 let (config, threads) = (config.clone(), Rc::clone(&threads));
                 let cap = tls.handshake_timeout();
                 let accepted = SystemTime::now();
@@ -564,7 +503,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 tokio::task::spawn_local(async move {
                     let shutdown = Rc::clone(&config.shutdown);
                     let handshake = tokio::select! {
-                        // A shutdown first, should both be ready at once.
+                        // A shutdown wins if both are ready, so no client is
+                        // served after it.
                         biased;
                         () = shutdown.exited() => return,
                         expired = handshake_expired(&config.live, &config.loading, accepted, cap) => Err(expired),
@@ -573,7 +513,6 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                     let failure = match handshake {
                         Ok(Ok(stream)) => {
                             let stream = TlsStream::from(stream).into();
-                            // Counted as a client from here on.
                             drop(pending);
                             let threads = threads.as_ref().as_ref();
                             serve_client(&config, threads, stream, peer, accepted_at);
@@ -594,7 +533,6 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 continue;
             }
             accepted = accept_unix(unix.as_ref()) => {
-                // As Redis, which logs a failed accept and goes on.
                 let (stream, addr) = match accepted {
                     Ok(accepted) => accepted,
                     Err(e) => {
@@ -610,13 +548,11 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 };
                 (stream.into(), peer)
             }
-            // A `SHUTDOWN` succeeded, or the server panicked: it is done.
             () = shutdown.exited() => {
                 if let Some(reason) = shutdown.panicked() {
                     return Err(anyhow::anyhow!(reason));
                 }
-                // As Redis removes it once it shuts down, though not when
-                // it crashes.
+                // Not removed after a panic, as when Redis crashes.
                 if let Some(unix) = &unix {
                     unix.remove();
                 }
@@ -624,7 +560,6 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
                 return Ok(());
             }
         };
-        // Before anything else is done with it, as Redis admits it.
         if !maxclients::admit(&config, Some(&stream)) {
             continue;
         }
@@ -638,9 +573,8 @@ pub async fn serve(listener: TcpListener, mut config: Config, io_threads: usize)
     }
 }
 
-/// Serve a client accepted at `accepted`, on an I/O thread if there are
-/// some, in a task of its own. Its age and idle time count from then, as
-/// Redis makes a TLS client before its handshake.
+/// Serve a client in a task of its own. Its age and idle time count from
+/// `accepted`, as Redis makes a TLS client before its handshake.
 fn serve_client(
     config: &Config,
     threads: Option<&IoThreads>,
@@ -650,9 +584,7 @@ fn serve_client(
 ) {
     let addr = &peer.addr;
     println!("Accepted new connection from {addr}");
-    // As Redis' `clientSetDefaultAuth`: a client starts authenticated
-    // if the default user needs no password and is on. Set before the
-    // socket is read, which an I/O thread may start at once.
+    // Set before the socket is read, which an I/O thread may start at once.
     let authenticated = !config.acl.auth_required();
     let state = Arc::new(ClientState::new(authenticated));
     state.idle_for(accepted.elapsed());
@@ -671,7 +603,7 @@ fn serve_client(
             state,
         ))),
     };
-    // Registered now, so the next connection accepted counts it.
+    // Registered before the task runs, so the next accept counts it.
     let mut server = Server::new(config.clone(), conn, peer);
     server.client.accepted_at(accepted);
     tokio::task::spawn_local(async move {
@@ -681,27 +613,18 @@ fn serve_client(
     });
 }
 
-/// Why a TLS handshake was cut off: see [`handshake_expired`].
 enum Expired {
-    /// Past `timeout`, as Redis closes an idle client.
     Idle,
     /// Past the handshake deadline, with no `timeout` set.
     Cap,
 }
 
-/// How often [`handshake_expired`] checks `timeout`, as the cron checks
-/// the clients'.
 const HANDSHAKE_CHECK: Duration = Duration::from_millis(100);
 
-/// Complete once a TLS handshake that started at `accepted` has run too
-/// long. Redis makes the client before the handshake, so `timeout` closes
-/// one that stalls on the same rule as any idle client, measured from the
-/// accept, as nothing it reads during the handshake counts as activity.
-/// With no `timeout`, Redis never closes it; this server closes it after
-/// `cap` instead, so a peer cannot hold a socket for ever. `timeout` is
-/// read at each check, as a `CONFIG SET` may change it meanwhile. Nor
-/// does `timeout` close one while a dataset loads, as the cron that
-/// closes idle clients does not run then.
+/// Complete once a TLS handshake has run too long. Redis makes the client
+/// before the handshake, so `timeout` closes one that stalls, except while a
+/// dataset loads. With no `timeout`, Redis never closes it. This server does
+/// after `cap`, so a peer cannot hold a socket for ever.
 async fn handshake_expired(
     live: &Live,
     loading: &Loading,
@@ -727,7 +650,6 @@ async fn handshake_expired(
     }
 }
 
-/// The next client on the Unix socket, if there is one; otherwise never.
 async fn accept_unix(unix: Option<&UnixSocket>) -> std::io::Result<(UnixStream, &str)> {
     match unix {
         Some(unix) => unix.accept().await,
@@ -736,8 +658,6 @@ async fn accept_unix(unix: Option<&UnixSocket>) -> std::io::Result<(UnixStream, 
 }
 
 impl Server {
-    /// A server for one client connection, added to the registry
-    /// `CLIENT LIST` shows until it drops.
     #[must_use]
     pub fn new(config: Config, conn: ClientConn, peer: Peer) -> Self {
         let authenticated = conn.state().authenticated();
@@ -778,9 +698,8 @@ impl Server {
         }
     }
 
-    /// For malformed RESP, tell the client before the connection is closed,
-    /// as Redis does. Redis logs neither this nor a plain disconnect at its
-    /// default `loglevel`.
+    /// Malformed RESP gets an error reply before the connection closes. Like
+    /// Redis at its default `loglevel`, log neither this nor a disconnect.
     async fn report_read_error(&mut self, e: &anyhow::Error) {
         if let Some(parse_error) = e.downcast_ref::<ParseError>() {
             let error = format!("ERR {parse_error}");
@@ -789,7 +708,8 @@ impl Server {
             self.client
                 .replied(resp::encoded_len(&reply, self.client.proto()));
             if let Some(output) = self.output.as_ref() {
-                // Its limit still closes a subscriber that does not read.
+                // The output limit still closes a subscriber that does not
+                // read.
                 tokio::select! {
                     _ = self.conn.write_value(&reply) => {}
                     () = output.closed() => self.conn.abort(),
@@ -800,13 +720,10 @@ impl Server {
         }
     }
 
-    /// Write the client's output before it is closed, as Redis does. On
-    /// the I/O-thread path, where `flush` returns at once, dropping the
-    /// connection does.
+    /// On the I/O-thread path `flush` returns at once, and dropping the
+    /// connection writes the output instead.
     async fn flush_before_close(&mut self) {
         if let Some(output) = self.output.as_ref() {
-            // On the direct path, its limit still closes a subscriber that
-            // does not read.
             tokio::select! {
                 _ = self.conn.flush() => {}
                 () = output.closed() => self.conn.abort(),
@@ -817,26 +734,21 @@ impl Server {
     }
 
     fn clear_watches(&mut self) {
-        // Taken, not drained, so a set grown large frees its storage: `EXEC`
-        // walks the whole of it.
+        // Taken, not drained, so a set grown large frees its storage.
         for (db, key) in std::mem::take(&mut self.watched_keys) {
             self.config.dbs.db(db).remove_watcher(&key, &self.dirty);
         }
         self.dirty.set(false);
     }
 
-    /// Serve the client until it closes, is killed by `CLIENT KILL`, or the
-    /// server shuts down.
-    ///
     /// # Errors
     /// Returns an error if the TCP connection fails.
     pub async fn handle_conn(&mut self) -> Result<()> {
         let client = Rc::clone(&self.client);
         let shutdown = Rc::clone(&self.config.shutdown);
         let loading = Rc::clone(&self.config.loading);
-        // Not while a `DEBUG RELOAD` or `DEBUG LOADAOF` of its own loads,
-        // as Redis' `protectClient` keeps the client until it ends: the
-        // load would be dropped half done.
+        // A `DEBUG RELOAD` or `DEBUG LOADAOF` of its own holds the kill off, or
+        // the load would be dropped half done.
         let killed = async {
             client.killed().await;
             loading.until_released(client.id).await;
@@ -845,13 +757,12 @@ impl Server {
             // A kill seen first wins: the client runs nothing more.
             biased;
             () = killed => Ok(()),
-            // Closed, as the process exit closes it, even for a caller that
-            // keeps running the tasks after `serve` returns.
+            // For a caller that keeps running the tasks after `serve` returns.
             () = shutdown.exited() => Ok(()),
             result = self.serve_requests() => result,
         };
-        // A replica's connection that the shutdown closed never got to
-        // unregister it, for a caller that keeps the server's state.
+        // The shutdown dropped `serve_requests` before it could unregister its
+        // replica, which matters to a caller that keeps the server's state.
         if shutdown.exiting() {
             if let Some(id) = self.replica_id.take() {
                 self.config.replication.unregister(id);
@@ -863,10 +774,8 @@ impl Server {
         result
     }
 
-    /// Close a client `CLIENT KILL` named, as Redis frees it: what it was
-    /// waiting for is dropped, without a reply, and what is queued for its
-    /// socket is not sent. A wait it was in is dropped first, so an element
-    /// its `BLPOP` put back is propagated as when a client hangs up.
+    /// Its wait was dropped before this, so an element its `BLPOP` put back is
+    /// propagated as when a client hangs up.
     async fn drop_killed(&mut self) {
         eprintln!("Client {} killed", self.client.id);
         self.hung_up = true;
@@ -874,38 +783,33 @@ impl Server {
         if let Some(id) = self.replica_id.take() {
             self.config.replication.unregister(id);
         }
-        // Nothing queued for its socket is sent, even while what it
-        // held is settled.
+        // First, so nothing queued is sent while what it held is settled.
         self.conn.abort();
         self.settle_hang_up().await;
     }
 
-    /// Note the request as the client's running command, for `CLIENT LIST`,
-    /// with `unrun` bytes of the batch left in its query buffer.
+    /// `unrun` is how many bytes of the batch are left in the query buffer, for
+    /// `CLIENT LIST`.
     fn start_request(&self, known: Option<Command>, request: &Request, unrun: usize) {
         let argv_mem = request.name().len() + request.args().iter().map(Bytes::len).sum::<usize>();
         self.client
             .start_command(full_name(known, request.args()), argv_mem, unrun);
     }
 
-    /// As in Redis, a client that is gone, or is dropped for its query
-    /// buffer, gets no replies, and the requests it sent after are not
-    /// run. Replies before a blocking command are sent before it runs.
+    /// Propagate and log what a client that is gone left behind. It gets no
+    /// replies, and its later requests are not run.
     async fn settle_hang_up(&mut self) {
         self.propagate_returns().await;
         if let Some(aof) = self.config.aof.writer() {
-            // An element it put back, already visible to other clients,
-            // must not wait for a later write to be logged. Nobody is left
-            // to hear of a failure.
+            // An element it put back, already visible to other clients, must
+            // not wait for a later write to be logged. Nobody is left to hear
+            // of a failure.
             let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
         }
     }
 
-    /// Waits until `request` may run: first sends what is owed, if it may
-    /// wait, held to the output limit as at the end of a batch, with
-    /// `subscribed_before` as there, then waits out a pause. Returns `false` if the client hung up
-    /// meanwhile, once that is settled, or once a `SHUTDOWN` succeeded, as
-    /// Redis exits and runs nothing more.
+    /// Send what is owed if `request` may wait, then wait out a pause. Returns
+    /// `false` if the client is gone or the server is shutting down.
     async fn wait_to_run(
         &mut self,
         known: Option<Command>,
@@ -917,13 +821,10 @@ impl Server {
         if (!self.held.is_empty() || self.log.aof_owed > 0)
             && (paused.is_some() || known.is_some_and(Command::may_block))
         {
-            // Earlier pipelined replies must not wait for this one,
-            // nor earlier writes for the AOF, even with their
-            // replies dropped by `CLIENT REPLY`.
+            // Earlier pipelined replies must not wait for this command, nor
+            // earlier writes for the AOF, even with their replies dropped by
+            // `CLIENT REPLY`.
             self.release_replies(out);
-            // As at the end of a batch: the replies are handed over without
-            // waiting for the socket, and a subscriber's are held to its
-            // limit, which Redis checks with them still unwritten.
             if !self.ready_to_hand_over(out.len())? {
                 return Ok(false);
             }
@@ -951,12 +852,10 @@ impl Server {
         loop {
             let output = self.output.as_ref();
             let read = if let Some(output) = output {
-                // Also forward messages from subscribed channels, and
-                // the commands a monitor sees.
                 tokio::select! {
                     event = output.next() => {
-                        // Handed over without waiting, so requests are
-                        // still read while the socket takes them.
+                        // Handed over without waiting, so requests are still
+                        // read while the socket takes them.
                         if !self.forward_messages(&event)? {
                             return Ok(());
                         }
@@ -976,11 +875,8 @@ impl Server {
             };
             self.client.batch_read(requests.len(), consumed);
             self.config.slowlog.start_batch();
-            // Messages published before these requests were read go first,
-            // as Redis has already added them to the client's output. Then
-            // clients are evicted, as Redis' `processCommand` evicts them
-            // before it runs a command, which it aborts if it evicted the
-            // client running it.
+            // Messages published before these requests were read go first.
+            // Clients are then evicted before a command runs, perhaps this one.
             if !self.forward_messages(&Event::Ready)? || !self.survives_eviction() {
                 return Ok(());
             }
@@ -989,8 +885,8 @@ impl Server {
                 self.store()
                     .prefetch_strings(requests.iter().filter_map(batch::string_key));
             }
-            // A client that subscribes in this batch had its earlier
-            // replies added before it was a subscriber.
+            // A client that subscribes in this batch had its earlier replies
+            // added before it was a subscriber.
             let subscribed_before = self.subscriber.is_some();
             let mut out = std::mem::take(&mut self.response_buf);
             let batch_end = requests.last().map_or(0, Request::end);
@@ -1004,7 +900,6 @@ impl Server {
                 let command = extract_command(request);
                 let known = command.as_ref().ok().copied();
                 self.start_request(known, request, batch_end - request.offset());
-                // Counted against the query buffer limit if it waits.
                 self.conn.set_unrun(batch_end - request.end());
                 if !self
                     .wait_to_run(known, request, &mut out, subscribed_before)
@@ -1030,31 +925,25 @@ impl Server {
                 }
                 match response {
                     Response::Replicate(psync) => {
-                        // Earlier replies must reach the replica before the RDB transfer.
                         self.release_replies(&mut out);
-                        // Waiting for the socket, behind what the client
-                        // owes, as the sync writes past the connection's
-                        // buffer.
+                        // Waits for the socket, as the sync writes past the
+                        // connection's buffer.
                         self.client.replied(out.len());
                         self.conn.write_reply_waiting(&mut out).await?;
                         // TODO(#12): this calls `reply_bytes_handed_over` but not
                         // `output.replies_written()`, so a shared output's held count stays
                         // inflated until the next batch ends. Call `replies_written` here too, as
                         // `replies_handed_over` does.
-                        // Handed over, so not charged to a subscription
-                        // after a refused sync.
                         self.reply_bytes_handed_over();
-                        // A client that hung up may not have sent the
-                        // elements it put back yet (see `propagate_returns`):
-                        // they go out before this replica's feed starts, or
-                        // before a snapshot holds them, so it gets each once.
-                        // That is done before the checks below, so nothing is
-                        // appended between them and the sync, and so also
-                        // when they refuse the `PSYNC`.
+                        // Elements put back by a client that hung up may not be
+                        // sent yet (see `propagate_returns`). They must go
+                        // before this replica's feed or snapshot starts, so it
+                        // gets each once. Doing so before the checks below
+                        // means nothing is appended between those and the sync.
                         self.log.propagate(&self.config, None);
                         if let Some(aof) = self.config.aof.writer() {
-                            // Visible to other clients, they must not wait
-                            // for a later write. A failure is seen below.
+                            // Other clients see them, so they must not wait for
+                            // a later write. `sync_refusal` sees a failure.
                             let _ = aof.flush_to(std::mem::take(&mut self.log.aof_owed));
                         }
                         if let Some(error) = self.sync_refusal(&psync) {
@@ -1067,9 +956,8 @@ impl Server {
                     response => self.hold(known, response),
                 }
                 if self.client.has(flag::CLOSE_AFTER_REPLY) {
-                    // As Redis' `CLIENT_CLOSE_AFTER_REPLY`: the requests
-                    // after are not run, and a monitor is sent nothing
-                    // more.
+                    // The requests after it are not run, and a monitor is sent
+                    // no more.
                     break;
                 }
                 // `hold` has moved a `CLIENT REPLY SKIP` on.
@@ -1079,8 +967,8 @@ impl Server {
             self.client.end_batch();
             self.release_replies(&mut out);
             self.before_sleep();
-            // Before the batch ends, so the next is parsed with the
-            // limits for a client that has authenticated, or not.
+            // Before the batch ends, so the next is parsed with the right
+            // limits for whether the client has authenticated.
             self.conn.state().set_authenticated(self.authenticated);
             if !self.ready_to_hand_over(out.len())? {
                 return Ok(());
@@ -1091,8 +979,6 @@ impl Server {
                 self.flush_before_close().await;
                 return Ok(());
             }
-            // As Redis' `beforeSleep` evicts clients once it has written
-            // the replies.
             if !self.replies_handed_over(subscribed_before)? || !self.survives_eviction() {
                 return Ok(());
             }
@@ -1101,27 +987,20 @@ impl Server {
         Ok(())
     }
 
-    /// As Redis' `beforeSleep` once a batch has run: a fast active expire
-    /// cycle, if the last slow one ran out of time or many keys may have
-    /// expired, then the invalidations the tracker holds for after the
-    /// replies.
     fn before_sleep(&self) {
         active_expire::run(&self.config, Cycle::Fast);
         self.config.tracker.before_sleep();
     }
 
-    /// Whether the client was killed while a `DEBUG RELOAD` or `DEBUG
-    /// LOADAOF` it ran, a `known` command, held the kill off (see
-    /// `handle_conn`): it then runs nothing more, as Redis frees it once
-    /// the load ends. A kill during any other `DEBUG` was not held off.
+    /// A `DEBUG RELOAD` or `DEBUG LOADAOF` holds off a kill of its own client
+    /// (see `handle_conn`), which then must run nothing more.
     fn killed_while_loading(&self, known: Option<Command>) -> bool {
         known == Some(Command::Debug) && self.client.is_killed()
     }
 
-    /// Evict clients over `maxmemory-clients`. Return whether this one is
-    /// left: one evicted is sent nothing more, not even replies handed to
-    /// the connection but not yet written, of which Redis' `beforeSleep`
-    /// first writes what the socket takes.
+    /// Evict clients over `maxmemory-clients`. Return whether this one is left.
+    /// An evicted client loses even replies handed over but not yet written,
+    /// where Redis' `beforeSleep` first writes what the socket takes.
     fn survives_eviction(&mut self) -> bool {
         self.config.clients.evict(self.config.maxmemory.limit());
         if self.client.is_killed() {
@@ -1131,19 +1010,14 @@ impl Server {
         true
     }
 
-    /// Before `replies` bytes of replies are handed to the connection.
-    /// Return whether the connection stays open, as it does not once
-    /// closed for its output limit while the batch ran, as a subscriber in
-    /// `EXEC` can be, or by these replies: freed, as Redis frees it,
-    /// without them.
+    /// Return `false` if the client went over an output limit and was closed.
+    /// Redis checks as it adds replies, before it writes any, so none of these
+    /// go out.
     fn ready_to_hand_over(&mut self, replies: usize) -> Result<bool> {
         if self.output.as_ref().is_some_and(Output::is_closed) {
             self.forward_messages(&Event::Closed)?;
             return Ok(false);
         }
-        // As Redis checks a normal client's limit as it adds the replies a
-        // batch makes, all before it writes any: one closed is freed
-        // without them.
         let limit = self.config.live.output_limit(ClientClass::Normal);
         if self
             .client
@@ -1155,23 +1029,20 @@ impl Server {
         Ok(true)
     }
 
-    /// The replies counted so far have been handed to the connection.
     fn reply_bytes_handed_over(&mut self) {
         self.exec_reply_bytes = 0;
         self.unheld_reply_bytes = 0;
     }
 
-    /// The batch's replies, and the messages taken into them, have been
-    /// handed to the connection: check the output limit. Return whether
-    /// the connection stays open.
+    /// Return whether the connection stays open.
     fn replies_handed_over(&mut self, subscribed_before: bool) -> Result<bool> {
         self.reply_bytes_handed_over();
         let Some(output) = self.output.as_ref() else {
             return Ok(true);
         };
         output.replies_written();
-        // As Redis checks the limit once it adds replies to a subscriber,
-        // and, for one that just subscribed, later.
+        // Redis checks as it adds replies to a subscriber, but only later for a
+        // client that has just subscribed.
         let closed = if subscribed_before {
             output.check()
         } else {
@@ -1184,10 +1055,6 @@ impl Server {
         Ok(true)
     }
 
-    /// Hand the messages waiting for this subscriber or monitor to the
-    /// connection, which writes them without waiting, unless `event`
-    /// closes it, as passing its output limit does. Return whether the
-    /// connection stays open.
     fn forward_messages(&mut self, event: &Event) -> Result<bool> {
         let Some(output) = self.output.as_ref() else {
             return Ok(true);
@@ -1196,14 +1063,10 @@ impl Server {
     }
 
     /// Flush the AOF, then encode the held replies into `out`, so no reply
-    /// reaches the client before its command's AOF bytes are written, as
-    /// Redis writes `aof_buf` before the replies. One flush serves every
-    /// command since the last, and a batch that appended nothing does no
-    /// AOF I/O. With `appendfsync always`, a failed flush turns the reply
-    /// of each command that appended into the error, unless what it
-    /// appended was written before, by another flush or a retry. That
-    /// error is not counted in `errorstats` or as a failed call: Redis
-    /// exits instead.
+    /// reaches the client before its command's AOF bytes are written. With
+    /// `appendfsync always`, a failed flush turns the reply of each command
+    /// whose bytes are still unwritten into the error. That error is not
+    /// counted in `errorstats` or as a failed call, as Redis exits instead.
     fn release_replies(&mut self, out: &mut Reply) {
         // Paid once: after an error reply, later batches do not retry it.
         let owed = std::mem::take(&mut self.log.aof_owed);
@@ -1215,8 +1078,8 @@ impl Server {
         for (response, mark, proto) in self.held.drain(..) {
             let unwritten = mark.is_some_and(|mark| aof.is_some_and(|aof| !aof.is_written(mark)));
             match &aof_error {
-                // An `EXEC`, the only command that replies `Array` or
-                // `Unframed`: only the replies in it that appended.
+                // Only `EXEC` replies with an array. In it, only the replies of
+                // commands that appended get the error.
                 Some(error) if unwritten && response.is_array() => {
                     response.encode(out, proto, Some(error));
                 }
@@ -1226,20 +1089,16 @@ impl Server {
         }
     }
 
-    /// Serve the clients blocked on keys made ready, unless a load fills
-    /// the databases: not by a command run while the load yields, from
-    /// half a dataset, but once the load has ended, by the command that
-    /// loads, or by the load itself. An asynchronous load fills databases
-    /// of its own, and does not wait.
+    /// A command run while a load yields must not serve blocked clients from
+    /// half a dataset. They are served once the load ends.
     fn serve_blocked_lists(&self) {
         if !self.config.loading.refuses() {
             self.config.dbs.serve_blocked_lists();
         }
     }
 
-    /// Key counts are a read: with `appendfsync always`, refused as reads
-    /// are while the AOF holds back writes, which they would show, and held,
-    /// as reads are, until the writes appended so far land.
+    /// Key counts would show writes the AOF holds back. So with `appendfsync
+    /// always` they are refused or held as reads are.
     fn key_counts_barrier(&mut self) -> Result<()> {
         if let Some(aof) = self.aof_always() {
             if let Some(e) = aof.unwritten_error() {
@@ -1250,7 +1109,7 @@ impl Server {
         Ok(())
     }
 
-    /// The AOF, if it is fsynced always: the only policy under which reads
+    /// The AOF under `appendfsync always`, the only policy under which reads
     /// and the replicas' streams wait for it.
     fn aof_always(&self) -> Option<Rc<AofWriter>> {
         self.config
@@ -1259,11 +1118,10 @@ impl Server {
             .filter(|aof| aof.fsync() == AppendFsync::Always)
     }
 
-    /// Make the reply wait for every write appended to the AOF so far, and
-    /// be the error if writing them fails, as if this command wrote. For
-    /// the reply of a duplicate `XADD`, which appends nothing but names an
-    /// entry an earlier write appended, perhaps in this same batch, and
-    /// for reads with `appendfsync always` (see `start_call`).
+    /// Make the reply wait for every write appended so far, and be the error if
+    /// writing them fails. A duplicate `XADD` needs this, as it appends nothing
+    /// but names an entry an earlier write appended, as do reads with
+    /// `appendfsync always`.
     fn await_logged_writes(&mut self) {
         if let Some(aof) = self.config.aof.writer() {
             self.log.aof_owed = self.log.aof_owed.max(aof.appended());
@@ -1271,8 +1129,8 @@ impl Server {
         }
     }
 
-    /// See [`Log::propagate`]. A client that has hung up leaves what is
-    /// left to [`propagate_returns`](Self::propagate_returns).
+    /// See [`Log::propagate`]. What a client that has hung up left goes through
+    /// [`propagate_returns`](Self::propagate_returns) instead.
     fn propagate(&mut self, frame: Option<&[u8]>) {
         if frame.is_none() && (self.hung_up || !self.config.dbs.has_pending()) {
             return;
@@ -1282,17 +1140,14 @@ impl Server {
             .propagate(&self.config, frame.map(|frame| (db, frame)));
     }
 
-    /// Propagate what a client that has hung up left, such as the element
-    /// its `BLPOP` put back. The clients served with it by one push have
-    /// all been woken by then, and those that are gone too put their
-    /// elements back when they run. So it first lets them run, and their
-    /// elements join one change to the list (see [`ListEffect::Returned`]),
-    /// sent once, rather than one change each that resends those before
-    /// it. Any other client that runs meanwhile sends the change first,
-    /// with its own command. If a waiter was served from the elements put
-    /// back, the change goes now: that waiter must not run before its pop
-    /// is sent. A replica with `replica-read-only no` serves `BLPOP`s
-    /// too, so it waits the same way, for its AOF.
+    /// Propagate what a client that has hung up left, such as the element its
+    /// `BLPOP` put back.
+    ///
+    /// Other clients served by the same push may be gone too, and put their
+    /// elements back when they run. Yielding lets them, so the elements join
+    /// one change (see [`ListEffect::Returned`]) rather than one each that
+    /// resends those before it. If a waiter was served from the elements put
+    /// back, the change goes now, as it must precede that waiter's pop.
     async fn propagate_returns(&mut self) {
         if self.config.dbs.only_returns_pending() {
             tokio::task::yield_now().await;
@@ -1300,8 +1155,6 @@ impl Server {
         self.log.propagate(&self.config, None);
     }
 
-    /// Whether the commands an `EXEC` would run write, as Redis judges an
-    /// `EXEC` by the flags of the commands it queued.
     fn queued_writes(&self) -> bool {
         match &self.mode {
             ClientMode::Transaction {
@@ -1313,10 +1166,9 @@ impl Server {
         }
     }
 
-    /// Whether `command` with `args` is refused while a dataset loads, as
-    /// Redis' `processCommand` judges it: without the `loading` flag, or,
-    /// while it loads asynchronously, with `no_async_loading`, it or, for
-    /// an `EXEC`, any command it queued.
+    /// As Redis judges it by command flags: without `loading`, or, for an
+    /// asynchronous load, with `no_async_loading`. An `EXEC` is also refused
+    /// for any command it queued.
     fn refused_while_loading(&self, command: Command, args: &[Bytes]) -> bool {
         let loading = &self.config.loading;
         let refused: fn(&CommandSpec) -> bool = if loading.refuses() {
@@ -1340,9 +1192,7 @@ impl Server {
         }
     }
 
-    /// Whether `command` with `args` is refused when out of memory: one
-    /// Redis flags `denyoom`, or an `EXEC` that would run one, as Redis
-    /// judges it by the flags of the commands it queued.
+    /// An `EXEC` is refused for the flags of any command it queued.
     fn denies_oom(&self, command: Command, args: &[Bytes]) -> bool {
         if running_spec(command, args).has_flag("denyoom") {
             return true;
@@ -1358,19 +1208,8 @@ impl Server {
         }
     }
 
-    /// [`check_writable`](Self::check_writable), or the refusal it gave as
-    /// the pause check ran: an AOF retry in between must not let a write
-    /// that a pause would hold run at once.
-    ///
-    /// As in Redis with `replica-read-only yes`: a replica's data comes
-    /// only from its leader. With `no`, its clients' writes stay on it and
-    /// its AOF, and go to none of its replicas.
-    ///
-    /// Also, as Redis' `writeCommandsDeniedByDiskError`, writes and `PING`
-    /// are refused while the AOF cannot be written, so none is applied
-    /// that the file might never hold, or while the last `BGSAVE` failed
-    /// under `stop-writes-on-bgsave-error`. Commands run by EXEC were
-    /// checked when it started, so it is not cut short.
+    /// A refusal the pause check gave stands: an AOF retry in between must not
+    /// let a write that a pause would hold run at once.
     fn writable(&mut self, command: Command, args: &[Bytes]) -> Result<()> {
         match self.refused.take() {
             Some(refusal) => Err(refusal),
@@ -1379,12 +1218,11 @@ impl Server {
     }
 
     fn check_writable(&self, command: Command, args: &[Bytes]) -> Result<()> {
-        // A transaction that writes is discarded so even if it was queued
-        // before the AOF or a `BGSAVE` failed or the server became a
-        // replica.
+        // What was queued is judged again, as the state may have changed since.
         let writes = command.writes(args) || (command == Command::Exec && self.queued_writes());
-        // As Redis' `writeCommandsDeniedByDiskError`, which looks at the
-        // RDB before the AOF, and refuses a `PING` too.
+        // As Redis' `writeCommandsDeniedByDiskError`, which looks at the RDB
+        // before the AOF, and refuses a `PING` too. Commands in an `EXEC` were
+        // checked when it started, so it is not cut short.
         if (writes || command == Command::Ping)
             && !self.in_exec
             && self.config.persistence.refuses_writes(&self.config)
@@ -1415,11 +1253,10 @@ impl Drop for Server {
     }
 }
 
-/// Send what earlier work left to propagate, such as an element a
-/// cancelled `BLPOP` put back while its client yields (see
-/// [`Server::propagate_returns`]), before a snapshot that holds it is
-/// taken, as for an AOF rewrite, or the pops a replica made for its
-/// clients' `BLPOP`s once its leader's command pushed to their lists.
+/// Send what earlier work left to propagate before a snapshot that holds it is
+/// taken: an element a cancelled `BLPOP` put back while its client yields (see
+/// [`Server::propagate_returns`]), or the pops a replica made for its clients'
+/// `BLPOP`s after a push from its leader.
 pub(super) fn propagate_pending(config: &Config) {
     Log::default().propagate(config, None);
 }
@@ -1443,7 +1280,6 @@ pub fn extract_command(request: &Request) -> Result<Command> {
     ))
 }
 
-/// The command or subcommand `command` with `args` runs, whose flags hold.
 pub(super) fn running_spec(command: Command, args: &[Bytes]) -> &'static CommandSpec {
     let spec = command.spec();
     if spec.subcommands.is_none() {
@@ -1454,8 +1290,6 @@ pub(super) fn running_spec(command: Command, args: &[Bytes]) -> &'static Command
         .unwrap_or(spec)
 }
 
-/// Propagate the eviction of `key` from database `db`, as Redis'
-/// `propagateDeletion`: a `DEL`, or an `UNLINK` if `lazy`, alone.
 pub(super) fn propagate_evicted(config: &Config, db: usize, key: &[u8], lazy: bool) {
     let command: &[u8] = if lazy { b"UNLINK" } else { b"DEL" };
     let frame = Value::Array(vec![
@@ -1465,7 +1299,6 @@ pub(super) fn propagate_evicted(config: &Config, db: usize, key: &[u8], lazy: bo
     Log::default().send(config, db, &frame.encode());
 }
 
-/// `DEL key [key ...]`, RESP-encoded.
 pub(super) fn del_frame(keys: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
     let parts = std::iter::once(b"DEL".to_vec())
         .chain(keys.into_iter().map(|key| key.as_ref().to_vec()))
@@ -1474,7 +1307,6 @@ pub(super) fn del_frame(keys: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec
     Value::Array(parts).encode()
 }
 
-/// `LPOP key`, RESP-encoded.
 fn lpop_frame(key: &[u8]) -> Vec<u8> {
     Value::Array(vec![
         Value::BufBulk(b"LPOP".to_vec()),
@@ -1483,7 +1315,6 @@ fn lpop_frame(key: &[u8]) -> Vec<u8> {
     .encode()
 }
 
-/// A list change made for a `BLPOP`, RESP-encoded.
 fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
     match effect {
         ListEffect::Popped(key) => lpop_frame(key),
@@ -1493,9 +1324,9 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             head,
             expiry,
         } => {
-            // Replicas hold the same list: the elements replaced come off
-            // its head and go back with those put back among them. `LPUSH`
-            // puts its last argument first, so they go in reverse.
+            // Replicas hold the same list. The elements replaced come off its
+            // head and go back with those put back among them. `LPUSH` puts its
+            // last argument first, so they go in reverse.
             let push = [&b"LPUSH"[..], key.as_bytes()]
                 .into_iter()
                 .chain(head.iter().rev().map(|element| &element[..]))
@@ -1505,10 +1336,9 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
             if *replaced == 0 && expiry.is_none() {
                 return push;
             }
-            // Inside `MULTI` and `EXEC`, as Redis wraps what must apply as
-            // one: an AOF cut between them is reverted on load, rather than
-            // losing the elements replaced, or keeping a list created again
-            // without its expiry.
+            // In a transaction, as an AOF cut between these is then reverted on
+            // load. Otherwise it would lose the elements replaced, or keep a
+            // list created again without its expiry.
             let mut frame = Value::Array(vec![Value::Bulk("MULTI".into())]).encode();
             if *replaced > 0 {
                 let pop = [&b"LPOP"[..], key, replaced.to_string().as_bytes()]
@@ -1529,9 +1359,8 @@ fn list_effect_frame(effect: &ListEffect) -> Vec<u8> {
     }
 }
 
-/// Read the words of `args` from `from` on that name one of `options`, as
-/// ZADD and GEOADD read their flags. Returns which were given, and the
-/// index of the first word that is not one.
+/// Returns which options were given, and the index of the first word that is
+/// not one.
 fn leading_options<const N: usize>(
     args: &[Bytes],
     from: usize,
@@ -1550,8 +1379,7 @@ fn leading_options<const N: usize>(
     (given, next)
 }
 
-/// A database index argument, read as Redis' `getIntFromObjectOrReply`
-/// does: an `int`, or the error it replies, which is `message` if given.
+/// As Redis' `getIntFromObjectOrReply`: `message` replaces its own errors.
 fn parse_db_index(arg: &[u8], message: Option<&str>) -> Result<i32> {
     let error = |default: String| match message {
         Some(message) => anyhow::anyhow!("ERR {message}"),
@@ -1570,30 +1398,22 @@ fn parse_db_index(arg: &[u8], message: Option<&str>) -> Result<i32> {
     })
 }
 
-/// Command handlers shared between `Server`, `Follower` and the AOF load.
 pub(crate) trait StoreCommands {
-    /// Every database of the server.
     fn dbs(&self) -> &Databases;
 
-    /// The database commands run in.
     fn db_index(&self) -> usize;
 
-    /// Make database `db` the one commands run in.
     fn select(&self, db: usize);
 
-    /// After a `FLUSHALL` applied from the leader's stream, as Redis'
-    /// `flushAllDataAndResetRDB`, stop a save under way and save if a
-    /// `save` rule is set. Nothing to do by default, as while the AOF
-    /// loads.
+    /// After a `FLUSHALL` from the leader's stream, as Redis'
+    /// `flushAllDataAndResetRDB`, stop a save under way and save if a `save`
+    /// rule is set. While the AOF loads there is nothing to do.
     fn flushed_all(&self) {}
 
-    /// The database commands run in.
     fn store(&self) -> &Store {
         self.dbs().db(self.db_index())
     }
 
-    /// The database a client's index names, if the server has it, as
-    /// Redis' `selectDb` checks it.
     fn db_at(&self, index: i32) -> Option<usize> {
         usize::try_from(index)
             .ok()
@@ -1609,11 +1429,9 @@ pub(crate) trait StoreCommands {
         Ok(())
     }
 
-    /// Apply a write command from the AOF, without replying, returning
-    /// the error it replied, if any. A command that fails is logged and
-    /// skipped, as Redis ignores the error reply, so one bad command does
-    /// not stop the load. One that is not a write changes nothing, so is
-    /// skipped too, without an error.
+    /// Apply a command from the AOF, returning the error it replied, if any.
+    /// One that fails or is not a write is logged and skipped, so it does not
+    /// stop the load.
     fn dispatch_write(&self, command: Command, args: &[Bytes]) -> Option<String> {
         match self.replay_write(command, args) {
             Ok(true) => None,
@@ -1628,8 +1446,7 @@ pub(crate) trait StoreCommands {
         }
     }
 
-    /// Apply a write command without replying, returning whether it is
-    /// one this server replays.
+    /// Returns `false` for a command this server does not replay.
     fn replay_write(&self, command: Command, args: &[Bytes]) -> Result<bool> {
         Ok(match command.family() {
             Family::Connection(command) => connection_commands::replay(self, command, args)?,
@@ -1656,8 +1473,6 @@ impl StoreCommands for Server {
         &self.config.dbs
     }
 
-    /// The database the client selected, kept in its registry entry so
-    /// `CLIENT LIST` and `CLIENT INFO` show it.
     fn db_index(&self) -> usize {
         self.client.db()
     }
@@ -1667,8 +1482,6 @@ impl StoreCommands for Server {
     }
 }
 
-/// The list changes and expiry `DEL`s taken from the store, RESP-encoded
-/// (see [`changes_frame`]).
 struct Changes {
     frame: Vec<u8>,
     /// Where each list change ends in `frame`.
@@ -1677,15 +1490,14 @@ struct Changes {
     dels_end: usize,
 }
 
-/// Encode `effects` with a `DEL` for each key in `expired`, in its place
-/// among them (see [`ListEffects::expired`]), as the store made them.
-/// Putting an element back may replace an expired list, so its `DEL` must
-/// precede the `LPUSH`. A list an element went back to keeps its expiry,
-/// and may expire before the change is sent, so its `DEL` must follow:
-/// sent first, it would leave replicas and the AOF a list the leader no
-/// longer has. With `one_del_per_key`, as Redis sends inside a
-/// transaction, each key gets its own `DEL`, so each counts toward the
-/// wrap.
+/// Encode `effects` with a `DEL` for each key in `expired`, in the order the
+/// store made them (see `ListEffects::expired`). The order matters both ways.
+/// An element put back may replace an expired list, so that `DEL` must precede
+/// the `LPUSH`. The list may also expire before the change is sent, so that
+/// `DEL` must follow it.
+///
+/// With `one_del_per_key`, as Redis sends inside a transaction, each `DEL`
+/// counts toward the need for a `MULTI` wrap.
 fn changes_frame(
     effects: &[ListEffect],
     expired: &[(usize, Key)],
@@ -1726,52 +1538,39 @@ fn changes_frame(
     }
 }
 
-/// `MULTI`, RESP-encoded.
 pub(super) const MULTI_FRAME: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
-/// `EXEC`, RESP-encoded.
 pub(super) const EXEC_FRAME: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
 
-/// What a client has sent to replicas and the AOF. Apart from the rest
-/// of [`Server`], so a blocked command can propagate while it also
-/// watches its connection.
+/// What a client has sent to replicas and the AOF. Apart from the rest of
+/// [`Server`], so a blocked command can propagate while it also watches its
+/// connection.
 #[derive(Default)]
 struct Log {
-    /// The running command appended to the AOF, so its reply is held on
-    /// the flush: its write, the `DEL`s of keys it found expired, or
-    /// elements put back that it sent. Pops for blocked clients do not
-    /// count: their own replies wait on them.
+    /// The running command appended to the AOF, so its reply waits for the
+    /// flush. Pops for blocked clients do not count, as their own replies wait
+    /// on them.
     logged: bool,
-    /// The AOF mark just after this client's last appended frame, which
-    /// must be flushed before the replies that follow it go out. Zero once
-    /// a flush has tried, so a failure is reported once, not retried by
-    /// each later batch, unless that batch owes the bytes again, as a
-    /// read with `appendfsync always` does once the AOF is no longer
-    /// failing (while it fails, reads are refused without a flush).
+    /// The AOF mark that must be flushed before this client's next replies go
+    /// out. Zero once a flush has tried, so later batches do not report the
+    /// same failure again.
     aof_owed: u64,
-    /// Replication offset just after this client's last propagated write,
-    /// which `WAIT` waits for, as Redis' `woff`.
+    /// The offset just after this client's last propagated write, which `WAIT`
+    /// waits for, as Redis' `woff`.
     write_offset: usize,
-    /// While `EXEC` runs, what its commands propagate, sent as one block
-    /// when it ends.
     exec: Option<Block>,
-    /// How many bytes this client has sent to replicas, for `HOTKEYS`.
     published: usize,
 }
 
 impl Log {
-    /// Send `write`, a frame and the database it was made in, to replicas
-    /// and buffer it for the AOF, after a `DEL` for each key dropped
-    /// because it had expired and the list changes made for `BLPOP`s, in
-    /// the order they happened in each database (see
-    /// [`Databases::take_list_effects`]). Each goes after a `SELECT` if
-    /// its sink is in another database. The AOF bytes are written by the
-    /// next flush, before any reply goes out. A replica drops keys only
-    /// for its own clients' writes (see [`ReplicaWrite`]), and sends
-    /// those `DEL`s to its AOF alone, as Redis does.
+    /// Send `write`, a frame and its database, to replicas and buffer it for
+    /// the AOF. The `DEL`s of expired keys and the list changes made for
+    /// `BLPOP`s go first, in the order they happened in each database (see
+    /// [`Databases::take_list_effects`]).
+    ///
+    /// A replica drops keys only for its own clients' writes (see
+    /// [`ReplicaWrite`](run::ReplicaWrite)), and sends those `DEL`s to its AOF alone.
     fn propagate(&mut self, config: &Config, write: Option<(usize, &[u8])>) {
         let leader = config.role.is_leader();
-        // Pops for blocked clients, and elements put back by those that
-        // ended before taking theirs: made before the command's own write.
         for (db, mut lists) in config.dbs.take_list_effects() {
             let expired = std::mem::take(&mut lists.expired);
             let Changes {
@@ -1782,13 +1581,10 @@ impl Log {
             if prefix.is_empty() {
                 continue;
             }
-            // The reply is the error if the flush fails for whatever this
-            // command propagated, as for its own write: a client that saw
-            // a key gone must not be told so while the AOF may never hold
-            // the `DEL`. Elements put back count too, whichever client
-            // sends them, except after an `EXEC` or for a subscribed client
-            // (see `Server::conclude`). Redis exits instead, so it sends no
-            // reply at all. Pops for blocked clients are left to their own
+            // If the flush fails, the reply must be the error even for a `DEL`
+            // or an element put back: a client must not be told a key is gone
+            // while the AOF may never hold its `DEL`. `Server::conclude` has
+            // the exceptions. Pops for blocked clients are left to their own
             // replies (see `Server::handle_blpop`).
             let returned = lists
                 .effects
@@ -1796,24 +1592,20 @@ impl Log {
                 .any(|effect| matches!(effect, ListEffect::Returned { .. }));
             self.logged |= (!expired.is_empty() || returned) && config.aof.is_on();
             if let Some(block) = &mut self.exec {
-                // Blocked clients are served once `EXEC` ends, as in Redis,
-                // so their pops follow the block rather than join it.
-                // Nothing else runs during `EXEC`, so no cancelled `BLPOP`
-                // puts one back.
+                // Blocked clients are served once `EXEC` ends, so their pops
+                // follow the block. Nothing else runs during `EXEC`, so no
+                // cancelled `BLPOP` puts an element back.
                 debug_assert!(lists.effects.is_empty(), "list effects inside EXEC");
-                // A `DEL` frame per expired key.
                 block.push(db, &prefix, expired.len());
                 continue;
             }
-            // Sent apart from the command's own write, as each was made, so
-            // the replication hub never takes a pending change and an
-            // unrelated write as one larger publication.
+            // Sent apart from the command's own write, so the replication hub
+            // never takes the two as one larger publication.
             let start = self.send(config, db, &prefix);
             if leader {
                 lists.sent_at(|index| start + ends[index]);
-                // This client's `WAIT` covers the `DEL`s it caused, not
-                // pops made for blocked clients after them, which count
-                // for those clients.
+                // This client's `WAIT` covers the `DEL`s it caused. Pops made
+                // for blocked clients after them count for those clients.
                 if dels_end > 0 {
                     self.write_offset = start + dels_end;
                 }
@@ -1831,26 +1623,22 @@ impl Log {
             return;
         }
         self.send(config, db, frame);
-        // This client's `WAIT` covers its own write.
         if leader {
             self.write_offset = config.replication.offset();
         }
     }
 
     /// Collect what the commands of an `EXEC` propagate, until
-    /// [`end_exec`](Self::end_exec) sends it. What earlier work left to
-    /// propagate, such as an element a cancelled `BLPOP` put back, is sent
+    /// [`end_exec`](Self::end_exec) sends it. What earlier work left is sent
     /// first, outside the block.
     fn begin_exec(&mut self, config: &Config) {
         self.propagate(config, None);
         self.exec = Some(Block::default());
     }
 
-    /// Send what the `EXEC` propagated. More than one command goes inside
-    /// `MULTI` and `EXEC`, so a crash cannot leave part of the transaction
-    /// in the AOF or on a replica. As in Redis, the `DEL`s of keys found
-    /// expired count and fall inside, one command goes alone, and a
-    /// transaction that propagated nothing sends nothing.
+    /// More than one command goes inside `MULTI` and `EXEC`, so a crash cannot
+    /// leave part of the transaction in the AOF or on a replica. As in Redis,
+    /// the `DEL`s of expired keys count toward that.
     fn end_exec(&mut self, config: &Config) {
         let Some(block) = self.exec.take() else {
             return;
@@ -1870,9 +1658,7 @@ impl Log {
         }
     }
 
-    /// Send `frame`, made in database `db`, to replicas and buffer it for
-    /// the AOF. Returns the replication offset `frame` starts at, after
-    /// the `SELECT` it may need.
+    /// Returns the offset `frame` starts at, after the `SELECT` it may need.
     fn send(&mut self, config: &Config, db: usize, frame: &[u8]) -> usize {
         let start = if config.role.is_leader() {
             let before = config.replication.offset();
@@ -1889,13 +1675,13 @@ impl Log {
         start
     }
 
-    /// Once a blocking command's wait ends, release its reply from the
-    /// `DEL`s it sent before waiting if they are written by now, perhaps
-    /// by another client's flush or the retry timer, so a later write in
-    /// its batch that fails does not turn this reply into the error.
+    /// Once a blocking command's wait ends, its reply no longer depends on the
+    /// `DEL`s it sent before waiting if they are written by now. Otherwise a
+    /// later write in its batch that fails would turn this reply into the
+    /// error.
     fn settle_wait(&mut self, config: &Config) {
-        // Inside `EXEC` nothing waits, and `aof_owed` does not yet cover
-        // the block, which is appended when it ends.
+        // Inside `EXEC` nothing waits, and `aof_owed` does not yet cover the
+        // block.
         if self.exec.is_some() {
             return;
         }
@@ -1906,12 +1692,10 @@ impl Log {
         }
     }
 
-    /// What a blocking command runs before each wait: send the `DEL`s for
-    /// keys found expired. No reply follows them yet, so they are flushed
-    /// to the AOF now, not with the batch's replies. Once written, the
-    /// reply no longer depends on them. If that fails, they stay owed, so
-    /// the reply waits on them, and is the error if they still cannot be
-    /// written then.
+    /// What a blocking command runs before each wait. No reply follows the
+    /// `DEL`s of expired keys yet, so they are flushed now. If that fails they
+    /// stay owed, and the reply is the error if they still cannot be written
+    /// then.
     fn before_wait<'a>(&'a mut self, config: &'a Config) -> impl FnMut() -> Result<()> + 'a {
         move || {
             self.propagate(config, None);
@@ -1920,8 +1704,6 @@ impl Log {
                 if aof.flush_to(owed).is_err() {
                     self.aof_owed = owed;
                 } else {
-                    // Written: a later write in this batch that fails
-                    // must not turn this reply into the error.
                     self.logged = false;
                 }
             }
@@ -1930,9 +1712,8 @@ impl Log {
     }
 }
 
-/// Hand the messages waiting in `output` to `conn`, which writes them
-/// without waiting, unless `event` closes it, as passing its output limit
-/// does. Return whether the connection stays open.
+/// Hand the messages waiting in `output` to `conn` without waiting for the
+/// socket. Return `false` if it is closed instead, for its output limit.
 fn forward(
     conn: &mut ClientConn,
     client: Option<&Client>,
@@ -1943,8 +1724,7 @@ fn forward(
         if !output.is_closed() {
             let messages = output.take();
             if !messages.is_empty() {
-                // Counted as written, as Redis counts every byte it
-                // writes to a client, which also makes it not idle.
+                // This also makes the client not idle.
                 if let Some(client) = client {
                     client.replied(messages.iter().map(Bytes::len).sum());
                 }
@@ -1954,7 +1734,7 @@ fn forward(
         }
     }
     eprintln!("Client closed for overcoming of output buffer limits");
-    // As Redis frees the client, without writing what is queued.
+    // What is queued is not written, as when Redis frees the client.
     conn.abort();
     Ok(false)
 }
@@ -1977,9 +1757,7 @@ mod tests {
         }
     }
 
-    /// A TLS handshake idle past `timeout` is not closed while a dataset
-    /// loads, as Redis' cron, which would close it, does not run then;
-    /// once loaded, it is.
+    /// Redis' cron, which would close it, does not run during a load.
     #[tokio::test(start_paused = true)]
     async fn timeout_closes_no_handshake_while_loading() {
         let live = Live::default();
@@ -2003,9 +1781,8 @@ mod tests {
         Value::Array(parts).encode()
     }
 
-    /// Each `DEL` goes in its place among the list changes: after an
-    /// element put back into a list that then expired, and before one put
-    /// back into a list created again after its key expired.
+    /// One `DEL` follows an element put back into a list that then expired, and
+    /// precedes one put back into the list created again.
     #[test]
     fn expiry_dels_go_in_their_place_among_list_changes() {
         let effects = [returned(&["a"]), returned(&["b"])];
@@ -2031,7 +1808,6 @@ mod tests {
         assert_eq!(changes.ends, [end(2), end(4)]);
         assert_eq!(changes.dels_end, end(5));
 
-        // Inside a transaction, a `DEL` each.
         let changes = changes_frame(&[], &expired[1..3], true);
         assert_eq!(
             changes.frame,
@@ -2039,7 +1815,6 @@ mod tests {
         );
     }
 
-    /// Elements put back are sent with their bytes, which may be any.
     #[test]
     fn elements_put_back_are_sent_as_bytes() {
         let effect = ListEffect::Returned {
@@ -2054,8 +1829,6 @@ mod tests {
         );
     }
 
-    /// A list created again by an element put back gets its expiry back
-    /// in the same transaction as the push.
     #[test]
     fn a_list_created_again_is_sent_with_its_expiry() {
         let effect = ListEffect::Returned {

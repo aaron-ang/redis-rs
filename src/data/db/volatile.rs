@@ -1,44 +1,33 @@
-//! A database's keys, with an index of the keys that have an expiry, as
-//! Redis keeps `db->expires` beside `db->keys`, so the active expire cycle
-//! (and eviction of volatile keys) samples those keys alone, and an index
-//! of the keys `BLESS` protects from eviction, as Redis keeps
-//! `db->blessed_keys`.
+//! A database's keys, with an index of those that have an expiry, so the active
+//! expire cycle and eviction of volatile keys sample those alone, and an index
+//! of those `BLESS` protects from eviction.
 
 use std::ops::{Deref, Index};
 
 use super::{Entry, Key};
 use crate::data::shard_map::ShardMap;
 
-/// The keys and their entries, and the keys that may have an expiry.
-///
-/// The index is a superset: [`Keyspace::insert`] adds a key stored with an
-/// expiry, and [`Keyspace::note_expiry`] one given an expiry in place, and
-/// a removed key leaves it, but a key persisted or overwritten without an
-/// expiry stays indexed until [`Keyspace::scan_volatile`] next passes it
-/// and drops it. So the index never outgrows the map, every write that can
-/// give a key an expiry must go through one of those two, and one that
-/// takes it away needs nothing. Reads go straight to the map,
-/// through `Deref`; writes go through the methods here, which is why there
-/// is no `DerefMut`.
+/// The index of volatile keys is a superset. [`Keyspace::insert`] and
+/// [`Keyspace::note_expiry`] add to it, and every write that can give a key an
+/// expiry must go through one of them. A removed key leaves it at once, but one
+/// persisted or overwritten without an expiry stays until
+/// [`Keyspace::scan_volatile`] next passes it.
 ///
 /// The index of blessed keys is exact: it holds the keys whose entry has
-/// [`Entry::no_evict`], for `BLESS SCAN` and `INFO`'s `blessed_keys`.
-/// [`Keyspace::insert`] and [`Keyspace::set_no_evict`] add a key to it, and
-/// [`Keyspace::remove`] takes one out.
+/// [`Entry::no_evict`].
 ///
-/// The indexes, the cycle's cursor and the average TTL move with the keys,
-/// as Redis' `swapdb` and `emptyData` move or reset them with
-/// `db->expires` and `db->blessed_keys`.
+/// Reads go straight to the map, through `Deref`. There is no `DerefMut`, as a
+/// write around the methods here would miss the indexes. The indexes, the
+/// cursor and the average TTL move with the keys on `SWAPDB`.
 #[derive(Clone, Default)]
 pub struct Keyspace {
     map: ShardMap<Key, Entry>,
     volatile: ShardMap<Key, ()>,
     blessed: ShardMap<Key, ()>,
-    /// Where the active expire cycle's scan of the index resumes, as
-    /// Redis' `db->expires_cursor`.
+    /// Where the active expire cycle's scan of the index resumes.
     pub(in crate::data) expires_cursor: u64,
-    /// The running average TTL, in milliseconds, of the keys the active
-    /// expire cycle sampled that had not expired, as Redis' `db->avg_ttl`.
+    /// The running average TTL, in milliseconds, of the keys the active expire
+    /// cycle sampled that had not expired.
     pub(in crate::data) avg_ttl: u64,
 }
 
@@ -59,10 +48,9 @@ impl Index<&[u8]> for Keyspace {
 }
 
 impl Keyspace {
-    /// Store `entry` at `key`, indexing the key if the entry has an expiry,
-    /// and return the entry it replaced. A value stored over another keeps
-    /// its NO-EVICT flag, as Redis' `dbSetValue` copies it; to store a new
-    /// key in place of the old, as `RENAME` does, remove the old first.
+    /// A value stored over another keeps its NO-EVICT flag, as in Redis; to
+    /// store a new key in place of the old, as `RENAME` does, remove the old
+    /// first.
     pub fn insert(&mut self, key: Key, entry: Entry) -> Option<Entry> {
         self.replace(&key, entry)
             .map_or_else(|entry| self.insert_new(key, entry), Some)
@@ -102,21 +90,21 @@ impl Keyspace {
         self.map.insert(key, entry)
     }
 
-    /// Index `key`, which a write just gave an expiry in place.
+    /// Must follow a write that gives `key` an expiry in place.
     pub fn note_expiry(&mut self, key: &[u8]) {
         if !self.volatile.contains_key(key) {
             self.volatile.insert(Key::from(key), ());
         }
     }
 
-    /// The entry at `key`, to change. A change that gives it an expiry must
-    /// be followed by [`Keyspace::note_expiry`].
+    /// A change that gives the entry an expiry must be followed by
+    /// [`Keyspace::note_expiry`].
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
         self.map.get_mut(key)
     }
 
-    /// The entry at `key`, inserting `make()` if there is none, which must
-    /// have no expiry, and whether it was inserted.
+    /// `make()` must have no expiry and no NO-EVICT flag, as it is not indexed.
+    /// Also returns whether it was inserted.
     pub fn get_or_insert_with(
         &mut self,
         key: &[u8],
@@ -130,21 +118,18 @@ impl Keyspace {
         (entry, inserted)
     }
 
-    /// Remove the entry at `key`, and the key from the indexes.
     pub fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         // Persisted keys may be indexed too, so check the index, not the
         // entry's expiry.
         self.volatile.remove(key);
-        // Checked by key too: an expired blessed entry replaced in place
-        // has lost its flag before it is removed.
+        // Checked by key too: an expired blessed entry replaced in place has
+        // lost its flag before it is removed.
         self.blessed.remove(key);
         Some(entry)
     }
 
-    /// Set or clear the NO-EVICT flag of the entry at `key`, as Redis'
-    /// `blessSetNoEvict`. Returns whether it changed, or `None` if there is
-    /// no entry.
+    /// Returns whether the flag changed, or `None` if there is no entry.
     pub fn set_no_evict(&mut self, key: &[u8], no_evict: bool) -> Option<bool> {
         let entry = self.map.get_mut(key)?;
         if entry.no_evict == no_evict {
@@ -159,22 +144,18 @@ impl Keyspace {
         Some(true)
     }
 
-    /// Take `key` out of the index of blessed keys, after its entry was
-    /// replaced in place, through [`Keyspace::get_or_insert_with`], by one
-    /// without the flag.
+    /// For an entry replaced in place, through
+    /// [`Keyspace::get_or_insert_with`], by one without the flag.
     pub fn unbless_replaced(&mut self, key: &[u8]) {
         debug_assert!(!self.map.get(key).is_some_and(|entry| entry.no_evict));
         self.blessed.remove(key);
     }
 
-    /// How many keys have the NO-EVICT flag.
     pub fn blessed_len(&self) -> usize {
         self.blessed.len()
     }
 
-    /// Visit the keys with the NO-EVICT flag from `cursor` on, with their
-    /// entries, as [`ShardMap::scan`] visits the index. Returns the cursor
-    /// to resume from, or 0 once the index has been walked.
+    /// As [`ShardMap::scan`].
     pub fn scan_blessed(
         &self,
         cursor: u64,
@@ -190,17 +171,14 @@ impl Keyspace {
         })
     }
 
-    /// How many keys the index holds: those with an expiry, and any not yet
-    /// dropped since they lost it.
+    /// Includes keys that lost their expiry and are not yet dropped from the
+    /// index.
     pub fn volatile_len(&self) -> usize {
         self.volatile.len()
     }
 
-    /// Walk the index from a place `random` picks, as
-    /// [`ShardMap::walk_from`] walks a map, until `visit` returns false.
-    /// Each key is passed with its entry if it has an expiry, else with
-    /// `None`, and then dropped from the index, as
-    /// [`Keyspace::scan_volatile`] drops it, so a walk passes it once.
+    /// As [`ShardMap::walk_from`]. A key that no longer has an expiry is passed
+    /// with `None` and then dropped from the index.
     pub fn walk_volatile_from(
         &mut self,
         random: u64,
@@ -220,12 +198,9 @@ impl Keyspace {
         }
     }
 
-    /// Visit the keys with an expiry from `cursor` on, as
-    /// [`ShardMap::scan`] visits the index: until `count` indexed keys were
-    /// seen or `shards` of its shards walked. Each key that has an expiry
-    /// is passed with its entry; one that no longer does, or is gone, is
-    /// dropped from the index. Returns the cursor to resume from, or 0 once
-    /// the index has been walked.
+    /// As [`ShardMap::scan`], with `count` and `shards` counting indexed keys.
+    /// One that no longer has an expiry is not visited, but dropped from the
+    /// index.
     pub fn scan_volatile(
         &mut self,
         cursor: u64,
@@ -281,7 +256,6 @@ mod tests {
         )
     }
 
-    /// Every key the index passes on, walking it from 0 back to 0.
     fn volatile_keys(keyspace: &mut Keyspace) -> Vec<Key> {
         let mut keys = Vec::new();
         let mut cursor = 0;
@@ -321,8 +295,6 @@ mod tests {
         assert_eq!(volatile_keys(&mut keyspace).len(), 100);
     }
 
-    /// The index of blessed keys follows the flag: set, kept by a value
-    /// stored over the key, gone with the key, and cleared.
     #[test]
     fn the_blessed_index_follows_the_flag() {
         let mut keyspace = Keyspace::default();
@@ -332,7 +304,6 @@ mod tests {
         assert_eq!(keyspace.set_no_evict(b"a", true), Some(false));
         assert_eq!(keyspace.set_no_evict(b"missing", true), None);
         assert_eq!(keyspace.blessed_len(), 1);
-        // Overwritten, it stays blessed.
         keyspace.insert("a".into(), entry(Some(5)));
         assert!(keyspace[b"a"].no_evict);
         assert_eq!(keyspace.blessed_len(), 1);
@@ -342,7 +313,6 @@ mod tests {
             0
         );
         assert_eq!(blessed, ["a"]);
-        // Removed and stored again, it is not.
         keyspace.remove(b"a");
         assert_eq!(keyspace.blessed_len(), 0);
         keyspace.insert("a".into(), entry(None));
@@ -352,9 +322,8 @@ mod tests {
         assert_eq!(keyspace.blessed_len(), 0);
     }
 
-    /// An expired blessed entry replaced in place, as a write to an expired
-    /// key does, loses its flag before it is removed; the index still
-    /// lets go of the key.
+    /// A write to an expired key replaces its entry in place, which loses the
+    /// flag before the key is removed.
     #[test]
     fn a_blessed_key_replaced_in_place_then_removed_leaves_the_index() {
         let mut keyspace = Keyspace::default();

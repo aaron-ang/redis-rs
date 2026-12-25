@@ -32,16 +32,12 @@ use blocked_lists::{InFlight, ListWaiters};
 pub use blocked_streams::StreamReady;
 use blocked_streams::StreamWaiters;
 
-/// A stored value. Every variant is behind an `Arc`, so a snapshot (see
-/// [`Store::snapshot`]) copies a pointer per key instead of the data. The
-/// containers are copy-on-write: a write to one that a snapshot still
-/// shares clones it first (see `ValueVariant::from_value_mut`). A list is
-/// chunked, so its clone shares all but the chunks written; a sorted set or
-/// stream is cloned whole. The `Arc`s also keep map buckets, which mostly
-/// hold strings, one cache line.
+/// Every variant is behind an `Arc`, so a snapshot copies a pointer per key,
+/// not the data. A write to a container that a snapshot still shares clones it
+/// first; a list is chunked, so its clone shares all but the chunks written.
+/// The `Arc`s also keep map buckets, which mostly hold strings, one cache line.
 #[derive(Clone)]
 pub enum Value {
-    /// Shared so replies can send it without copying.
     String(Arc<[u8]>),
     Stream(Arc<StreamRecord>),
     List(Arc<ListRecord>),
@@ -50,19 +46,18 @@ pub enum Value {
 
 pub struct Entry {
     pub(super) value: Value,
-    /// Unix milliseconds, the resolution Redis keeps. Half the size of an
-    /// `Option<SystemTime>`, which keeps map buckets small.
+    /// Unix milliseconds. Half the size of an `Option<SystemTime>`, which keeps
+    /// map buckets small.
     pub(super) expiry: Option<NonZeroU64>,
-    /// The [`Store::lru_clock`] when the key was last looked up, for
-    /// `OBJECT IDLETIME`. Atomic only so the keyspace can go to the lazy
-    /// free thread; it is read and written on the command thread alone.
+    /// The [`Store::lru_clock`] when the key was last looked up. Atomic only so
+    /// the keyspace can go to the lazy free thread; the command thread alone
+    /// reads and writes it.
     lru: AtomicU32,
-    /// Whether a string is stored as Redis' `raw` encoding whatever its
-    /// length, as a string Redis made `raw` stays so when renamed.
+    /// Keeps a string in Redis' `raw` encoding whatever its length, as a string
+    /// Redis made `raw` stays so when renamed.
     pub(super) raw: bool,
-    /// Whether `BLESS SET key NO-EVICT` protects the key from eviction, as
-    /// Redis keeps the bit in each key's `kvBits`. Change it only through
-    /// [`Keyspace`], which indexes the keys that have it.
+    /// Set by `BLESS SET key NO-EVICT`. Change it only through [`Keyspace`],
+    /// which indexes the keys that have it.
     pub(super) no_evict: bool,
 }
 
@@ -105,19 +100,16 @@ impl Entry {
         self.lru.load(Ordering::Relaxed)
     }
 
-    /// Record a lookup at `clock`, as Redis' `lookupKey` does.
     pub(super) fn touch(&self, clock: u32) {
         self.lru.store(clock, Ordering::Relaxed);
     }
 
-    /// Whether the entry has expired at `now`, in Unix milliseconds.
     pub(super) fn is_expired(&self, now: u64) -> bool {
         self.expiry.is_some_and(|expiry| expiry.get() < now)
     }
 }
 
 impl Value {
-    /// The name `TYPE` replies with.
     pub(super) fn type_name(&self) -> &'static str {
         match self {
             Value::String(_) => "string",
@@ -128,8 +120,7 @@ impl Value {
     }
 }
 
-/// `time` in Unix milliseconds. Times before 1970 become 1 ms, which has
-/// already passed.
+/// Times before 1970 become 1 ms, which has already passed.
 pub(super) fn unix_millis(time: SystemTime) -> NonZeroU64 {
     let millis = time
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -139,34 +130,23 @@ pub(super) fn unix_millis(time: SystemTime) -> NonZeroU64 {
 
 pub(super) use super::key::Key;
 
-/// The keys and their entries, sharded so `SCAN` can walk it in an order
-/// that its growing and shrinking leave unchanged (see [`ShardMap::scan`]),
-/// with the index of the keys that have an expiry.
 pub(super) use volatile::Keyspace;
 
 type Map<K, V> = HashMap<K, V, RandomState>;
 
-/// The keyspace at one moment (see [`Databases::snapshot`]). It shares its
-/// values with the store, and is `Send`, so it can be encoded on another
-/// thread while the command thread goes on serving clients, as Redis'
-/// forked child writes its snapshot. Values freed by dropping it are freed
-/// on the thread that drops it.
+/// The keyspace at one moment, sharing its values with the store. It is `Send`,
+/// so it can be encoded off the command thread. Values it is the last to hold
+/// are freed on the thread that drops it.
 pub struct Snapshot {
-    /// The keys of each database, by index.
     pub(super) dbs: Vec<(usize, Vec<(Key, Entry)>)>,
-    /// The database the replication stream is in at the snapshot, if it is
-    /// for a replica.
+    /// The database the replication stream is in at the snapshot, if it is for
+    /// a replica.
     pub(super) stream_db: Option<usize>,
-    /// What it saves of each key's eviction clock.
     pub(super) usage: Usage,
-    /// Whether it compresses its strings, as Redis' `rdbcompression` was
-    /// when it was taken.
     pub(super) compress: bool,
-    /// Counts it among the snapshots alive, for as long as it lives.
     pub(super) _live: Live,
 }
 
-/// How many snapshots are alive, which [`snapshots_alive`] reads.
 static SNAPSHOTS_ALIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// A snapshot's place in [`SNAPSHOTS_ALIVE`], given up when it drops.
@@ -185,16 +165,14 @@ impl Drop for Live {
     }
 }
 
-/// Whether any snapshot is alive, which may hold values the keyspace has
-/// let go of.
+/// A live snapshot may hold values the keyspace has let go of.
 #[must_use]
 pub fn snapshots_alive() -> bool {
     SNAPSHOTS_ALIVE.load(Ordering::Relaxed) > 0
 }
 
 impl Snapshot {
-    /// This snapshot, for a replica that is to apply the stream after it
-    /// starting in database `db`.
+    /// For a replica that is to apply the stream after it, starting in `db`.
     #[must_use]
     pub fn in_stream_db(self, db: usize) -> Self {
         Self {
@@ -203,14 +181,12 @@ impl Snapshot {
         }
     }
 
-    /// The snapshot as an RDB file. It takes time in proportion to the
-    /// data, so a leader runs it off the command thread. Each value is let
-    /// go once written, so a later write to it need not copy it. Setting
-    /// `cancelled` stops it between keys and lets go of the rest.
+    /// The snapshot as an RDB file. It takes time in proportion to the data, so
+    /// a leader runs it off the command thread. Each value is let go once
+    /// written, so a later write to it need not copy it.
     ///
     /// # Errors
-    /// Returns an error if a stream ID does not fit the RDB format, or if
-    /// it was cancelled.
+    /// If a stream ID does not fit the RDB format, or `cancelled` was set.
     pub fn into_rdb(self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
         let mut rdb = Vec::new();
         let dbs = self.dbs.into_iter().map(|(db, entries)| {
@@ -227,36 +203,30 @@ impl Snapshot {
     }
 }
 
-/// How expired keys are treated, as in Redis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExpiryMode {
-    /// A leader: an expired key is dropped when accessed, and the leader
-    /// propagates a `DEL` for it (see [`Store::take_list_effects`]).
+    /// A leader: an expired key is dropped when accessed, and a `DEL` for it is
+    /// propagated (see [`Store::take_list_effects`]).
     #[default]
     Drop,
-    /// A replica serving clients: an expired key reads as missing, but
-    /// stays until the leader's `DEL`, so later writes from the leader
-    /// find it as the leader did.
+    /// A replica serving clients: an expired key reads as missing, but stays
+    /// until the leader's `DEL`, so later writes from the leader find it as the
+    /// leader did. Also a leader while `CLIENT PAUSE` holds writes.
     Hide,
-    /// Applying the leader's stream or loading the AOF: keys never expire,
-    /// so writes apply as they did on the leader.
+    /// Applying the leader's stream or loading the AOF: keys never expire, so
+    /// writes apply as they did on the leader.
     Ignore,
 }
 
-/// One client's `WATCH` of a key, as Redis' `watchedKey`.
 struct Watch {
-    /// The client's flag, set once a key it watches changes.
     dirty: Rc<Cell<bool>>,
-    /// Whether the key had already expired, but was still held, when
-    /// watched, as on a replica or a paused leader. Dropping it then is no
-    /// change; once it is gone, the flag clears.
+    /// Whether the key had already expired, but was still held, when watched,
+    /// as on a replica or a paused leader. Dropping it then is no change; once
+    /// it is gone, the flag clears.
     expired: Cell<bool>,
 }
 
 impl Watch {
-    /// Mark the client dirty, unless the key was watched expired and is
-    /// now `gone`, which only clears that flag, as Redis'
-    /// `touchWatchedKey` does.
     fn touch(&self, gone: bool) {
         if self.expired.get() && gone {
             self.expired.set(false);
@@ -266,114 +236,83 @@ impl Watch {
     }
 }
 
-/// The keyspace. It is owned by one thread, so the maps need no locks; a
-/// borrow must never be held across an `.await`.
+/// Owned by one thread, so the maps need no locks; a borrow must never be held
+/// across an `.await`.
 #[derive(Default)]
 pub struct Store {
     pub(super) entries: RefCell<Keyspace>,
-    /// Blocked `BLPOP`s by the keys they wait on, each queue ordered by the
-    /// ID of the `BLPOP`, oldest first.
     list_waiters: RefCell<Map<Key, ListWaiters>>,
-    /// Keys pushed to while a `BLPOP` waits on them, in the order they
-    /// became ready, not yet served (see [`Store::serve_blocked_lists`]).
+    /// Keys pushed to while a `BLPOP` waits on them and not yet served, in the
+    /// order they became ready.
     ready_lists: RefCell<Vec<Key>>,
     /// The keys in `ready_lists`, so marking one is not a scan.
     ready_set: RefCell<HashSet<Key, RandomState>>,
-    /// List changes made for blocked `BLPOP`s, and keys dropped on access
-    /// because they had expired, not yet taken by
-    /// [`Store::take_list_effects`].
     list_effects: RefCell<ListEffects>,
-    /// The ID of the next blocked `BLPOP`.
     next_list_wait: Cell<u64>,
-    /// Counts changes to the keyspace, except those made in serving
-    /// blocked `BLPOP`s, while `serving` is set, other than keys dropped on
-    /// expiry: an element popped for a
+    /// Counts changes to the keyspace. Those made in serving blocked `BLPOP`s
+    /// do not count, except keys dropped on expiry: an element popped for a
     /// waiter is put back only if its list has not changed since (see
     /// [`InFlight::changed_at`]).
     pub(super) changes: Cell<u64>,
     serving: Cell<bool>,
-    /// The lists with elements popped for waiters not yet taken.
     in_flight: RefCell<Map<Key, InFlight>>,
-    /// The position of the next pop for a waiter in the order of the pops
-    /// from its key (see `blocked_lists::Served::pop`).
+    /// See `blocked_lists::Served::pop`.
     next_pop: Cell<u64>,
-    /// The [`Store::changes`] count when the last [`ListEffect::Returned`]
-    /// was recorded, so the next element put back can join it only if
-    /// nothing changed since.
+    /// The [`Store::changes`] count when the last [`ListEffect::Returned`] was
+    /// recorded: the next element put back joins it only if nothing changed
+    /// since.
     returned_effect_at: Cell<u64>,
-    /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting
-    /// on a missing, deleted or expired stream wakes once it is created.
-    /// Each wakes for any entry, and reads again only if a key that was
-    /// signalled still holds a stream.
+    /// Blocked `XREAD`s, by key rather than by stream, so a reader waiting on a
+    /// missing, deleted or expired stream wakes once it is created.
     stream_waiters: RefCell<Map<Key, StreamWaiters>>,
-    /// The ID of the next blocked `XREAD`.
     next_stream_wait: Cell<u64>,
-    /// Keys a client's write signalled while an `XREAD` waits on them, in
-    /// the order they were signalled, not yet served (see
-    /// [`Store::serve_blocked_lists`]).
+    /// Keys a client's write signalled while an `XREAD` waits on them and not
+    /// yet served, in the order they were signalled.
     ready_streams: RefCell<Vec<Key>>,
-    /// The keys in `ready_streams`, so marking one is not a scan.
     ready_stream_set: RefCell<HashSet<Key, RandomState>>,
     /// Keys the leader's writes signalled for blocked `XREAD`s since its
     /// command began (see [`Store::end_leader_command`]).
     leader_signalled: RefCell<Vec<Key>>,
-    /// The `WATCH`es of each key.
     watchers: RefCell<Map<Key, Vec<Watch>>>,
-    /// Streams that may hold IDMP IIDs, which [`Store::expire_idmp`]
-    /// visits, as Redis' `stream_idmp_keys`. A key deleted, overwritten or
-    /// emptied of IIDs leaves at the next visit.
+    /// Streams that may hold IDMP IIDs. A key deleted, overwritten or emptied
+    /// of IIDs leaves when [`Store::expire_idmp`] next visits it.
     pub(super) idmp_keys: RefCell<HashSet<Key, RandomState>>,
-    /// This database's index among the server's databases.
     index: usize,
-    /// Whether this database is listed in [`Shared::pending`].
     listed: Cell<bool>,
-    /// What every database of the server shares. Declared last, so the
-    /// lazy-free thread drops after the maps and has nothing left to wait
-    /// for.
+    /// Declared last, so the lazy-free thread drops after the maps and has
+    /// nothing left to wait for.
     pub(super) shared: Rc<Shared>,
 }
 
-/// What the databases of one server share (see [`Databases`]).
 #[derive(Default)]
 pub(super) struct Shared {
     pub(super) expiry_mode: Cell<ExpiryMode>,
-    /// See [`Store::set_command_time`].
     pub(super) command_time: Cell<Option<NonZeroU64>>,
-    /// The databases that may have lists ready for blocked `BLPOP`s or
-    /// list changes and expiry `DEL`s not yet taken, in the order they
-    /// were first listed, so each command visits only those.
+    /// The databases that may have lists ready for blocked `BLPOP`s, or list
+    /// changes and expiry `DEL`s not yet taken, in the order they were first
+    /// listed, so each command visits only those.
     pub(super) pending: RefCell<Vec<usize>>,
-    /// Redis' LRU clock: Unix seconds, in 24 bits, as entries keep it for
-    /// `OBJECT IDLETIME`. One for the server, as in Redis. Refreshed by
-    /// [`Store::update_lru_clock`], as Redis' `serverCron` refreshes its
-    /// own, so a lookup reads no clock. Zero until first read.
+    /// Redis' LRU clock: Unix seconds, in 24 bits. Refreshed on a timer by
+    /// [`Store::update_lru_clock`], so a lookup reads no clock. Zero until
+    /// first read.
     pub(super) lru_clock: Cell<u32>,
-    /// Drops large removed values off the command thread.
     pub(super) lazy_free: LazyFree,
-    /// Changes to the keyspace since the last save, counted as Redis
-    /// counts `server.dirty`: see [`Store::dirtied`].
     pub(super) dirty: Cell<u64>,
-    /// Keys dropped because they had expired, by a lookup or the active
-    /// expire cycle, as Redis' `stat_expiredkeys`.
     pub(super) expired_keys: Cell<u64>,
-    /// How keys keep the clock eviction reads (see [`KeyClock`]).
     pub(super) key_clock: KeyClock,
     /// The Unix seconds [`Shared::lru_clock`] was last cut from, for the
     /// minutes an LFU key keeps.
     pub(super) unix_secs: Cell<u64>,
-    /// The keyspace notifications turned on, and where they go.
     pub(super) notifier: super::notify::Notifier,
-    /// The keys a writable replica's clients gave an expiry.
     pub(super) replica_keys: super::replica_keys::ReplicaKeys,
-    /// Whether snapshots and `DUMP` payloads compress their strings.
     pub(super) rdb_compression: RdbCompression,
-    /// Whether an AOF replays into the databases, so a woken `XREAD`
-    /// does not read them yet (see [`Databases::hold_readers`]).
+    /// Set while an AOF replays into the databases, so a woken `XREAD` does not
+    /// read them yet (see [`Databases::hold_readers`](super::Databases::hold_readers)).
     pub(super) readers_held: Cell<bool>,
 }
 
-/// Redis' `rdbcompression`: whether strings in snapshots and `DUMP`
-/// payloads are LZF-compressed, on unless turned off.
+/// Redis' `rdbcompression`: whether strings in snapshots and `DUMP` payloads
+/// are LZF-compressed.
 pub(super) struct RdbCompression(Cell<bool>);
 
 impl Default for RdbCompression {
@@ -393,7 +332,6 @@ impl RdbCompression {
 }
 
 impl Store {
-    /// Database `index` of a server whose databases share `shared`.
     pub(super) fn in_server(index: usize, shared: &Rc<Shared>) -> Self {
         Store {
             index,
@@ -402,14 +340,11 @@ impl Store {
         }
     }
 
-    /// This database's index among the server's databases.
     #[must_use]
     pub fn index(&self) -> usize {
         self.index
     }
 
-    /// Tracks every stream that holds IIDs, after a snapshot was loaded,
-    /// as Redis' `streamKeyLoaded` does.
     fn track_loaded_idmp_keys(&self) {
         let entries = self.entries.borrow();
         let mut keys = self.idmp_keys.borrow_mut();
@@ -426,9 +361,7 @@ impl Store {
         );
     }
 
-    /// Replace this database's keys with `entries`, loaded from a snapshot,
-    /// as a replica does on a full resync. Every watched key counts as
-    /// modified.
+    /// Every watched key counts as modified, even one in neither dataset.
     pub(super) fn replace_entries(&self, entries: HashMap<Key, Entry>) {
         let old = std::mem::replace(
             &mut *self.entries.borrow_mut(),
@@ -441,17 +374,12 @@ impl Store {
         self.after_load();
     }
 
-    /// Add the keys of a snapshot to those this database holds, as Redis'
-    /// `DEBUG RELOAD NOFLUSH` loads an RDB file over the dataset: with
-    /// `replace`, a key in both takes the loaded value, as with `MERGE`.
+    /// Add the keys of a snapshot to those this database holds, as `DEBUG
+    /// RELOAD NOFLUSH` does; with `replace`, a key in both takes the loaded
+    /// value. Only the keys loaded count as modified.
     ///
     /// # Errors
-    /// Returns an error, changing nothing, if a key is in both and
-    /// `replace` is not set: Redis' loader stops on a duplicate key.
-    ///
-    /// Only the keys loaded count as modified, for watchers, waiters and
-    /// popped elements, with the eviction clocks the loader stamped: the
-    /// others did not change.
+    /// If a key is in both and `replace` is not set. Nothing is changed.
     pub(super) fn merge_entries(&self, loaded: HashMap<Key, Entry>, replace: bool) -> Result<()> {
         let mut keys = Vec::with_capacity(loaded.len());
         {
@@ -473,8 +401,7 @@ impl Store {
                 self.touch_watchers(&key, false);
                 self.shared.notifier.invalidate(Invalidation::Written(&key));
                 keys.push(key.clone());
-                // Removed first, so the loaded key has its own NO-EVICT
-                // flag.
+                // Removed first, so the loaded key has its own NO-EVICT flag.
                 if let Some(old) = entries.remove(&key) {
                     replaced.push(old.value);
                 }
@@ -494,8 +421,6 @@ impl Store {
         Ok(())
     }
 
-    /// What a database needs once keys were loaded into it: they count as
-    /// changed for propagation and blocked readers.
     fn after_load(&self) {
         self.track_loaded_idmp_keys();
         self.changed();
@@ -503,12 +428,10 @@ impl Store {
         self.signal_loaded_waiters();
     }
 
-    /// Replace this database's keys with those of database 0 in an RDB
-    /// file, then serve the readers blocked on keys it loaded (see
-    /// [`Databases::load_rdb`]).
+    /// Loads database 0 of the file alone.
     ///
     /// # Errors
-    /// Returns an error if the RDB cannot be parsed; the store is unchanged.
+    /// If the RDB cannot be parsed; the store is unchanged.
     #[cfg(test)]
     pub fn load_rdb(&self, rdb: &[u8]) -> Result<Option<usize>> {
         let (mut dbs, stream_db) = rdb::load_dbs(rdb, |entry, idle, freq| {
@@ -519,27 +442,21 @@ impl Store {
         Ok(stream_db)
     }
 
-    /// Signal readers blocked on keys a snapshot just loaded, as Redis'
-    /// `dbAdd` signals each key it loads as ready. They are served later,
-    /// by [`Store::serve_blocked_lists`], as once the command or the whole
-    /// transaction that loaded it has run.
+    /// They are served later, by [`Store::serve_blocked_lists`], once the
+    /// command or the whole transaction that loaded the snapshot has run.
     fn signal_loaded_waiters(&self) {
         let lists: Vec<Key> = self.list_waiters.borrow().keys().cloned().collect();
         for key in lists {
             self.mark_list_ready(&key);
         }
-        // Every waited key is signalled: one the snapshot did not load as a
-        // stream is missing or of another type, which the woken reader
-        // skips, as Redis skips a ready key of the wrong type.
+        // A key the snapshot did not load as a stream is missing or of another
+        // type, which the woken reader skips.
         let keys: Vec<Key> = self.stream_waiters.borrow().keys().cloned().collect();
         for key in keys {
             self.notify_stream_waiters(&key);
         }
     }
 
-    /// Signal readers blocked on `keys`, which were just loaded over the
-    /// dataset, as Redis' `dbAdd` signals each key it loads as ready. They
-    /// are served later, as [`Store::signal_loaded_waiters`] says.
     fn signal_waiters_on(&self, keys: &[Key]) {
         for key in keys {
             if self.list_waiters.borrow().contains_key(key.as_bytes()) {
@@ -553,11 +470,9 @@ impl Store {
         }
     }
 
-    /// This database's keys as they are now, as a leader sends on a full
-    /// resync. It copies a key and a pointer per entry, not the values, so
-    /// it is cheap enough to take on the command thread; writes after it
-    /// leave it unchanged. Expired keys are kept with their expiry, for the
-    /// replica to drop when the leader's `DEL` arrives.
+    /// Copies a key and a pointer per entry, not the values, so it is cheap
+    /// enough for the command thread. Expired keys are kept with their expiry,
+    /// for the replica to drop when the leader's `DEL` arrives.
     pub(super) fn snapshot_entries(&self) -> Vec<(Key, Entry)> {
         self.entries
             .borrow()
@@ -566,7 +481,6 @@ impl Store {
             .collect()
     }
 
-    /// This database alone as a snapshot (see [`Databases::snapshot`]).
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -583,29 +497,23 @@ impl Store {
         Rc::new(self)
     }
 
-    /// Count `n` changes since the last save, as each Redis command adds
-    /// to `server.dirty`: a key for each one `DEL` removes, an element for
-    /// each one pushed or popped, a member for each one `ZADD` adds or
-    /// updates, and one for a `SET`, an expiry set or removed, an entry
-    /// appended, a key moved and so on. Keys dropped on expiry do not
-    /// count, nor does what a snapshot load brings.
+    /// Count `n` changes since the last save, as each Redis command adds to
+    /// `server.dirty`: one per key, element or member changed. Keys dropped on
+    /// expiry do not count, nor does what a snapshot load brings.
     pub(super) fn dirtied(&self, n: usize) {
         let dirty = &self.shared.dirty;
         dirty.set(dirty.get().saturating_add(n as u64));
     }
 
-    /// Count a change to the keyspace (see [`Store::changes`]).
     fn changed(&self) {
         if !self.serving.get() {
             self.changes.set(self.changes.get() + 1);
         }
     }
 
-    /// `WATCH key`: set `flag` once `key` changes. A key that had already
-    /// expired cannot change under the watch by being dropped: a leader
-    /// drops it now, and one still held, as on a replica or a paused
-    /// leader, is flagged so its drop is not counted, as Redis'
-    /// `watchForKey` does.
+    /// A key that had already expired cannot change under the watch by being
+    /// dropped: a leader drops it now, and one still held, as on a replica or a
+    /// paused leader, is flagged so its drop is not counted.
     pub fn add_watcher(&self, key: &[u8], flag: Rc<Cell<bool>>) {
         let expired = self.expire_if_needed(key) && self.entries.borrow().contains_key(key);
         self.watchers
@@ -618,9 +526,8 @@ impl Store {
             });
     }
 
-    /// Whether `key`, watched with `flag`, has expired since it was
-    /// watched live, which aborts `EXEC` as Redis' `isWatchedKeyExpired`
-    /// does.
+    /// Whether `key`, watched live with `flag`, has expired since, which aborts
+    /// `EXEC` even if nothing has dropped the key yet.
     #[must_use]
     pub fn watched_key_expired(&self, key: &[u8], flag: &Rc<Cell<bool>>) -> bool {
         let watched_live = self.watchers.borrow().get(key).is_some_and(|list| {
@@ -646,8 +553,7 @@ impl Store {
         }
     }
 
-    /// Set how expired keys are treated, in every database of the server,
-    /// and return the previous mode.
+    /// Applies to every database of the server. Returns the previous mode.
     pub fn set_expiry_mode(&self, mode: ExpiryMode) -> ExpiryMode {
         self.shared.expiry_mode.replace(mode)
     }
@@ -656,21 +562,18 @@ impl Store {
         self.shared.expiry_mode.get()
     }
 
-    /// Whether `entry` counts as expired in the current mode.
     pub(super) fn expired(&self, entry: &Entry) -> bool {
         self.expiry_mode() != ExpiryMode::Ignore && entry.is_expired(self.now_ms())
     }
 
-    /// List this database in [`Shared::pending`], once.
     fn list_pending(&self) {
         if !self.listed.replace(true) {
             self.shared.pending.borrow_mut().push(self.index);
         }
     }
 
-    /// The time, in Unix milliseconds, that expiry is judged at and
-    /// relative times count from: the command's time while one is set
-    /// (see [`Store::set_command_time`]), and the clock's otherwise.
+    /// The running command's time while one is set (see
+    /// [`Store::set_command_time`]), and the clock's otherwise.
     #[must_use]
     pub fn now_ms(&self) -> u64 {
         self.shared
@@ -680,18 +583,15 @@ impl Store {
             .get()
     }
 
-    /// Set the time the running command runs at, as Redis'
-    /// `commandTimeSnapshot`, or clear it with `None`, and return the
-    /// previous one. While it is set, every expiry check and relative
-    /// time uses it, in every database of the server, so a key live when
-    /// the command began stays live to its end, and propagating the
-    /// command stays consistent.
+    /// Set the time the running command runs at, or clear it with `None`, and
+    /// return the previous one. Every expiry check and relative time uses it,
+    /// in every database, so a key live when the command began stays live to
+    /// its end.
     pub fn set_command_time(&self, time: Option<NonZeroU64>) -> Option<NonZeroU64> {
         self.shared.command_time.replace(time)
     }
 
-    /// The clock's time in Unix milliseconds, for
-    /// [`Store::set_command_time`].
+    /// The clock's time, whatever the command's time is.
     #[must_use]
     pub fn clock_ms() -> NonZeroU64 {
         Self::clock_ms_at(Ticks::now())
@@ -702,11 +602,9 @@ impl Store {
         NonZeroU64::new(now.unix_ms()).unwrap_or(NonZeroU64::MIN)
     }
 
-    /// Record that `key` was dropped because it had expired. Its watches
-    /// see it gone even if a write put a new value in its place, as Redis
-    /// deletes the key before the write recreates it. An element popped
-    /// from it for a waiter stays popped, even if the drop happens while
-    /// serving `BLPOP`s, as Redis has propagated its `DEL`.
+    /// Record that `key` was dropped because it had expired. Its watches see it
+    /// gone even if a write put a new value in its place, as Redis deletes the
+    /// key before the write recreates it.
     pub(super) fn expired_dropped(&self, key: &[u8]) {
         self.forget_expired(key);
         self.list_pending();
@@ -715,11 +613,10 @@ impl Store {
         lists.expired.push((at, Key::from(key)));
     }
 
-    /// What every drop of an expired key does, whether a lookup or the
-    /// active expire cycle found it: its watches see it gone, an element
-    /// popped from it for a waiter stays popped, and it counts in
-    /// `expired_keys`. Redis' `deleteExpiredKeyAndPropagate`, but for
-    /// the `DEL`, which each caller sends its own way.
+    /// What every drop of an expired key does, whether a lookup or the active
+    /// expire cycle found it, but for the `DEL`, which each caller sends its
+    /// own way. An element popped from it for a waiter stays popped, even if
+    /// the drop happens while serving `BLPOP`s.
     pub(super) fn forget_expired(&self, key: &[u8]) {
         self.changes.set(self.changes.get() + 1);
         self.list_replaced(key);
@@ -730,9 +627,6 @@ impl Store {
         self.notify(Classes::EXPIRED, "expired", key);
     }
 
-    /// Whether `key` holds an entry that has expired. Only a leader
-    /// (`ExpiryMode::Drop`) removes it; a replica hides it until the
-    /// leader's `DEL`.
     pub(super) fn expire_if_needed(&self, key: &[u8]) -> bool {
         let expired = self
             .entries
@@ -749,16 +643,14 @@ impl Store {
         expired
     }
 
-    /// The entry at `key`, or `None` if it is absent or has expired. As
-    /// Redis' `lookupKey`, it counts as an access for `OBJECT IDLETIME`.
+    /// Counts as an access.
     pub(super) fn live(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = self.live_untouched(key)?;
         self.accessed(&entry);
         Some(entry)
     }
 
-    /// [`Store::live`] without counting an access, as Redis' lookups with
-    /// `LOOKUP_NOTOUCH`, such as `TYPE`'s and `EXISTS`'s.
+    /// Not an access, as Redis' lookups with `LOOKUP_NOTOUCH`.
     pub(super) fn live_untouched(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = Ref::filter_map(self.entries.borrow(), |entries| entries.get(key)).ok()?;
         if !self.expired(&entry) {
@@ -769,8 +661,7 @@ impl Store {
         None
     }
 
-    /// [`Store::live`] for a read, which reports a missing key, as Redis'
-    /// `lookupKeyRead` does with a `keymiss` event.
+    /// Reports a missing key as a `keymiss` event.
     pub(super) fn read(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = self.live(key);
         if entry.is_none() {
@@ -779,7 +670,7 @@ impl Store {
         entry
     }
 
-    /// [`Store::live_untouched`] for a read, as [`Store::read`].
+    /// Reports a missing key as a `keymiss` event.
     pub(super) fn read_untouched(&self, key: &[u8]) -> Option<Ref<'_, Entry>> {
         let entry = self.live_untouched(key);
         if entry.is_none() {
@@ -788,11 +679,10 @@ impl Store {
         entry
     }
 
-    /// See [`Store::lru_clock`]: `LRU_CLOCK_MAX` in Redis.
     pub(super) const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
 
-    /// Refresh the LRU clock from the system clock. The server does it
-    /// every 100 ms, as Redis' `serverCron` does at its default `hz`.
+    /// The server does it every 100 ms, as Redis' `serverCron` does at its
+    /// default `hz`.
     pub fn update_lru_clock(&self) {
         let seconds = unix_millis(SystemTime::now()).get() / 1000;
         let clock = u32::try_from(seconds & u64::from(Self::LRU_CLOCK_MAX)).unwrap_or(0);
@@ -800,7 +690,6 @@ impl Store {
         self.shared.lru_clock.set(clock);
     }
 
-    /// The LRU clock entries are stamped with when looked up.
     pub(super) fn lru_clock(&self) -> u32 {
         if self.shared.lru_clock.get() == 0 {
             self.update_lru_clock();
@@ -808,24 +697,20 @@ impl Store {
         self.shared.lru_clock.get()
     }
 
-    /// `TOUCH`: how many of `keys` exist and have not expired, counting a
-    /// key once for each time it is named, as Redis does. Unlike `EXISTS`,
-    /// each counts as an access for `OBJECT IDLETIME`.
+    /// A key named twice counts twice. Unlike [`Store::exists`], this counts as
+    /// an access.
     #[must_use]
     pub fn touch(&self, keys: &[&[u8]]) -> usize {
         keys.iter().filter(|key| self.read(key).is_some()).count()
     }
 
-    /// Whether `key` exists and has not expired, looked up for a write, as
-    /// Redis' `lookupKeyWrite`: a key found counts as an access, and a
-    /// missing one is not reported as a `keymiss`.
+    /// Looks `key` up as a write does: an access, and never a `keymiss`.
     #[must_use]
     pub fn holds(&self, key: &[u8]) -> bool {
         self.live(key).is_some()
     }
 
-    /// `EXISTS`: how many of `keys` exist and have not expired, counting a
-    /// key once for each time it is named, as Redis does.
+    /// A key named twice counts twice.
     #[must_use]
     pub fn exists(&self, keys: &[&[u8]]) -> usize {
         keys.iter()
@@ -833,11 +718,9 @@ impl Store {
             .count()
     }
 
-    /// `DEL`: remove `keys`, and return how many existed and had not
-    /// expired.
     pub fn del(&self, keys: &[&[u8]]) -> usize {
-        // Even for absent keys: a key a served pop emptied must not come
-        // back after a `DEL` of it.
+        // Even for absent keys: a key a served pop emptied must not come back
+        // after a `DEL` of it.
         self.changed();
         let mut removed = 0;
         for key in keys {
@@ -852,12 +735,12 @@ impl Store {
                     self.notify(Classes::GENERIC, "del", key);
                     removed += 1;
                 } else if self.expiry_mode() != ExpiryMode::Ignore {
-                    // As Redis expires the key first: its `DEL` reaches
-                    // replicas and the AOF even when this `DEL` removed
-                    // nothing live, and so is not propagated itself. Also
-                    // under `Hide`, which a leader takes while `CLIENT
-                    // PAUSE` holds writes, as Redis' writes delete expired
-                    // keys even then; replicas take no writes from clients.
+                    // Its `DEL` reaches replicas and the AOF even when this
+                    // command removed nothing live, and so is not propagated
+                    // itself. Also under `Hide`, which a leader takes while
+                    // `CLIENT PAUSE` holds writes, as Redis' writes delete
+                    // expired keys even then; replicas take no writes from
+                    // clients.
                     self.expired_dropped(key);
                 }
                 self.free_value(entry.value);
@@ -867,7 +750,6 @@ impl Store {
         removed
     }
 
-    /// Count a change to `key` and touch its watches (see [`Watch::touch`]).
     pub fn notify_watchers(&self, key: &[u8]) {
         self.changed();
         self.modified(key);
@@ -892,8 +774,7 @@ impl Store {
         self.entries.borrow().len()
     }
 
-    /// How many keys this database holds, and how many of them have an
-    /// expiry, expired ones included, for `INFO keyspace`.
+    /// Counts expired keys too.
     #[must_use]
     pub fn keyspace_counts(&self) -> (usize, usize) {
         let entries = self.entries.borrow();
@@ -904,23 +785,20 @@ impl Store {
         (entries.len(), expires)
     }
 
-    /// Remove every key, freeing them before returning, as `FLUSHDB SYNC`
-    /// does. It does not wait for values already queued for the background
-    /// thread. As in Redis, watchers of keys that existed count as modified.
+    /// `FLUSHDB SYNC`: frees the keys before returning, but does not wait for
+    /// values already queued for the background thread.
     pub fn flush(&self) {
         self.empty_and_free(false);
         self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
-    /// Remove every key and free them in the background, as `FLUSHDB
-    /// ASYNC` does. The keyspace is empty as soon as this returns.
     pub fn flush_async(&self) {
         self.empty_and_free(true);
         self.shared.notifier.invalidate(Invalidation::Flushed);
     }
 
-    /// Remove every key, freeing them in the background if `lazy`, without
-    /// telling the clients that cache keys, as `FLUSHALL` tells them once.
+    /// Does not tell the clients that cache keys, as `FLUSHALL` tells them once
+    /// for every database.
     pub(super) fn empty_and_free(&self, lazy: bool) {
         let emptied = self.empty();
         if lazy {
@@ -928,14 +806,9 @@ impl Store {
         }
     }
 
-    /// `SWAPDB`: swap this database's keys with those of `other`, as Redis'
-    /// `dbSwapDatabases` does. Watchers, blocked clients and the changes
-    /// not yet propagated stay with each database, as clients stay in the
-    /// database they selected. A watched key counts as modified if it is
-    /// in its database before the swap, or is live in the other one, as in
-    /// Redis' `touchAllWatchedKeysInDb`. Then each key a blocked `BLPOP` or
-    /// `XREAD` waits on that now exists is signalled, as Redis'
-    /// `scanDatabaseForReadyKeys` does.
+    /// Watchers, blocked clients and the changes not yet propagated stay with
+    /// each database, as clients stay in the database they selected. A key that
+    /// a blocked client waits on and that now exists is signalled.
     pub fn swap_with(&self, other: &Store) {
         if std::ptr::eq(self, other) {
             return;
@@ -959,10 +832,9 @@ impl Store {
         }
     }
 
-    /// Touch the watches of each key watched here that is in this database
-    /// or in `other`, which is about to replace its keys, as Redis'
-    /// `touchAllWatchedKeysInDb`: a key replaced by an expired one is no
-    /// change, and is then watched as expired.
+    /// Touch the watches of each key that is in this database or in `other`,
+    /// which is about to replace its keys. A missing key replaced by an expired
+    /// one is no change, and is then watched as expired.
     fn touch_watchers_replaced_by(&self, other: &Store) {
         let entries = self.entries.borrow();
         let replacing = other.entries.borrow();
@@ -991,8 +863,7 @@ impl Store {
         }
     }
 
-    /// Signal each key a blocked `BLPOP` or `XREAD` waits on that holds a
-    /// value, of whatever type: a waiter checks the type when it runs.
+    /// A key of any type is signalled: a waiter checks the type when it runs.
     fn signal_waited_keys_present(&self) {
         let present = |waited: Vec<Key>| -> Vec<Key> {
             let entries = self.entries.borrow();
@@ -1011,9 +882,6 @@ impl Store {
         }
     }
 
-    /// Swap in an empty keyspace, touch the watches of keys that existed
-    /// (see [`Watch::touch`]), and return the old keyspace for the caller
-    /// to free.
     fn empty(&self) -> Keyspace {
         let emptied = std::mem::take(&mut *self.entries.borrow_mut());
         self.changed();
@@ -1030,16 +898,12 @@ impl Store {
         emptied
     }
 
-    /// Drop `value`, which has left the keyspace, in the background if it
-    /// is large. Redis does the same for deleted, overwritten and expired
-    /// keys when lazy freeing is on.
     pub(super) fn free_value(&self, value: Value) {
         self.shared.lazy_free.free_value(value);
     }
 
-    /// Drop a whole keyspace that has been swapped out. A large one goes to
-    /// the background as one piece, like Redis' `emptyDbAsync`; a small one
-    /// is freed entry by entry, so only its large values leave the thread.
+    /// A large keyspace goes to the background as one piece; a small one is
+    /// freed entry by entry, so only its large values leave the thread.
     fn free_entries(&self, entries: Keyspace) {
         if entries.len() > LAZYFREE_THRESHOLD {
             self.shared.lazy_free.free(entries);
@@ -1058,27 +922,24 @@ impl Store {
         entry.value.type_name().into()
     }
 
-    /// The expiry of `key` in Unix milliseconds, looked up as `EXPIRE`
-    /// looks keys up: `None` if the key is absent or has expired, and
-    /// `Some(None)` if it has no expiry.
+    /// In Unix milliseconds: `None` if the key is absent or has expired, and
+    /// `Some(None)` if it has no expiry. Counts as an access, as `EXPIRE` does.
     #[must_use]
     pub fn expiry(&self, key: &[u8]) -> Option<Option<u64>> {
         self.live(key)
             .map(|entry| entry.expiry.map(NonZeroU64::get))
     }
 
-    /// [`Store::expiry`] as `TTL` looks keys up: not an access, as with
-    /// Redis' `LOOKUP_NOTOUCH`.
+    /// Not an access, as `TTL` looks keys up.
     #[must_use]
     pub fn expiry_untouched(&self, key: &[u8]) -> Option<Option<u64>> {
         self.live_untouched(key)
             .map(|entry| entry.expiry.map(NonZeroU64::get))
     }
 
-    /// Make `key` expire at `when`, in Unix milliseconds, if it holds an
-    /// entry. A time at or before 1970 is kept as 1 ms, which has passed
-    /// too. Watchers count the key as modified, even if the expiry is the
-    /// same, as in Redis.
+    /// `when` is in Unix milliseconds; a time at or before 1970 is kept as 1
+    /// ms, which has passed too. Watchers count the key as modified even if the
+    /// expiry is the same.
     pub fn expire_at(&self, key: &[u8], when: i64) {
         let when = u64::try_from(when)
             .ok()
@@ -1106,10 +967,8 @@ impl Store {
         }
     }
 
-    /// `PERSIST`: remove the expiry of `key`, if it is live and has one.
-    /// Returns whether it did.
     pub fn persist(&self, key: &[u8]) -> bool {
-        // Looked up as an access, as Redis' `lookupKeyWrite`.
+        // Counts as an access even if there is no expiry to remove.
         if self.live(key).is_none() {
             return false;
         }
@@ -1140,8 +999,6 @@ pub(super) mod tests {
     use crate::data::stream::{StreamValue, XReadLimits};
     use crate::types::{RedisError, XReadBlockType};
 
-    /// The expired keys [`Store::take_list_effects`] returns, without
-    /// their places.
     pub(in crate::data) fn expired_keys(store: &Store) -> Vec<Key> {
         let expired = store.take_list_effects().expired;
         expired.into_iter().map(|(_, key)| key).collect()
@@ -1189,7 +1046,6 @@ pub(super) mod tests {
             flag
         };
 
-        // Each key expires after its watch starts.
         for key in ["popped", "failed", "read"] {
             store.set(key.as_bytes(), Arc::from(&b"v"[..]), None);
         }
@@ -1227,7 +1083,6 @@ pub(super) mod tests {
         assert!(!stale.get());
     }
 
-    /// The key and value of a pop.
     pub(super) fn pair(popped: Option<Popped>) -> Option<(String, String)> {
         popped.map(|popped| {
             (
@@ -1237,8 +1092,8 @@ pub(super) mod tests {
         })
     }
 
-    /// A `BLPOP` on `keys` that waits forever, polled until it blocks, so
-    /// the test decides when it is dropped.
+    /// A `BLPOP` on `keys` that waits forever, polled until it blocks, so the
+    /// test decides when it is dropped.
     pub(in crate::data) async fn pending_pop<'a>(
         store: &'a Store,
         keys: &'a [&'a [u8]],
@@ -1287,14 +1142,13 @@ pub(super) mod tests {
         assert_eq!(store.db_size(), 0);
     }
 
-    /// The entry IDs `XREAD` returned for the first occurrence of `key`.
     pub(super) fn entry_ids(read: &[(&[u8], StreamValue)], key: &[u8]) -> Vec<String> {
         let (_, entries) = read.iter().find(|(k, _)| *k == key).expect("key in reply");
         entries.iter().map(|(id, _)| id.to_string()).collect()
     }
 
-    /// Block an `XREAD` on `key` from `start`, then run `write`; return the
-    /// IDs it read, or `None` if it is still blocked.
+    /// Returns the IDs an `XREAD` blocked before `write` read, or `None` if it
+    /// is still blocked.
     pub(in crate::data) async fn read_after(
         store: &Rc<Store>,
         key: &'static str,
@@ -1344,9 +1198,8 @@ pub(super) mod tests {
         let store = Rc::new(Store::default());
         tokio::task::LocalSet::new()
             .run_until(async {
-                // A reader of a loaded stream and of a key the snapshot
-                // loads as a string runs again for the stream, and fails,
-                // as in Redis.
+                // Woken for the stream, this reader runs again and fails on the
+                // string, as in Redis.
                 let failed = tokio::task::spawn_local({
                     let store = Rc::clone(&store);
                     async move {
@@ -1374,8 +1227,8 @@ pub(super) mod tests {
                     }
                 });
                 tokio::task::yield_now().await;
-                // A reader of two loaded streams gets both, with every
-                // entry after its start, not just the last.
+                // A reader of two loaded streams gets both, with every entry
+                // after its start, not just the last.
                 let read = tokio::task::spawn_local({
                     let store = Rc::clone(&store);
                     async move {
@@ -1429,7 +1282,6 @@ pub(super) mod tests {
         let past = Some(SystemTime::now() - std::time::Duration::from_secs(1));
         let read = |store: &Store| store.with_string(b"k", |v| v.is_some()).unwrap();
 
-        // A replica hides an expired key from clients but keeps it.
         store.set(b"k", Arc::from(&b"10"[..]), past);
         store.set_expiry_mode(ExpiryMode::Hide);
         assert!(!read(&store));
@@ -1438,11 +1290,9 @@ pub(super) mod tests {
         assert_eq!(store.type_(b"k"), "none");
         assert_eq!(store.db_size(), 1);
 
-        // The leader's next write finds it, as the leader did.
         store.set_expiry_mode(ExpiryMode::Ignore);
         assert_eq!(store.incr_by(b"k", 1).unwrap(), 11);
 
-        // A leader drops it and records the drop.
         store.set_expiry_mode(ExpiryMode::Drop);
         assert!(!read(&store));
         assert_eq!(store.db_size(), 0);
@@ -1587,7 +1437,6 @@ pub(super) mod tests {
         assert!(!store.shared.lazy_free.is_started());
     }
 
-    /// Every value as a comparable string, by key.
     fn dump(entries: &HashMap<Key, Entry>) -> Vec<(Key, String)> {
         let mut out: Vec<_> = entries
             .iter()
@@ -1642,7 +1491,6 @@ pub(super) mod tests {
             dump(&rdb::load(&snapshot.into_rdb(&AtomicBool::new(false)).unwrap()[..]).unwrap());
         assert_eq!(taken, before);
 
-        // The store itself has every write.
         assert_eq!(
             list::strings(store.lrange(b"l", 0, -1).unwrap()),
             ["b", "c"]
@@ -1685,7 +1533,6 @@ pub(super) mod tests {
         else {
             panic!("l is not a list")
         };
-        // At most the first and last chunks differ from the snapshot's.
         assert!(stored.chunks_not_shared_with(taken) <= 2);
         assert!(taken.chunks_not_shared_with(stored) <= 2);
         assert_eq!(taken.len(), 10_000);
@@ -1769,7 +1616,6 @@ pub(super) mod tests {
         let now = store.lru_clock();
         store.entries.borrow()[b"k"].touch(now.wrapping_sub(5) & Store::LRU_CLOCK_MAX);
         assert_eq!(store.object_idletime(b"k"), Some(5));
-        // Neither `TYPE` nor `OBJECT` counts as an access, a read does.
         assert_eq!(store.type_(b"k"), "string");
         assert_eq!(store.object_encoding(b"k"), Some("embstr"));
         assert_eq!(store.exists(&[b"k"]), 1);
@@ -1777,8 +1623,6 @@ pub(super) mod tests {
         assert_eq!(store.object_idletime(b"k"), Some(5));
         assert!(store.with_string(b"k", |v| v.is_some()).unwrap());
         assert_eq!(store.object_idletime(b"k"), Some(0));
-        // `TOUCH`, `EXPIRE` and `PERSIST` look keys up as accesses, the
-        // last even with no expiry to remove.
         let accesses: [&dyn Fn(&Store); 3] = [
             &|store| assert_eq!(store.touch(&[b"k"]), 1),
             &|store| assert_eq!(store.expiry(b"k"), Some(None)),

@@ -13,9 +13,7 @@ use crate::types::Command;
 
 use super::{ClientMode, Request, Response, Server};
 
-/// A command being measured for `HOTKEYS`.
 pub(super) struct Measure {
-    /// The session it is measured for.
     session: u64,
     keys: Vec<Bytes>,
     /// What the client had sent to replicas before the command.
@@ -23,8 +21,7 @@ pub(super) struct Measure {
 }
 
 impl Server {
-    /// `HOTKEYS START | STOP | GET | RESET | HELP`. The dispatcher has
-    /// checked the subcommand and its arity.
+    /// The dispatcher has checked the subcommand and its arity.
     pub(super) fn handle_hotkeys(&self, args: &[Bytes]) -> Result<Value> {
         let hotkeys = &self.config.hotkeys;
         let sub = &args[0];
@@ -52,9 +49,8 @@ impl Server {
         })
     }
 
-    /// Start measuring the command for a tracking session, if it is one
-    /// Redis' `call` would run, as opposed to refuse or queue, and it has
-    /// keys.
+    /// Returns `None` for a command that has no keys, or that Redis' `call`
+    /// would not run because it is refused or queued.
     pub(super) fn begin_hotkeys(
         &mut self,
         command: Option<Command>,
@@ -84,11 +80,8 @@ impl Server {
         })
     }
 
-    /// Add what the command measured used to the session: `time`, the
-    /// time it ran, without any it waited blocked, as Redis' command
-    /// duration, and its bytes in, out, and to replicas. A command refused
-    /// after it was measured, as one that writes on a replica, is not
-    /// counted.
+    /// `time` leaves out any time spent blocked. A command refused after it was
+    /// measured, such as a write on a replica, is not counted.
     pub(super) fn end_hotkeys(
         &self,
         measure: &Measure,
@@ -106,8 +99,8 @@ impl Server {
         } else {
             0
         };
-        // As Redis, which counts only what it queues for the client.
-        // A subscriber's messages still go, as `hold` lets them through.
+        // Replies dropped by `CLIENT REPLY` do not count, but a subscriber's
+        // messages do, as `hold` lets them through.
         let replied = match response {
             _ if !self.reply_mode.silenced() => response.encoded_len(self.client.proto()),
             Response::Messages(messages, _) => messages.len(),

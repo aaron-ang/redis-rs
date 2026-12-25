@@ -11,26 +11,21 @@ use thiserror::Error;
 use crate::commands::{self, CommandSpec};
 use crate::data;
 
-/// Generated with Redis' metadata, in `commands/table.rs`.
 pub use crate::commands::Command;
 
 impl Command {
-    /// Redis' metadata for the command, which drives its arity check and
-    /// `COMMAND`'s replies.
     #[must_use]
     pub(crate) fn spec(self) -> &'static CommandSpec {
         commands::spec(self)
     }
 
-    /// Whether Redis flags the command as a write.
     #[must_use]
     pub fn is_write(self) -> bool {
         self.spec().has_flag("write")
     }
 
-    /// Whether Redis flags the command, run with `args`, as a write: for a
-    /// command with subcommands, such as `BLESS`, the subcommand `args`
-    /// names, as Redis looks each subcommand up as a command of its own.
+    /// Unlike [`is_write`](Self::is_write), checks the subcommand that `args`
+    /// names, as Redis flags each one separately.
     #[must_use]
     pub fn writes(self, args: &[impl AsRef<[u8]>]) -> bool {
         let spec = self.spec();
@@ -41,23 +36,20 @@ impl Command {
             .has_flag("write")
     }
 
-    /// Redis' arity: the exact number of words, counting the name, or, if
-    /// negative, the least number. For a command with subcommands, see
-    /// [`Command::subcommand`].
+    /// The exact number of words, counting the name, or, if negative, the
+    /// least.
     #[must_use]
     pub fn arity(self) -> i32 {
         self.spec().arity
     }
 
-    /// Whether the first argument names a subcommand.
     #[must_use]
     pub fn has_subcommands(self) -> bool {
         self.spec().subcommands.is_some()
     }
 
-    /// The subcommand Redis has by that name. Every subcommand Redis has is
-    /// found, so one not implemented here passes the arity check and
-    /// reaches the handler, which reports it.
+    /// Finds every subcommand Redis has, so one not implemented here passes the
+    /// arity check and reaches the handler, which reports it.
     #[must_use]
     pub(crate) fn subcommand(self, name: &[u8]) -> Option<&'static CommandSpec> {
         self.spec().subcommand(name)
@@ -66,8 +58,8 @@ impl Command {
     /// Whether the command can wait for other clients or replicas.
     #[must_use]
     pub fn may_block(self) -> bool {
-        // `SHUTDOWN` waits too, for lagging replicas, though Redis does
-        // not flag it `blocking`.
+        // Redis does not flag `SHUTDOWN` as `blocking`, though it waits for
+        // lagging replicas.
         self.is_blocking() || self == Command::Shutdown
     }
 
@@ -79,13 +71,12 @@ impl Command {
     }
 }
 
-/// The arguments an unknown command is quoted with, formatted as Redis
-/// does: each in quotes and followed by a space, stopping once 128 bytes
-/// are written. Empty when there are none.
+/// The arguments an unknown command is quoted with, in Redis' format. The limit
+/// is checked before the quotes are added, so the text may pass it.
 #[derive(Debug)]
 pub struct QuotedArgs(pub Vec<String>);
 
-/// How much of a name or argument Redis quotes in an error.
+/// How many bytes of a name or argument Redis quotes in an error.
 const QUOTED_MAX: usize = 128;
 
 impl fmt::Display for QuotedArgs {
@@ -107,8 +98,8 @@ impl fmt::Display for QuotedArgs {
     }
 }
 
-/// Text from a client, made safe to quote in an error reply: at most 128
-/// bytes, as Redis' `%.128s`, with line breaks turned into spaces.
+/// Client text made safe for an error reply: cut to 128 bytes, with line
+/// breaks, which would end the reply, turned into spaces.
 #[must_use]
 pub fn quotable(text: &[u8]) -> String {
     // TODO(#12): non-UTF-8 bytes become U+FFFD here, so unknown-command and unknown-subcommand
@@ -119,7 +110,7 @@ pub fn quotable(text: &[u8]) -> String {
     truncate(&text, QUOTED_MAX).replace(['\r', '\n'], " ")
 }
 
-/// The longest prefix of `s` of at most `max` bytes that ends on a character.
+/// Cuts at a character boundary, so the result may be shorter than `max`.
 fn truncate(s: &str, max: usize) -> &str {
     let mut end = max.min(s.len());
     while !s.is_char_boundary(end) {
@@ -139,15 +130,13 @@ pub enum RedisError {
     SyntaxError,
     #[error("READONLY You can't write against a read only replica.")]
     ReadOnlyReplica,
-    /// As Redis' `shared.loadingerr`, while a dataset loads.
     #[error("LOADING Redis is loading the dataset in memory")]
     Loading,
     #[error("EXECABORT Transaction discarded because of previous errors.")]
     ExecAbort,
     #[error("MISCONF Errors writing to the AOF file: {0}")]
     AofWrite(String),
-    /// As Redis' `shared.bgsaveerr`, while `stop-writes-on-bgsave-error`
-    /// refuses writes.
+    /// While `stop-writes-on-bgsave-error` refuses writes.
     #[error(
         "MISCONF Redis is configured to save RDB snapshots, but it's currently unable to \
         persist to disk. Commands that may modify the data set are disabled, because this \
@@ -157,10 +146,10 @@ pub enum RedisError {
     )]
     BgsaveError,
     /// Raised by a handler, which does not know its command's name.
-    /// `Server::execute` turns it into `WrongArity`.
+    /// `args::name_arity_error` turns it into `WrongArity`.
     #[error("ERR wrong number of arguments")]
     InvalidArgument,
-    /// The command's name as Redis spells it, such as `xadd` or `config|get`.
+    /// The full name, such as `xadd` or `config|get`.
     #[error("ERR wrong number of arguments for '{0}' command")]
     WrongArity(String),
     #[error("ERR value is not an integer or out of range")]
@@ -217,7 +206,6 @@ pub enum RedisError {
     NoSuchKey,
     #[error("ERR At least one parameter must be specified")]
     XCfgSetWithoutParameter,
-    /// The parameter, as Redis spells it in the error.
     #[error("ERR {0} specified multiple times")]
     XCfgSetGivenTwice(&'static str),
     #[error("ERR IDMP-DURATION must be between 1 and 86400 seconds")]
@@ -234,18 +222,16 @@ pub enum RedisError {
     MaxSizeNotPositive,
     #[error("ERR MAXCOUNT must be greater than or equal to COUNT")]
     MaxCountBelowCount,
-    /// An `XREADGROUP` option given to `XREAD`, such as `GROUP`.
     #[error("ERR The {0} option is only supported by XREADGROUP. You called XREAD instead.")]
     XReadGroupOnly(&'static str),
     #[error("ERR {0} without MULTI")]
     CommandWithoutMulti(Command),
-    /// A command, by its full name such as `client|info`, that a
-    /// subscribed RESP2 client may not run.
+    /// The full name, such as `client|info`.
     #[error(
         "ERR Can't execute '{0}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
     )]
     CommandWithoutSubscribe(&'static str),
-    /// Six decimals, as Redis' `%f`.
+    /// Six decimals, as C's `%f`.
     #[error("ERR invalid longitude,latitude pair {0:.6},{1:.6}")]
     InvalidCoordinates(f64, f64),
     #[error("ERR WATCH inside MULTI is not allowed")]
@@ -272,11 +258,9 @@ impl FromStr for XReadBlockType {
 
     fn from_str(s: &str) -> Result<Self> {
         // Redis adds the timeout to its monotonic clock in milliseconds and
-        // rejects a deadline past `i64::MAX`. This clock starts at 1 ms when
-        // first read, as Redis's is never 0, so `i64::MAX` is always out of
-        // range.
+        // rejects a deadline past `i64::MAX`. This clock starts at 1 ms, as
+        // Redis' is never 0, so `i64::MAX` is always out of range.
         static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-        // Read as Redis reads a timeout in milliseconds.
         let ms = data::string2ll(s).ok_or(RedisError::TimeoutNotInteger)?;
         let now = i64::try_from(EPOCH.elapsed().as_millis())
             .unwrap_or(i64::MAX)
