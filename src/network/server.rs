@@ -19,6 +19,7 @@ use tokio::{
 };
 use tokio_rustls::TlsStream;
 
+use crate::clock::Ticks;
 use crate::commands::{CommandSpec, Family};
 use crate::config::{Config, Live};
 use crate::data::{
@@ -302,7 +303,7 @@ pub struct Server {
     ran: usize,
     /// When the running command passed the checks made before it runs,
     /// so its time counts from then, as Redis times only `c->cmd->proc`.
-    accepted: Rc<Cell<Option<std::time::Instant>>>,
+    accepted: Rc<Cell<Option<Ticks>>>,
     /// The connection is to close without another reply: the client closed
     /// it while a command waited, or it queued more than the query buffer
     /// limit in `MULTI`.
@@ -1141,7 +1142,7 @@ impl Server {
         let limit = self.config.live.output_limit(ClientClass::Normal);
         if self
             .client
-            .check_output_limit(&limit, replies, Instant::now())
+            .check_output_limit(&limit, replies, Instant::now)
         {
             self.conn.abort();
             return Ok(false);
@@ -1456,7 +1457,7 @@ impl Server {
     /// Count the running command as run, and start its time.
     fn accept(&mut self) {
         self.ran += 1;
-        self.accepted.set(Some(std::time::Instant::now()));
+        self.accepted.set(Some(Ticks::now()));
     }
 
     /// Note a command that ran, and whether it `failed`, in its
@@ -2011,7 +2012,7 @@ async fn timed<F: Future>(
     command: F,
     replica: Option<&Replica>,
     latency: &Latency,
-    accepted: &Cell<Option<std::time::Instant>>,
+    accepted: &Cell<Option<Ticks>>,
     event: Option<&'static str>,
 ) -> (F::Output, Timing) {
     let mut command = pin!(command);
@@ -2023,12 +2024,14 @@ async fn timed<F: Future>(
     let output = future::poll_fn(|cx| {
         // An enclosing `EXEC`'s mark is set aside while a command in it runs.
         let outer = accepted.take();
-        let start = std::time::Instant::now();
+        // The first run counts from `accepted`, which saves a clock read.
+        let woke = timing.blocked.then(Ticks::now);
         let write = replica.and_then(ReplicaWrite::begin);
         let poll = command.as_mut().poll(cx);
         drop(write);
         let mine = accepted.replace(outer);
-        let spent = mine.map_or(start, |at| at.max(start)).elapsed();
+        // The later of the two: `None` is less than any time.
+        let spent = mine.max(woke).map_or(Duration::ZERO, Ticks::elapsed);
         timing.busy += spent;
         timing.last = spent;
         if poll.is_pending() {

@@ -194,6 +194,10 @@ pub fn run(config: &Config, kind: Cycle) {
         return;
     }
     let effort = Effort::new(state.effort());
+    // First, to spare most batches a clock read.
+    if kind == Cycle::Fast && !state.may_be_stale(&effort) {
+        return;
+    }
     let start = Instant::now();
     if kind == Cycle::Fast && !state.fast_cycle_due(&effort, start) {
         return;
@@ -305,18 +309,19 @@ impl Pass {
 }
 
 impl ActiveExpire {
-    /// Whether a fast cycle may start at `now`: as in Redis, not unless the
-    /// last cycle ran out of time or many keys may have expired, and not
-    /// again within twice its own duration.
+    /// As in Redis, not again within twice a fast cycle's duration.
     fn fast_cycle_due(&self, effort: &Effort, now: Instant) -> bool {
+        self.last_fast_cycle
+            .get()
+            .is_none_or(|last| now >= last + effort.fast_duration * 2)
+    }
+
+    /// As in Redis, a fast cycle runs only if the last cycle ran out of time or
+    /// many keys may have expired.
+    fn may_be_stale(&self, effort: &Effort) -> bool {
         #[allow(clippy::cast_precision_loss)]
         let acceptable = effort.acceptable_stale as f64;
-        let stale = self.timelimit_exit.get() || self.stale_perc.get() * 100.0 >= acceptable;
-        stale
-            && self
-                .last_fast_cycle
-                .get()
-                .is_none_or(|last| now >= last + effort.fast_duration * 2)
+        self.timelimit_exit.get() || self.stale_perc.get() * 100.0 >= acceptable
     }
 
     /// Account for the cycle `pass` once it ends.

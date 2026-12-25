@@ -1,5 +1,6 @@
 mod acl;
 pub mod alloc;
+mod clock;
 mod commands;
 mod config;
 mod data;

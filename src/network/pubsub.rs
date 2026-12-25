@@ -234,7 +234,10 @@ impl Outbox {
     /// `closeClientOnOutputBufferLimitReached`, and return whether it is.
     fn check(&self, now: Instant) -> bool {
         self.checked.set(now);
-        if self.limit().exceeded(self.pending(), &self.soft_since, now) {
+        if self
+            .limit()
+            .exceeded(self.pending(), &self.soft_since, || now)
+        {
             self.closed.set(true);
             self.queue.borrow_mut().clear();
             self.queued.set(0);
@@ -544,7 +547,7 @@ mod tests {
 
     /// Whether output of `pending` bytes is past the default pubsub limits.
     fn over_limit(pending: usize, soft_since: &Cell<Option<Instant>>, now: Instant) -> bool {
-        LIMIT.exceeded(pending, soft_since, now)
+        LIMIT.exceeded(pending, soft_since, || now)
     }
 
     #[test]

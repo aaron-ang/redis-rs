@@ -88,7 +88,7 @@ fn over_limit(
     queued: usize,
     now: tokio::time::Instant,
 ) -> bool {
-    if !limit.exceeded(queued, &replica.feed.soft_since, now) {
+    if !limit.exceeded(queued, &replica.feed.soft_since, || now) {
         return false;
     }
     eprintln!("Dropping replica {id}: {queued} bytes queued, past its output buffer limit");
