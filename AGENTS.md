@@ -7,5 +7,5 @@ Run all of these after every refactor.
 ```bash
 cargo fmt                                   # Format code
 cargo clippy -- -W clippy::pedantic         # Lint with pedantic warnings
-cargo test                                  # Run all tests
+cargo nextest run                           # Run all tests
 ```

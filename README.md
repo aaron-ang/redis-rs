@@ -151,7 +151,7 @@ One GET at a time per connection.
 
 # Testing
 
-`cargo test` runs the unit and integration tests. `tests/differential_fuzz.rs` also compares redis-rs with a reference Redis 8.12: it sends random command sequences to both, compares the replies, and shrinks each mismatch to a minimal sequence. It is skipped unless `REDIS_RS_REFERENCE_SERVER` names a `redis-server` binary, which it starts on a Unix socket in a temporary directory:
+`cargo nextest run` runs the unit and integration tests ([install cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)). `tests/differential_fuzz.rs` also compares redis-rs with a reference Redis 8.12: it sends random command sequences to both, compares the replies, and shrinks each mismatch to a minimal sequence. It is skipped unless `REDIS_RS_REFERENCE_SERVER` names a `redis-server` binary, which it starts on a Unix socket in a temporary directory:
 
 ```bash
 REDIS_RS_REFERENCE_SERVER=/path/to/redis-server REDIS_RS_FUZZ_CASES=2000 REDIS_RS_FUZZ_SEED=1 \
