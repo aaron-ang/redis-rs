@@ -27,6 +27,7 @@ use bytes::Bytes;
 
 use crate::config::Config;
 use crate::network::resp::Value;
+use crate::types::RedisError;
 
 use super::aof::strerror;
 use super::settings::help_reply;
@@ -403,7 +404,7 @@ impl Backup {
         // Every write so far is in the incr file before it is pinned.
         if let Err(e) = aof.flush_and_sync() {
             let message = match e {
-                crate::types::RedisError::AofWrite(message) => message,
+                RedisError::AofWrite(message) => message,
                 e => e.to_string(),
             };
             // As Redis' `strerror`, without Rust's ` (os error N)`.

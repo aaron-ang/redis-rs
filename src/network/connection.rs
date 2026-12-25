@@ -1345,7 +1345,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        Bytes, ClientState, Connection, InputLimits, OutputBufferLimit, Reply, Unsent,
+        Bytes, ClientState, Connection, InputLimits, Live, OutputBufferLimit, Reply, Unsent,
         READ_BUFFER_SIZE, UNAUTHENTICATED_QUERY_BUFFER, UNAUTHENTICATED_READ_AHEAD,
     };
 
@@ -1522,7 +1522,7 @@ mod tests {
             .await
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
-        let live = crate::config::Live::default();
+        let live = Live::default();
         live.set_input_limits(InputLimits {
             max_bulk_len: 4 * LIMIT,
             query_buffer,

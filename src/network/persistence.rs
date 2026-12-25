@@ -18,6 +18,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use tokio::{sync::Notify, time::Instant};
 
+use crate::alloc;
 use crate::config::Config;
 use crate::data::Databases;
 
@@ -389,7 +390,7 @@ impl Persistence {
         tokio::task::spawn_local(async move {
             // Left out of `maxmemory`, as Redis' child is.
             let written = tokio::task::spawn_blocking(move || {
-                crate::alloc::uncounted(|| {
+                alloc::uncounted(|| {
                     if let Some(hold) = hold {
                         drop(hold.lock());
                     }

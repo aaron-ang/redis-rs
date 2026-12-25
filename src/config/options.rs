@@ -20,7 +20,7 @@ use crate::config::{
 };
 use crate::data::{idmp, Classes, Databases, Policy, INVALID_CLASSES};
 use crate::network::{
-    memory_or_percent, memory_or_percent_text, memtoull, parse_output_limits, AppendFsync,
+    self, memory_or_percent, memory_or_percent_text, memtoull, parse_output_limits, AppendFsync,
     AuthClients, ClientClass, InputLimits, ReplicationHub, ShutdownFlags, TlsField,
 };
 
@@ -810,7 +810,7 @@ static OPTIONS: &[ConfigOption] = &[
         }),
         runtime: Some(Runtime {
             get: |config| yes_no(config.aof.enabled()),
-            set: Set::Toggle(crate::network::set_appendonly),
+            set: Set::Toggle(network::set_appendonly),
         }),
     },
     ConfigOption {
@@ -1221,7 +1221,7 @@ static OPTIONS: &[ConfigOption] = &[
                         config.live.set_maxclients(maxclients);
                     },
                 },
-                apply: crate::network::update_maxclients,
+                apply: network::update_maxclients,
             },
         }),
     },

@@ -7,6 +7,8 @@ use std::{fs, io, path::Path, rc::Rc};
 
 use anyhow::{ensure, Result};
 
+use crate::config::{self, DEFAULT_DBFILE};
+
 use super::db::{ExpiryMode, ListEffects, Live, Shared, Snapshot, Store};
 use super::notify::{Invalidation, Sink, TrackingSink};
 use super::rdb::{self, Step};
@@ -104,8 +106,8 @@ impl Databases {
         leader: bool,
     ) -> Result<Rc<Self>> {
         let dbs = Self::new(count);
-        let dir = dir.map_or_else(crate::config::default_dir, Path::to_path_buf);
-        let path = dir.join(dbfilename.unwrap_or(crate::config::DEFAULT_DBFILE));
+        let dir = dir.map_or_else(config::default_dir, Path::to_path_buf);
+        let path = dir.join(dbfilename.unwrap_or(DEFAULT_DBFILE));
         dbs.load_file(&path, leader)?;
         Ok(Rc::new(dbs))
     }

@@ -14,10 +14,10 @@ use std::{
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 
-use crate::data::{dataset_digest, set_packed_threshold, Store, TOO_LONG};
+use crate::data::{self, dataset_digest, set_packed_threshold, Store, TOO_LONG};
 use crate::network::aof::{write_durably, Replayed};
 use crate::network::resp::{Proto, Value};
-use crate::network::{appendonly, loading, rewrite, AofReplayer, AofWriter};
+use crate::network::{appendonly, command, loading, rewrite, AofReplayer, AofWriter};
 use crate::types::{quotable, Command, RedisError};
 
 use super::super::args::arg_key;
@@ -262,7 +262,7 @@ impl Server {
             Value::String("OK".into())
         } else if is("set-active-expire") && words == 3 {
             // As Redis' `atoi`: any number but 0 turns it on.
-            let on = crate::network::command::atoi(&args[1]) != 0;
+            let on = command::atoi(&args[1]) != 0;
             self.config.active_expire.set_enabled(on);
             Value::String("OK".into())
         } else if is("leak") && words == 3 {
@@ -285,7 +285,7 @@ impl Server {
         } else if is("hotkeys-shift-start") && words == 3 {
             let ms = std::str::from_utf8(&args[1])
                 .ok()
-                .and_then(crate::data::string2ll)
+                .and_then(data::string2ll)
                 .ok_or(RedisError::InvalidInteger)?;
             self.config.hotkeys.shift_start(ms)?;
             Value::String("OK".into())
@@ -563,7 +563,7 @@ fn debug_protocol(name: &[u8], proto: Proto) -> Result<Response> {
 fn positive(arg: &[u8]) -> Result<u64> {
     std::str::from_utf8(arg)
         .ok()
-        .and_then(crate::data::string2ll)
+        .and_then(data::string2ll)
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| anyhow!("ERR value is out of range, must be positive"))
 }
