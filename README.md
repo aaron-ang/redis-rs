@@ -58,7 +58,7 @@ One GET at a time per connection.
 
 - `DUMP`: Serializes a key's value in Redis' format, which Redis can restore.
 - `RESTORE`: Creates a key from a `DUMP` payload, including one from Redis. A stream keeps its entries and last ID, but not the entries-added count or the maximal deleted ID, which redis-rs does not track.
-- `MIGRATE`: Moves or copies keys to another instance. It sends `AUTH` and `AUTH2` passwords in cleartext, as redis-rs has no TLS, so use it only over a trusted network or an encrypted tunnel.
+- `MIGRATE`: Moves or copies keys to another instance. It connects over TLS while `tls-cluster` is on. Otherwise it sends `AUTH` and `AUTH2` passwords in cleartext, so use it only over a trusted network or an encrypted tunnel.
 - `SORT`: Sorts a list or sorted set, optionally storing the result.
 - `SORT_RO`: Read-only variant of `SORT`.
 
@@ -145,7 +145,8 @@ One GET at a time per connection.
 
 - **Concurrency**: Async I/O with Tokio for concurrent client connections.
 - **RESP Protocol**: Full Redis Serialization Protocol support.
-- **Persistence**: RDB file loading for data recovery.
+- **Persistence**: RDB snapshots and the append-only file (AOF).
+- **TLS**: Client and replication connections, with Redis' `tls-*` settings.
 - **Pipelining**: Batch command processing for improved throughput.
 
 # Testing
