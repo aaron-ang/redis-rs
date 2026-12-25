@@ -6,6 +6,7 @@ use std::rc::Rc;
 use anyhow::{bail, Result};
 use bytes::Bytes;
 
+use crate::clock::Ticks;
 use crate::commands::TransactionsCommand;
 use crate::data::Key;
 use crate::network::args::Args;
@@ -101,7 +102,7 @@ impl Server {
             Command::Exec => {
                 // Its time counts from here, as Redis times all of
                 // `execCommand`, its watched-key checks included.
-                self.accepted.set(Some(std::time::Instant::now()));
+                self.accepted.set(Some(Ticks::now()));
                 let ClientMode::Transaction {
                     queued_commands,
                     aborted,

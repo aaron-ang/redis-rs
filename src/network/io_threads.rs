@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ahash::RandomState;
 use anyhow::{bail, Result};
@@ -28,6 +28,7 @@ use tokio::{
     task::{AbortHandle, LocalSet},
 };
 
+use crate::clock::Ticks;
 use crate::config::Live;
 
 use super::connection::{self, ClientState, Connection, OutputBufferLimit, QueryBufferLimit};
@@ -251,10 +252,12 @@ struct CmdPark {
 /// out of work.
 type Doorbell = Arc<AtomicU64>;
 
-/// Nanoseconds since the first call, on any thread.
+/// Nanoseconds since the first call, on any thread. Two reads a few
+/// instructions apart may come out in either order (see [`Ticks`]).
 pub(super) fn clock() -> u64 {
-    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-    u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    static EPOCH: LazyLock<Ticks> = LazyLock::new(Ticks::now);
+    let epoch: Ticks = *EPOCH;
+    u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn ring(doorbell: &AtomicU64) {
@@ -301,7 +304,7 @@ fn before_park(park: &CmdPark) {
         doorbell.store(0, Ordering::Relaxed);
         let now = clock();
         if let Some(woke) = load.woke.get() {
-            load.worked.set(now - woke);
+            load.worked.set(now.saturating_sub(woke));
         }
         let coalesce = is_busy(load.busy.get(), load.cycle.get());
         park.coalesce.store(coalesce, Ordering::Relaxed);
@@ -332,7 +335,7 @@ fn before_io_park(doorbell: &AtomicU64, coalesce: &AtomicBool) {
 /// Wait from `start` until a batch arrives or [`MAX_SPIN_NANOS`] pass,
 /// yielding the core.
 fn spin(doorbell: &AtomicU64, start: u64) {
-    while doorbell.load(Ordering::Acquire) == 0 && clock() - start < MAX_SPIN_NANOS {
+    while doorbell.load(Ordering::Acquire) == 0 && clock().saturating_sub(start) < MAX_SPIN_NANOS {
         std::thread::yield_now();
     }
 }
@@ -344,7 +347,7 @@ fn after_unpark() {
         if let Some(woke) = load.woke.replace(Some(now)) {
             let (busy, cycle) = (load.busy.get(), load.cycle.get());
             load.busy.set(average(busy, load.worked.get()));
-            load.cycle.set(average(cycle, now - woke));
+            load.cycle.set(average(cycle, now.saturating_sub(woke)));
         }
     });
 }

@@ -170,7 +170,7 @@ impl OutputLimit {
         &self,
         pending: usize,
         soft_since: &Cell<Option<Instant>>,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
     ) -> bool {
         if self.hard != 0 && pending >= self.hard {
             return true;
@@ -181,10 +181,10 @@ impl OutputLimit {
         }
         match soft_since.get() {
             None => {
-                soft_since.set(Some(now));
+                soft_since.set(Some(now()));
                 false
             }
-            Some(since) => now.duration_since(since) > self.soft_time,
+            Some(since) => now().duration_since(since) > self.soft_time,
         }
     }
 }

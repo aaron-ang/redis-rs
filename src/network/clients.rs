@@ -11,6 +11,7 @@ use std::{
 
 use tokio::{sync::Notify, time::Instant};
 
+use super::io_threads;
 use super::pubsub::Output;
 use super::OutputLimit;
 use crate::acl::UserRef;
@@ -163,7 +164,8 @@ pub struct Client {
     /// The I/O thread that reads the client, or 0 for the command thread.
     io_thread: usize,
     created: Cell<Instant>,
-    last_interaction: Cell<Instant>,
+    /// On [`io_threads::clock`].
+    last_interaction: Cell<u64>,
     name: RefCell<Option<String>>,
     lib_name: RefCell<Option<String>>,
     lib_ver: RefCell<Option<String>>,
@@ -321,7 +323,8 @@ impl Client {
     /// from or to its socket, even part of a request or reply.
     #[must_use]
     pub fn idle(&self) -> Duration {
-        let idle = self.last_interaction.get().elapsed();
+        let idle = io_threads::clock().saturating_sub(self.last_interaction.get());
+        let idle = Duration::from_nanos(idle);
         match &*self.since_io.borrow() {
             Some(since_io) => idle.min(since_io()),
             None => idle,
@@ -333,13 +336,15 @@ impl Client {
     /// accept, so its age and idle time count from there.
     pub fn accepted_at(&self, at: Instant) {
         self.created.set(at);
-        self.last_interaction.set(at);
+        let ago = u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_interaction
+            .set(io_threads::clock().saturating_sub(ago));
     }
 
     /// The client sent or was sent something now, as Redis'
     /// `lastinteraction`.
     pub fn touch(&self) {
-        self.last_interaction.set(Instant::now());
+        self.last_interaction.set(io_threads::clock());
     }
 
     /// A batch of `requests` requests was read, taking `bytes` bytes.
@@ -548,7 +553,12 @@ impl Client {
     /// As Redis checks a client's output
     /// only once it outgrows the fixed reply buffer, output that fits in
     /// it counts as none.
-    pub fn check_output_limit(&self, limit: &OutputLimit, adding: usize, now: Instant) -> bool {
+    pub fn check_output_limit(
+        &self,
+        limit: &OutputLimit,
+        adding: usize,
+        now: impl FnOnce() -> Instant,
+    ) -> bool {
         if self.killed.get() {
             return true;
         }
@@ -1021,7 +1031,7 @@ impl Clients {
             peer: RefCell::new(peer),
             io_thread,
             created: Cell::new(now),
-            last_interaction: Cell::new(now),
+            last_interaction: Cell::new(io_threads::clock()),
             name: RefCell::default(),
             lib_name: RefCell::default(),
             lib_ver: RefCell::default(),
@@ -1191,7 +1201,7 @@ impl Clients {
         }
         let now = Instant::now();
         for client in self.all() {
-            client.check_output_limit(limit, 0, now);
+            client.check_output_limit(limit, 0, || now);
         }
     }
 
@@ -1395,6 +1405,10 @@ impl Clients {
     /// paused, else one that may write, as Redis' `processCommand`.
     #[must_use]
     pub fn holds(&self, may_replicate: bool) -> bool {
+        if self.pause.get().is_none() {
+            // Checked before every command, so it does not read the clock.
+            return may_replicate && (self.failover.get() || self.shutdown.get());
+        }
         self.effective_pause(Instant::now())
             .is_some_and(|pause| pause.all || may_replicate)
     }

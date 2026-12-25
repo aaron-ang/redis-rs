@@ -13,6 +13,8 @@ use std::{
 use ahash::RandomState;
 use anyhow::{bail, Result};
 
+use crate::clock::Ticks;
+
 use super::evict::{KeyClock, Usage};
 use super::lazy_free::{LazyFree, LAZYFREE_THRESHOLD};
 use super::list::ListRecord;
@@ -692,7 +694,12 @@ impl Store {
     /// [`Store::set_command_time`].
     #[must_use]
     pub fn clock_ms() -> NonZeroU64 {
-        unix_millis(SystemTime::now())
+        Self::clock_ms_at(Ticks::now())
+    }
+
+    #[must_use]
+    pub fn clock_ms_at(now: Ticks) -> NonZeroU64 {
+        NonZeroU64::new(now.unix_ms()).unwrap_or(NonZeroU64::MIN)
     }
 
     /// Record that `key` was dropped because it had expired. Its watches
